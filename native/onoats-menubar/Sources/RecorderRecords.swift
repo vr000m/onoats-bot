@@ -68,3 +68,17 @@ enum RecorderRecordReader {
             startEpoch: lines.count >= 4 ? (Double(lines[3]) ?? 0) : 0)
     }
 }
+
+/// Settings-footer caption naming the running app build, read from the bundle's
+/// Info.plist (the release-pinned `CFBundleShortVersionString`). Pure so the
+/// harness can pin it; a bundle without a version (a bare binary) reads "dev".
+func appVersionLabel(info: [String: Any]?) -> String {
+    func clean(_ key: String) -> String? {
+        guard let text = (info?[key] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+        return text
+    }
+    guard let version = clean("CFBundleShortVersionString") else { return "Onoats dev build" }
+    if let build = clean("CFBundleVersion") { return "Onoats \(version) (build \(build))" }
+    return "Onoats \(version)"
+}

@@ -99,6 +99,10 @@ struct SettingsPanelView: View {
             Button("Diagnostics…") { destination = .diagnostics; focus = .openLog }
                 .focused($focus, equals: .diagnostics)
 
+            Text(appVersionLabel(info: Bundle.main.infoDictionary))
+                .font(.caption2).foregroundStyle(.secondary)
+                .textSelection(.enabled)
+
             Divider()
             Button(quitLabel) { model.quitApp() }
                 .focused($focus, equals: .quit)

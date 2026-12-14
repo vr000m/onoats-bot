@@ -17,6 +17,9 @@ Annotated tags exist from `v0.9.0` forward.
 
 ### Changed
 
+- The menu-bar Settings panel now shows the app version and build number
+  (read from the bundle's Info.plist) above Quit, so you can tell which
+  Onoats build is running.
 - Update `pipecat-local-stt-server` to the 0.7 series (`>=0.7.0,<0.8`). The
   client API onoats uses is unchanged. Server behaviour that changes for
   `[stt].language`: a language code the active backend does not serve now fails
