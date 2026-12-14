@@ -25,6 +25,9 @@ Annotated tags exist from `v0.9.0` forward.
   instead of falling back, notably on Moonshine, which serves `en`. Use
   `language = "auto"` or a code the backend supports.
 
+- The local-models page lists Cohere Transcribe 2 in the toolbar model table
+  with its default model, port and licence, and links the v0.7.0 backend guide.
+
 - `uv.lock` now pins pipecat-ai 1.17.0 (was 1.12.0), so CI and the release workflow run against the shape the diarization order probe was fixed for. The newest-pipecat drift job still covers releases after it.
 
 ## [1.7.1] - 2026-11-23
