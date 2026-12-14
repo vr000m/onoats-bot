@@ -41,7 +41,7 @@ dependencies = [
     # 9565, kyutai 9665, parakeet 9765, nemotron 9865); the library API is
     # unchanged. 0.6.0 adds Moonshine on CPU (9965), with the same client API
     # and commit-oriented wire protocol. Keep upgrades within the 0.6 series.
-    "pipecat-local-stt-server>=0.6.0,<0.7",
+    "pipecat-local-stt-server>=0.7.0,<0.8",
     "websockets>=13.0",
     # Imported directly by stt/diarization_timeline.py (and the feeder). It is
     # already a hard pipecat-ai requirement; same bounds so this adds no

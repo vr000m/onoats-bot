@@ -106,7 +106,7 @@ the GitHub `pypi` environment. One-time prerequisites: a PyPI trusted
 publisher (project `onoats`, repo `vr000m/onoats-bot`, workflow
 `release.yml`, environment `pypi`) and the GitHub `pypi` environment itself.
 PyPI rejects direct-URL `Requires-Dist` entries — dependencies must come
-from PyPI (this is why `pipecat-local-stt-server` is a `>=0.6.0,<0.7`
+from PyPI (this is why `pipecat-local-stt-server` is a `>=0.7.0,<0.8`
 registry dep, not a git pin).
 
 ## Supervisor ↔ capturer lifecycle (`cli._run_socket_supervisor`)

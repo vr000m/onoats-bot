@@ -17,6 +17,14 @@ Annotated tags exist from `v0.9.0` forward.
 
 ### Changed
 
+- Update `pipecat-local-stt-server` to the 0.7 series (`>=0.7.0,<0.8`). The
+  client API onoats uses is unchanged. Server behaviour that changes for
+  `[stt].language`: a language code the active backend does not serve now fails
+  that decode (onoats logs a `decode failed` warning, emits a non-fatal error frame and
+  transcribes nothing for that utterance)
+  instead of falling back, notably on Moonshine, which serves `en`. Use
+  `language = "auto"` or a code the backend supports.
+
 - `uv.lock` now pins pipecat-ai 1.17.0 (was 1.12.0), so CI and the release workflow run against the shape the diarization order probe was fixed for. The newest-pipecat drift job still covers releases after it.
 
 ## [1.7.1] - 2026-11-23

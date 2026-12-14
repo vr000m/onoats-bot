@@ -2283,7 +2283,7 @@ requires-dist = [
     { name = "mlx-whisper", marker = "extra == 'macos'", specifier = ">=0.4.0" },
     { name = "numpy", specifier = ">=1.26.4,<3" },
     { name = "pipecat-ai", extras = ["deepgram", "google", "local", "runner", "silero", "soundfile", "webrtc", "whisper"], specifier = ">=1.3.0,<2.0.0" },
-    { name = "pipecat-local-stt-server", specifier = ">=0.6.0,<0.7" },
+    { name = "pipecat-local-stt-server", specifier = ">=0.7.0,<0.8" },
     { name = "python-dotenv", specifier = ">=1.2.1" },
     { name = "websockets", specifier = ">=13.0" },
 ]
@@ -2498,14 +2498,14 @@ wheels = [
 
 [[package]]
 name = "pipecat-local-stt-server"
-version = "0.6.0"
+version = "0.7.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/2a/7d/502bedf6674e94133bb64efbd90e631885927368233f6ea88dd15a266609/pipecat_local_stt_server-0.6.0.tar.gz", hash = "sha256:b5490c1985227bcf42880c9c6042343ba6e340b5f74960cef68ccdb78f288242", size = 798972, upload-time = "2026-11-16T17:22:45.634Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/3e/30/8e1d5f87ed7f5546fba43a557bb64c888e2cb59e6a4e8323a1deb2e5a745/pipecat_local_stt_server-0.7.0.tar.gz", hash = "sha256:10bb2bfa32cab3548a9fe38649b56bb5e788cdfec7490ea381a35bfa58442c67", size = 990771, upload-time = "2026-12-14T16:00:07.22Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/4b/70/5c2882a7fb9f1e471b5194265056dd80a3880aa1780c36f1febae081fd6b/pipecat_local_stt_server-0.6.0-py3-none-any.whl", hash = "sha256:9f1f43f20c4300d36c77078181aa8e533c3fbf395b6604d37895039e9789062f", size = 118425, upload-time = "2026-11-16T17:22:43.953Z" },
+    { url = "https://files.pythonhosted.org/packages/63/43/d7661f21863f62d3cb9a863743ea1a3433bf08b479b20fa09322c10e0bd6/pipecat_local_stt_server-0.7.0-py3-none-any.whl", hash = "sha256:c49ff7cc379fec5a66e1873b1a00849c64300b663d528d5b918f2374e0311d0a", size = 147952, upload-time = "2026-12-14T16:00:05.445Z" },
 ]
 
 [[package]]
