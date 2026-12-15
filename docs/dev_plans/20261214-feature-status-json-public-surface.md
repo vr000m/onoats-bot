@@ -227,8 +227,8 @@ PR 1 — `onoats status --json [--app-view]` (read-only):
   subprocess-style). `stt_server` is imported lazily, only when a websocket
   endpoint is resolved; running `status --json` may import it then.
 - Docs: a contract page `docs/status-json-contract.md` (versioned) with a parity
-  test pinning its key table to the module; `docs/configuration.md` (the `[tuning]`
-  note); AGENTS.md section; CHANGELOG entry.
+  test pinning its key table to the module; AGENTS.md section; CHANGELOG
+  entry (the `docs/configuration.md` `[tuning]` note belongs to Phase 4).
 
 PR 2 — heartbeat and warning stamps (stacked on PR 1):
 
@@ -332,7 +332,7 @@ data-dir rule; making 0 disable the heartbeat; wiring `[tuning].silence_timeout_
 
 ### Phase 3: `status --json` command and contract (PR 1)
 
-**Impl files:** `src/onoats/cli.py, src/onoats/status_json.py, src/onoats/status.py, docs/status-json-contract.md, docs/configuration.md, AGENTS.md, CHANGELOG.md`
+**Impl files:** `src/onoats/cli.py, src/onoats/status_json.py, src/onoats/status.py, docs/status-json-contract.md, AGENTS.md, CHANGELOG.md`
 **Test files:** `tests/test_status_json.py, tests/test_status_json_contract_parity.py, tests/test_onoats_imports.py, tests/test_cli.py`
 **Test command:** `uv run pytest tests/test_status_json.py tests/test_status_json_contract_parity.py tests/test_onoats_imports.py tests/test_cli.py -q`
 **Validation cmd:** `uv run onoats status --json --app-view | python3 -c "import json,sys; d=json.load(sys.stdin); print(d['schema_version'], d['data_root'])"`
@@ -342,9 +342,9 @@ data-dir rule; making 0 disable the heartbeat; wiring `[tuning].silence_timeout_
 - Newest session file: bounded scan of the four queue subdirs with a `truncated` flag; failure reports `null` with a reason.
 - Contract page and parity test (key table vs module constants). The page pins: the `schema_version` policy, the path-comparison rule, the timestamp shape, the closed warning-branch key set (test compares it to the producers: `cli` capturer events and `status.stt_branch`), `commit_id: null` for non-VCS installs, the `init --categories` replace semantics, the two data-root and two config-path rules, and the launchctl domain caveat.
 - `recorder.stopped_at` and `warnings.*.warning_at` are rendered `null` in this PR.
-- `docs/configuration.md`: `[tuning]` note that `audio_heartbeat_sec` is not yet effective until PR 2 and that 0 never disables it. Update AGENTS.md (the new contract, leaf modules list) and CHANGELOG.
+- No heartbeat claim in the docs here: Phase 4 owns the `docs/configuration.md` `[tuning]` note, so the PR order does not matter. Update AGENTS.md (the new contract, leaf modules list) and CHANGELOG.
 
-### Phase 4: Heartbeat wiring (PR 2; no PR 1 files, may ship alone)
+### Phase 4: Heartbeat wiring (PR 2; shares no source or test file with PR 1, may ship alone)
 
 **Impl files:** `src/onoats/processors/dual_silence_detector.py, src/onoats/dual.py, src/onoats/runtime.py, src/onoats/config/__init__.py, docs/configuration.md, AGENTS.md, CHANGELOG.md`
 **Test files:** `tests/test_heartbeat_threshold.py, tests/test_dual_socket_source.py, tests/test_config.py`
