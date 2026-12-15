@@ -383,6 +383,9 @@ which would hand the abandoned task more turns — and the process hard-exits.
   were queued ahead of the set (pinned reads publish the pick; the first read
   after the set is authoritative, so a failed set reverts the picker). Pinned by
   `testPickedMicSurvivesStaleReads` and `testSetMicDeviceUpdatesThePickerAtOnce`;
+  snapshots carry a pick epoch so one already queued on the main queue when the
+  pick lands cannot flip the picker back
+  (`testPickSurvivesAnAlreadyQueuedSnapshot`);
   `AudioDevices.coreAudioCallCount` lets the harness prove `refresh()` makes no
   CoreAudio call at all, not only none through the injected reader.
 - **Native model helpers stay separated by responsibility.** `RecorderModel.swift`

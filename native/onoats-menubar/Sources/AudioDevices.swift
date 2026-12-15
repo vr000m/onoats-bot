@@ -24,6 +24,10 @@ struct AudioDeviceSnapshot: Equatable, Sendable {
     var outputDevice = "—"
     var inputDevices: [AudioInputDevice] = []
     var defaultInputID = AudioObjectID(kAudioObjectUnknown)
+    /// Stamped by `AudioDeviceMonitor` when it publishes: how many picks had been
+    /// made by then. A snapshot older than the model's latest pick still
+    /// describes the previous default and must not overwrite the pick.
+    var pickEpoch = 0
 }
 
 enum AudioDevices {
@@ -194,6 +198,7 @@ final class AudioDeviceMonitor: @unchecked Sendable {
     // has been requested. Reads in between (a stuck one ahead of the set on
     // readQueue) still describe the old default and would flip the picker back.
     private var pinnedDefault: AudioObjectID?
+    private var pickEpoch = 0
     private var stopped = false
     private var listeners: [(address: AudioObjectPropertyAddress, block: AudioObjectPropertyListenerBlock)] = []
     private var fallbackTimer: DispatchSourceTimer?
@@ -262,6 +267,7 @@ final class AudioDeviceMonitor: @unchecked Sendable {
             // queue, so it clears the pin only after every earlier read published.
             self.lock.lock()
             let pinned = self.pinnedDefault
+            snapshot.pickEpoch = self.pickEpoch
             self.lock.unlock()
             if let pinned {
                 snapshot.defaultInputID = pinned
@@ -274,8 +280,13 @@ final class AudioDeviceMonitor: @unchecked Sendable {
     }
 
     /// Set the system default input off the caller's thread, then refresh.
-    func setDefaultInput(_ id: AudioObjectID) {
+    /// Returns this pick's epoch; snapshots stamped with a lower one were decided
+    /// before the pick (they may already be queued on the main queue).
+    @discardableResult
+    func setDefaultInput(_ id: AudioObjectID) -> Int {
         lock.lock()
+        pickEpoch += 1
+        let epoch = pickEpoch
         pinnedDefault = id
         lock.unlock()
         readQueue.async { [weak self] in
@@ -283,11 +294,14 @@ final class AudioDeviceMonitor: @unchecked Sendable {
             _ = self.setDefault(id)
             // Reads run in order on this queue, so every read that could still
             // describe the old default has already published (pinned) by now.
+            // Only the latest pick unpins: an earlier pick of the same device
+            // (A, B, A) must not drop the pin while later sets are still queued.
             self.lock.lock()
-            if self.pinnedDefault == id { self.pinnedDefault = nil }
+            if self.pickEpoch == epoch { self.pinnedDefault = nil }
             self.lock.unlock()
             self.requestRefresh()
         }
+        return epoch
     }
 
     private func installObservers() {

@@ -1901,7 +1901,8 @@ private func testPickedMicSurvivesStaleReads() throws {
         let gate = DispatchSemaphore(value: 0)
         private var reads = 0
         var readsStarted: Int { lock.lock(); defer { lock.unlock() }; return reads }
-        var setCalls: [AudioObjectID] = []
+        private var calls: [AudioObjectID] = []
+        var setCalls: [AudioObjectID] { lock.lock(); defer { lock.unlock() }; return calls }
         func read() -> AudioDeviceSnapshot {
             lock.lock(); reads += 1; let n = reads; let now = current; lock.unlock()
             if n == 1 { _ = gate.wait(timeout: .now() + 10) }  // a stuck read, old default
@@ -1911,7 +1912,7 @@ private func testPickedMicSurvivesStaleReads() throws {
                 defaultInputID: now)
         }
         func set(_ id: AudioObjectID, ok: Bool) -> Bool {
-            lock.lock(); setCalls.append(id); if ok { current = id }; lock.unlock(); return ok
+            lock.lock(); calls.append(id); if ok { current = id }; lock.unlock(); return ok
         }
         func publish(_ s: AudioDeviceSnapshot) { lock.lock(); ids.append(s.defaultInputID); lock.unlock() }
         var published: [AudioObjectID] { lock.lock(); defer { lock.unlock() }; return ids }
@@ -1955,6 +1956,59 @@ private func testSetMicDeviceUpdatesThePickerAtOnce(_ root: URL) throws {
     model.setMicDevice(AudioInputDevice(id: 9, name: "Picked"))
     try require(model.defaultInputID == 9 && model.micDevice == "Picked",
                 "the picker did not move until a CoreAudio read finished")
+}
+
+/// The pick must survive a snapshot that was published (so already queued on the
+/// main queue) just before the pick landed: it still reports the old default.
+@MainActor
+private func testPickSurvivesAnAlreadyQueuedSnapshot(_ root: URL) throws {
+    final class Fake: @unchecked Sendable {
+        let lock = NSLock()
+        let setGate = DispatchSemaphore(value: 0)
+        private var current: AudioObjectID = 1
+        private var reads = 0
+        private var sets: [AudioObjectID] = []
+        var readCount: Int { lock.lock(); defer { lock.unlock() }; return reads }
+        var setCalls: [AudioObjectID] { lock.lock(); defer { lock.unlock() }; return sets }
+        func read() -> AudioDeviceSnapshot {
+            lock.lock(); reads += 1; let now = current; lock.unlock()
+            return AudioDeviceSnapshot(
+                micDevice: "mic-\(now)", outputDevice: "out",
+                inputDevices: [AudioInputDevice(id: 1, name: "Old"), AudioInputDevice(id: 9, name: "New")],
+                defaultInputID: now)
+        }
+        func set(_ id: AudioObjectID) -> Bool {
+            lock.lock(); sets.append(id); lock.unlock()
+            _ = setGate.wait(timeout: .now() + 10)  // a slow coreaudiod set
+            lock.lock(); current = id; lock.unlock()
+            return true
+        }
+    }
+    let directory = root.appendingPathComponent("audio-devices-queued")
+    let defaults = UserDefaults(suiteName: "onoats.harness.audio-devices")!
+    defaults.removePersistentDomain(forName: "onoats.harness.audio-devices")
+    defaults.set("/fake/onoats", forKey: "cliPath")
+    let fake = Fake()
+    defer { fake.setGate.signal() }
+    let model = RecorderModel(
+        systemOps: FakeSystemOps(), userDefaults: defaults,
+        resolveDataDir: { directory }, startPolling: true,
+        audioDeviceReader: { fake.read() }, audioDeviceSetter: { fake.set($0) })
+    // Park THIS thread (not its run loop) until the first read has published, so
+    // its snapshot sits unapplied on the main queue while the pick lands.
+    let deadline = Date().addingTimeInterval(5)
+    while fake.readCount < 1 && Date() < deadline { Thread.sleep(forTimeInterval: 0.005) }
+    try require(fake.readCount >= 1, "the first read never ran")
+    Thread.sleep(forTimeInterval: 0.1)
+    model.setMicDevice(AudioInputDevice(id: 9, name: "New"))
+    _ = waitUntil(0.3) { false }  // now let the queued old-default snapshot apply
+    try require(model.defaultInputID == 9 && model.micDevice == "New",
+                "a snapshot read before the pick flipped the picker back: "
+                + "\(model.defaultInputID) \(model.micDevice)")
+    fake.setGate.signal()
+    try require(waitUntil(5) { model.defaultInputID == 9 && model.micDevice == "mic-9" },
+                "the post-set read did not report the new default")
+    try require(fake.setCalls == [9], "the pick never reached the setter: \(fake.setCalls)")
 }
 
 func testAppVersionLabel() throws {
@@ -2018,6 +2072,7 @@ struct RecorderModelHarness {
         try testModelReadsAudioDevicesOffTheMainActor(root)
         try testPickedMicSurvivesStaleReads()
         try testSetMicDeviceUpdatesThePickerAtOnce(root)
+        try testPickSurvivesAnAlreadyQueuedSnapshot(root)
         try testGenerationCacheRequiresPidCommandAndPositiveEpoch(root)
         try testUnknownIdentityProbeKeepsTheLastProvenVerdict(root)
         try testConfigStoreReadIsBoundedAndNeverOverwritesUnreadable(root)

@@ -108,6 +108,7 @@ final class RecorderModel: ObservableObject {
     private var spawnedAt: Date?
     private var statusPoll: PollHandle?
     private var audioMonitor: AudioDeviceMonitor?
+    private var latestPickEpoch = 0
     private var telemetryPoll: PollHandle?
     private var stopRequestedForPid: Int32?
     private var stopRequestedForStartEpoch: Double?
@@ -305,17 +306,20 @@ final class RecorderModel: ObservableObject {
         if authority == nil { clearTelemetry() }
     }
 
-    /// Publish a background CoreAudio read. Assigns only what changed so the
-    /// views are not invalidated by identical snapshots.
     private static func defaultInputSetter(real: Bool) -> AudioDeviceMonitor.Setter {
         if real { return { AudioDevices.setDefaultInput($0) } }
         return { _ in true }
     }
 
+    /// Publish a background CoreAudio read. Assigns only what changed so the
+    /// views are not invalidated by identical snapshots.
     func applyAudioDevices(_ snapshot: AudioDeviceSnapshot) {
-        if micDevice != snapshot.micDevice { micDevice = snapshot.micDevice }
         if outputDevice != snapshot.outputDevice { outputDevice = snapshot.outputDevice }
         if inputDevices != snapshot.inputDevices { inputDevices = snapshot.inputDevices }
+        // A snapshot decided before the user's latest pick (already queued on the
+        // main queue when the pick landed) still reports the old default.
+        guard snapshot.pickEpoch >= latestPickEpoch else { return }
+        if micDevice != snapshot.micDevice { micDevice = snapshot.micDevice }
         if defaultInputID != snapshot.defaultInputID {
             defaultInputID = snapshot.defaultInputID
         }
@@ -1047,6 +1051,6 @@ final class RecorderModel: ObservableObject {
         // reverts the picker).
         defaultInputID = device.id
         micDevice = device.name
-        audioMonitor?.setDefaultInput(device.id)
+        if let epoch = audioMonitor?.setDefaultInput(device.id) { latestPickEpoch = epoch }
     }
 }
