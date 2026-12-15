@@ -54,8 +54,11 @@ The gear opens:
 - diagnostics, the current run log, and the logs folder.
 
 Selecting a microphone changes the macOS system default input. The native
-capturer binds the system default at Start. Settings displays both the default
-input and output so the next recording does not silently use the wrong device.
+capturer binds the system default at Start, so a Start right after a pick waits
+(up to 3 seconds) for the change to reach macOS; if it does not arrive in time,
+the recording starts anyway and the panel says it may use the previous
+microphone. Settings displays both the default input and output so the next
+recording does not silently use the wrong device.
 
 The app edits the same `~/.config/onoats/config.toml` as the CLI, except for
 the UI-only transcript-preview preference. A running session keeps its captured

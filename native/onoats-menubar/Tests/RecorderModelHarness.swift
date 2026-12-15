@@ -2078,6 +2078,33 @@ private func testStartProceedsAfterTheMicChangeTimeout(_ root: URL) throws {
     model.start()
     try require(waitUntil(5) { ops.requests.count == 1 && !model.startDeferred },
                 "a wedged set blocked Start past its timeout")
+    try require(model.flushNote?.contains("previous microphone") == true,
+                "Start after the timeout did not say it may use the previous mic: "
+                + "\(model.flushNote ?? "nil")")
+}
+
+/// `canStart` is checked at the click only: a recorder that appears from outside
+/// (the CLI) during the wait must not get a second one spawned on top of it.
+@MainActor
+private func testDeferredStartYieldsToAnExternalRecorder(_ root: URL) throws {
+    let name = "audio-start-external"
+    let ops = FakeSystemOps()
+    let fake = GatedSetFake()
+    defer { fake.setGate.signal() }
+    let model = makeAudioModel(root, name, ops, fake)
+    try require(waitUntil(5) { model.audioDevicesLoaded }, "first snapshot never applied")
+    model.setMicDevice(AudioInputDevice(id: 9, name: "New"))
+    try require(waitUntil(5) { fake.setCalls == [9] }, "the set never started")
+    model.start()
+    try require(model.startDeferred, "Start did not defer behind the pending set")
+    putPid(ops, directory: root.appendingPathComponent(name), pid: 88, epoch: 40)
+    model.refresh()
+    try require(model.state == .running(ours: false), "the external recorder was not seen")
+    fake.setGate.signal()
+    try require(waitUntil(5) { !model.startDeferred }, "the deferred Start never settled")
+    _ = waitUntil(0.2) { false }
+    try require(ops.requests.isEmpty,
+                "a deferred Start spawned a second recorder over an external one")
 }
 
 @MainActor
@@ -2180,6 +2207,7 @@ struct RecorderModelHarness {
         try testPickSurvivesAnAlreadyQueuedSnapshot(root)
         try testStartWaitsForAPendingMicChange(root)
         try testStartProceedsAfterTheMicChangeTimeout(root)
+        try testDeferredStartYieldsToAnExternalRecorder(root)
         try testStartIsImmediateWithNoPendingMicChange(root)
         try testMonitorStartIsIdempotentAndStopSilencesSets()
         try testGenerationCacheRequiresPidCommandAndPositiveEpoch(root)

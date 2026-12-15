@@ -391,15 +391,19 @@ which would hand the abandoned task more turns — and the process hard-exits.
   Reads and sets share one serial `.userInitiated` queue: the pin depends on a
   set running after every earlier read has published, so do not split them.
   `start()` waits (up to `micChangeWait`, 3 s, then starts anyway with an
-  `NSLog` warning) for a queued mic change to reach the system, because the
+  `NSLog` warning and a panel note that the recording may use the previous
+  microphone) for a queued mic change to reach the system, because the
   capturer binds the default input at launch; `canStart` is false meanwhile
-  (`startDeferred`). Pinned by `testStartWaitsForAPendingMicChange`,
-  `testStartProceedsAfterTheMicChangeTimeout` and
+  (`startDeferred`), and the deferred Start yields if a recorder appeared
+  during the wait. Pinned by `testStartWaitsForAPendingMicChange`,
+  `testStartProceedsAfterTheMicChangeTimeout`,
+  `testDeferredStartYieldsToAnExternalRecorder` and
   `testStartIsImmediateWithNoPendingMicChange`. Opening Settings requests a
   refresh and shows "reading devices…" until the first snapshot
-  (`audioDevicesLoaded`). The blocking `defaultInput*` helpers were removed so
-  nothing can call them on the main actor. With `startPolling: false` there is
-  no monitor and a pick is display-only.
+  (`audioDevicesLoaded`). The single-value `defaultInput*` helpers were
+  removed; `AudioDevices.inputDevices()` and `setDefaultInput` remain and,
+  like every `AudioDevices.*` call, must only run off the main actor. With
+  `startPolling: false` there is no monitor and a pick is display-only.
 - **Native model helpers stay separated by responsibility.** `RecorderModel.swift`
   coordinates observable lifecycle/UI state; `RecorderSystemOps.swift` owns
   process, filesystem, clock, and polling effects; `RecorderRecords.swift` owns

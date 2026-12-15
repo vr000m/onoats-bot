@@ -170,6 +170,8 @@ final class AudioDeviceMonitor: @unchecked Sendable {
         kAudioHardwarePropertyDevices,
         kAudioHardwarePropertyDefaultInputDevice,
         kAudioHardwarePropertyDefaultOutputDevice,
+        // coreaudiod restarted: everything known about the devices is stale.
+        kAudioHardwarePropertyServiceRestarted,
     ]
 
     private let readQueue = DispatchQueue(

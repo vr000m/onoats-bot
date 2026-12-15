@@ -612,11 +612,17 @@ def test_seminars_toggle_passes_a_category_the_cli_accepts():
     category = re.search(r'seminarCategory\s*=\s*"([^"]+)"', swift)
     assert category, "RecorderModel.seminarCategory literal not found"
     assert category.group(1) == SEMINAR_CATEGORY
+    # `start()` snapshots the directory and the Seminar selection at the click,
+    # then hands them to `beginStart` (immediately, or after a pending mic
+    # change lands), so a toggle made during that wait cannot leak in.
     assert re.search(
-        r"beginStart\(directory: dataDirResolver\(\), seminar: seminarMode, "
-        r"automatic: false\)",
+        r"let directory = dataDirResolver\(\)\s+let seminar = seminarMode\b",
         swift,
     ), "manual start no longer snapshots the Seminar selection"
+    assert re.search(
+        r"beginStart\(directory: directory, seminar: seminar, automatic: false\)",
+        swift,
+    ), "manual start no longer passes the snapshotted Seminar selection"
     assert re.search(
         r'if seminar \{ p\.arguments\? \+= \["--category", Self\.seminarCategory\] \}',
         swift,

@@ -488,11 +488,21 @@ final class RecorderModel: ObservableObject {
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     self.startDeferred = false
+                    // `canStart` was only checked at the click: a recorder started
+                    // elsewhere (the CLI) during the wait owns the session now.
+                    if case .running = self.state { return }
+                    self.beginStart(directory: directory, seminar: seminar, automatic: false)
                     if !landed {
                         NSLog("onoats: the mic change had not reached CoreAudio after %.1f s; starting anyway",
                               self.micChangeWait)
+                        // The picker still shows the pick (it stays pinned), so say
+                        // the session may be bound to the old device. Set after
+                        // `beginStart`, which clears the note.
+                        if self.proc != nil {
+                            self.flushNote = "Started before the microphone change reached macOS; "
+                                + "this recording may use the previous microphone"
+                        }
                     }
-                    self.beginStart(directory: directory, seminar: seminar, automatic: false)
                 }
             }
         }
