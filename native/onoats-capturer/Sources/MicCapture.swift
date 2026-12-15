@@ -86,11 +86,6 @@ func inputDeviceDescription(_ dev: (id: AudioObjectID, name: String, uid: String
 /// Status-file field shape for the device event: `<name> (uid=<uid>)` —
 /// the flat string the supervisor stores verbatim in `mic_device`
 /// (status schema v2; release-plan Phase 5).
-func defaultInputDeviceFieldDescription() -> String {
-    guard let dev = defaultInputDeviceIdentity() else { return "<no default input device>" }
-    return inputDeviceFieldDescription(dev)
-}
-
 func inputDeviceFieldDescription(_ dev: (id: AudioObjectID, name: String, uid: String)) -> String {
     "\(dev.name) (uid=\(dev.uid))"
 }
@@ -149,7 +144,8 @@ private final class BindWatch {
     private func closeStep() {
         let sec = Self.seconds(since: stepStart)
         if sec >= Self.slowStepSec {
-            logLine("mic: bind step '\(current)' took \(String(format: "%.1f", sec))s")
+            // Two decimals: slowStepSec is 50 ms, which "%.1f" would print as 0.0/0.1.
+            logLine("mic: bind step '\(current)' took \(String(format: "%.2f", sec))s")
         }
         stepStart = MonotonicClock.nowNanos()
     }
@@ -347,19 +343,21 @@ final class MicCapture {
         let halWaitStart = MonotonicClock.nowNanos()
         while halReady.wait(timeout: .now() + Self.startTimeoutSec) == .timedOut {
             let waited = Double(MonotonicClock.nowNanos() &- halWaitStart) / 1e9
-            logLine(
-                "WARNING mic: first CoreAudio call (device-change listener install) "
-                    + "still pending after \(Int(waited))s; holding the system-audio "
-                    + "start so the mic reaches AudioDeviceStart first")
             if waited >= Self.halInitCapSec {
                 // Fail loud (the supervisor surfaces the start failure) rather
                 // than let the tap start ahead of the mic and leave a silent "me"
                 // branch. Before this change the main thread blocked here with no
                 // bound at all and the supervisor failed the Start after its wait.
+                // Checked BEFORE the warning below, which promises a hold that
+                // this iteration is not going to make.
                 throw CapturerError(
                     "first CoreAudio call (device-change listener install) still "
                         + "pending after \(Int(Self.halInitCapSec))s")
             }
+            logLine(
+                "WARNING mic: first CoreAudio call (device-change listener install) "
+                    + "still pending after \(Int(waited))s; holding the system-audio "
+                    + "start so the mic reaches AudioDeviceStart first")
         }
         if done.wait(timeout: .now() + Self.startTimeoutSec) == .timedOut {
             outcome.markTimedOut()

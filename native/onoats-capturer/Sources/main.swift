@@ -415,6 +415,7 @@ do {
 } catch {
     fail(ExitCode.captureFailed, "mic capture: \(error)")
 }
+StartupClock.mark("mic start returned")
 
 let systemWriterBox = LateBoundWriter()
 let systemCapture = SystemCapture(
@@ -432,7 +433,6 @@ let systemCapture = SystemCapture(
 // Register BEFORE start(): every failure path from here on (tap failure,
 // socket creation, accept barrier, mic start) must find the system chain in
 // Teardown so the tap/aggregate are destroyed on the way out.
-StartupClock.mark("mic start returned")
 Teardown.shared.registerSystem(systemCapture)
 StartupClock.mark("system start begins")
 do {

@@ -35,9 +35,60 @@ def test_first_bind_is_bounded_and_off_the_main_thread():
     start = _body(MIC, "    func start() throws {")
     assert "DispatchQueue.global().async" in start
     assert "done.wait(timeout:" in start
-    assert not re.search(r"^ {8}try bind\(\)\s*$", start, re.M), (
+    assert not re.search(r"^ {8}try bind\(\)\s*$", start, re.MULTILINE), (
         "bind() called inline on the caller's thread again"
     )
+
+
+def test_start_holds_for_the_first_coreaudio_call_before_the_bind_bound():
+    """The listener install is the capturer's first CoreAudio call and pays for
+    HAL client initialisation. start() must wait for it (bounded, loud) BEFORE
+    the 5 s bind bound begins, so the system tap is never created ahead of the
+    mic (2026-09-26 bisect) and the bind bound is not spent on HAL init."""
+    start = _body(MIC, "    func start() throws {")
+    assert "installDeviceListener()" in start
+    assert start.index("halReady.wait(timeout:") < start.index("done.wait(timeout:")
+    assert "halInitCapSec" in start and "throw CapturerError(" in start
+    # The cap is checked before the "holding" warning so the last iteration
+    # does not promise a hold it then abandons.
+    cap = start.index("waited >= Self.halInitCapSec")
+    assert cap < start.index("holding the system-audio")
+    # halInitPending is armed on the caller's thread, before the bind thread exists.
+    assert start.index("halInitPending = true") < start.index(
+        "DispatchQueue.global().async"
+    )
+
+
+def test_default_change_counter_is_read_before_the_device_lookup():
+    """bind() skips the post-start "is the default still this device" round trip
+    unless a change notification arrived. The counter must be read BEFORE the
+    lookup: read after, a change notified in between is missed and the rebind it
+    queued discards itself behind this bind, leaving the mic on the old device."""
+    bind = _body(MIC, "    private func bind() throws -> Bool {")
+    assert bind.index("let changeAtLookup = defaultChangeCount") < bind.index(
+        "let device = defaultInputDeviceID()"
+    )
+    assert "defaultChangeCount != changeAtLookup" in bind
+    # No listener (not installed / install failed) means nothing reports a change.
+    assert "|| !listening" in bind
+    listener = MIC[MIC.index("private lazy var deviceListener") :].split("init(emit:")[
+        0
+    ]
+    assert "defaultChangeCount &+= 1" in listener
+    assert listener.index("defaultChangeCount &+= 1") < listener.index("rebind(")
+
+
+def test_retry_bind_is_held_while_a_young_bind_is_still_running():
+    """A slow-but-alive bind must not be duplicated (a second bind only queues on
+    the same coreaudiod lock); a stuck one still gets its retry."""
+    retry = _body(MIC, "    private func retryStalledBind(attempt: Int) {")
+    assert "youngestInFlightBindAgeSec()" in retry
+    assert "stuckBindSec" in retry
+    assert "scheduleStallRetry(attempt: attempt)" in retry  # held: same attempt
+    assert "scheduleStallRetry(attempt: attempt + 1)" in retry  # retried: next
+    assert "runTrackedBind" in retry
+    start = _body(MIC, "    func start() throws {")
+    assert "runTrackedBind" in start
 
 
 def test_bind_commit_is_guarded_against_double_iproc():
