@@ -294,6 +294,27 @@ The app checks the setting at launch. Explicit `false` unregisters the login
 item. There is no menu toggle; edit `config.toml`, relaunch the app, and
 approve it in **System Settings → Login Items** if macOS requires approval.
 
+## Audio heartbeat
+
+The recorder warns when both audio branches stay silent for 120 seconds. Set the
+threshold with `[tuning].audio_heartbeat_sec` or an environment variable. From
+highest to lowest, the settings are:
+
+1. `ONOATS_AUDIO_HEARTBEAT_SEC`;
+2. `AUDIO_HEARTBEAT_SEC` (the older name, still honoured);
+3. `[tuning].audio_heartbeat_sec`; and
+4. the built-in 120 seconds.
+
+A setting counts only when it is a finite number above zero. Otherwise the next
+setting applies, so `0` never disables the heartbeat: `onoats init` writes
+`audio_heartbeat_sec = 0.0` into every config, and it means "use the default".
+A value that is not a number logs one warning and is skipped. The recorder reads
+the threshold once at Start. A threshold at or above the silence timeout is
+clamped to half of it.
+
+`[tuning].silence_timeout_sec` is not read by the recorder; only the bare
+`SILENCE_TIMEOUT_SEC` environment variable sets the silence timeout.
+
 ## Shutdown timing
 
 Two runtime-only environment values bound graceful shutdown:

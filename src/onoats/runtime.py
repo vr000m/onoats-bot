@@ -75,6 +75,52 @@ if sys.platform != "win32":
 BOT_NAME = "onoats"
 
 
+#: Built-in heartbeat threshold. Mirrors ``dual_silence_detector``'s default
+#: (``tests/test_heartbeat_threshold.py`` pins them equal) so the resolver does
+#: not import pipecat.
+HEARTBEAT_DEFAULT_SEC = 120.0
+
+
+def resolve_heartbeat_sec(config: OnoatsConfig) -> float:
+    """Resolve the audio-heartbeat threshold, one layer at a time.
+
+    Layers, highest first: ``ONOATS_AUDIO_HEARTBEAT_SEC``, the legacy bare
+    ``AUDIO_HEARTBEAT_SEC``, ``[tuning].audio_heartbeat_sec``, then 120 s. A
+    layer counts only when its value is a finite number ``> 0``; otherwise
+    resolution falls through to the next layer. ``0`` therefore never disables
+    the heartbeat: ``onoats init`` writes ``0.0`` into every config, and it has
+    always meant "use the default". A non-numeric value (``nan`` and ``inf``
+    included) logs one WARNING naming its layer; ``<= 0`` falls through quietly.
+    """
+    tuning = config.raw.get("tuning", {})
+    layers: tuple[tuple[str, object], ...] = (
+        ("ONOATS_AUDIO_HEARTBEAT_SEC", os.environ.get("ONOATS_AUDIO_HEARTBEAT_SEC")),
+        ("AUDIO_HEARTBEAT_SEC", os.environ.get("AUDIO_HEARTBEAT_SEC")),
+        (
+            "[tuning].audio_heartbeat_sec",
+            tuning.get("audio_heartbeat_sec") if isinstance(tuning, dict) else None,
+        ),
+    )
+    for name, raw in layers:
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            continue
+        try:
+            if isinstance(raw, bool):
+                raise ValueError("boolean")
+            value = float(raw)  # type: ignore[arg-type]
+            if value != value or value in (float("inf"), float("-inf")):
+                raise ValueError("not finite")
+        except (TypeError, ValueError):
+            logger.warning(
+                f"{name}={raw!r} is not a finite number; ignoring it "
+                "and using the next heartbeat setting"
+            )
+            continue
+        if value > 0:
+            return value
+    return HEARTBEAT_DEFAULT_SEC
+
+
 @dataclass(frozen=True)
 class RecorderSessionConfig:
     """Immutable STT/config authority captured once for a recorder run."""
@@ -96,6 +142,7 @@ class RecorderSessionConfig:
     diarization_idle_remint_sec: float | None
     display_label: str
     secrets: Mapping[str, str] = field(repr=False)
+    heartbeat_sec: float = HEARTBEAT_DEFAULT_SEC
 
     @classmethod
     def capture(cls, config: OnoatsConfig | None = None) -> RecorderSessionConfig:
@@ -136,6 +183,7 @@ class RecorderSessionConfig:
             diarization_idle_remint_sec=config.diarization_idle_remint_sec,
             display_label=_stt_banner_for_config(config),
             secrets=secrets,
+            heartbeat_sec=resolve_heartbeat_sec(config),
         )
 
     def require_secret(

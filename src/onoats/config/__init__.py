@@ -565,6 +565,10 @@ class OnoatsConfig:
     def segment_hint_threshold(self) -> float:
         return self._tuning_float("segment_hint_threshold", "SEGMENT_HINT_THRESHOLD")
 
+    # The recorder does NOT read this property: ``runtime.resolve_heartbeat_sec``
+    # owns every layer (``ONOATS_AUDIO_HEARTBEAT_SEC`` > ``AUDIO_HEARTBEAT_SEC`` >
+    # ``[tuning].audio_heartbeat_sec`` > 120 s). ``0`` (what ``onoats init`` writes)
+    # means "use the default" and never disables the heartbeat.
     @property
     def audio_heartbeat_sec(self) -> float:
         return self._tuning_float("audio_heartbeat_sec", "ONOATS_AUDIO_HEARTBEAT_SEC")

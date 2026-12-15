@@ -21,6 +21,10 @@ Annotated tags exist from `v0.9.0` forward.
 - `status.parse_warning_branches`, a public wrapper over the warning-grammar parser.
 - `status --json` never prints a credential: the `STT_WS_TOKEN` value is masked in warning and error text, and a URI placed in a socket or host setting is redacted.
 
+### Fixed
+
+- `[tuning].audio_heartbeat_sec` and `ONOATS_AUDIO_HEARTBEAT_SEC` now set the audio-heartbeat threshold. Before, only the bare `AUDIO_HEARTBEAT_SEC` was read, so the config key had no effect and warnings fired at 120 s whatever it said. Precedence is `ONOATS_AUDIO_HEARTBEAT_SEC` > `AUDIO_HEARTBEAT_SEC` > config > 120 s. `0` (what `onoats init` writes) still means "use 120 s" and does not disable the heartbeat; a bare `AUDIO_HEARTBEAT_SEC` of `<= 0` no longer logs a warning.
+
 ### Changed
 
 - The status file is now read through a bounded, non-blocking, no-follow regular-file read. A FIFO, symlink or oversized file at `.active/onoats.status.json` reads as "no status" instead of blocking `onoats status`, `status --json` and the recorder's shutdown stamp forever. A regular file reads exactly as before.

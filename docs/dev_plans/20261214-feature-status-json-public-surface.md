@@ -503,7 +503,7 @@ data-dir rule; making 0 disable the heartbeat; wiring `[tuning].silence_timeout_
 - [x] Phase 1: Effective-value resolvers (PR 1)
 - [x] Phase 2: App view and launchctl probe (PR 1)
 - [x] Phase 3: `status --json` command and contract (PR 1)
-- [ ] Phase 4: Heartbeat wiring (PR 2, independent)
+- [x] Phase 4: Heartbeat wiring (PR 2, independent)
 - [ ] Phase 5: Warning and stop stamps (PR 2, stacked on PR 1)
 
 ## Findings

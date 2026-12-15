@@ -454,6 +454,15 @@ which would hand the abandoned task more turns — and the process hard-exits.
   its own label, including external Stop while the recorder drains. Keep the
   description on the native `NSImage` and the template treatment. The
   [brand guide](assets/brand/README.md) documents the badge exports.
+- **The heartbeat threshold has one resolver.** `runtime.resolve_heartbeat_sec`
+  runs in `RecorderSessionConfig.capture()` and feeds `heartbeat_sec`, which
+  `dual.run_onoats_dual` hands to `DualSilenceDetector`; the detector never reads
+  the environment. Layers: `ONOATS_AUDIO_HEARTBEAT_SEC` > `AUDIO_HEARTBEAT_SEC` >
+  `[tuning].audio_heartbeat_sec` > 120 s, each used only when finite and `> 0`.
+  **`0` means "default", never "off"**: `onoats init` writes `0.0` into every
+  config. `OnoatsConfig.audio_heartbeat_sec` is not the recorder's source; do not
+  route a reader through it. Pinned by `tests/test_heartbeat_threshold.py`.
+
 - **One immutable recorder configuration per Start.** Both entrypoints capture
   `RecorderSessionConfig` once after the instance lock and initial config read.
   STT construction for both arms, banner/display text, telemetry, diarization
