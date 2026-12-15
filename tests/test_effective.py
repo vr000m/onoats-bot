@@ -7,16 +7,20 @@ parser they mirror.
 
 from __future__ import annotations
 
+import itertools
+import json
 import os
 import pwd
 import socket
 import tempfile
 import tomllib
+import warnings
 from pathlib import Path
 
 import pytest
+from onoats import cli, effective, runtime
 from onoats import config as onoats_config
-from onoats import effective
+from onoats._vendor import store
 from onoats.stt import endpoint
 
 _CLEARED = (
@@ -100,10 +104,10 @@ def test_resolve_effective_restores_environ_when_a_read_raises(
     original = os.environ
     before = dict(original)
 
-    def boom():
+    def boom(path):
         raise RuntimeError("path read failed")
 
-    monkeypatch.setattr(onoats_config, "config_toml_path", boom)
+    monkeypatch.setattr(effective, "_read_bounded_text", boom)
     with pytest.raises(RuntimeError, match="path read failed"):
         _resolve(clean_env, absent_legacy)
     assert os.environ is original
@@ -175,6 +179,23 @@ _ENV_STATES = {
 }
 
 
+def _real_cli_data_root(env: dict[str, str]) -> tuple[str, bool]:
+    """The CLI's own rule, run for real: ``cli.main``'s config export, then store.
+
+    Returns the normalised root and whether ``KODA_DATA_DIR`` decided it (the
+    store warns exactly then).
+    """
+    with effective.swapped_environ(env), warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always", DeprecationWarning)
+        cli._apply_config_data_dir()
+        root = store.onoats_data_dir()
+    legacy = any(
+        issubclass(w.category, DeprecationWarning) and "KODA_DATA_DIR" in str(w.message)
+        for w in seen
+    )
+    return effective.normalize_path(str(root)), legacy
+
+
 @pytest.mark.parametrize("config_name", list(_CONFIG_STATES))
 @pytest.mark.parametrize("env_name", list(_ENV_STATES))
 def test_resolve_effective_agrees_with_onoats_config_under_real_env(
@@ -201,22 +222,141 @@ def test_resolve_effective_agrees_with_onoats_config_under_real_env(
         assert snap.stt_ws[name].value == (
             None if expected in (None, "") else str(expected)
         )
-    if cfg.data_dir:
-        assert snap.data_root_cli.value == effective.normalize_path(str(cfg.data_dir))
+    assert snap.data_root_cli.value == _real_cli_data_root(dict(os.environ))[0]
     if cfg.stt_service == "websocket":
-        ws_env = endpoint.layer_ws_env(
-            {k: os.environ[k] for k in os.environ if k.startswith("STT_WS_")},
-            socket=cfg.stt_ws_socket,
-            host=cfg.stt_ws_host,
-            port=cfg.stt_ws_port,
-            uri=cfg.stt_ws_uri,
+        target = runtime._resolve_stt_ws_target(
+            runtime._ws_env(cfg), warn_on_cleartext=False
         )
-        assert snap.endpoint == endpoint.select_endpoint(
-            ws_env, legacy_socket=absent_legacy
-        )
+        assert snap.endpoint is not None
+        assert (
+            snap.endpoint.socket_path,
+            snap.endpoint.host,
+            snap.endpoint.port,
+            snap.endpoint.uri,
+        ) == (target["socket_path"], target["host"], target["port"], target["uri"])
     else:
         assert snap.endpoint is None
     assert snap.endpoint_error is None
+
+
+# The CLI data-root state space: every input the CLI rule reads, each with a
+# padded and a whitespace-only form where the owners strip.
+_ROOT_ONOATS_ENV = (None, "/abs/env", "  /abs/env  ", "   ", "~/envdata")
+_ROOT_KODA_ENV = (None, "/abs/koda", "  ")
+_ROOT_XDG_DATA = (None, "/abs/xdg", " ~/xdg ")
+_ROOT_CONFIG = (
+    "no-file",
+    "no-key",
+    "/abs/cfg",
+    "  /abs/cfg  ",
+    "   ",
+    "",
+    "~/cfg",
+    "~/cfg ",
+)
+
+
+def test_cli_data_root_matches_the_real_cli_rule_across_the_state_space(
+    clean_env, absent_legacy
+):
+    config_file = clean_env / ".config" / "onoats" / "config.toml"
+    mismatches = []
+    cells = 0
+    for onoats_env, koda, xdg, cfg in itertools.product(
+        _ROOT_ONOATS_ENV, _ROOT_KODA_ENV, _ROOT_XDG_DATA, _ROOT_CONFIG
+    ):
+        config_file.unlink(missing_ok=True)
+        if cfg == "no-key":
+            _write_config(clean_env, "[stt]\nservice = 'whisper'\n")
+        elif cfg != "no-file":
+            _write_config(clean_env, f"[storage]\ndata_dir = {json.dumps(cfg)}\n")
+        env = _base_env(clean_env)
+        for name, value in (
+            ("ONOATS_DATA_DIR", onoats_env),
+            ("KODA_DATA_DIR", koda),
+            ("XDG_DATA_HOME", xdg),
+        ):
+            if value is not None:
+                env[name] = value
+        expected = _real_cli_data_root(env)
+        snap = effective.resolve_effective(env, legacy_socket=absent_legacy)
+        got = (snap.data_root_cli.value, snap.legacy_env_used)
+        cells += 1
+        if got != expected:
+            mismatches.append(((onoats_env, koda, xdg, cfg), got, expected))
+    assert cells == 5 * 3 * 3 * 8
+    assert mismatches == []
+
+
+_ENDPOINT_ENV_EXTRA = {
+    "default-socket": {"STT_SERVICE": "websocket", "STT_WS_DEFAULT_SOCKET": "~/d.sock"},
+    "padded": {"STT_SERVICE": "websocket", "STT_WS_HOST": " h ", "STT_WS_PORT": " 9 "},
+    "lone-host": {"STT_SERVICE": "websocket", "STT_WS_HOST": "h"},
+    "bad-port": {"STT_SERVICE": "websocket", "STT_WS_PORT": "x"},
+}
+
+
+@pytest.mark.parametrize("config_name", list(_CONFIG_STATES))
+@pytest.mark.parametrize("env_name", list(_ENDPOINT_ENV_EXTRA))
+def test_endpoint_matches_the_real_runtime_resolver(
+    config_name, env_name, clean_env, monkeypatch
+):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(clean_env / ".config"))
+    if _CONFIG_STATES[config_name] is not None:
+        _write_config(clean_env, _CONFIG_STATES[config_name])
+    for key, value in _ENDPOINT_ENV_EXTRA[env_name].items():
+        monkeypatch.setenv(key, value)
+
+    snap = effective.resolve_effective(dict(os.environ))
+    cfg = onoats_config.load_config()
+    try:
+        target = runtime._resolve_stt_ws_target(
+            runtime._ws_env(cfg), warn_on_cleartext=False
+        )
+    except Exception:
+        assert snap.endpoint is None and snap.endpoint_error is not None
+        return
+    assert snap.endpoint_error is None
+    assert snap.endpoint is not None
+    assert (
+        snap.endpoint.socket_path,
+        snap.endpoint.host,
+        snap.endpoint.port,
+        snap.endpoint.uri,
+    ) == (target["socket_path"], target["host"], target["port"], target["uri"])
+
+
+def test_endpoint_selection_sees_every_env_key_the_runtime_sees(
+    clean_env, monkeypatch, absent_legacy
+):
+    import stt_server.client
+
+    real = stt_server.client.resolve_endpoint_from_env
+
+    def reads_a_new_key(env):
+        resolved = real(env)
+        if env.get("STT_WS_FUTURE_HOST"):
+            resolved = {**resolved, "host": env["STT_WS_FUTURE_HOST"], "port": 1}
+        return resolved
+
+    monkeypatch.setattr(stt_server.client, "resolve_endpoint_from_env", reads_a_new_key)
+    monkeypatch.setenv("STT_SERVICE", "websocket")
+    monkeypatch.setenv("STT_WS_FUTURE_HOST", "future")
+    snap = effective.resolve_effective(dict(os.environ), legacy_socket=absent_legacy)
+    target = runtime._resolve_stt_ws_target(
+        runtime._ws_env(onoats_config.load_config()), warn_on_cleartext=False
+    )
+    assert target["host"] == "future"
+    assert snap.endpoint is not None and snap.endpoint.host == "future"
+
+
+def test_unexpandable_xdg_config_home_is_an_error_not_a_raise(clean_env, absent_legacy):
+    snap = _resolve(clean_env, absent_legacy, XDG_CONFIG_HOME="~nosuchuserxyz/c")
+    assert snap.config_path == effective.Resolved(
+        str(clean_env / ".config" / "onoats" / "config.toml"), "default"
+    )
+    assert [e["where"] for e in snap.errors] == ["config_path"]
+    assert snap.stt_service == effective.Resolved("whisper", "default")
 
 
 def test_sources_distinguish_env_config_and_default(

@@ -411,7 +411,7 @@ def test_cli_path_override_expands_against_home() -> None:
     probe = _probe(runner)
     assert probe.app_cli_path == (
         "/home/u/bin/onoats",
-        f"defaults:{APP_BUNDLE_ID} cliPath",
+        f"defaults:{APP_BUNDLE_ID}[cliPath]",
     )
     assert probe.cli_path_note is None
 

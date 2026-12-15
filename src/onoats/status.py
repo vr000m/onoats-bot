@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import tempfile
 import time
 from dataclasses import asdict, dataclass, replace
@@ -37,6 +38,9 @@ from pathlib import Path
 from loguru import logger
 
 STATUS_FILENAME = "onoats.status.json"
+# Read bound for the status file. Far above any record we write, so every real
+# file reads exactly as before; it only stops an unbounded foreign file.
+STATUS_MAX_BYTES = 1 << 20
 # v2 (release-plan Phase 4): adds the OPTIONAL `warning`, `mic_device`, and
 # `system_device` fields (all flat string scalars, default None). One bump
 # defines all three; Phase 5 populates the device fields without another bump.
@@ -221,6 +225,37 @@ def write_status(data_dir: Path, record: StatusRecord) -> Path:
     return path
 
 
+def _read_status_bytes(path: Path) -> bytes | None:
+    """Bounded, non-blocking, no-follow read of a regular file; ``None`` otherwise.
+
+    ``write_status`` only ever ``os.replace``s a regular file into place, so a
+    symlink, FIFO, device or oversized file at the leaf is not ours. A
+    pathname read would follow the symlink or block forever on the FIFO.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > STATUS_MAX_BYTES:
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        while chunk := os.read(fd, 65536):
+            total += len(chunk)
+            if total > STATUS_MAX_BYTES:
+                return None
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
 def read_status(data_dir: Path) -> StatusRecord | None:
     """Read the status file. Returns ``None`` if absent, half-written, malformed,
     or written under a different ``schema`` version.
@@ -228,24 +263,16 @@ def read_status(data_dir: Path) -> StatusRecord | None:
     Tolerant by design: a partial/corrupt/drifted file is "no status", never an
     exception — the pid backstop still yields a correct liveness verdict on its own.
     """
-    path = status_path(data_dir)
+    data = _read_status_bytes(status_path(data_dir))
+    if data is None:
+        return None
     try:
-        raw = path.read_text(encoding="utf-8")
-    except (FileNotFoundError, NotADirectoryError):
-        return None
-    except OSError:
-        return None
+        raw = data.decode("utf-8")
     except UnicodeDecodeError:
-        # `read_text` does the I/O and the decode in one call, so the decode
-        # failure lands in a `try` that only ever expected I/O failures — and
-        # `UnicodeDecodeError` is a `ValueError`, not an `OSError`, so it flew
-        # straight past both handlers and out of a function documented as
-        # "never an exception". A status file is written by us as UTF-8, so
-        # reaching here means truncation mid-multibyte-sequence or a foreign
-        # writer: both are exactly the "partial/corrupt/drifted file" the
-        # tolerant contract exists for. Listed separately from the
-        # `json.JSONDecodeError`/`ValueError` catch below because that one
-        # guards a different call.
+        # A status file is written by us as UTF-8, so reaching here means
+        # truncation mid-multibyte-sequence or a foreign writer: both are exactly
+        # the "partial/corrupt/drifted file" the tolerant contract exists for.
+        # (``UnicodeDecodeError`` is a ``ValueError``, not an ``OSError``.)
         return None
     try:
         obj = json.loads(raw)

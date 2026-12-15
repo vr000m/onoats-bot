@@ -120,3 +120,13 @@ assert not bad, f"heavy modules loaded by status --json: {{bad}}"
         [sys.executable, "-c", code], capture_output=True, text=True, env=env
     )
     assert result.returncode == 0, result.stderr
+
+
+# CLI-only modules: ``effective`` swaps the process-wide ``os.environ``, so the
+# recorder path must never load them (AGENTS.md, "Not leaves").
+_CLI_ONLY = ["onoats.effective", "onoats.app_view", "onoats.status_json"]
+
+
+def test_recorder_entrypoints_never_load_cli_only_modules():
+    for module in ("onoats.runtime", "onoats.dual", "onoats.__main__"):
+        _import_in_subprocess(module, _CLI_ONLY)

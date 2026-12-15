@@ -261,6 +261,41 @@ def test_data_root_agree_false_under_app_view_cli_rule_uses_caller_env(
     assert obj["status_file"]["path"].startswith(dr["app"]["value"])
 
 
+@pytest.mark.parametrize(
+    ("caller_extra", "flag", "same_file", "reported"),
+    [
+        ({}, None, False, True),
+        ({"ONOATS_DATA_DIR": "/env/root"}, None, False, False),
+        ({"ONOATS_DATA_DIR": "   "}, None, False, True),
+        ({}, "/flag/root", False, False),
+        ({}, None, True, False),
+    ],
+)
+def test_app_view_keeps_a_caller_config_error_that_decided_data_root_cli(
+    home, monkeypatch, caller_extra, flag, same_file, reported
+):
+    caller_cfg = home / "caller" / "onoats" / "config.toml"
+    caller_cfg.parent.mkdir(parents=True)
+    caller_cfg.write_text("[storage\ndata_dir = ", encoding="utf-8")
+    app_env = {"HOME": str(home)}
+    if same_file:
+        app_env["XDG_CONFIG_HOME"] = str(home / "caller")
+    else:
+        _config(home, "")
+    probe = _probe(home, env=app_env)
+    monkeypatch.setattr(status_json._app_view, "probe_app_view", lambda *a, **k: probe)
+    env = _env(home, XDG_CONFIG_HOME=str(home / "caller"), **caller_extra)
+    obj = _build(home, env, app_view=True, data_dir_flag=flag)
+    caller_errors = [
+        e
+        for e in obj["errors"]
+        if e["where"] == "data_root.cli" and str(caller_cfg) in e["reason"]
+    ]
+    assert len(caller_errors) == (1 if reported else 0)
+    config_errors = [e for e in obj["errors"] if e["where"] == "config"]
+    assert len(config_errors) == (1 if same_file else 0)
+
+
 def test_data_dir_flag_overrides_cli_value_and_recomputes_agree(home):
     app_root = str(home / ".local" / "share" / "onoats")
     obj = _build(home, _env(home, KODA_DATA_DIR="/legacy"), data_dir_flag=app_root)
@@ -518,6 +553,34 @@ def test_fifo_config_does_not_hang_the_report(home):
     os.mkfifo(path)
     obj = _build(home, _env(home, XDG_CONFIG_HOME=str(home / ".config")))
     assert any(e["where"] == "config" for e in obj["errors"])
+
+
+def test_fifo_status_file_does_not_hang_the_report(home, tmp_path):
+    import threading
+
+    data = tmp_path / "data"
+    fifo = status.status_path(data)
+    fifo.parent.mkdir(parents=True)
+    os.mkfifo(fifo)
+    result: list = []
+    worker = threading.Thread(
+        target=lambda: result.append(
+            status_json.build_status(
+                pre_apply_env=_env(home, ONOATS_DATA_DIR=str(data))
+            )
+        ),
+        daemon=True,
+    )
+    worker.start()
+    worker.join(timeout=5)
+    hung = worker.is_alive()
+    if hung:
+        os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+        worker.join(timeout=5)
+    assert not hung, "status --json blocked on a FIFO status file"
+    obj = result[0]
+    assert obj["recorder"]["running"] is False
+    assert obj["warnings"] == {"branches": {}, "unparsed": None}
 
 
 def test_category_set_comes_from_recorder_file(home):
@@ -988,5 +1051,5 @@ def test_read_app_cli_path_uses_injected_runner_and_never_spawns(tmp_path):
     )
     assert seen and seen[0][0] == app_view.DEFAULTS_PATH
     assert res.value == "/Users/x/bin/onoats"
-    assert res.source == "defaults:net.varunsingh.onoats cliPath"
+    assert res.source == "defaults:net.varunsingh.onoats[cliPath]"
     assert note is None

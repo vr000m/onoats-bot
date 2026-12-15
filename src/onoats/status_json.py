@@ -130,7 +130,7 @@ CONTRACT_KEYS: dict[str, str] = {
     "view": "object",
     "view.app_view": "bool",
     "view.env_keys": "array<string>",
-    "view.launchctl": "ok|skipped:<reason>|not-requested",
+    "view.launchctl": "|".join(_app_view.LAUNCHCTL_VOCABULARY),
     "view.shadowed": "array<string>",
     "view.app_cli_path": "object",
     "view.app_cli_path.value": "path",
@@ -368,9 +368,30 @@ def build_status(
     if app_view:
         probe = _app_view.probe_app_view(caller_env, app_data_root=app_root.value)
         recorder_snapshot = _effective.resolve_effective(probe.env)
+        # The caller's config decides data_root.cli unless ONOATS_DATA_DIR or
+        # --data-dir does. Unless the recorder snapshot already reports the same
+        # failure of the same file, a caller config failure is otherwise lost.
+        caller_config_decides = (
+            not data_dir_flag and not caller_env.get("ONOATS_DATA_DIR", "").strip()
+        )
+        same_config = (
+            caller_snapshot.config_path.value == recorder_snapshot.config_path.value
+        )
         for err in caller_snapshot.errors:
             if err["where"].startswith("data_root"):
                 errors.append(err)
+            elif (
+                err["where"] in ("config", "config_path")
+                and caller_config_decides
+                and not (same_config and err in recorder_snapshot.errors)
+            ):
+                errors.append(
+                    {
+                        "where": "data_root.cli",
+                        "reason": f"caller config "
+                        f"{caller_snapshot.config_path.value}: {err['reason']}",
+                    }
+                )
     else:
         recorder_snapshot = caller_snapshot
     errors.extend(recorder_snapshot.errors)

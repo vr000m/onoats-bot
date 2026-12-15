@@ -39,7 +39,10 @@ status file's `STATUS_SCHEMA_VERSION` (`src/onoats/status.py`) and starts at `1`
   (Onoats.app, `RecorderModel.resolveDataDir`) is config `[storage].data_dir` >
   `~/.local/share/onoats`; it ignores env, `XDG_DATA_HOME` and `KODA_DATA_DIR`. The
   app value mirrors the app's line parser: a literal `'...'` string is not unquoted,
-  and an empty `data_dir` counts as unset. Both are reported and never unified.
+  and an empty `data_dir` counts as unset. Both are reported and never unified. A
+  relative `data_dir` or `cliPath` is made absolute against the working directory of
+  the `onoats status` call, while Onoats.app resolves it against its own, so for a
+  relative setting `data_root.app` and `view.app_cli_path` can name a different path.
 - **Pre-apply env.** `main()` runs `_apply_config_data_dir()` before every command,
   which exports `ONOATS_DATA_DIR` from config. The data-root source is computed from
   the environment snapshotted BEFORE that, so a config-only `[storage].data_dir`
@@ -101,7 +104,8 @@ status file's `STATUS_SCHEMA_VERSION` (`src/onoats/status.py`) and starts at `1`
   `config_path.app`, `view.app_cli_path`) follow the app's own rules regardless of the
   flag. Env values are never printed, only `view.env_keys`.
 - **`view.launchctl`** is `ok`, `skipped:<reason>` (`not-macos`, `launchctl-missing`,
-  `allowlist-unavailable`), `skipped:partial:<keys or deadline>` (values that were
+  `allowlist-unavailable`), `skipped:partial:<keys-or-deadline>` (comma-joined keys
+  whose read failed, plus `deadline` when the time budget ran out; values that were
   read are still used) under `--app-view`, and `not-requested` without it.
 - **`view.app_cli_path`** is the CLI the app runs: the `cliPath` default in the app's
   defaults domain (`net.varunsingh.onoats`), else `~/.local/bin/onoats` (source
@@ -176,7 +180,7 @@ informative; `path` is an absolute string, `timestamp` is `{iso, epoch}`.
 | `view` | object | |
 | `view.app_view` | bool | |
 | `view.env_keys` | array<string> | keys supplied, never values |
-| `view.launchctl` | ok\|skipped:<reason>\|not-requested | closed vocabulary |
+| `view.launchctl` | ok\|skipped:<reason>\|skipped:partial:<keys-or-deadline>\|not-requested | closed vocabulary |
 | `view.shadowed` | array<string> | |
 | `view.app_cli_path` | object | |
 | `view.app_cli_path.value` | path | |

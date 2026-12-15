@@ -59,13 +59,6 @@ from onoats.stt import endpoint as _endpoint
 
 MAX_CONFIG_BYTES = 1 << 20
 _LEGACY_DATA_DIR_ENV = "KODA_DATA_DIR"
-_ENDPOINT_ENV_KEYS = (
-    "STT_WS_URI",
-    "STT_WS_SOCKET",
-    "STT_WS_HOST",
-    "STT_WS_PORT",
-    "STT_WS_DEFAULT_SOCKET",
-)
 
 _ENV_LOCK = threading.RLock()
 
@@ -266,11 +259,13 @@ def _cli_data_root(
     env_value = os.environ.get("ONOATS_DATA_DIR", "").strip()
     if env_value:
         return Resolved(normalize_path(env_value), "env:ONOATS_DATA_DIR"), False
-    configured = cfg.data_dir
+    # ``cli._apply_config_data_dir`` exports the raw value and ``store`` strips it,
+    # so a padded value names the stripped path and a blank one falls through.
+    configured = str(cfg.data_dir or "").strip()
     if configured:
         return (
             Resolved(
-                normalize_path(str(configured)),
+                normalize_path(configured),
                 f"config:{config_path}[storage.data_dir]",
             ),
             False,
@@ -313,11 +308,20 @@ def resolve_effective(
         # Reported in the documented comparison form (absolute, lexical): a relative
         # or ``..``-bearing ``XDG_CONFIG_HOME`` must not leak into the value, the
         # ``config:`` source labels or ``config_path.agree``.
-        path = normalize_path(str(_config.config_toml_path()))
+        path_known = True
+        try:
+            path = normalize_path(str(_config.config_toml_path()))
+        except Exception as exc:
+            # ``Path.expanduser`` raises for an unknown ``~user`` in
+            # ``XDG_CONFIG_HOME``. The recorder could not open any file then, so
+            # report the default path and read nothing.
+            note("config_path", exc)
+            path = normalize_path(os.path.join("~", ".config", "onoats", "config.toml"))
+            path_known = False
         config_path = Resolved(
             path,
             "env:XDG_CONFIG_HOME"
-            if os.environ.get("XDG_CONFIG_HOME", "").strip()
+            if path_known and os.environ.get("XDG_CONFIG_HOME", "").strip()
             else "default",
         )
         raw: dict[str, Any] = {}
@@ -325,7 +329,7 @@ def resolve_effective(
         # turns invalid UTF-8 into a reason: ``tomllib.load`` raises
         # ``UnicodeDecodeError`` (a ``ValueError``, not an ``OSError``), which
         # would escape this never-raises function as a traceback.
-        text, read_reason = _read_bounded_text(path)
+        text, read_reason = _read_bounded_text(path) if path_known else (None, None)
         if read_reason:
             note("config", read_reason)
         elif text is not None:
@@ -395,8 +399,7 @@ def resolve_effective(
         selection = None
         endpoint_error = None
         if service.value == "websocket":
-            base = {k: os.environ[k] for k in _ENDPOINT_ENV_KEYS if k in os.environ}
-            ws_env = _endpoint.layer_ws_env(base, **ws_values)
+            ws_env = _endpoint.layer_ws_env(dict(os.environ), **ws_values)
             try:
                 selection = _endpoint.select_endpoint(
                     ws_env, legacy_socket=legacy_socket

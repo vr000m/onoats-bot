@@ -2,9 +2,12 @@
 
 Builds the environment Onoats.app (launched by launchd) would hand the recorder,
 deny-by-default, plus the app's ``cliPath`` default. Read-only and CLI-only. It has
-its own small bounded runner and env builder; it deliberately does not import
-``onoats.stt.launchd`` (which imports ``onoats.config``). The probe runs BEFORE any
-``effective.swapped_environ`` swap, because spawns inherit the process environment.
+its own small bounded runner and env builder rather than reusing
+``onoats.stt.launchd``'s, because the child policy differs: these probes get
+``PATH`` plus the caller's ``HOME``/``USER``/``LOGNAME``/``TMPDIR`` and nothing
+else. (It is not config-free: ``onoats.effective`` imports ``onoats.config``.) The
+probe runs BEFORE any ``effective.swapped_environ`` swap, because spawns inherit
+the process environment.
 
 Public API
 ----------
@@ -26,10 +29,11 @@ value that was ignored), ``app_cli_path`` (``effective.Resolved``), ``cli_path_n
 (reason text when ``cliPath`` fell back to the default through a failure, else
 ``None``), ``notes`` (tuple of human-readable skip/failure details).
 
-launchctl status vocabulary (exactly): ``ok`` | ``skipped:<reason>`` |
-``skipped:partial:<keys or deadline>`` | ``not-requested``. ``not-requested`` is
-never produced here (the caller emits it without ``--app-view``); it is exported as
-``LAUNCHCTL_NOT_REQUESTED``. Reasons: ``not-macos``, ``launchctl-missing``,
+launchctl status vocabulary (exactly, ``LAUNCHCTL_VOCABULARY``): ``ok`` |
+``skipped:<reason>`` | ``skipped:partial:<keys-or-deadline>`` | ``not-requested``.
+``not-requested`` is never produced here (the caller emits it without
+``--app-view``); it is exported as ``LAUNCHCTL_NOT_REQUESTED``. Reasons
+(``LAUNCHCTL_SKIP_REASONS``): ``not-macos``, ``launchctl-missing``,
 ``allowlist-unavailable``. Partial detail: comma-joined failing keys, with
 ``deadline`` listed when the shared deadline cut the probe short.
 
@@ -80,6 +84,17 @@ CALLER_PASSTHROUGH = ("HOME", "TMPDIR", "USER", "LOGNAME")
 
 LAUNCHCTL_OK = "ok"
 LAUNCHCTL_NOT_REQUESTED = "not-requested"
+LAUNCHCTL_SKIPPED = "skipped:"
+LAUNCHCTL_PARTIAL = LAUNCHCTL_SKIPPED + "partial:"
+LAUNCHCTL_SKIP_REASONS = ("not-macos", "launchctl-missing", "allowlist-unavailable")
+# The declared ``view.launchctl`` vocabulary (``status_json.CONTRACT_KEYS`` and the
+# contract page take it from here).
+LAUNCHCTL_VOCABULARY = (
+    LAUNCHCTL_OK,
+    LAUNCHCTL_SKIPPED + "<reason>",
+    LAUNCHCTL_PARTIAL + "<keys-or-deadline>",
+    LAUNCHCTL_NOT_REQUESTED,
+)
 
 # Keys the app sets itself, last (RecorderModel.swift): launchctl cannot decide them.
 PINNED_AUDIO_SOURCE = "AUDIO_SOURCE"
@@ -432,7 +447,7 @@ def _read_cli_path(
         return default, "defaults-empty"
     return (
         Resolved(
-            normalize_path(value, home), f"defaults:{APP_BUNDLE_ID} {CLI_PATH_KEY}"
+            normalize_path(value, home), f"defaults:{APP_BUNDLE_ID}[{CLI_PATH_KEY}]"
         ),
         None,
     )
@@ -501,9 +516,9 @@ def probe_app_view(
     launchctl_values: dict[str, str] = {}
     status: str
     if not macos:
-        status = "skipped:not-macos"
+        status = LAUNCHCTL_SKIPPED + "not-macos"
     elif _tool_missing(launchctl_path) and runner is None:
-        status = "skipped:launchctl-missing"
+        status = LAUNCHCTL_SKIPPED + "launchctl-missing"
     else:
         names: Sequence[str]
         if allowlist is not None:
@@ -515,7 +530,7 @@ def probe_app_view(
                 names = ()
                 notes.append(f"allowlist-unavailable:{type(exc).__name__}")
         if allowlist is None and not names:
-            status = "skipped:allowlist-unavailable"
+            status = LAUNCHCTL_SKIPPED + "allowlist-unavailable"
         else:
             failed: list[str] = []
             deadline_hit = False
@@ -552,7 +567,7 @@ def probe_app_view(
                     launchctl_values[name] = _clean_value(result.stdout)
             if failed or deadline_hit:
                 detail = list(failed) + (["deadline"] if deadline_hit else [])
-                status = "skipped:partial:" + ",".join(detail)
+                status = LAUNCHCTL_PARTIAL + ",".join(detail)
             else:
                 status = LAUNCHCTL_OK
 

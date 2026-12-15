@@ -134,10 +134,144 @@ def test_schema_version_matches_doc():
 def test_launchctl_vocabulary_documented_in_doc():
     doc_row = _key_rows()["view.launchctl"][1].strip("`")
     assert doc_row == status_json.CONTRACT_KEYS["view.launchctl"]
+    assert tuple(doc_row.split("|")) == app_view.LAUNCHCTL_VOCABULARY
     assert status_json.LAUNCHCTL_NOT_REQUESTED in doc_row.split("|")
     assert app_view.LAUNCHCTL_OK in doc_row.split("|")
-    for reason in ("not-macos", "launchctl-missing", "allowlist-unavailable"):
+    for reason in app_view.LAUNCHCTL_SKIP_REASONS:
         assert f"`{reason}`" in _TEXT
+    for form in app_view.LAUNCHCTL_VOCABULARY:
+        assert f"`{form}`" in _TEXT, f"prose does not name {form}"
+
+
+def _launchctl_pattern() -> re.Pattern[str]:
+    """The declared vocabulary as a regex: ``<reason>`` is the closed reason set,
+    ``<keys-or-deadline>`` a non-empty comma list."""
+    reasons = "|".join(map(re.escape, app_view.LAUNCHCTL_SKIP_REASONS))
+    forms = []
+    for form in status_json.CONTRACT_KEYS["view.launchctl"].split("|"):
+        rx = re.escape(form)
+        rx = rx.replace(re.escape("<reason>"), f"(?:{reasons})")
+        rx = rx.replace(re.escape("<keys-or-deadline>"), r"[^,]+(?:,[^,]+)*")
+        forms.append(rx)
+    return re.compile("|".join(f"(?:{f})" for f in forms))
+
+
+class _Runner:
+    def __init__(self, launchctl, defaults):
+        self.launchctl, self.defaults = launchctl, defaults
+
+    def __call__(self, argv, env, timeout):
+        if argv[1] == "read":
+            return self.defaults
+        return self.launchctl.get(argv[2], app_view.RunResult(1))
+
+
+class _Ticker:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        self.now += 1.0
+        return self.now
+
+
+def _emitted_probes(tmp_path):
+    ok = app_view.RunResult(0, "v\n")
+    fail = app_view.RunResult(None, timed_out=True, error="timeout")
+    defaults_value = app_view.RunResult(0, "/opt/onoats\n")
+    common = dict(app_data_root="/d", home="/h")
+    yield app_view.probe_app_view(
+        {}, runner=_Runner({}, defaults_value), platform="linux", **common
+    )
+    yield app_view.probe_app_view(
+        {},
+        launchctl_path=str(tmp_path / "none"),
+        defaults_path=str(tmp_path / "none"),
+        platform="darwin",
+        **common,
+    )
+    yield app_view.probe_app_view(
+        {},
+        runner=_Runner({}, defaults_value),
+        allowlist=None,
+        platform="darwin",
+        **common,
+    )
+    for launchctl, kw in (
+        ({"A": ok}, {}),
+        ({"A": fail, "B": fail}, {}),
+        ({"A": ok}, {"overall_timeout": 1.5, "call_timeout": 9.0, "clock": _Ticker()}),
+        (
+            {"A": fail},
+            {"overall_timeout": 2.5, "call_timeout": 9.0, "clock": _Ticker()},
+        ),
+    ):
+        yield app_view.probe_app_view(
+            {},
+            runner=_Runner(launchctl, defaults_value),
+            allowlist=("A", "B"),
+            platform="darwin",
+            **common,
+            **kw,
+        )
+
+
+def test_every_emitted_launchctl_status_is_in_the_declared_vocabulary(
+    tmp_path, monkeypatch
+):
+    pattern = _launchctl_pattern()
+    statuses = set()
+    for probe in _emitted_probes(tmp_path):
+        statuses.add(probe.launchctl)
+    monkeypatch.setattr(app_view, "derive_allowlist", lambda: ())
+    statuses.add(
+        app_view.probe_app_view(
+            {},
+            app_data_root="/d",
+            runner=_Runner({}, app_view.RunResult(1)),
+            home="/h",
+            platform="darwin",
+        ).launchctl
+    )
+    statuses.add(status_json.LAUNCHCTL_NOT_REQUESTED)
+    # Every form is exercised, so a form the emitter dropped would show too.
+    kinds = {
+        "partial" if s.startswith(app_view.LAUNCHCTL_PARTIAL) else s.split(":")[0]
+        for s in statuses
+    }
+    assert kinds == {"ok", "skipped", "partial", "not-requested"}
+    assert sorted(s for s in statuses if not pattern.fullmatch(s)) == []
+
+
+def _source_patterns() -> list[re.Pattern[str]]:
+    bullet = re.search(r"Sources are named:(.*?)\n- \*\*", _TEXT, re.S)
+    assert bullet, "doc no longer lists the source forms"
+    # Forms are the backticked tokens outside the prose's parenthetical asides.
+    forms, depth = [], 0
+    for i, part in enumerate(bullet.group(1).split("`")):
+        if i % 2:
+            if depth == 0:
+                forms.append(part)
+        else:
+            depth += part.count("(") - part.count(")")
+    out = []
+    for form in forms:
+        rx = re.escape(form)
+        rx = re.sub(r"<[^>]+>", ".+", rx.replace(r"\<", "<").replace(r"\>", ">"))
+        rx = rx.replace(r"\[section\.key\]", r"\[[^.\]]+\.[^\]]+\]")
+        rx = rx.replace(r"\[key\]", r"\[[^\]]+\]")
+        out.append(re.compile(rx))
+    return out
+
+
+def test_every_emitted_source_has_a_documented_form(tmp_path):
+    patterns = _source_patterns()
+    sources = set()
+    for probe in _emitted_probes(tmp_path):
+        sources.add(probe.app_cli_path.source)
+    assert any(s.startswith("defaults:") for s in sources)
+    unmatched = sorted(s for s in sources if not any(p.fullmatch(s) for p in patterns))
+    assert unmatched == []
 
 
 def test_doc_names_the_app_pinned_keys():
