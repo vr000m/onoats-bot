@@ -112,6 +112,34 @@ def test_retry_bind_is_held_while_a_young_bind_is_still_running():
     assert "runTrackedBind" in retry
     start = _body(MIC, "    func start() throws {")
     assert "runTrackedBind" in start
+    # The hold is judged BEFORE the exhaustion guard: after the last retry the
+    # next tick finds that bind young, and must wait for it instead of logging
+    # "still not bound" (ERROR at ~75 s, not ~65 s) while it may still commit.
+    assert retry.index("youngestInFlightBindAgeSec()") < retry.index(
+        "guard attempt <= Self.maxStallRetries"
+    )
+
+
+def test_late_announcements_and_torn_down_binds_are_dropped():
+    """announceQueue submission happens outside bindLock, so announcements can
+    reach the queue out of commit order; a generation stamped under bindLock at
+    commit (and bumped by unbind) lets a stale one drop itself before it reads
+    the identity of a superseded/removed device. A bind that starts after stop()
+    must not start IO at all."""
+    bind = _body(MIC, "    private func bind() throws -> Bool {")
+    commit = bind.index("deviceID = device")
+    assert commit < bind.index("announceGeneration = bindGeneration")
+    announce = bind.index("announceQueue.async")
+    assert announce < bind.index("bindGeneration == announceGeneration")
+    assert bind.index("bindGeneration == announceGeneration") < bind.index(
+        "deviceIdentity(device)"
+    )
+    unbind = _body(MIC, "    private func unbind() {")
+    assert "bindGeneration &+= 1" in unbind
+    # stop() already ran: return before any HAL call.
+    assert bind.index("if closed { return false }") < bind.index(
+        "let device = defaultInputDeviceID()"
+    )
 
 
 def test_bind_commit_is_guarded_against_double_iproc():

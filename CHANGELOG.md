@@ -25,16 +25,16 @@ Annotated tags exist from `v0.9.0` forward.
   and logs a WARNING every 5 s while it is pending (the Start fails loudly at
   60 s), instead of blocking the main thread silently; the system-audio start
   still waits for it, so the mic reaches `AudioDeviceStart` before the tap as
-  before; (b) does not start the background retry bind while the youngest
-  bind is under 12 s old, only when a bind looks stuck;
-  (c) skips the post-start "is the default input still this device" round trip
-  unless a device-change notification arrived (the counter is read before the
-  lookup); (d) reads the device name and UID once instead of six times for
-  the `capturing from` line and status event, after the bind commits, so a slow
-  `coreaudiod` no longer holds the tap start; and (e) retries at once when the
-  first bind is discarded as stale and no device-change listener is installed,
-  which previously left the mic on silence for the session. Capturer log lines now carry a
-  local timestamp, bind steps slower than 50 ms (was 1 s) are logged, and startup
+  before; (b) does not start the background retry bind while the youngest bind
+  is under 12 s old, only when a bind looks stuck; (c) skips the post-start "is
+  the default input still this device" round trip unless a device-change
+  notification arrived (the counter is read before the lookup); (d) reads the
+  device name and UID once instead of six times for the `capturing from` line
+  and status event, after the bind commits, so a slow `coreaudiod` no longer
+  holds the tap start; and (e) retries at once when the first bind is discarded
+  as stale and no device-change listener is installed, which previously left the
+  mic on silence for the session. Capturer log lines now carry a local
+  timestamp, bind steps slower than 50 ms (was 1 s) are logged, and startup
   stages are logged with their offset from launch.
 
 ## [1.7.2] - 2026-12-14

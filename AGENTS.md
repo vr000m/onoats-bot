@@ -216,7 +216,8 @@ registry dep, not a git pin).
   block runs on `rebindQueue`, so a long rebind delays the count: a bind that
   commits meanwhile may bind the old device, and the queued notification then
   rebinds it (one extra bind cycle, no lasting wrong state). Device name and UID
-  are read once per bind, on `announceQueue` after the commit, so a slow
+  are read once per bind, on `announceQueue` after the commit (dropped if a
+  newer bind or an unbind bumped `bindGeneration` meanwhile), so a slow
   `coreaudiod` holds neither `bind()` nor the tap start. Do not restore
   unconditional retries at 5 s, read the counter after the lookup, or let the
   tap start while the first call is pending. `MicCapture` has no executable

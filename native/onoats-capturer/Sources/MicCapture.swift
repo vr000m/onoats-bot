@@ -94,11 +94,12 @@ func inputDeviceFieldDescription(_ dev: (id: AudioObjectID, name: String, uid: S
 ///
 /// `bind()` can block for 40+ s inside a CoreAudio call (observed 2026-09-25:
 /// default input = built-in mic, no `capturing from` line until the default
-/// input changed), and the capturer's log carries no timestamps, so the stall
-/// was visible only as a long run of `pacing silence`. This logs (a) any step
-/// slower than `slowStepSec` when it finishes, and (b) a WARNING naming the
-/// step still in flight once `stallWarnSec` passes, which is the only signal
-/// when a call never returns. Diagnostic only: it never changes bind behaviour.
+/// input changed), and the capturer's log carried no timestamps then (it does
+/// now, see `clockStamp`), so the stall was visible only as a long run of
+/// `pacing silence`. This logs (a) any step slower than `slowStepSec` when it
+/// finishes, and (b) a WARNING naming the step still in flight once
+/// `stallWarnSec` passes, which is the only signal when a call never returns.
+/// Diagnostic only: it never changes bind behaviour.
 private final class BindWatch {
     static let slowStepSec = 0.05
     static let stallWarnSec = 5.0
@@ -212,6 +213,12 @@ final class MicCapture {
     // second IOProc feeding duplicate chunks.
     private let bindLock = NSLock()
     private var bindClosed = false
+    // Bumped on every commit and every unbind (bindLock). The off-path device
+    // announcement carries the generation of its commit and is dropped if the
+    // bind was superseded or torn down while it sat on announceQueue, so a
+    // late announcement can neither report an older device after a newer bind's
+    // nor read the identity of a device that is already gone.
+    private var bindGeneration: UInt64 = 0
     // Default-input change notifications seen (bindLock). A bind compares the
     // count at its device lookup with the count at commit, so the common case
     // needs no second round trip to coreaudiod; only a changed count pays for
@@ -378,8 +385,9 @@ final class MicCapture {
             // the branch would sit on paced silence for the whole session.
             bindLock.lock()
             let listening = listenerInstalled
+            let closed = bindClosed
             bindLock.unlock()
-            if !listening {
+            if !listening && !closed {
                 logLine("WARNING mic: first bind was superseded and no device-change listener is installed; retrying")
                 rebindQueue.async { [self] in retryStalledBind(attempt: 1) }
             }
@@ -396,17 +404,14 @@ final class MicCapture {
         let settled = ioProcID != nil || bindClosed
         bindLock.unlock()
         if settled || !running { return }
-        guard attempt <= Self.maxStallRetries else {
-            logLine(
-                "ERROR mic: still not bound after \(Self.maxStallRetries) retries; "
-                    + "the branch stays on paced silence until the default input changes")
-            return
-        }
         // A bind that is slow but not stuck is left to finish: duplicating it
         // adds load to a coreaudiod that is already the bottleneck. The same
         // attempt number is re-checked on the next tick.
         // Judge by the YOUNGEST in-flight bind, so a retry that has just been
         // started is also left to finish instead of being piled on every tick.
+        // This runs BEFORE the exhaustion check below, so the last retry gets the
+        // same window as the others: the ERROR lands at about 75 s, not 65 s while
+        // that retry is only 10 s old and may still commit.
         if youngestInFlightBindAgeSec().map({ $0 < Self.stuckBindSec }) ?? false {
             if !loggedRetryHold {
                 loggedRetryHold = true
@@ -415,6 +420,12 @@ final class MicCapture {
                         + "\(Int(Self.stuckBindSec))s is still running")
             }
             scheduleStallRetry(attempt: attempt)
+            return
+        }
+        guard attempt <= Self.maxStallRetries else {
+            logLine(
+                "ERROR mic: still not bound after \(Self.maxStallRetries) retries; "
+                    + "the branch stays on paced silence until the default input changes")
             return
         }
         logLine("WARNING mic: not bound yet; retry \(attempt)/\(Self.maxStallRetries)")
@@ -491,9 +502,14 @@ final class MicCapture {
         // and the rebind that notification queued would discard itself behind
         // this bind, leaving the mic on the old device.
         bindLock.lock()
+        let closed = bindClosed
         let changeAtLookup = defaultChangeCount
         let listening = listenerInstalled
         bindLock.unlock()
+        // stop() already ran (e.g. the Start failed while the first CoreAudio call
+        // was pending, so this thread only now reaches its bind): do not start IO
+        // on a torn-down capture just to discard it at the commit check.
+        if closed { return false }
         watch.step("default input lookup")
         let device = defaultInputDeviceID()
         guard device != kAudioObjectUnknown else {
@@ -568,9 +584,12 @@ final class MicCapture {
         }
         bindLock.lock()
         let stale = bindClosed || ioProcID != nil || defaultMoved
+        var announceGeneration: UInt64 = 0
         if !stale {
             deviceID = device
             ioProcID = proc
+            bindGeneration &+= 1
+            announceGeneration = bindGeneration
         }
         bindLock.unlock()
         if stale {
@@ -582,11 +601,20 @@ final class MicCapture {
         // The identity read (name + UID, a coreaudiod round trip each) runs on
         // announceQueue, NOT here: this bind is already committed and capturing,
         // and start() waits on bind() before it lets the system tap start, so a
-        // slow coreaudiod must not hold either. Submitted in commit order.
+        // slow coreaudiod must not hold either. Submission happens outside
+        // bindLock, so two commits' announcements can reach the queue out of
+        // commit order; the generation check drops any announcement whose bind
+        // was superseded or unbound by the time it runs (the later bind
+        // announces itself), which also skips the identity round trips for it.
         let bindSec = watch.finish()
         let sampleRateHz = Int(format.sampleRate)
         let channels = format.channelCount
-        announceQueue.async {
+        announceQueue.async { [weak self] in
+            guard let self else { return }
+            self.bindLock.lock()
+            let current = self.bindGeneration == announceGeneration
+            self.bindLock.unlock()
+            guard current else { return }
             let identity = deviceIdentity(device)
             logLine(
                 "mic: capturing from \(inputDeviceDescription(identity)) at "
@@ -605,6 +633,7 @@ final class MicCapture {
         let proc = ioProcID
         deviceID = AudioObjectID(kAudioObjectUnknown)
         ioProcID = nil
+        bindGeneration &+= 1
         bindLock.unlock()
         if device != kAudioObjectUnknown, let proc {
             AudioDeviceStop(device, proc)
