@@ -404,6 +404,9 @@ which would hand the abandoned task more turns — and the process hard-exits.
   removed; `AudioDevices.inputDevices()` and `setDefaultInput` remain and,
   like every `AudioDevices.*` call, must only run off the main actor. With
   `startPolling: false` there is no monitor and a pick is display-only.
+  The monitor snapshot also carries `micAccess` (`AVCaptureDevice.authorizationStatus`,
+  read off the main actor); the panel and Settings warn when it is denied or
+  restricted. System-audio access has no public preflight, so it is not checked.
 - **Native model helpers stay separated by responsibility.** `RecorderModel.swift`
   coordinates observable lifecycle/UI state; `RecorderSystemOps.swift` owns
   process, filesystem, clock, and polling effects; `RecorderRecords.swift` owns

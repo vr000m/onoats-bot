@@ -60,6 +60,10 @@ the recording starts anyway and the panel says it may use the previous
 microphone. Settings displays both the default input and output so the next
 recording does not silently use the wrong device.
 
+If macOS microphone access is off for Onoats, the panel and Settings say so, since
+the Me channel may then record silence. System-audio access cannot be checked
+ahead of time; see the permission prompts above.
+
 The app edits the same `~/.config/onoats/config.toml` as the CLI, except for
 the UI-only transcript-preview preference. A running session keeps its captured
 settings; edits apply at the next Start.

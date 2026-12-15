@@ -31,7 +31,10 @@ Annotated tags exist from `v0.9.0` forward.
   while Settings shows the new one (the panel and button read "Starting…"
   meanwhile, and the panel says so if it had to start anyway). Opening Settings refreshes the device list,
   and the picker reads "reading devices…" until the first read returns. A failed
-  mic change is logged.
+  mic change is logged. The panel and Settings warn when macOS microphone access
+  is off for Onoats (checked with `AVCaptureDevice.authorizationStatus`, read
+  with the device snapshot). System-audio access has no public check, so it
+  is not covered.
 
 ## [1.7.2] - 2026-12-14
 

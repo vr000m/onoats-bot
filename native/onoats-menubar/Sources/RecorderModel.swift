@@ -115,6 +115,8 @@ final class RecorderModel: ObservableObject {
     var micChangeWait: TimeInterval = 3
     /// False until the first background CoreAudio snapshot has been applied.
     @Published private(set) var audioDevicesLoaded = false
+    /// Microphone privacy state as of the last background read.
+    @Published private(set) var micAccess = MicAccess.notDetermined
     private var telemetryPoll: PollHandle?
     private var stopRequestedForPid: Int32?
     private var stopRequestedForStartEpoch: Double?
@@ -321,6 +323,7 @@ final class RecorderModel: ObservableObject {
     /// views are not invalidated by identical snapshots.
     func applyAudioDevices(_ snapshot: AudioDeviceSnapshot) {
         if !audioDevicesLoaded { audioDevicesLoaded = true }
+        if micAccess != snapshot.micAccess { micAccess = snapshot.micAccess }
         if outputDevice != snapshot.outputDevice { outputDevice = snapshot.outputDevice }
         if inputDevices != snapshot.inputDevices { inputDevices = snapshot.inputDevices }
         // A snapshot decided before the user's latest pick (already queued on the

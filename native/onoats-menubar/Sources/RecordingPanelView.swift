@@ -25,7 +25,10 @@ struct RecordingPanelView: View {
         }
         .padding(16)
         .frame(width: 360)
-        .onAppear { focus = initialFocus }
+        .onAppear {
+            focus = initialFocus
+            model.refreshAudioDevices()
+        }
     }
 
     private var header: some View {
@@ -304,8 +307,15 @@ struct RecordingPanelView: View {
         return false
     }
 
+    static let micAccessMessage =
+        "Microphone access is off for Onoats, so the Me channel may be silent. "
+        + "Turn it on in System Settings › Privacy & Security › Microphone."
+
     private var warningMessages: [String] {
         var values: [String] = []
+        if model.audioDevicesLoaded && model.micAccess.blocksRecording {
+            values.append(Self.micAccessMessage)
+        }
         if let warning = model.warning, !warning.isEmpty { values.append(warning) }
         if let detail = model.prestartDetail, !detail.isEmpty { values.append(detail) }
         if model.schemaDrift { values.append("Status file schema drift — update onoats / this app") }

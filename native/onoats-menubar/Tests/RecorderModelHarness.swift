@@ -2143,6 +2143,30 @@ private func testMonitorStartIsIdempotentAndStopSilencesSets() throws {
                 "a stopped monitor still changed the default input")
 }
 
+@MainActor
+private func testMicAccessReachesTheModelAndBlocksOnlyWhenOff(_ root: URL) throws {
+    try require(MicAccess.denied.blocksRecording && MicAccess.restricted.blocksRecording,
+                "denied/restricted must be reported as blocking")
+    try require(!MicAccess.granted.blocksRecording && !MicAccess.notDetermined.blocksRecording,
+                "granted/not-determined must not warn (the prompt appears at Start)")
+    let defaults = UserDefaults(suiteName: "onoats.harness.audio-devices")!
+    defaults.removePersistentDomain(forName: "onoats.harness.audio-devices")
+    defaults.set("/fake/onoats", forKey: "cliPath")
+    let directory = root.appendingPathComponent("audio-mic-access")
+    let model = RecorderModel(
+        systemOps: FakeSystemOps(), userDefaults: defaults,
+        resolveDataDir: { directory }, startPolling: true,
+        audioDeviceReader: {
+            AudioDeviceSnapshot(
+                micDevice: "mic", outputDevice: "out",
+                inputDevices: [AudioInputDevice(id: 1, name: "Old")],
+                defaultInputID: 1, micAccess: .denied)
+        })
+    try require(model.micAccess == .notDetermined, "access reported before any read")
+    try require(waitUntil(5) { model.audioDevicesLoaded && model.micAccess == .denied },
+                "the background snapshot's mic access never reached the model")
+}
+
 func testAppVersionLabel() throws {
     try require(appVersionLabel(info: ["CFBundleShortVersionString": "1.7.2", "CFBundleVersion": "2"])
                 == "Onoats 1.7.2 (build 2)", "version and build")
@@ -2210,6 +2234,7 @@ struct RecorderModelHarness {
         try testDeferredStartYieldsToAnExternalRecorder(root)
         try testStartIsImmediateWithNoPendingMicChange(root)
         try testMonitorStartIsIdempotentAndStopSilencesSets()
+        try testMicAccessReachesTheModelAndBlocksOnlyWhenOff(root)
         try testGenerationCacheRequiresPidCommandAndPositiveEpoch(root)
         try testUnknownIdentityProbeKeepsTheLastProvenVerdict(root)
         try testConfigStoreReadIsBoundedAndNeverOverwritesUnreadable(root)

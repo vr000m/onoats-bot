@@ -10,6 +10,7 @@
 // at start — so the global default is the only knob that actually applies on
 // the socket path (plan "option 2"; a capturer --mic-uid is the follow-up if
 // the global side effect ever bothers in practice).
+import AVFoundation
 import CoreAudio
 import Foundation
 
@@ -18,12 +19,22 @@ struct AudioInputDevice: Identifiable, Equatable, Sendable {
     let name: String
 }
 
+/// The app's microphone privacy (TCC) state. macOS gives no prompt-free way to
+/// read the system-audio grant (there is no public preflight), so only the
+/// microphone is checked here.
+enum MicAccess: Equatable, Sendable {
+    case granted, denied, restricted, notDetermined
+
+    var blocksRecording: Bool { self == .denied || self == .restricted }
+}
+
 /// Everything the menu shows about audio devices, read in one pass.
 struct AudioDeviceSnapshot: Equatable, Sendable {
     var micDevice = "—"
     var outputDevice = "—"
     var inputDevices: [AudioInputDevice] = []
     var defaultInputID = AudioObjectID(kAudioObjectUnknown)
+    var micAccess = MicAccess.notDetermined
     /// Stamped by `AudioDeviceMonitor` when it publishes: how many picks had been
     /// made by then. A snapshot older than the model's latest pick still
     /// describes the previous default and must not overwrite the pick.
@@ -57,7 +68,19 @@ enum AudioDevices {
             micDevice: deviceName(inputID),
             outputDevice: deviceName(outputID),
             inputDevices: inputDevices(),
-            defaultInputID: inputID)
+            defaultInputID: inputID,
+            micAccess: micAccess())
+    }
+
+    /// Non-blocking, but read here with the rest so the main actor never asks.
+    static func micAccess() -> MicAccess {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized: return .granted
+        case .denied: return .denied
+        case .restricted: return .restricted
+        case .notDetermined: return .notDetermined
+        @unknown default: return .notDetermined
+        }
     }
 
     /// All devices with at least one input channel, sorted by name.
