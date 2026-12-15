@@ -215,6 +215,11 @@ final class MicCapture {
     // uses it so a merely slow first bind is not duplicated.
     private var inFlightBinds: [UInt64: UInt64] = [:]
     private var nextBindToken: UInt64 = 0
+    // The first CoreAudio call (the listener install) is still running (bindLock).
+    // It pays for the HAL client's initialisation, which every other call from
+    // this process then waits on, so a retry bind started meanwhile only queues
+    // behind it and doubles the requests to coreaudiod once it completes.
+    private var halInitPending = false
 
     /// How long start() waits for the first bind before carrying on without it.
     /// AudioDeviceStart has been seen blocked >60 s in coreaudiod's IO-thread
@@ -312,8 +317,8 @@ final class MicCapture {
         let outcome = InitialBindOutcome()
         let done = DispatchSemaphore(value: 0)
         DispatchQueue.global().async { [self] in
+            installDeviceListener()
             runTrackedBind {
-                installDeviceListener()
                 do {
                     try bind()
                     outcome.finish(error: nil)
@@ -354,6 +359,10 @@ final class MicCapture {
         // A bind that is slow but not stuck is left to finish: duplicating it
         // adds load to a coreaudiod that is already the bottleneck. The same
         // attempt number is re-checked on the next tick.
+        if halInitIsPending() {
+            scheduleStallRetry(attempt: attempt)
+            return
+        }
         if let age = oldestInFlightBindAgeSec(), age < Self.stuckBindSec {
             scheduleStallRetry(attempt: attempt)
             return
@@ -397,7 +406,21 @@ final class MicCapture {
         return Double(MonotonicClock.nowNanos() &- oldest) / 1e9
     }
 
+    private func halInitIsPending() -> Bool {
+        bindLock.lock()
+        defer { bindLock.unlock() }
+        return halInitPending
+    }
+
     private func installDeviceListener() {
+        bindLock.lock()
+        halInitPending = true
+        bindLock.unlock()
+        defer {
+            bindLock.lock()
+            halInitPending = false
+            bindLock.unlock()
+        }
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultInputDevice,
             mScope: kAudioObjectPropertyScopeGlobal,
