@@ -247,12 +247,13 @@ def app_data_root(home: str | None = None) -> tuple[Resolved, str | None]:
     if text is not None:
         value = read_app_config_value(text, "storage", "data_dir")
         if value:
-            return (
-                Resolved(
-                    normalize_path(value, home), f"config:{config}[storage.data_dir]"
-                ),
-                None,
-            )
+            try:
+                root = normalize_path(value, home)
+            except ValueError as exc:
+                # ``expanduser`` raises for a NUL after a ``~user`` prefix.
+                note = f"invalid [storage].data_dir: {safe_exc_text(exc)}"
+            else:
+                return Resolved(root, f"config:{config}[storage.data_dir]"), None
     default = normalize_path(os.path.join(home, ".local", "share", "onoats"))
     return Resolved(default, "app-default"), note
 
@@ -329,6 +330,18 @@ def _cli_data_root(
         False,
         True,
     )
+
+
+def _invalid_port(ws_env: Mapping[str, str]) -> bool:
+    """True when ``stt_server``'s own ``int()`` of ``STT_WS_PORT`` would raise."""
+    raw = (ws_env.get("STT_WS_PORT") or "").strip()
+    if not raw:
+        return False
+    try:
+        int(raw)
+    except ValueError:
+        return True
+    return False
 
 
 def resolve_effective(
@@ -443,13 +456,22 @@ def resolve_effective(
         selection = None
         endpoint_error = None
         if service.value == "websocket":
-            ws_env = _endpoint.layer_ws_env(dict(os.environ), **ws_values)
+            ws_env: dict[str, str] = {}
             try:
+                # Inside the try: ``expanduser`` raises ``ValueError`` for a NUL
+                # after a ``~user`` prefix in the socket value.
+                ws_env = _endpoint.layer_ws_env(dict(os.environ), **ws_values)
                 selection = _endpoint.select_endpoint(
                     ws_env, legacy_socket=legacy_socket
                 )
             except Exception as exc:
-                endpoint_error = safe_exc_text(exc)
+                # ``int()``'s message quotes the raw port, which may be a
+                # misplaced ``user:pass@host``.
+                endpoint_error = (
+                    "invalid STT_WS_PORT"
+                    if _invalid_port(ws_env)
+                    else safe_exc_text(exc)
+                )
 
     return EffectiveSnapshot(
         config_path=config_path,

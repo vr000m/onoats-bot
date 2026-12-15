@@ -106,7 +106,11 @@ status file's `STATUS_SCHEMA_VERSION` (`src/onoats/status.py`) and starts at `1`
   `STT_WS_PORT`), which is not reported separately.
   Resolution does no network I/O and never fails the command: any resolver failure
   (including an invalid `STT_WS_PORT` or a missing `stt_server`) becomes `unresolved`
-  with a redacted reason. No token or userinfo appears anywhere in the output.
+  with a redacted reason; an invalid `STT_WS_PORT` has the fixed reason
+  `invalid STT_WS_PORT`. A `uds` `path` whose raw value contains `scheme://` or a
+  `user:pass@` inside one path component is redacted as `display_uri` is; any
+  other path is reported unchanged. No token or userinfo appears anywhere in the
+  output.
 - **`status_file.mtime`** is `null` unless the status file is one the status reader
   accepts: a regular file, not a symlink, of at most 1 MiB.
 - **`recorder.stopped_at` is `null`** and every `warnings.branches.*.warning_at` is
@@ -118,7 +122,9 @@ status file's `STATUS_SCHEMA_VERSION` (`src/onoats/status.py`) and starts at `1`
   example the free-form note written while waiting for a permission prompt), so a
   record with a warning never shows an empty `warnings`. Every
   `warnings.branches.*.message` and `warnings.unparsed` is redacted as
-  `display_uri` is: no `user:pass@` userinfo and no URI query string.
+  `display_uri` is: no `user:pass@` userinfo and no URI query string. Every
+  occurrence of the caller's `STT_WS_TOKEN` value (stripped, 4 or more characters)
+  in that text and in `errors[].reason` is replaced with `[redacted]`.
 - **`onoats.commit_id`** comes from the installed distribution's `direct_url.json`
   `vcs_info.commit_id`. It is `null` (never absent) for any install without a VCS
   `direct_url.json` (PyPI, editable, local directory).

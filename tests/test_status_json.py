@@ -1118,6 +1118,143 @@ def test_plain_warning_text_is_unchanged_by_redaction(home):
     assert w["unparsed"] == "waiting for the prompt"
 
 
+_TOKEN = "TOKEN-SENTINEL-5150"
+
+
+def _token_warnings(home, warning, token=_TOKEN):
+    live = status.Liveness(alive=True, pid=1, status=_record(warning=warning))
+    env = _env(home, STT_WS_TOKEN=token)
+    return _build(home, env, liveness=lambda d: live)
+
+
+# Every place warning text reaches the output x every way the bare token can sit
+# in it. ``shown`` is what the field reads; ``None`` = not asserted.
+@pytest.mark.parametrize(
+    ("warning", "field", "shown"),
+    [
+        (f"stt: credential {_TOKEN}", ("stt", "message"), "credential [redacted]"),
+        (f"stt: {_TOKEN}", ("stt", "message"), "[redacted]"),
+        (f"mic: a {_TOKEN}{_TOKEN} b", ("mic", "message"), "a [redacted][redacted] b"),
+        (f"stt: ws://h/x?t={_TOKEN}", ("stt", "message"), "ws://h/x"),
+        (f"stt: u:{_TOKEN}@h/x", ("stt", "message"), "h/x"),
+        (f"mic: ok; sent {_TOKEN}", ("unparsed",), "sent [redacted]"),
+        (f"note {_TOKEN} here", ("unparsed",), "note [redacted] here"),
+        (f"mic: ok; stt: {_TOKEN}; x {_TOKEN}", ("stt", "message"), "[redacted]"),
+    ],
+)
+def test_bare_stt_ws_token_is_masked_in_every_warning_field(
+    home, warning, field, shown
+):
+    obj = _token_warnings(home, warning)
+    w = obj["warnings"]
+    got = w["unparsed"] if field == ("unparsed",) else w["branches"][field[0]][field[1]]
+    assert got == shown
+    assert _TOKEN not in status_json.render(obj)
+
+
+def test_token_mask_strips_the_env_value_and_skips_very_short_tokens(home):
+    obj = _token_warnings(home, f"stt: got {_TOKEN}", token=f"  {_TOKEN}\n")
+    assert obj["warnings"]["branches"]["stt"]["message"] == "got [redacted]"
+    short = _token_warnings(home, "stt: the abc of it", token="abc")
+    assert short["warnings"]["branches"]["stt"]["message"] == "the abc of it"
+    none = _token_warnings(home, "stt: plain", token="")
+    assert none["warnings"]["branches"]["stt"]["message"] == "plain"
+
+
+def test_bare_stt_ws_token_is_masked_in_error_reasons(home):
+    def boom(data_dir):
+        raise RuntimeError(f"pid file said {_TOKEN}")
+
+    obj = _build(home, _env(home, STT_WS_TOKEN=_TOKEN), liveness=boom)
+    assert {"where": "recorder", "reason": "pid file said [redacted]"} in obj["errors"]
+    assert _TOKEN not in status_json.render(obj)
+
+
+# Socket values that carry a misplaced URI or ``user:pass@``, from every input
+# that can name the uds path; ``shown`` is relative to the cwd.
+_SOCKET_SECRET_SHAPES = [
+    ("ws://alice:PWSECRET@h:1/", "ws:/h:1"),
+    ("wss://alice:PWSECRET@h/s.sock?token=QTOKEN", "wss:/h/s.sock"),
+    ("alice:PWSECRET@h:1", "h:1"),
+    ("run/alice:PWSECRET@h.sock", "h.sock"),
+    ("unix://alice@h/s.sock", "unix:/h/s.sock"),
+]
+
+
+@pytest.mark.parametrize("slot", ["STT_WS_SOCKET", "STT_WS_DEFAULT_SOCKET", "config"])
+@pytest.mark.parametrize(("raw", "shown"), _SOCKET_SECRET_SHAPES)
+def test_uds_path_never_carries_userinfo(home, monkeypatch, slot, raw, shown):
+    monkeypatch.chdir(home)
+    if slot == "config":
+        _config(home, f"[stt]\nservice = \"websocket\"\nws_socket = '{raw}'\n")
+        obj = _build(home, _env(home))
+    else:
+        obj = _build(home, _env(home, **_WS, **{slot: raw}))
+    ep = obj["stt"]["endpoint"]
+    assert (ep["kind"], ep["path"]) == ("uds", str(home / shown))
+    text = status_json.render(obj)
+    for secret in ("alice", "PWSECRET", "QTOKEN"):
+        assert secret not in text
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "s.sock",
+        "run/a@b/s.sock",
+        "run/a:b/c@d.sock",
+        "run/x:y/s.sock",
+        "run/user@host.sock",
+        "run/q?x#y.sock",
+    ],
+)
+def test_ordinary_uds_paths_are_reported_unchanged(home, monkeypatch, raw):
+    monkeypatch.chdir(home)
+    ep = _endpoint(home, STT_WS_SOCKET=raw)
+    assert (ep["kind"], ep["path"]) == ("uds", os.path.abspath(raw))
+
+
+@pytest.mark.parametrize(
+    "port", ["alice:PWSECRET@h", "PWSECRET", "9x", "ws://u:PWSECRET@h"]
+)
+@pytest.mark.parametrize("from_config", [False, True])
+def test_invalid_port_reason_is_fixed_and_never_quotes_the_value(
+    home, port, from_config
+):
+    if from_config:
+        _config(
+            home,
+            f"[stt]\nservice = \"websocket\"\nws_host = 'h'\nws_port = '{port}'\n",
+        )
+        obj = _build(home, _env(home))
+    else:
+        obj = _build(home, _env(home, **_WS, STT_WS_HOST="h", STT_WS_PORT=port))
+    ep = obj["stt"]["endpoint"]
+    assert (ep["kind"], ep["reason"]) == ("unresolved", "invalid STT_WS_PORT")
+    assert "PWSECRET" not in status_json.render(obj)
+
+
+def test_nul_after_tilde_user_in_ws_socket_is_an_endpoint_error(home):
+    _config(home, '[stt]\nservice = "websocket"\nws_socket = "~a\\u0000b/s.sock"\n')
+    obj = _build(home, _env(home))
+    ep = obj["stt"]["endpoint"]
+    assert ep["kind"] == "unresolved"
+    assert "null" in ep["reason"]
+    assert obj["stt"]["service"]["value"] == "websocket"
+    assert not any(e["where"] == "status_json" for e in obj["errors"])
+
+
+def test_nul_after_tilde_user_in_app_data_dir_is_a_data_root_app_error(home):
+    _config(home, "[storage]\ndata_dir = ~a\x00b/d\n")
+    obj = _build(home)
+    assert obj["data_root"]["app"] == {
+        "value": str(home / ".local" / "share" / "onoats"),
+        "source": "app-default",
+    }
+    reasons = [e["reason"] for e in obj["errors"] if e["where"] == "data_root.app"]
+    assert len(reasons) == 1 and reasons[0].startswith("invalid [storage].data_dir:")
+
+
 # ---------------------------------------------------------------------------
 # Totality: malformed inputs still yield one JSON object, never a traceback
 # ---------------------------------------------------------------------------

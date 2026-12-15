@@ -346,6 +346,25 @@ def test_over_long_cli_path_falls_back_with_a_failure_note(length, kept) -> None
 
 
 @pytest.mark.parametrize(
+    ("value", "shown"),
+    [
+        ("~a\x00b/onoats", None),
+        ("/opt/a\x00b/onoats", "/opt/a\x00b/onoats"),
+        ("~/bin/onoats", "/home/u/bin/onoats"),
+    ],
+)
+def test_cli_path_that_cannot_be_expanded_falls_back_with_a_note(value, shown) -> None:
+    probe = _probe(FakeRunner(defaults=RunResult(0, value + "\n")))
+    if shown is None:
+        assert probe.app_cli_path == ("/home/u/.local/bin/onoats", "app-default")
+        assert probe.cli_path_note == app_view.CLI_PATH_NOTE_INVALID
+        assert not app_view.is_benign_cli_path_note(probe.cli_path_note)
+    else:
+        assert probe.app_cli_path == (shown, f"defaults:{APP_BUNDLE_ID}[cliPath]")
+        assert probe.cli_path_note is None
+
+
+@pytest.mark.parametrize(
     "bad,reason",
     [
         (RuntimeError("boom"), "runner-failed:RuntimeError"),

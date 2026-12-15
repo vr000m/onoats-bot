@@ -1765,6 +1765,40 @@ def test_read_status_survives_a_non_utf8_status_file(tmp_path: Path):
     assert read_status(tmp_path) is None
 
 
+@pytest.mark.parametrize("value", ["Infinity", "-Infinity", "NaN", "1e999"])
+@pytest.mark.parametrize("field", ["schema", "pid", "supervisor_rc"])
+def test_read_status_treats_a_non_finite_int_field_as_no_status(
+    tmp_path: Path, field: str, value: str
+):
+    """``int()`` of a JSON ``Infinity`` raises ``OverflowError`` (``NaN`` raises
+    ``ValueError``); either must read as "no status", never an exception."""
+    fields = {
+        "schema": "2",
+        "pid": "1",
+        "start_time": "1.0",
+        "audio_source": '"socket"',
+        "stt_label": '"x"',
+        "running": "true",
+        "supervisor_rc": "0",
+        field: value,
+    }
+    body = "{" + ", ".join(f'"{k}": {v}' for k, v in fields.items()) + "}"
+    status_path(tmp_path).parent.mkdir(parents=True, exist_ok=True)
+    status_path(tmp_path).write_text(body)
+    assert read_status(tmp_path) is None
+
+
+def test_read_status_accepts_the_finite_baseline_record(tmp_path: Path):
+    body = (
+        '{"schema": 2, "pid": 1, "start_time": 1.0, "audio_source": "socket", '
+        '"stt_label": "x", "running": true, "supervisor_rc": 0}'
+    )
+    status_path(tmp_path).parent.mkdir(parents=True, exist_ok=True)
+    status_path(tmp_path).write_text(body)
+    record = read_status(tmp_path)
+    assert record is not None and record.supervisor_rc == 0
+
+
 def _read_status_with_deadline(data_dir: Path, fifo: Path | None = None):
     """``read_status`` in a worker thread, bounded so a hang fails, not freezes.
 

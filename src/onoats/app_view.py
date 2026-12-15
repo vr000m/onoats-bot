@@ -88,6 +88,7 @@ CLI_PATH_NOTE_MISSING = "defaults-missing"
 CLI_PATH_NOTE_EMPTY = "defaults-empty"
 CLI_PATH_NOTE_UNSET_PREFIX = "defaults-unset-or-failed:"
 CLI_PATH_NOTE_TOO_LONG = "defaults-value-too-long"
+CLI_PATH_NOTE_INVALID = "defaults-value-invalid"
 
 CALL_TIMEOUT_SEC = 2.0
 OVERALL_TIMEOUT_SEC = 8.0
@@ -470,12 +471,12 @@ def _read_cli_path(
         return default, CLI_PATH_NOTE_TOO_LONG
     if not value:
         return default, CLI_PATH_NOTE_EMPTY
-    return (
-        Resolved(
-            normalize_path(value, home), f"defaults:{APP_BUNDLE_ID}[{CLI_PATH_KEY}]"
-        ),
-        None,
-    )
+    try:
+        path = normalize_path(value, home)
+    except ValueError:
+        # ``expanduser`` raises for a NUL after a ``~user`` prefix.
+        return default, CLI_PATH_NOTE_INVALID
+    return Resolved(path, f"defaults:{APP_BUNDLE_ID}[{CLI_PATH_KEY}]"), None
 
 
 def is_benign_cli_path_note(note: str) -> bool:

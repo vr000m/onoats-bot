@@ -293,6 +293,35 @@ def _display_uri(uri: str) -> str:
     return _no_query(shown)
 
 
+# ``user:pass@`` inside one path component. A bare ``@`` (no ``:`` before it in
+# the same component) is ordinary path text and is left alone.
+_USERINFO_SHAPE = re.compile(r"[^/@]*:[^/@]*@")
+
+
+def _display_socket_path(raw: str) -> str:
+    """A socket path, with a misplaced URI or ``user:pass@`` passed through
+    ``_display_uri`` first. Any other path is ``normalize_path``-ed unchanged."""
+    if _SCHEME_PREFIX.search(raw) or _USERINFO_SHAPE.search(raw):
+        # Already ``expanduser``-ed by selection; ``abspath`` alone cannot raise.
+        return os.path.abspath(_display_uri(raw))
+    return _effective.normalize_path(raw)
+
+
+_MIN_MASKED_TOKEN_CHARS = 4
+_TOKEN_MASK = "[redacted]"
+
+
+def _mask_token(text: str, token: str) -> str:
+    """Replace every occurrence of the caller's ``STT_WS_TOKEN`` value.
+
+    URI redaction cannot see a bare token in prose. Very short values are not
+    masked: they would rewrite ordinary words.
+    """
+    if len(token) < _MIN_MASKED_TOKEN_CHARS:
+        return text
+    return text.replace(token, _TOKEN_MASK)
+
+
 _DEFAULT_ORIGIN_SOURCES = {
     _endpoint.ORIGIN_DEFAULT_SOCKET: "env:STT_WS_DEFAULT_SOCKET",
     _endpoint.ORIGIN_LEGACY_SOCKET: "default:legacy-socket",
@@ -336,7 +365,7 @@ def _endpoint_block(
         return block("uri", display_uri=_display_uri(str(sel.uri)), source=source)
     if kind == "uds":
         return block(
-            "uds", path=_effective.normalize_path(str(sel.socket_path)), source=source
+            "uds", path=_display_socket_path(str(sel.socket_path)), source=source
         )
     if kind == "tcp":
         return block(
@@ -402,21 +431,24 @@ def _newest_session_file(data_dir: Path) -> dict[str, Any]:
     }
 
 
-def _warnings_block(warning: str | None) -> dict[str, Any]:
+def _warnings_block(warning: str | None, token: str = "") -> dict[str, Any]:
     # Warning text is free prose from the status file and may quote a connect URI;
     # ``display_uri`` is the redact-then-strip-query owner and scans a whole
     # message, as ``safe_exc_text`` does for exception text.
+    def shown(text: str) -> str:
+        return _mask_token(display_uri(_mask_token(text, token)), token)
+
     branches: dict[str, Any] = {}
     for key, message in _status.parse_warning_branches(warning).items():
         branches[key] = {
-            "message": display_uri(message),
+            "message": shown(message),
             "warning_at": None,
             "known": key in WARNING_BRANCH_KEYS,
         }
     unparsed = _status.unparsed_warning_text(warning)
     return {
         "branches": branches,
-        "unparsed": None if unparsed is None else display_uri(unparsed),
+        "unparsed": None if unparsed is None else shown(unparsed),
     }
 
 
@@ -459,6 +491,8 @@ def build_status(
     caller_env: Mapping[str, str] = dict(
         os.environ if pre_apply_env is None else pre_apply_env
     )
+    # Stripped as ``runtime._resolve_stt_ws_target`` strips it before sending.
+    token = (caller_env.get("STT_WS_TOKEN") or "").strip()
 
     app_root, app_root_note = _effective.app_data_root()
     if app_root_note:
@@ -588,7 +622,9 @@ def build_status(
         "recorder": {"running": running, "pid": pid, "stopped_at": None},
         "status_file": {"path": os.path.abspath(status_path), "mtime": status_mtime},
         "newest_session_file": newest,
-        "warnings": _warnings_block(record.warning if record is not None else None),
+        "warnings": _warnings_block(
+            record.warning if record is not None else None, token
+        ),
         "onoats": {"version": version, "commit_id": commit_id},
         "view": {
             "app_view": app_view,
@@ -599,5 +635,5 @@ def build_status(
             "shadowed": list(probe.shadowed) if probe is not None else [],
             "app_cli_path": _pair(cli_path),
         },
-        "errors": errors,
+        "errors": [{**e, "reason": _mask_token(e["reason"], token)} for e in errors],
     }

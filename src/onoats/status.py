@@ -354,8 +354,9 @@ def read_status(data_dir: Path) -> StatusRecord | None:
                 else None
             ),
         )
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OverflowError):
         # Missing/typewrong required field → treat as no status, not a crash.
+        # ``OverflowError``: ``int()`` of a JSON ``Infinity``.
         return None
 
 
