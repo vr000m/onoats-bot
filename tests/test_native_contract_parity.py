@@ -1093,7 +1093,7 @@ def test_next_start_caption_is_scoped_to_deferred_configuration_controls():
     assert "appliesNextStart" not in settings[audio:speech]
     assert settings[speech:storage].count("appliesNextStart") == 1
     assert settings[storage:diagnostics].count("appliesNextStart") == 1
-    assert "Microphone changes update the macOS system default immediately" in settings
+    assert "Microphone changes set the macOS system default input" in settings
     assert "Transcript preview visibility updates immediately" in settings
 
 

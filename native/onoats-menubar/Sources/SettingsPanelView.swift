@@ -56,7 +56,7 @@ struct SettingsPanelView: View {
                     }
                     Text("System output (Them): \(model.outputDevice)")
                         .font(.caption).foregroundStyle(.secondary)
-                    Text("Microphone changes update the macOS system default immediately")
+                    Text("Microphone changes set the macOS system default input")
                         .font(.caption2).foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)

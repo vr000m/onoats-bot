@@ -244,7 +244,7 @@ struct RecordingPanelView: View {
             }
             .padding(10)
             .background(.quaternary.opacity(0.7), in: RoundedRectangle(cornerRadius: 10))
-            Button("Start Recording") { model.start() }
+            Button(model.startDeferred ? "Starting…" : "Start Recording") { model.start() }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
                 .frame(maxWidth: .infinity)
@@ -321,7 +321,9 @@ struct RecordingPanelView: View {
 
     private var statusTitle: String {
         switch model.state {
-        case .stopped: return model.cliAvailable ? "Ready to record" : "Recorder unavailable"
+        case .stopped:
+            if model.startDeferred { return "Starting…" }
+            return model.cliAvailable ? "Ready to record" : "Recorder unavailable"
         case .starting: return model.automaticRecoveryActive ? "Recovering…" : "Starting…"
         case .running: return model.stopRequested ? "Stopping (draining)…" : "Recording"
         case .stopping: return "Stopping (draining)…"
@@ -334,7 +336,9 @@ struct RecordingPanelView: View {
         case .running: return model.warning == nil ? .red : .orange
         case .starting, .stopping: return .orange
         case .failed: return .red
-        case .stopped: return model.cliAvailable ? .secondary : .orange
+        case .stopped:
+            if model.startDeferred { return .orange }
+            return model.cliAvailable ? .secondary : .orange
         }
     }
 

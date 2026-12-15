@@ -28,8 +28,8 @@ Annotated tags exist from `v0.9.0` forward.
   thread; the picker moves at once and is not flipped back by a slow read that
   was already running. Start waits up to 3 s for a mic change that has not
   reached the system yet, so a recording does not bind the previous device
-  while Settings shows the new one (and says so in the panel if it had to start
-  anyway). Opening Settings refreshes the device list,
+  while Settings shows the new one (the panel and button read "Starting…"
+  meanwhile, and the panel says so if it had to start anyway). Opening Settings refreshes the device list,
   and the picker reads "reading devices…" until the first read returns. A failed
   mic change is logged.
 
