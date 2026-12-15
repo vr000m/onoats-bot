@@ -416,7 +416,8 @@ private func testPollingDiscipline(_ root: URL) throws {
     defaults.set("/fake/onoats", forKey: "cliPath")
     let model = RecorderModel(
         systemOps: ops, userDefaults: defaults,
-        resolveDataDir: { directory }, startPolling: true)
+        resolveDataDir: { directory }, startPolling: true,
+        audioDeviceReader: { AudioDeviceSnapshot() })  // no real CoreAudio in this test
     try require(ops.scheduledIntervals == [1.0, 0.25],
                 "poll intervals must be lifecycle=1.0s and telemetry=0.25s")
     putPid(ops, directory: directory, pid: 88, epoch: 40)
@@ -1899,6 +1900,7 @@ private func testPickedMicSurvivesStaleReads() throws {
         private var current: AudioObjectID = 1
         let gate = DispatchSemaphore(value: 0)
         private var reads = 0
+        var readsStarted: Int { lock.lock(); defer { lock.unlock() }; return reads }
         var setCalls: [AudioObjectID] = []
         func read() -> AudioDeviceSnapshot {
             lock.lock(); reads += 1; let n = reads; let now = current; lock.unlock()
@@ -1921,7 +1923,9 @@ private func testPickedMicSurvivesStaleReads() throws {
             setDefault: { log.set($0, ok: succeeds) }
         ) { log.publish($0) }
         monitor.start()
-        try require(waitUntil(2) { log.published.isEmpty }, "unexpected early publish")
+        // Wait until the stuck read is really running, so the pick lands while it
+        // is in flight (the case that flipped the picker back).
+        try require(waitUntil(2) { log.readsStarted >= 1 }, "the first read never started")
         monitor.setDefaultInput(7)  // queued behind the stuck read
         log.gate.signal()
         try require(waitUntil(5) { log.published.count >= 2 && log.setCalls == [7] },
@@ -1943,6 +1947,7 @@ private func testSetMicDeviceUpdatesThePickerAtOnce(_ root: URL) throws {
     defaults.removePersistentDomain(forName: "onoats.harness.audio-devices")
     defaults.set("/fake/onoats", forKey: "cliPath")
     let probe = AudioReaderProbe(blockFirstRead: true)  // snapshot never arrives in time
+    defer { probe.gate.signal() }
     let model = RecorderModel(
         systemOps: FakeSystemOps(), userDefaults: defaults,
         resolveDataDir: { directory }, startPolling: true,
@@ -1950,7 +1955,6 @@ private func testSetMicDeviceUpdatesThePickerAtOnce(_ root: URL) throws {
     model.setMicDevice(AudioInputDevice(id: 9, name: "Picked"))
     try require(model.defaultInputID == 9 && model.micDevice == "Picked",
                 "the picker did not move until a CoreAudio read finished")
-    probe.gate.signal()
 }
 
 func testAppVersionLabel() throws {

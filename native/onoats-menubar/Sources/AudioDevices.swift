@@ -253,10 +253,16 @@ final class AudioDeviceMonitor: @unchecked Sendable {
             self.lock.lock()
             self.pending = false
             let done = self.stopped
-            let pinned = self.pinnedDefault
             self.lock.unlock()
             if done { return }
             var snapshot = self.read()
+            // Read the pin AFTER the read: a read already running when the user
+            // picks (the stuck one) must still publish the pick, not the old
+            // default it started with. The set block runs on this same serial
+            // queue, so it clears the pin only after every earlier read published.
+            self.lock.lock()
+            let pinned = self.pinnedDefault
+            self.lock.unlock()
             if let pinned {
                 snapshot.defaultInputID = pinned
                 if let picked = snapshot.inputDevices.first(where: { $0.id == pinned }) {
