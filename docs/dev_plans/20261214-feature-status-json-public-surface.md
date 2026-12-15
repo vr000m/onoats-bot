@@ -95,17 +95,39 @@ PR 1 — `onoats status --json [--app-view]` (read-only):
   missing, STT unresolvable). Non-zero only when no JSON can be produced (bad
   args, crash).
 - Stable keys; top-level `schema_version` (JSON contract version, independent of
-  `STATUS_SCHEMA_VERSION`). Every effective value is `{value, source}` where it has
-  a source. Sources are named: `env:<NAME>`, `config:<path>[section.key]`,
-  `default`, `app-default`, `launchctl:<NAME>`, `env:KODA_DATA_DIR (legacy)`.
-- Fields: `config_path`; `data_root` as `{cli: {value, source}, app: {value, source},
-  agree: bool}`; `category_set` (sorted list + source); `stt` (`service`, `endpoint`
-  `{kind: uds|tcp, path | host+port, source}` or `{unresolved: <reason>}`,
-  `legacy_socket_present`); `recorder` (`running`, `pid`, identity-checked as in
-  `_cmd_status`); `status_file` (`path`, `mtime`); `newest_session_file`
-  (`path`, `mtime`, or null); `warnings` (`{branch: {message, warning_at}}`,
-  `warning_at` null until PR 2); `onoats` (`version`, `commit_id` when a
-  `direct_url.json` carries one); `view` (`app_view: bool`, env keys supplied).
+  `STATUS_SCHEMA_VERSION`). Policy, written into the contract page: additive-only
+  within a version (new keys may appear, existing keys never change meaning); any
+  removal, rename or meaning change bumps the version. Keys are always present
+  (a missing value is `null`, never an absent key). Every effective value is
+  `{value, source}` where it has a source. Sources are named: `env:<NAME>`,
+  `config:<path>[section.key]`, `default`, `app-default`, `launchctl:<NAME>`,
+  `defaults:<domain>[key]`, `env:KODA_DATA_DIR (legacy)`.
+- Path comparison rule (used for every `agree` and documented for consumers):
+  `~` expanded, made absolute and lexically normalised (`os.path.abspath`),
+  symlinks NOT resolved. Reported `value`s are already in that form.
+- Fields: `config_path` as `{app: {value, source}, recorder: {value, source},
+  agree: bool}` (app rule = fixed `~/.config/onoats/config.toml`; recorder rule = the
+  Python rule evaluated over the env the app hands the recorder, i.e. the app-view
+  env, so a launchctl `XDG_CONFIG_HOME` applies); `data_root` as `{cli: {value,
+  source}, app: {value, source}, agree: bool, legacy_env_used: bool}`;
+  `category_set` and `stt.service` each as `{value, source}` where the source names
+  the file or env that decided it (the recorder rule's file, so a consumer edits
+  the right one); `stt` (`service`, `endpoint` `{kind: uds|tcp, path | host+port,
+  source}` or `{unresolved: <reason>}`, `legacy_socket_present`); `recorder`
+  (`running`, `pid`, `stopped_at`, identity-checked as in `_cmd_status`);
+  `status_file` (`path`, `mtime`); `newest_session_file` (`path`, `mtime`, or null;
+  scans all four queue subdirs `pending`, `claimed`, `done`, `failed`);
+  `warnings` (`{branch: {message, warning_at}}`, `warning_at` null until PR 2);
+  `onoats` (`version`; `commit_id`, which is `null` — never absent — for any
+  install without a VCS `direct_url.json`); `view` (`app_view: bool`, env keys
+  supplied, `app_cli_path` `{value, source}`: the CLI the app runs, from the
+  `cliPath` default in the app's defaults domain or the app default
+  `~/.local/bin/onoats`, so a consumer can invoke that exact binary).
+- Warning branch keys are a documented closed set, pinned by a test against the
+  producers: `mic` and `system` (capturer zero-run events only), and
+  `stt`, `stt-mic`, `stt-system` (STT recovery, from `status.stt_branch`). `system`
+  means capturer zero-run only and never matches `stt-system`; consumers must match
+  keys exactly. An unknown key is reported as-is and flagged `known: false`.
 - Data-root deprecation: report `legacy_env_used: true` when `KODA_DATA_DIR`
   decided the CLI value.
 - The STT endpoint resolves with no network I/O and never fails the whole command:
@@ -114,9 +136,16 @@ PR 1 — `onoats status --json [--app-view]` (read-only):
 - `--app-view` resolves every value as Onoats.app launched by launchd would see
   it: scrub `ONOATS_*`, `STT_*`, `XDG_*`, `KODA_DATA_DIR`, `STT_WS_DEFAULT_SOCKET`
   from the caller's env; keep `HOME`, `USER`, `LOGNAME`, `TMPDIR`; `PATH=/usr/bin:/bin`;
-  then add values reported by `launchctl getenv` for a fixed allowlist of keys. The
-  app-rule values (`data_root.app`, app config path) always follow the app's own
-  rules regardless of flag.
+  then add values reported by `launchctl getenv` for a fixed allowlist of keys
+  (`KODA_DATA_DIR` is deliberately not on it: the app pins and passes
+  `ONOATS_DATA_DIR` itself, so the legacy variable cannot affect the app).
+  The app-rule values (`data_root.app`, `config_path.app`, `view.app_cli_path`)
+  always follow the app's own rules regardless of flag; `--app-view` changes only
+  the env the CLI/recorder rules are evaluated against.
+- The app's `cliPath` is read with one bounded `/usr/bin/defaults read
+  net.varunsingh.onoats cliPath` (bundle id from `native/onoats-menubar/Info.plist`),
+  through the same hardened runner as `launchctl`; unset or failure means the app
+  default `~/.local/bin/onoats` with the failure reason recorded.
 - `status --json` must not import the heavy runtime or pipecat; it works with no
   native binary and no STT server installed.
 - Docs: a contract page `docs/status-json-contract.md` (versioned) with a parity
@@ -160,9 +189,11 @@ data-dir rule; making 0 disable the heartbeat.
   of runtime's endpoint selection. Either extract the selection into a leaf module
   that `runtime._resolve_stt_ws_target` also calls, or pin the copy with a parity
   test over one state space. Review which.
-- **Two data-root rules** (CLI vs app) and two config-path rules, reported side by
-  side and not unified. `agree` must be computed from resolved, expanded,
-  non-symlink-resolved paths consistently (state the choice).
+- **Two data-root rules** (CLI vs app) and two config-path rules (app fixed
+  `~/.config/onoats/config.toml` vs the recorder's Python rule over launchd env),
+  reported side by side and not unified. `agree` uses the documented rule
+  (expanduser + abspath, symlinks not resolved). `category_set`/`stt` sources must
+  name the file that decided them.
 - **Schema stability:** no `STATUS_SCHEMA_VERSION` bump; verify the Swift reader
   and every Python reader tolerate the added keys, and that the warning grammar
   round-trip (`_is_well_formed_warning`) is unaffected.
@@ -195,8 +226,9 @@ data-dir rule; making 0 disable the heartbeat.
 **Test command:** `uv run pytest tests/test_app_view.py -q`
 **Goal:** The app-view environment is built deny-by-default and the launchctl spawn satisfies the process-boundary checklist.
 
-- Build the scrubbed env (rules in Requirements); `launchctl getenv KEY` for a fixed allowlist (`ONOATS_*` keys the recorder reads, `STT_WS_URI`, `STT_WS_SOCKET`, `STT_WS_HOST`, `STT_WS_PORT`, `STT_WS_DEFAULT_SOCKET`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`; never a token key). One shared deadline; each call bounded; empty output means unset.
-- Non-macOS or missing `/bin/launchctl`: skip with a recorded reason, not an error.
+- Build the scrubbed env (rules in Requirements); `launchctl getenv KEY` for a fixed allowlist (every env name `OnoatsConfig` reads, e.g. `ONOATS_DATA_DIR`, `ONOATS_CATEGORIES`, `ONOATS_AUDIO_HEARTBEAT_SEC`, `ONOATS_DIARIZATION*`, `ONOATS_SPEAKER_ME/THEM`, plus `STT_WS_URI`, `STT_WS_SOCKET`, `STT_WS_HOST`, `STT_WS_PORT`, `STT_WS_DEFAULT_SOCKET`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`; never `STT_WS_TOKEN` or the per-Start supervisor keys `ONOATS_CAPTURER_*`, `ONOATS_MIC_SOCKET`, `ONOATS_SYSTEM_SOCKET`, and not `KODA_DATA_DIR`). A test pins the allowlist: every env name the config module reads is either on it or in an explicit exclusion list, so a new config env var cannot be silently missed. One shared deadline; each call bounded; empty output means unset.
+- `defaults read` for the app's `cliPath` (same runner, `/usr/bin/defaults`, argv only).
+- Non-macOS or missing `/bin/launchctl` or `/usr/bin/defaults`: skip with a recorded reason, not an error.
 - Regression tests for each checklist item (signals/session, env policy with a planted secret, fds, argv-only, timeout) using an injected runner.
 
 ### Phase 3: `status --json` command and contract (PR 1)
@@ -208,7 +240,8 @@ data-dir rule; making 0 disable the heartbeat.
 **Goal:** One JSON object, exit 0 with errors inside it, no heavy imports, human `onoats status` byte-identical.
 
 - Add `--json` and `--app-view` (`--app-view` requires `--json`) to `_cmd_status`; assemble the object in `status_json.py` from the Phase 1-2 resolvers plus `status.read_status`/`resolve_liveness`/`_parse_warning_branches` (via a public wrapper `status.parse_warning_branches`).
-- Newest session file: scan `sessions/*/` with a bounded number of entries; the scan failing reports `null` with a reason.
+- Newest session file: scan the four queue subdirs (`pending`, `claimed`, `done`, `failed`) with a bounded number of entries; the scan failing reports `null` with a reason.
+- Contract page also pins: the `schema_version` policy, the path-comparison rule, the closed warning-branch key set (a test compares it to the `set_warning_branch` producers: `cli` capturer events and `status.stt_branch`), and `commit_id: null` for non-VCS installs.
 - Contract page + parity test (key table vs module constants); record the `init --categories` replace semantics and the two data-root rules in the page.
 - Update AGENTS.md (leaf modules list, the new contract) and CHANGELOG.
 
