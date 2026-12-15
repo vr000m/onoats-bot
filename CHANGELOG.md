@@ -17,12 +17,13 @@ Annotated tags exist from `v0.9.0` forward.
 
 ### Added
 
-- **`onoats status --json [--app-view]`**: one machine-readable object with the effective data root (CLI rule and Onoats.app rule, with sources and `agree`), config path, category set, STT service and endpoint, recorder liveness, status-file and newest-session mtimes, warning branches, onoats version and `commit_id`. Exits 0 with problems listed in `errors`. `--app-view` resolves values as Onoats.app launched by launchd would, from an empty environment plus a fixed `launchctl getenv` allowlist. Versioned contract: [`docs/status-json-contract.md`](docs/status-json-contract.md) (`schema_version` 1, independent of the status-file schema). `recorder.stopped_at` and `warning_at` are `null` for now. The human `onoats status` output is unchanged.
+- **`onoats status --json [--app-view]`**: one machine-readable object with the effective data root (CLI rule and Onoats.app rule, with sources and `agree`), config path, category set, STT service and endpoint, recorder liveness, status-file and newest-session mtimes, warning branches, onoats version and `commit_id`. Exits 0 with problems listed in `errors`. `--app-view` resolves values as Onoats.app launched by launchd would, from an empty environment plus a fixed `launchctl getenv` allowlist. Versioned contract: [`docs/status-json-contract.md`](docs/status-json-contract.md) (`schema_version` 1, independent of the status-file schema). `recorder.stopped_at` and each branch's `warning_at` carry the times below (`null` when the status file has none). The human `onoats status` output is unchanged.
 - `status.parse_warning_branches`, a public wrapper over the warning-grammar parser.
 - `status --json` never prints a credential: the `STT_WS_TOKEN` value is masked in warning and error text, and a URI placed in a socket or host setting is redacted.
 
 ### Fixed
 
+- A warning left in the status file by a stopped run can now be told apart from a live one. The status file gains two optional fields, with no schema bump: `warning_at` (per branch, when its message was set or last changed; an unchanged re-set keeps the original time) and `stopped_at` (when the run first stopped; a supervisor verdict stamped later does not move it). `warning` still survives a stop. Older readers ignore the new keys, and a record without them reads as empty.
 - `[tuning].audio_heartbeat_sec` and `ONOATS_AUDIO_HEARTBEAT_SEC` now set the audio-heartbeat threshold. Before, only the bare `AUDIO_HEARTBEAT_SEC` was read, so the config key had no effect and warnings fired at 120 s whatever it said. Precedence is `ONOATS_AUDIO_HEARTBEAT_SEC` > `AUDIO_HEARTBEAT_SEC` > config > 120 s. `0` (what `onoats init` writes) still means "use 120 s" and does not disable the heartbeat; a bare `AUDIO_HEARTBEAT_SEC` of `<= 0` no longer logs a warning.
 
 ### Changed

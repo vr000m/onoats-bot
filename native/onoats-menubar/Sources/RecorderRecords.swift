@@ -15,6 +15,8 @@ struct StatusRecord: Decodable {
     let warning: String?
     let mic_device: String?
     let system_device: String?
+    let warning_at: [String: Double]?
+    let stopped_at: Double?
 }
 
 struct RecorderPidRecord {

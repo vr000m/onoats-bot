@@ -454,6 +454,15 @@ which would hand the abandoned task more turns — and the process hard-exits.
   its own label, including external Stop while the recorder drains. Keep the
   description on the native `NSImage` and the template treatment. The
   [brand guide](assets/brand/README.md) documents the badge exports.
+- **Status stamps are additive and first-terminal-wins.** `StatusRecord.warning_at`
+  (branch -> epoch of the last set or change) and `stopped_at` ride the existing
+  schema 2: no bump, `read_status` parses both tolerantly (a malformed value reads
+  as empty/`None`, never rejects the record), and the Swift mirror carries them in
+  Python's field order. `set_warning_branch` and `write_running` stamp a branch
+  only when its **sanitized** message is new or changed and drop the time when the
+  branch clears; `write_stopped` and `write_prestart_failure` stamp `stopped_at`;
+  `stamp_supervisor_failure` keeps an existing one. `warning` survives a stop, so
+  consumers compare the two times. Pinned by `tests/test_status_file.py`.
 - **The heartbeat threshold has one resolver.** `runtime.resolve_heartbeat_sec`
   runs in `RecorderSessionConfig.capture()` and feeds `heartbeat_sec`, which
   `dual.run_onoats_dual` hands to `DualSilenceDetector`; the detector never reads

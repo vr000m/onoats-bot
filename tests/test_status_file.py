@@ -13,6 +13,7 @@ Covers the five slices the dev plan calls for:
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from pathlib import Path
@@ -2150,3 +2151,206 @@ def test_stamp_supervisor_failure_never_rewrites_a_previous_sessions_record(
     else:
         assert result is not None
         assert after.exit_reason == "capturer-crash"
+
+
+# ---------------------------------------------------------------------------
+# Phase 5: ``warning_at`` / ``stopped_at`` stamps
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """A controllable ``time.time`` for the status module."""
+    now = [1000.0]
+    monkeypatch.setattr("onoats.status.time.time", lambda: now[0])
+    return now
+
+
+def _running(tmp_path, **kw):
+    return write_running(
+        tmp_path, pid=os.getpid(), audio_source="socket", stt_label="x", **kw
+    )
+
+
+def test_set_warning_branch_stamps_set_change_unchanged_and_clear(tmp_path, clock):
+    _running(tmp_path)
+    set_warning_branch(tmp_path, "system", "silent")
+    assert read_status(tmp_path).warning_at == {"system": 1000.0}
+
+    clock[0] = 1100.0  # unchanged re-set keeps the original time
+    set_warning_branch(tmp_path, "system", "silent")
+    assert read_status(tmp_path).warning_at == {"system": 1000.0}
+
+    clock[0] = 1200.0  # a changed message is re-stamped
+    set_warning_branch(tmp_path, "system", "still silent")
+    assert read_status(tmp_path).warning_at == {"system": 1200.0}
+
+    clock[0] = 1300.0  # a second branch does not disturb the first
+    set_warning_branch(tmp_path, "mic", "quiet")
+    assert read_status(tmp_path).warning_at == {"system": 1200.0, "mic": 1300.0}
+
+    set_warning_branch(tmp_path, "system", None)  # clearing drops the time
+    rec = read_status(tmp_path)
+    assert rec.warning_at == {"mic": 1300.0}
+    assert rec.warning == "mic: quiet"
+
+
+def test_unchanged_comparison_uses_the_sanitized_message(tmp_path, clock):
+    _running(tmp_path)
+    set_warning_branch(tmp_path, "mic", "a; b")  # stored as "a, b"
+    clock[0] = 2000.0
+    set_warning_branch(tmp_path, "mic", "a; b")
+    assert read_status(tmp_path).warning_at == {"mic": 1000.0}
+
+
+def test_write_running_stamps_the_branches_it_sets(tmp_path, clock):
+    from onoats.status import format_warning_branch
+
+    _running(tmp_path, warning=format_warning_branch("stt", "recovered"))
+    rec = read_status(tmp_path)
+    assert rec.warning_at == {"stt": 1000.0}
+
+
+def test_write_running_carries_existing_warnings_and_their_times(tmp_path, clock):
+    from onoats.status import format_warning_branch
+
+    _running(tmp_path)
+    set_warning_branch(tmp_path, "mic", "silent")  # stamped at 1000
+    clock[0] = 1500.0
+    _running(tmp_path, warning=format_warning_branch("stt", "recovered"))
+    rec = read_status(tmp_path)
+    assert rec.warning == "mic: silent; stt: recovered"
+    assert rec.warning_at == {"mic": 1000.0, "stt": 1500.0}
+
+    clock[0] = 1600.0  # the same branch set again, unchanged, keeps its time
+    _running(tmp_path, warning=format_warning_branch("stt", "recovered"))
+    assert read_status(tmp_path).warning_at == {"mic": 1000.0, "stt": 1500.0}
+
+
+def test_write_running_after_a_stopped_record_starts_fresh(tmp_path, clock):
+    _running(tmp_path)
+    set_warning_branch(tmp_path, "mic", "silent")
+    write_stopped(tmp_path)
+    clock[0] = 5000.0
+    _running(tmp_path)
+    rec = read_status(tmp_path)
+    assert rec.warning is None
+    assert rec.warning_at == {}
+    assert rec.stopped_at is None
+
+
+def test_write_stopped_stamps_stopped_at_and_keeps_the_warning(tmp_path, clock):
+    _running(tmp_path)
+    set_warning_branch(tmp_path, "system", "silent")
+    clock[0] = 1700.0
+    write_stopped(tmp_path)
+    rec = read_status(tmp_path)
+    assert rec.running is False
+    assert rec.stopped_at == 1700.0
+    assert rec.warning == "system: silent"
+    assert rec.warning_at == {"system": 1000.0}
+
+
+def test_write_stopped_fallback_record_is_stamped(tmp_path, clock):
+    write_stopped(tmp_path, exit_reason="boom")
+    assert read_status(tmp_path).stopped_at == 1000.0
+
+
+def test_stamp_supervisor_failure_keeps_the_first_terminal_stamp(tmp_path, clock):
+    _running(tmp_path)
+    clock[0] = 1700.0
+    write_stopped(tmp_path)
+    clock[0] = 1800.0
+    stamp_supervisor_failure(tmp_path, exit_reason="capturer-crash", supervisor_rc=1)
+    rec = read_status(tmp_path)
+    assert rec.exit_reason == "capturer-crash"
+    assert rec.stopped_at == 1700.0
+
+
+def test_stamp_supervisor_failure_stamps_when_nothing_stamped_first(tmp_path, clock):
+    _running(tmp_path)
+    clock[0] = 1800.0
+    stamp_supervisor_failure(tmp_path, exit_reason="capturer-crash", supervisor_rc=1)
+    assert read_status(tmp_path).stopped_at == 1800.0
+
+
+def test_prestart_records_are_fresh(tmp_path, clock):
+    from onoats.status import write_prestart_failure
+
+    _running(tmp_path)
+    set_warning_branch(tmp_path, "mic", "silent")
+    write_prestart_waiting(tmp_path, audio_source="socket", note="waiting")
+    waiting = read_status(tmp_path)
+    assert waiting.warning_at == {}
+    assert waiting.stopped_at is None
+
+    clock[0] = 3000.0
+    write_prestart_failure(
+        tmp_path, audio_source="socket", exit_reason="x", last_error="y"
+    )
+    failed = read_status(tmp_path)
+    assert failed.warning_at == {}
+    assert failed.stopped_at == 3000.0
+
+
+def test_stamps_survive_every_read_modify_write(tmp_path, clock):
+    from dataclasses import replace
+
+    _running(tmp_path)
+    set_warning_branch(tmp_path, "mic", "silent")
+    set_devices(tmp_path, mic_device="m", system_device="s")
+    clock[0] = 1700.0
+    write_stopped(tmp_path)
+    mark_rotation(tmp_path, when=5.0)
+    rec = read_status(tmp_path)
+    assert rec.warning_at == {"mic": 1000.0}
+    assert rec.stopped_at == 1700.0
+    write_status(tmp_path, replace(rec, last_error="e"))
+    assert read_status(tmp_path).warning_at == {"mic": 1000.0}
+
+
+def test_a_warning_without_warning_at_reads_as_empty(tmp_path):
+    _running(tmp_path)
+    path = status_path(tmp_path)
+    obj = json.loads(path.read_text())
+    obj["warning"] = "mic: silent"
+    del obj["warning_at"], obj["stopped_at"]
+    path.write_text(json.dumps(obj))
+    rec = read_status(tmp_path)
+    assert rec.warning == "mic: silent"
+    assert rec.warning_at == {}
+    assert rec.stopped_at is None
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "x",
+        ["a"],
+        None,
+        {"mic": "soon"},
+        {"mic": True},
+        {"mic": None},
+        {"mic": float("inf")},
+    ],
+)
+def test_malformed_stamps_never_reject_the_record(tmp_path, bad):
+    _running(tmp_path)
+    path = status_path(tmp_path)
+    obj = json.loads(path.read_text().replace("Infinity", "1e999"))
+    obj["warning_at"] = bad
+    obj["stopped_at"] = bad if not isinstance(bad, dict) else "later"
+    path.write_text(json.dumps(obj))
+    rec = read_status(tmp_path)
+    assert rec is not None
+    assert rec.warning_at == {}
+    assert rec.stopped_at is None
+
+
+def test_a_good_entry_survives_next_to_a_bad_one(tmp_path):
+    _running(tmp_path)
+    path = status_path(tmp_path)
+    obj = json.loads(path.read_text())
+    obj["warning_at"] = {"mic": 5, "system": "no", "stt": False}
+    path.write_text(json.dumps(obj))
+    assert read_status(tmp_path).warning_at == {"mic": 5.0}

@@ -410,9 +410,10 @@ private func removePid(_ ops: FakeSystemOps, directory: URL, pid: Int32) {
 }
 
 private func status(
-    pid: Int32, epoch: Double, warning: String? = nil, running: Bool = true
+    pid: Int32, epoch: Double, warning: String? = nil, running: Bool = true,
+    stamps: Bool = false
 ) -> [String: Any] {
-    [
+    var record: [String: Any] = [
         "schema": 2,
         "pid": pid,
         "start_time": epoch,
@@ -427,6 +428,13 @@ private func status(
         "mic_device": NSNull(),
         "system_device": NSNull(),
     ]
+    // Additive Python-side fields: a record that carries them must decode the
+    // same, and a record without them (every other case) must still decode.
+    if stamps {
+        record["warning_at"] = ["system": epoch]
+        record["stopped_at"] = epoch
+    }
+    return record
 }
 
 private func stoppedStatus(
@@ -805,11 +813,11 @@ private func testPrestartDetailBoundaries(_ root: URL) throws {
 
     try ops.putJSON(
         status(pid: supervisor.pid, epoch: ops.nowValue.timeIntervalSince1970,
-               warning: "waiting-for-permission"),
+               warning: "waiting-for-permission", stamps: true),
         active(directory, "onoats.status.json"))
     model.refresh()
     try require(model.prestartDetail == "waiting-for-permission",
-                "equal attempt timestamp was rejected")
+                "equal attempt timestamp was rejected, or a record carrying warning_at/stopped_at did not decode")
     try require(model.state == .starting, "pre-PID detail established liveness")
 
     try ops.putJSON(
