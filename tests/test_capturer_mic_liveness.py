@@ -53,10 +53,33 @@ def test_start_holds_for_the_first_coreaudio_call_before_the_bind_bound():
     # does not promise a hold it then abandons.
     cap = start.index("waited >= Self.halInitCapSec")
     assert cap < start.index("holding the system-audio")
-    # halInitPending is armed on the caller's thread, before the bind thread exists.
-    assert start.index("halInitPending = true") < start.index(
-        "DispatchQueue.global().async"
-    )
+    # The retry loop only starts after the first call returned, so a "first call
+    # pending" retry guard would be dead code; it must not come back unnoticed.
+    assert "halInitPending" not in MIC and "halInitIsPending" not in MIC
+
+
+def test_stale_first_bind_without_a_listener_starts_the_retry_loop():
+    """A first bind discarded as stale commits nothing. With the device-change
+    listener installed the notification that made it stale queues a rebind;
+    without one nothing would, and 'me' would stay on paced silence all session."""
+    start = _body(MIC, "    func start() throws {")
+    assert "let bound = try bind()" in start
+    assert "outcome.finish(error: nil, bound: bound)" in start
+    branch = start[start.index("!outcome.bound") :]
+    assert "listenerInstalled" in branch
+    assert "retryStalledBind(attempt: 1)" in branch
+
+
+def test_device_identity_is_read_off_the_bind_path():
+    """The name/UID reads are coreaudiod round trips. They must run on
+    announceQueue after the commit, not inside bind()'s synchronous path, or a slow
+    coreaudiod holds start() (and so the system tap) behind a bind that already
+    captures."""
+    bind = _body(MIC, "    private func bind() throws -> Bool {")
+    commit = bind.index("deviceID = device")
+    announce = bind.index("announceQueue.async")
+    assert commit < announce
+    assert bind.index("deviceIdentity(device)") > announce
 
 
 def test_default_change_counter_is_read_before_the_device_lookup():

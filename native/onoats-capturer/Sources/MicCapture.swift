@@ -159,12 +159,20 @@ private final class BindWatch {
 private final class InitialBindOutcome {
     private let lock = NSLock()
     private var finishedError: Error?
+    private var finishedBound = true
     private var timedOut = false
 
     var error: Error? {
         lock.lock()
         defer { lock.unlock() }
         return finishedError
+    }
+
+    /// False when the bind returned without committing (discarded as stale).
+    var bound: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return finishedBound
     }
 
     func markTimedOut() {
@@ -175,9 +183,10 @@ private final class InitialBindOutcome {
 
     /// Records the result. A failure that lands after start() already gave up
     /// waiting can no longer fail the capturer, so it is logged instead.
-    func finish(error: Error?) {
+    func finish(error: Error?, bound: Bool = true) {
         lock.lock()
         finishedError = error
+        finishedBound = bound
         let late = timedOut
         lock.unlock()
         if late, let error {
@@ -191,6 +200,7 @@ final class MicCapture {
     private var ioProcID: AudioDeviceIOProcID?
     private let chunker: FrameChunker
     private let rebindQueue = DispatchQueue(label: "onoats.mic.rebind")
+    private let announceQueue = DispatchQueue(label: "onoats.mic.announce")
     private var running = false
     private var listenerInstalled = false
     private var retryTimer: DispatchSourceTimer?
@@ -211,11 +221,6 @@ final class MicCapture {
     // uses it so a merely slow first bind is not duplicated.
     private var inFlightBinds: [UInt64: UInt64] = [:]
     private var nextBindToken: UInt64 = 0
-    // The first CoreAudio call (the listener install) is still running (bindLock).
-    // It pays for the HAL client's initialisation, which every other call from
-    // this process then waits on, so a retry bind started meanwhile only queues
-    // behind it and doubles the requests to coreaudiod once it completes.
-    private var halInitPending = false
     private var loggedRetryHold = false  // rebindQueue only
 
     /// How long start() waits for the first bind before carrying on without it.
@@ -229,6 +234,9 @@ final class MicCapture {
     /// Starts; the binds that finished took 3-12 s) a second concurrent bind
     /// sends its own requests into the same lock and finishes later than the
     /// first. Genuine stalls (40-60 s, 2026-09-25) still get a retry at 15 s.
+    /// Because this exceeds stallRetryIntervalSec, a retry bind is the youngest
+    /// in flight at the next tick and that tick is held: retries land at about
+    /// 15, 35 and 55 s, and the "still not bound" ERROR at about 75 s.
     private static let stuckBindSec = 12.0
     /// Hard cap on how long start() holds the system-audio start for the first
     /// CoreAudio call (HAL client initialisation). Seen 10-27 s under load.
@@ -322,18 +330,13 @@ final class MicCapture {
         let outcome = InitialBindOutcome()
         let halReady = DispatchSemaphore(value: 0)
         let done = DispatchSemaphore(value: 0)
-        // Set here, not on the thread, so a retry can never see "not pending"
-        // just because the thread has not been scheduled yet.
-        bindLock.lock()
-        halInitPending = true
-        bindLock.unlock()
         DispatchQueue.global().async { [self] in
             installDeviceListener()
             halReady.signal()
             runTrackedBind {
                 do {
-                    try bind()
-                    outcome.finish(error: nil)
+                    let bound = try bind()
+                    outcome.finish(error: nil, bound: bound)
                 } catch {
                     outcome.finish(error: error)
                 }
@@ -368,6 +371,18 @@ final class MicCapture {
             rebindQueue.async { [self] in retryStalledBind(attempt: 1) }
         } else if let error = outcome.error {
             throw error
+        } else if !outcome.bound {
+            // The first bind was discarded as stale and committed nothing. With
+            // a listener installed, the default-change notification that made it
+            // stale queues a rebind; without one nothing would ever rebind, and
+            // the branch would sit on paced silence for the whole session.
+            bindLock.lock()
+            let listening = listenerInstalled
+            bindLock.unlock()
+            if !listening {
+                logLine("WARNING mic: first bind was superseded and no device-change listener is installed; retrying")
+                rebindQueue.async { [self] in retryStalledBind(attempt: 1) }
+            }
         }
     }
 
@@ -392,14 +407,12 @@ final class MicCapture {
         // attempt number is re-checked on the next tick.
         // Judge by the YOUNGEST in-flight bind, so a retry that has just been
         // started is also left to finish instead of being piled on every tick.
-        if halInitIsPending()
-            || (youngestInFlightBindAgeSec().map { $0 < Self.stuckBindSec } ?? false)
-        {
+        if youngestInFlightBindAgeSec().map({ $0 < Self.stuckBindSec }) ?? false {
             if !loggedRetryHold {
                 loggedRetryHold = true
                 logLine(
-                    "mic: retry bind held while the first CoreAudio call or a bind "
-                        + "under \(Int(Self.stuckBindSec))s is still running")
+                    "mic: retry bind held while a bind under "
+                        + "\(Int(Self.stuckBindSec))s is still running")
             }
             scheduleStallRetry(attempt: attempt)
             return
@@ -443,18 +456,7 @@ final class MicCapture {
         return Double(MonotonicClock.nowNanos() &- youngest) / 1e9
     }
 
-    private func halInitIsPending() -> Bool {
-        bindLock.lock()
-        defer { bindLock.unlock() }
-        return halInitPending
-    }
-
     private func installDeviceListener() {
-        defer {
-            bindLock.lock()
-            halInitPending = false
-            bindLock.unlock()
-        }
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultInputDevice,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -577,18 +579,23 @@ final class MicCapture {
             logLine("mic: discarded a superseded bind after \(String(format: "%.1f", watch.finish()))s")
             return false
         }
-        // One identity read (name + UID) for both lines; each used to re-read the
-        // default device and both strings, six round trips on the start path.
-        watch.step("device identity")
-        let identity = deviceIdentity(device)
+        // The identity read (name + UID, a coreaudiod round trip each) runs on
+        // announceQueue, NOT here: this bind is already committed and capturing,
+        // and start() waits on bind() before it lets the system tap start, so a
+        // slow coreaudiod must not hold either. Submitted in commit order.
         let bindSec = watch.finish()
-        logLine(
-            "mic: capturing from \(inputDeviceDescription(identity)) at "
-                + "\(Int(format.sampleRate)) Hz / \(format.channelCount) ch "
-                + "(bind \(String(format: "%.2f", bindSec))s)")
-        // Re-emitted on every successful bind (initial + rebind) so a mid-session
-        // default-input change updates the status file's mic_device.
-        emitEvent("device", "branch=mic hint=\(inputDeviceFieldDescription(identity))")
+        let sampleRateHz = Int(format.sampleRate)
+        let channels = format.channelCount
+        announceQueue.async {
+            let identity = deviceIdentity(device)
+            logLine(
+                "mic: capturing from \(inputDeviceDescription(identity)) at "
+                    + "\(sampleRateHz) Hz / \(channels) ch "
+                    + "(bind \(String(format: "%.2f", bindSec))s)")
+            // Re-emitted on every successful bind (initial + rebind) so a mid-session
+            // default-input change updates the status file's mic_device.
+            emitEvent("device", "branch=mic hint=\(inputDeviceFieldDescription(identity))")
+        }
         return true
     }
 

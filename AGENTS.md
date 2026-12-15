@@ -205,12 +205,19 @@ registry dep, not a git pin).
   `start()` waits for it, logging every 5 s and failing the Start loudly at
   60 s, BEFORE the 5 s bind bound starts; the system tap is only created after
   that, because the mic must reach `AudioDeviceStart` first (2026-09-26 bisect).
-  A retry bind is held while that call is pending or while the youngest bind is
-  under `stuckBindSec` (12 s): a slow bind is left to finish, a stuck one
-  (40-60 s) is still retried. The post-start "default input unchanged" check is
-  a notification counter (`defaultChangeCount`, read BEFORE the device lookup);
-  only a changed count, or no installed listener, pays for the synchronous
-  lookup. Device name and UID are read once per bind. Do not restore
+  A retry bind is held while the youngest bind is under `stuckBindSec` (12 s):
+  a slow bind is left to finish, a stuck one (40-60 s) is still retried. Since
+  that exceeds the 10 s retry interval, retries land at about 15, 35 and 55 s
+  and the "still not bound" ERROR at about 75 s. A first bind discarded as stale
+  with no listener installed starts that retry loop at once (nothing else would
+  rebind). The post-start "default input unchanged" check is a notification
+  counter (`defaultChangeCount`, read BEFORE the device lookup); only a changed
+  count, or no installed listener, pays for the synchronous lookup. The listener
+  block runs on `rebindQueue`, so a long rebind delays the count: a bind that
+  commits meanwhile may bind the old device, and the queued notification then
+  rebinds it (one extra bind cycle, no lasting wrong state). Device name and UID
+  are read once per bind, on `announceQueue` after the commit, so a slow
+  `coreaudiod` holds neither `bind()` nor the tap start. Do not restore
   unconditional retries at 5 s, read the counter after the lookup, or let the
   tap start while the first call is pending. `MicCapture` has no executable
   harness: the source-shape pins in `tests/test_capturer_mic_liveness.py` guard
