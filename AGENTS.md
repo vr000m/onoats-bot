@@ -1053,7 +1053,9 @@ are easy to break:
 - **One JSON object, exit 0, errors inside it.** Non-zero only when no JSON can be
   produced. Every key is always present (`null`, never absent); additive-only within
   a version, anything else bumps `SCHEMA_VERSION` (independent of
-  `STATUS_SCHEMA_VERSION`).
+  `STATUS_SCHEMA_VERSION`). If `build_status` itself raises, `cli._status_json`
+  prints `status_json.failure_status` (built from `CONTRACT_KEYS`, so the keys
+  cannot drift) with one `status_json` error, still exit 0.
 - **The human `onoats status` path stays byte-identical.** `--json` is a branch
   taken before it; `--app-view` without `--json` is an argparse error.
 - **`cli.main()` snapshots `os.environ` before `_apply_config_data_dir()`.** That
@@ -1077,9 +1079,9 @@ are easy to break:
 - **No heavy imports.** `import onoats.cli` and `import onoats.status_json` must not
   pull in pipecat, mlx, `stt_server` or `websockets`; `stt_server` loads lazily
   through `stt/endpoint.py` only when a websocket endpoint is resolved.
-- **Secrets never print.** The endpoint goes through `_redact.display_uri`, the
-  app-view env contributes only key names, and `STT_WS_TOKEN` is not on the
-  launchctl allowlist.
+- **Secrets never print.** The endpoint and every warning message go through
+  `_redact.display_uri`, the app-view env contributes only key names, and
+  `STT_WS_TOKEN` is not on the launchctl allowlist.
 - `status.parse_warning_branches` is the public wrapper over the one warning-grammar
   parser (`_split_warning_entries`); do not add a second parser.
 

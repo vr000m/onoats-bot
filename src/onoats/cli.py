@@ -1740,12 +1740,16 @@ def _status_json(data_dir_flag: str | None, app_view: bool) -> int:
     """``onoats status --json``: exactly one JSON object on stdout, exit 0."""
     from onoats import status_json
 
-    obj = status_json.build_status(
-        data_dir_flag=data_dir_flag,
-        app_view=app_view,
-        pre_apply_env=_PRE_APPLY_ENV,
-        liveness=_identity_checked_liveness,
-    )
+    try:
+        obj = status_json.build_status(
+            data_dir_flag=data_dir_flag,
+            app_view=app_view,
+            pre_apply_env=_PRE_APPLY_ENV,
+            liveness=_identity_checked_liveness,
+        )
+    except Exception as exc:  # noqa: BLE001 - the contract is one JSON object, exit 0
+        # e.g. a deleted working directory: ``normalize_path`` calls ``os.getcwd``.
+        obj = status_json.failure_status(exc)
     sys.stdout.write(status_json.render(obj))
     return 0
 

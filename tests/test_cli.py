@@ -555,8 +555,9 @@ def test_status_socket_hides_portaudio_config_lines(capsys, _isolate_env, monkey
     assert "configured mic (PortAudio)" not in out
 
 
-# Captured by running the PRE-change ``cli.main(["status"])`` (``git archive`` of
-# the base commit) against a controlled data dir; ``<DATA>`` stands for it.
+# A frozen capture of the human ``cli.main(["status"])`` output as of commit
+# 6fe050ebaee5092096522c7e793a162b6cf41cdc (before ``status --json`` existed), run
+# against a controlled data dir; ``<DATA>`` stands for it.
 _GOLDEN_STATUS_EMPTY = (
     "Data dir: <DATA>\n"
     "PID file: <DATA>/.active/onoats.pid\n"

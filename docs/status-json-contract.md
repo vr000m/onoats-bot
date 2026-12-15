@@ -6,6 +6,10 @@ source of truth is `src/onoats/status_json.py`; this page mirrors its `CONTRACT_
 table, and `tests/test_status_json_contract_parity.py` fails CI if the two drift.
 
 Non-zero exit happens only when no JSON can be produced (bad arguments, a crash).
+If assembling the report itself fails (for example the working directory was
+deleted), the command still prints one object with every key: arrays and keyed
+objects are empty, every other value is `null` whatever its type below, and
+`errors` holds one entry with `where` set to `status_json`.
 `--app-view` without `--json` is an argument error (exit 2). The human-text
 `onoats status` output is unchanged.
 
@@ -43,10 +47,13 @@ status file's `STATUS_SCHEMA_VERSION` (`src/onoats/status.py`) and starts at `1`
   relative `data_dir` or `cliPath` is made absolute against the working directory of
   the `onoats status` call, while Onoats.app resolves it against its own, so for a
   relative setting `data_root.app` and `view.app_cli_path` can name a different path.
-- **Pre-apply env.** `main()` runs `_apply_config_data_dir()` before every command,
-  which exports `ONOATS_DATA_DIR` from config. The data-root source is computed from
-  the environment snapshotted BEFORE that, so a config-only `[storage].data_dir`
-  reports a `config:` source, not `env:ONOATS_DATA_DIR`.
+- **Pre-apply env.** `main()` runs `_apply_config_data_dir()`, which exports
+  `ONOATS_DATA_DIR` from config, before every command except `init` and a
+  well-formed `status --json` (`cli._is_status_json`). `status --json` reads the
+  data root and config by the rules above from the environment snapshotted before
+  that point, so a config-only `[storage].data_dir` reports a `config:` source, not
+  `env:ONOATS_DATA_DIR`, and a config.toml that cannot be read or parsed is listed
+  in `errors` instead of stopping the command.
 - **`data_root.cli` is always the CLI rule over the caller's own environment**, also
   under `--app-view` (the app pins `ONOATS_DATA_DIR` to its own root, so evaluating
   the CLI rule over the app-view env would always agree by construction).
@@ -86,7 +93,9 @@ status file's `STATUS_SCHEMA_VERSION` (`src/onoats/status.py`) and starts at `1`
   scan. An empty queue or a scan failure is `value: null` with a `reason`.
 - **`warnings.unparsed`** carries any `warning` text that is not branch grammar (for
   example the free-form note written while waiting for a permission prompt), so a
-  record with a warning never shows an empty `warnings`.
+  record with a warning never shows an empty `warnings`. Every
+  `warnings.branches.*.message` and `warnings.unparsed` is redacted as
+  `display_uri` is: no `user:pass@` userinfo and no URI query string.
 - **`onoats.commit_id`** comes from the installed distribution's `direct_url.json`
   `vcs_info.commit_id`. It is `null` (never absent) for any install without a VCS
   `direct_url.json` (PyPI, editable, local directory).

@@ -206,28 +206,37 @@ def test_recorder_pid_null_unless_running(home):
     assert _build(home, liveness=lambda d: live)["recorder"]["pid"] is None
 
 
-def test_default_liveness_reads_pid_file_without_process_check(home, tmp_path):
+def test_cli_liveness_reports_an_unverified_pid_file_as_not_running(home, tmp_path):
     data = tmp_path / "d"
-    pid_path = data / ".active" / "onoats.pid"
+    pid_path = cli._pid_path(data)
     pid_path.parent.mkdir(parents=True)
-    pid_path.write_text("4242\nonoats-bot\ncmd\n0.0\n", encoding="utf-8")
+    pid_path.write_text(f"{os.getpid()}\nonoats-bot\ncmd\n0.0\n", encoding="utf-8")
     obj = status_json.build_status(
         pre_apply_env=_env(home, ONOATS_DATA_DIR=str(data)),
+        liveness=cli._identity_checked_liveness,
     )
     assert obj["recorder"]["running"] is False
     assert obj["recorder"]["pid"] is None
 
 
-def test_default_liveness_reads_the_cli_pid_path(home, tmp_path, monkeypatch):
+def test_cli_liveness_reads_the_cli_pid_path(home, tmp_path, monkeypatch):
     from onoats._vendor import pid as vendor_pid
 
     seen = []
     monkeypatch.setattr(
-        vendor_pid, "read_pid_file", lambda path: seen.append(path) or None
+        vendor_pid, "read_pid_record", lambda path: seen.append(path) or None
     )
     data = tmp_path / "d"
-    status_json.build_status(pre_apply_env=_env(home, ONOATS_DATA_DIR=str(data)))
-    assert seen == [cli._pid_path(data)]
+    status_json.build_status(
+        pre_apply_env=_env(home, ONOATS_DATA_DIR=str(data)),
+        liveness=cli._identity_checked_liveness,
+    )
+    assert seen and set(seen) == {cli._pid_path(data)}
+
+
+def test_build_status_requires_a_liveness_owner(home):
+    with pytest.raises(TypeError):
+        status_json.build_status(pre_apply_env=_env(home))
 
 
 # ---------------------------------------------------------------------------
@@ -602,7 +611,8 @@ def test_fifo_status_file_does_not_hang_the_report(home, tmp_path):
     worker = threading.Thread(
         target=lambda: result.append(
             status_json.build_status(
-                pre_apply_env=_env(home, ONOATS_DATA_DIR=str(data))
+                pre_apply_env=_env(home, ONOATS_DATA_DIR=str(data)),
+                liveness=cli._identity_checked_liveness,
             )
         ),
         daemon=True,
@@ -849,6 +859,114 @@ def test_warning_at_and_stopped_at_are_null(home):
     w = _warnings(home, "mic: x; stt: y")
     assert all(b["warning_at"] is None for b in w["branches"].values())
     assert _build(home)["recorder"]["stopped_at"] is None
+
+
+# Every place warning text reaches the output x every secret shape: userinfo
+# with a scheme, scheme-less leading userinfo, a query token, both together.
+_WARNING_SECRETS = {
+    "userinfo": ("wss://u:SECRETPW@h/x", "wss://h/x"),
+    "bare-userinfo": ("u:SECRETPW@h/x", "h/x"),
+    "query": ("wss://h/x?token=SECRETTOK", "wss://h/x"),
+    "both": ("wss://u:SECRETPW@h/x?token=SECRETTOK", "wss://h/x"),
+}
+
+
+@pytest.mark.parametrize("shape", list(_WARNING_SECRETS))
+@pytest.mark.parametrize("where", ["branch-head", "branch-tail", "unparsed"])
+def test_warning_text_is_redacted_everywhere_it_is_reported(home, shape, where):
+    secret, shown = _WARNING_SECRETS[shape]
+    if where == "branch-head":
+        w = _warnings(home, f"stt: {secret}")
+        got = w["branches"]["stt"]["message"]
+        assert got == shown
+    elif where == "branch-tail":
+        w = _warnings(home, f"mic: reconnect to {secret} failed")
+        got = w["branches"]["mic"]["message"]
+        if shape != "bare-userinfo":  # only a leading scheme-less token is userinfo
+            assert got == f"reconnect to {shown} failed"
+    else:
+        w = _warnings(home, f"mic: ok; {secret} unreachable")
+        got = w["unparsed"]
+        assert got == f"{shown} unreachable"
+    text = json.dumps(w)
+    assert "SECRETTOK" not in text
+    if where != "branch-tail" or shape != "bare-userinfo":
+        assert "SECRETPW" not in text
+
+
+def test_plain_warning_text_is_unchanged_by_redaction(home):
+    w = _warnings(home, "mic: silent for 30s; stt: down?; waiting for the prompt")
+    assert w["branches"]["mic"]["message"] == "silent for 30s"
+    assert w["branches"]["stt"]["message"] == "down?"
+    assert w["unparsed"] == "waiting for the prompt"
+
+
+# ---------------------------------------------------------------------------
+# Totality: inputs that used to escape as a traceback
+# ---------------------------------------------------------------------------
+
+
+def test_nul_in_configured_data_dir_is_json_not_a_traceback(home, capsys, monkeypatch):
+    _config(home, '[storage]\ndata_dir = "/tmp/a\\u0000b"\n')
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    rc = cli.main(["status", "--json"])
+    assert rc == 0
+    obj = json.loads(capsys.readouterr().out)
+    assert obj["data_root"]["cli"]["value"] == "/tmp/a\x00b"
+    assert obj["status_file"]["mtime"] is None
+    assert obj["warnings"] == {"branches": {}, "unparsed": None}
+
+
+def test_deeply_nested_config_is_json_not_a_traceback(home, capsys, monkeypatch):
+    _config(home, "a = " + "[" * 5000 + "]" * 5000 + "\n")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    monkeypatch.setenv("ONOATS_DATA_DIR", str(home / "data"))
+    rc = cli.main(["status", "--json"])
+    assert rc == 0
+    obj = json.loads(capsys.readouterr().out)
+    assert any(e["where"] == "config" for e in obj["errors"])
+
+
+def test_failure_status_carries_exactly_the_contract_keys():
+    obj = status_json.failure_status(RuntimeError("boom"))
+    paths = _flatten(obj)
+    nullable_parents = ("newest_session_file.value.",)
+    expected = {
+        k
+        for k in status_json.CONTRACT_KEYS
+        if "*" not in k and not k.startswith(nullable_parents)
+    } | {"errors.*.where", "errors.*.reason"}
+    assert paths == expected
+    assert obj["schema_version"] == status_json.SCHEMA_VERSION
+    assert obj["errors"] == [{"where": "status_json", "reason": "boom"}]
+    assert obj["warnings"] == {"branches": {}, "unparsed": None}
+    assert obj["newest_session_file"] == {"value": None, "reason": None}
+
+
+def test_a_raising_build_still_prints_one_json_object(home, capsys, monkeypatch):
+    def boom(**_kw):
+        raise RuntimeError("failed at wss://u:SECRETPW@h/x?token=SECRETTOK")
+
+    monkeypatch.setattr(status_json, "build_status", boom)
+    rc = cli.main(["status", "--json"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    obj = json.loads(out)
+    assert obj["errors"] == [{"where": "status_json", "reason": "failed at wss://h/x"}]
+    assert "SECRET" not in out
+
+
+def test_deleted_working_directory_still_prints_one_json_object(
+    home, tmp_path, capsys, monkeypatch
+):
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    monkeypatch.chdir(gone)
+    gone.rmdir()
+    rc = cli.main(["status", "--json", "--data-dir", "relative"])
+    assert rc == 0
+    obj = json.loads(capsys.readouterr().out)
+    assert [e["where"] for e in obj["errors"]] == ["status_json"]
 
 
 # ---------------------------------------------------------------------------
@@ -1131,19 +1249,24 @@ def _status_leaf(shape: str, path: Path, tmp_path: Path) -> None:
         ("dangling-symlink", False),
         ("fifo", False),
         ("directory", False),
+        ("nul-in-data-dir", False),
     ],
 )
 def test_status_file_mtime_follows_the_status_reader_acceptance_rule(
     home, tmp_path, shape, has_mtime
 ):
-    data = tmp_path / "d"
+    data = Path(f"{tmp_path}/d\x00x") if shape == "nul-in-data-dir" else tmp_path / "d"
     path = status.status_path(data)
-    _status_leaf(shape, path, tmp_path)
+    if shape != "nul-in-data-dir":
+        _status_leaf(shape, path, tmp_path)
     obj = _build(home, _env(home, ONOATS_DATA_DIR=str(data)))
     mtime = obj["status_file"]["mtime"]
     assert (mtime is not None) is has_mtime
     # One rule: an mtime is reported exactly when the status reader opens the file.
     assert (mtime is not None) is (status._read_status_bytes(path) is not None)
+    assert (status.status_file_mtime(data) is not None) is has_mtime
+    if not has_mtime:
+        assert status.read_status(data) is None
     if has_mtime:
         assert mtime == status_json.timestamp(1_700_000_000)
 

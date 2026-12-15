@@ -53,6 +53,7 @@ import threading
 import tomllib
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, NamedTuple
 
 from onoats import config as _config
@@ -61,6 +62,12 @@ from onoats.stt import endpoint as _endpoint
 
 MAX_CONFIG_BYTES = 1 << 20
 _LEGACY_DATA_DIR_ENV = "KODA_DATA_DIR"
+
+# ``errors[*].where`` values ``resolve_effective`` emits that a caller matches on.
+WHERE_CONFIG = "config"
+WHERE_CONFIG_PATH = "config_path"
+WHERE_DATA_ROOT_CLI = "data_root.cli"
+CONFIG_ERROR_WHERES = (WHERE_CONFIG, WHERE_CONFIG_PATH)
 
 _ENV_LOCK = threading.RLock()
 
@@ -275,17 +282,24 @@ def _cli_data_root(
     ``cfg`` is evaluated over the environment as it was before
     ``cli._apply_config_data_dir`` ran, so a config-only value keeps a
     ``config:`` source. Returns ``(root, legacy_used, config_consulted)``.
+
+    Expands ``~`` as ``store`` does (``Path.expanduser``), so an unknown ``~user``
+    raises here, as it makes the CLI fail, instead of naming a cwd-relative path.
     """
+
+    def store_path(raw: str) -> str:
+        return normalize_path(str(Path(raw).expanduser()))
+
     env_value = os.environ.get("ONOATS_DATA_DIR", "").strip()
     if env_value:
-        return Resolved(normalize_path(env_value), "env:ONOATS_DATA_DIR"), False, False
+        return Resolved(store_path(env_value), "env:ONOATS_DATA_DIR"), False, False
     # ``cli._apply_config_data_dir`` exports the raw value and ``store`` strips it,
     # so a padded value names the stripped path and a blank one falls through.
     configured = str(cfg.data_dir or "").strip()
     if configured:
         return (
             Resolved(
-                normalize_path(configured),
+                store_path(configured),
                 f"config:{config_path}[storage.data_dir]",
             ),
             False,
@@ -294,7 +308,7 @@ def _cli_data_root(
     legacy = os.environ.get(_LEGACY_DATA_DIR_ENV, "").strip()
     if legacy:
         return (
-            Resolved(normalize_path(legacy), f"env:{_LEGACY_DATA_DIR_ENV} (legacy)"),
+            Resolved(store_path(legacy), f"env:{_LEGACY_DATA_DIR_ENV} (legacy)"),
             True,
             True,
         )
@@ -302,7 +316,7 @@ def _cli_data_root(
     if xdg:
         return (
             Resolved(
-                normalize_path(os.path.join(os.path.expanduser(xdg), "onoats")),
+                store_path(os.path.join(xdg, "onoats")),
                 "env:XDG_DATA_HOME",
             ),
             False,
@@ -339,7 +353,7 @@ def resolve_effective(
             # ``Path.expanduser`` raises for an unknown ``~user`` in
             # ``XDG_CONFIG_HOME``. The recorder could not open any file then, so
             # report the default path and read nothing.
-            note("config_path", exc)
+            note(WHERE_CONFIG_PATH, exc)
             path = normalize_path(os.path.join("~", ".config", "onoats", "config.toml"))
             path_known = False
         config_path = Resolved(
@@ -355,12 +369,14 @@ def resolve_effective(
         # would escape this never-raises function as a traceback.
         text, read_reason = _read_bounded_text(path) if path_known else (None, None)
         if read_reason:
-            note("config", read_reason)
+            note(WHERE_CONFIG, read_reason)
         elif text is not None:
             try:
                 raw = tomllib.loads(text)
-            except tomllib.TOMLDecodeError as exc:
-                note("config", exc)
+            except Exception as exc:
+                # Not only ``TOMLDecodeError``: a deeply nested document raises
+                # ``RecursionError`` from the recursive parser.
+                note(WHERE_CONFIG, exc)
         cfg = _config.OnoatsConfig(raw=raw)
 
         service = Resolved(_config._DEFAULTS["stt"]["service"], "default")
@@ -401,7 +417,7 @@ def resolve_effective(
         try:
             data_root, legacy_used, config_decides = _cli_data_root(cfg, path)
         except Exception as exc:
-            note("data_root.cli", exc)
+            note(WHERE_DATA_ROOT_CLI, exc)
 
         ws: dict[str, Resolved] = {}
         ws_values: dict[str, Any] = {}

@@ -179,16 +179,20 @@ _ENV_STATES = {
 }
 
 
-def _real_cli_data_root(env: dict[str, str]) -> tuple[str, bool]:
+def _real_cli_data_root(env: dict[str, str]) -> tuple[str | None, bool]:
     """The CLI's own rule, run for real: ``cli.main``'s config export, then store.
 
     Returns the normalised root and whether ``KODA_DATA_DIR`` decided it (the
-    store warns exactly then).
+    store warns exactly then), or ``(None, False)`` when the store raises (an
+    unknown ``~user``), which is where the CLI itself fails.
     """
     with effective.swapped_environ(env), warnings.catch_warnings(record=True) as seen:
         warnings.simplefilter("always", DeprecationWarning)
         cli._apply_config_data_dir()
-        root = store.onoats_data_dir()
+        try:
+            root = store.onoats_data_dir()
+        except RuntimeError:
+            return None, False
     legacy = any(
         issubclass(w.category, DeprecationWarning) and "KODA_DATA_DIR" in str(w.message)
         for w in seen
@@ -240,10 +244,12 @@ def test_resolve_effective_agrees_with_onoats_config_under_real_env(
 
 
 # The CLI data-root state space: every input the CLI rule reads, each with a
-# padded and a whitespace-only form where the owners strip.
-_ROOT_ONOATS_ENV = (None, "/abs/env", "  /abs/env  ", "   ", "~/envdata")
-_ROOT_KODA_ENV = (None, "/abs/koda", "  ")
-_ROOT_XDG_DATA = (None, "/abs/xdg", " ~/xdg ")
+# padded and a whitespace-only form where the owners strip, and an unknown
+# ``~user`` (``Path.expanduser`` in store raises for it).
+_UNKNOWN_USER = "~onoats_no_such_user_xyz"
+_ROOT_ONOATS_ENV = (None, "/abs/env", "  /abs/env  ", "   ", "~/envdata", _UNKNOWN_USER)
+_ROOT_KODA_ENV = (None, "/abs/koda", "  ", f"{_UNKNOWN_USER}/koda")
+_ROOT_XDG_DATA = (None, "/abs/xdg", " ~/xdg ", f"{_UNKNOWN_USER}/xdg")
 _ROOT_CONFIG = (
     "no-file",
     "no-key",
@@ -253,6 +259,7 @@ _ROOT_CONFIG = (
     "",
     "~/cfg",
     "~/cfg ",
+    f"{_UNKNOWN_USER}/cfg",
 )
 
 
@@ -261,7 +268,7 @@ def test_cli_data_root_matches_the_real_cli_rule_across_the_state_space(
 ):
     config_file = clean_env / ".config" / "onoats" / "config.toml"
     mismatches = []
-    cells = 0
+    cells = raised = 0
     for onoats_env, koda, xdg, cfg in itertools.product(
         _ROOT_ONOATS_ENV, _ROOT_KODA_ENV, _ROOT_XDG_DATA, _ROOT_CONFIG
     ):
@@ -280,11 +287,18 @@ def test_cli_data_root_matches_the_real_cli_rule_across_the_state_space(
                 env[name] = value
         expected = _real_cli_data_root(env)
         snap = effective.resolve_effective(env, legacy_socket=absent_legacy)
-        got = (snap.data_root_cli.value, snap.legacy_env_used)
+        failed = [e for e in snap.errors if e["where"] == "data_root.cli"]
+        got = (
+            (None, False)
+            if failed
+            else (snap.data_root_cli.value, snap.legacy_env_used)
+        )
         cells += 1
+        raised += expected[0] is None
         if got != expected:
             mismatches.append(((onoats_env, koda, xdg, cfg), got, expected))
-    assert cells == 5 * 3 * 3 * 8
+    assert cells == 6 * 4 * 4 * 9
+    assert raised > 0
     assert mismatches == []
 
 
@@ -514,6 +528,13 @@ def test_invalid_toml_is_recorded_and_defaults_are_used(clean_env, absent_legacy
     assert snap.category_set == effective.Resolved(("uncategorized",), "default")
     assert snap.endpoint is None
     assert snap.endpoint_error is None
+
+
+def test_deeply_nested_config_is_recorded_not_raised(clean_env, absent_legacy):
+    _write_config(clean_env, "a = " + "[" * 5000 + "]" * 5000 + "\n")
+    snap = _resolve(clean_env, absent_legacy)
+    assert [e["where"] for e in snap.errors] == ["config"]
+    assert snap.stt_service == effective.Resolved("whisper", "default")
 
 
 def test_non_utf8_config_is_recorded_not_raised(clean_env, absent_legacy):

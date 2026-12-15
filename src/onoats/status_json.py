@@ -11,12 +11,17 @@ through ``onoats.stt.endpoint`` when a websocket endpoint is resolved.
 
 Public API
 ----------
-``build_status(*, data_dir_flag=None, app_view=False, pre_apply_env=None,
-liveness=None) -> dict``: assemble the object. ``pre_apply_env`` is the
+``build_status(*, liveness, data_dir_flag=None, app_view=False,
+pre_apply_env=None) -> dict``: assemble the object. ``pre_apply_env`` is the
 process environment as it was BEFORE ``cli.main`` ran ``_apply_config_data_dir()``
 (the only source of ``data_root.cli.source``); it defaults to ``os.environ``.
-``liveness(data_dir) -> status.Liveness`` is injected by the CLI (its identity-checked
-pid helpers live in ``cli``); the default reads the pid file with no process check.
+``liveness(data_dir) -> status.Liveness`` is required: its one owner is
+``cli._identity_checked_liveness`` (the identity-checked pid helpers live in ``cli``).
+
+``failure_status(exc) -> dict``: the last-resort object when ``build_status``
+itself raised: every non-dynamic ``CONTRACT_KEYS`` path present, objects nested,
+arrays and keyed objects empty, every other value ``null``, and one ``errors``
+entry ``{"where": "status_json", "reason": <redacted text>}``.
 
 ``render(obj) -> str``: the exact stdout text (one JSON object plus a newline).
 
@@ -332,33 +337,53 @@ def _newest_session_file(data_dir: Path) -> dict[str, Any]:
 
 
 def _warnings_block(warning: str | None) -> dict[str, Any]:
+    # Warning text is free prose from the status file and may quote a connect URI;
+    # ``display_uri`` is the redact-then-strip-query owner and scans a whole
+    # message, as ``safe_exc_text`` does for exception text.
     branches: dict[str, Any] = {}
     for key, message in _status.parse_warning_branches(warning).items():
         branches[key] = {
-            "message": message,
+            "message": display_uri(message),
             "warning_at": None,
             "known": key in WARNING_BRANCH_KEYS,
         }
-    return {"branches": branches, "unparsed": _status.unparsed_warning_text(warning)}
+    unparsed = _status.unparsed_warning_text(warning)
+    return {
+        "branches": branches,
+        "unparsed": None if unparsed is None else display_uri(unparsed),
+    }
 
 
-def _default_liveness(data_dir: Path) -> _status.Liveness:
-    from onoats._vendor.pid import PID_FILENAME, read_pid_file
-
-    # The pid file sits next to the status file in ``.active``.
-    return _status.resolve_liveness(
-        data_dir,
-        read_pid=lambda d: read_pid_file(_status.status_path(d).parent / PID_FILENAME),
-        process_alive=lambda _pid: False,
-    )
+def failure_status(exc: BaseException) -> dict[str, Any]:
+    """The object printed when ``build_status`` itself raised (see module doc)."""
+    nullable = {k for k, t in CONTRACT_KEYS.items() if "null" in t.split("|")}
+    obj: dict[str, Any] = {}
+    for key, kind in CONTRACT_KEYS.items():
+        parts = key.split(".")
+        if "*" in parts or any(
+            ".".join(parts[:i]) in nullable for i in range(1, len(parts))
+        ):
+            continue
+        parent = obj
+        for part in parts[:-1]:
+            parent = parent[part]
+        if kind.startswith("array"):
+            parent[parts[-1]] = []
+        elif kind == "object":
+            parent[parts[-1]] = {}
+        else:
+            parent[parts[-1]] = None
+    obj["schema_version"] = SCHEMA_VERSION
+    obj["errors"] = [{"where": "status_json", "reason": safe_exc_text(exc)}]
+    return obj
 
 
 def build_status(
     *,
+    liveness: Liveness,
     data_dir_flag: str | None = None,
     app_view: bool = False,
     pre_apply_env: Mapping[str, str] | None = None,
-    liveness: Liveness | None = None,
 ) -> dict[str, Any]:
     errors: list[dict[str, str]] = []
 
@@ -392,16 +417,16 @@ def build_status(
             caller_snapshot.config_path.value == recorder_snapshot.config_path.value
         )
         for err in caller_snapshot.errors:
-            if err["where"].startswith("data_root"):
+            if err["where"] == _effective.WHERE_DATA_ROOT_CLI:
                 errors.append(err)
             elif (
-                err["where"] in ("config", "config_path")
+                err["where"] in _effective.CONFIG_ERROR_WHERES
                 and caller_config_decides
                 and not (same_config and err in recorder_snapshot.errors)
             ):
                 errors.append(
                     {
-                        "where": "data_root.cli",
+                        "where": _effective.WHERE_DATA_ROOT_CLI,
                         "reason": f"caller config "
                         f"{caller_snapshot.config_path.value}: {err['reason']}",
                     }
@@ -423,7 +448,7 @@ def build_status(
 
     config_recorder = recorder_snapshot.config_path
     if not os.path.exists(config_recorder.value):
-        note("config", f"config file not found: {config_recorder.value}")
+        note(_effective.WHERE_CONFIG, f"config file not found: {config_recorder.value}")
 
     if app_view and probe is not None:
         cli_path, cli_note = probe.app_cli_path, probe.cli_path_note
@@ -443,7 +468,7 @@ def build_status(
         legacy_present = False
 
     try:
-        live = (liveness or _default_liveness)(data_dir)
+        live = liveness(data_dir)
         record = live.status
         running, pid = bool(live.alive), (live.pid if live.alive else None)
     except Exception as exc:  # noqa: BLE001 - read-only report: error inside the JSON

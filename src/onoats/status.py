@@ -232,13 +232,14 @@ def _open_status_file(path: Path) -> tuple[int, os.stat_result] | None:
     ``STATUS_MAX_BYTES``. ``write_status`` only ever ``os.replace``s a regular
     file into place, so a symlink, FIFO, device or oversized file at the leaf is
     not ours. A pathname read would follow the symlink or block forever on the
-    FIFO. The caller closes the descriptor.
+    FIFO. The caller closes the descriptor. A path ``os.open`` refuses with
+    ``ValueError`` (an embedded NUL from a configured data dir) is unreadable too.
     """
     flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
     flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
-    except OSError:
+    except (OSError, ValueError):
         return None
     try:
         info = os.fstat(fd)
