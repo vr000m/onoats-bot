@@ -1242,6 +1242,8 @@ def test_app_view_cli_path_key_and_default_match_swift():
     assert default.group(1) == DEFAULT_CLI_RELATIVE
     # An empty override falls back to the default (app_view treats it as unset).
     assert "!override.isEmpty" in getter
+    # The override is not trimmed, so app_view keeps surrounding spaces too.
+    assert "trimming" not in getter
 
 
 def test_app_view_pinned_environment_matches_swift():

@@ -19,9 +19,10 @@ process environment as it was BEFORE ``cli.main`` ran ``_apply_config_data_dir()
 ``cli._identity_checked_liveness`` (the identity-checked pid helpers live in ``cli``).
 
 ``failure_status(exc) -> dict``: the last-resort object when ``build_status``
-itself raised: every non-dynamic ``CONTRACT_KEYS`` path the presence rule requires,
-objects nested, arrays and keyed objects empty, every other value ``null`` (so an
-``object|null`` key is ``null`` and its children are absent), and one ``errors``
+itself raised: every non-dynamic ``CONTRACT_KEYS`` path the presence rule requires.
+Arrays and dynamic (``*``) objects are empty; a fixed-key object keeps every child
+key, each ``null`` (or empty, by the same rule); every other value is ``null``, so
+an ``object|null`` key is ``null`` and its children are absent. ``errors`` holds one
 entry ``{"where": "status_json", "reason": <redacted text>}``.
 
 ``render(obj) -> str``: the exact stdout text (one JSON object plus a newline).
@@ -34,8 +35,10 @@ Rules: every key is always present (``null`` when there is no value), except the
 children of an ``object|null`` key, present exactly when it is an object; every
 timestamp is ``{iso, epoch}`` or ``null``; every path is ``~``-expanded, absolute and
 lexically normalised (symlinks NOT resolved), and ``agree`` compares paths in that
-form. ``recorder.stopped_at`` and every ``warning_at`` are ``null`` until the status
-file carries them.
+form. ``--data-dir`` is the exception to ``~`` expansion: it is used as given, as
+``status``, ``flush`` and ``stop`` use it, and only made absolute.
+``recorder.stopped_at`` and every ``warning_at`` are ``null`` until the status file
+carries them.
 """
 
 from __future__ import annotations
@@ -330,7 +333,7 @@ def _newest_session_file(data_dir: Path) -> dict[str, Any]:
         return {"value": None, "reason": reason}
     return {
         "value": {
-            "path": newest[1],
+            "path": os.path.abspath(newest[1]),
             "mtime": timestamp(newest[0]),
             "truncated": truncated,
         },
@@ -448,12 +451,19 @@ def build_status(
     cli_root = caller_snapshot.data_root_cli
     legacy_used = caller_snapshot.legacy_env_used
     if data_dir_flag:
+        # `status`, `flush` and `stop` use the flag as given (no `~` expansion), so
+        # the runtime blocks read it the same way and report that directory.
         cli_root = _effective.Resolved(
-            _effective.normalize_path(data_dir_flag), "flag:--data-dir"
+            os.path.abspath(data_dir_flag), "flag:--data-dir"
         )
         legacy_used = False
     used = "app" if app_view else "cli"
-    data_dir = Path(app_root.value if app_view else cli_root.value)
+    if app_view:
+        data_dir = Path(app_root.value)
+    elif data_dir_flag:
+        data_dir = Path(data_dir_flag)
+    else:
+        data_dir = Path(cli_root.value)
     attribute = _launchctl_attribution(probe)
 
     config_recorder = recorder_snapshot.config_path
@@ -515,7 +525,7 @@ def build_status(
             "legacy_socket_present": legacy_present,
         },
         "recorder": {"running": running, "pid": pid, "stopped_at": None},
-        "status_file": {"path": str(status_path), "mtime": status_mtime},
+        "status_file": {"path": os.path.abspath(status_path), "mtime": status_mtime},
         "newest_session_file": newest,
         "warnings": _warnings_block(record.warning if record is not None else None),
         "onoats": {"version": version, "commit_id": commit_id},

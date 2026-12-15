@@ -1057,7 +1057,9 @@ are easy to break:
   a version, anything else bumps `SCHEMA_VERSION` (independent of
   `STATUS_SCHEMA_VERSION`). If `build_status` itself raises, `cli._status_json`
   prints `status_json.failure_status` (built from `CONTRACT_KEYS`, so the keys
-  cannot drift) with one `status_json` error, still exit 0.
+  cannot drift: arrays and dynamic `*` objects empty, fixed-key objects keep every
+  child key with `null` values, children of an `object|null` key absent) with one
+  `status_json` error, still exit 0.
 - **The human `onoats status` path stays byte-identical.** `--json` is a branch
   taken before it; `--app-view` without `--json` is an argparse error.
 - **`cli.main()` snapshots `os.environ` before `_apply_config_data_dir()`.** That

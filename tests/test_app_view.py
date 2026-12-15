@@ -433,6 +433,27 @@ def test_cli_path_empty_stdout_falls_back() -> None:
     assert probe.app_cli_path.source == "app-default"
 
 
+@pytest.mark.parametrize(
+    ("stored", "expected"),
+    [
+        # `defaults read` output is the stored string plus one newline;
+        # RecorderModel.cliPath uses the string untrimmed (only "" is unset).
+        ("/opt/onoats", "/opt/onoats"),
+        ("/opt/onoats ", "/opt/onoats "),
+        ("/opt/my onoats", "/opt/my onoats"),
+        ("~/bin/onoats\t", "/home/u/bin/onoats\t"),
+        (" /opt/onoats", os.path.abspath(" /opt/onoats")),
+        (" ~/bin/onoats", os.path.abspath(" ~/bin/onoats")),
+        ("   ", os.path.abspath("   ")),
+        ("/opt/onoats\n", "/opt/onoats\n"),
+    ],
+)
+def test_cli_path_override_is_used_verbatim_like_the_app(stored, expected) -> None:
+    probe = _probe(FakeRunner(defaults=RunResult(0, stored + "\n")))
+    assert probe.app_cli_path == (expected, f"defaults:{APP_BUNDLE_ID}[cliPath]")
+    assert probe.cli_path_note is None
+
+
 def test_cli_path_timeout_and_error_notes() -> None:
     probe = _probe(
         FakeRunner(defaults=RunResult(None, timed_out=True, error="timeout"))

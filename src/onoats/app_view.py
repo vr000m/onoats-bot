@@ -30,10 +30,12 @@ value that was ignored), ``app_cli_path`` (``effective.Resolved``), ``cli_path_n
 (tuple of human-readable skip/failure details).
 
 ``is_benign_cli_path_note(note) -> bool``: the one classifier of a ``cliPath`` note.
-True for the fallbacks that are the app's own default rather than a failure
-(``CLI_PATH_NOTE_NOT_MACOS``, ``CLI_PATH_NOTE_EMPTY``, a note starting with
+True for the fallbacks that are the app's own default or a skipped read rather
+than a failure (``CLI_PATH_NOTE_NOT_MACOS``, ``CLI_PATH_NOTE_MISSING`` for a
+missing ``defaults`` tool, ``CLI_PATH_NOTE_EMPTY``, a note starting with
 ``CLI_PATH_NOTE_UNSET_PREFIX``); ``RecorderModel.cliPath`` treats an empty override
-as absent.
+as absent. A non-empty value is used verbatim, as the app does: no trimming, so
+surrounding spaces stay part of the path.
 
 launchctl status vocabulary (exactly, ``LAUNCHCTL_VOCABULARY``): ``ok`` |
 ``skipped:<reason>`` | ``skipped:partial:<keys-or-deadline>`` | ``not-requested``.
@@ -80,6 +82,7 @@ CLI_PATH_KEY = "cliPath"
 DEFAULT_CLI_RELATIVE = ".local/bin/onoats"
 
 CLI_PATH_NOTE_NOT_MACOS = "not-macos"
+CLI_PATH_NOTE_MISSING = "defaults-missing"
 CLI_PATH_NOTE_EMPTY = "defaults-empty"
 CLI_PATH_NOTE_UNSET_PREFIX = "defaults-unset-or-failed:"
 
@@ -439,7 +442,7 @@ def _read_cli_path(
     if not macos:
         return default, CLI_PATH_NOTE_NOT_MACOS
     if _tool_missing(defaults_path) and runner is _default_runner:
-        return default, "defaults-missing"
+        return default, CLI_PATH_NOTE_MISSING
     if timeout <= 0:
         return default, "deadline"
     result = _safe_run(
@@ -452,7 +455,9 @@ def _read_cli_path(
     if result.returncode != 0:
         # `defaults read` exits non-zero for an unset key; the app uses its default.
         return default, f"{CLI_PATH_NOTE_UNSET_PREFIX}rc={result.returncode}"
-    value = _clean_value(result.stdout).strip()
+    # `defaults read` prints the string plus one newline; RecorderModel.cliPath uses
+    # the string untrimmed, so spaces are part of the path.
+    value = result.stdout.removesuffix("\n")[:MAX_VALUE_CHARS]
     if not value:
         return default, CLI_PATH_NOTE_EMPTY
     return (
@@ -464,9 +469,11 @@ def _read_cli_path(
 
 
 def is_benign_cli_path_note(note: str) -> bool:
-    return note in (CLI_PATH_NOTE_NOT_MACOS, CLI_PATH_NOTE_EMPTY) or note.startswith(
-        CLI_PATH_NOTE_UNSET_PREFIX
-    )
+    return note in (
+        CLI_PATH_NOTE_NOT_MACOS,
+        CLI_PATH_NOTE_MISSING,
+        CLI_PATH_NOTE_EMPTY,
+    ) or note.startswith(CLI_PATH_NOTE_UNSET_PREFIX)
 
 
 def read_app_cli_path(

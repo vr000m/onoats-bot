@@ -1748,7 +1748,7 @@ def _status_json(data_dir_flag: str | None, app_view: bool) -> int:
             liveness=_identity_checked_liveness,
         )
     except Exception as exc:  # noqa: BLE001 - the contract is one JSON object, exit 0
-        # e.g. a deleted working directory: ``normalize_path`` calls ``os.getcwd``.
+        # e.g. a deleted working directory: ``os.path.abspath`` calls ``os.getcwd``.
         obj = status_json.failure_status(exc)
     sys.stdout.write(status_json.render(obj))
     return 0

@@ -8,9 +8,11 @@ table, and `tests/test_status_json_contract_parity.py` fails CI if the two drift
 Non-zero exit happens only when no JSON can be produced (bad arguments, a crash).
 If assembling the report itself fails (for example the working directory was
 deleted), the command still prints one object with every key the presence rule
-below requires: arrays and keyed objects are empty, every other value is `null`
-whatever its type below (so `newest_session_file.value` is `null` and its children
-are absent), and `errors` holds one entry with `where` set to `status_json`.
+below requires: arrays and dynamic (`*`) objects are empty, a fixed-key object
+keeps every child key with a `null` (or empty) value, every other value is `null`
+whatever its type below, and the children of an `object|null` key are absent (so
+`newest_session_file.value` is `null` with no children). `errors` holds one entry
+with `where` set to `status_json`.
 `--app-view` without `--json` is an argument error (exit 2). The human-text
 `onoats status` output is unchanged.
 
@@ -62,7 +64,11 @@ status file's `STATUS_SCHEMA_VERSION` (`src/onoats/status.py`) and starts at `1`
   the CLI rule over the app-view env would always agree by construction).
   `--data-dir X` overrides `data_root.cli` with source `flag:--data-dir`; `agree` is
   recomputed, `data_root.app` is unaffected, and no `data_root.cli` error is
-  reported for the env or config value the flag replaced.
+  reported for the env or config value the flag replaced. `X` is used as given, as
+  `onoats status`, `flush` and `stop` use it: made absolute against the working
+  directory, with no `~` expansion (a quoted `'~/x'` names a directory called `~`;
+  the shell expands an unquoted `~`). The runtime blocks are read from that same
+  directory.
 - **Two config-path rules.** The app reads the fixed `~/.config/onoats/config.toml`
   with its home taken from the user database (`pwd`), not `$HOME`, ignoring
   `XDG_CONFIG_HOME`. The recorder uses `$XDG_CONFIG_HOME/onoats/config.toml` over the
@@ -125,7 +131,9 @@ status file's `STATUS_SCHEMA_VERSION` (`src/onoats/status.py`) and starts at `1`
   read are still used) under `--app-view`, and `not-requested` without it.
 - **`view.app_cli_path`** is the CLI the app runs: the `cliPath` default in the app's
   defaults domain (`net.varunsingh.onoats`), else `~/.local/bin/onoats` (source
-  `app-default`).
+  `app-default`). As in the app, an empty `cliPath` counts as unset and any other
+  value is used verbatim (surrounding spaces are kept). A missing `defaults` tool
+  is a skip, not an error: the default is reported and nothing is added to `errors`.
 
 ## Key table
 

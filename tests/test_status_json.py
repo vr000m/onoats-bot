@@ -349,9 +349,57 @@ def test_data_dir_flag_overrides_cli_value_and_recomputes_agree(home):
     assert obj["status_file"]["path"].startswith(app_root)
 
 
-def test_data_dir_flag_is_normalised(home):
-    obj = _build(home, data_dir_flag="~/x/../flagged")
-    assert obj["data_root"]["cli"]["value"] == str(home / "flagged")
+@pytest.mark.parametrize(
+    "flag",
+    ["~/x/../flagged", "~/flagged", "rel/x/../flagged", "rel/flagged", "ABS"],
+)
+@pytest.mark.parametrize("app_view", [False, True])
+def test_data_dir_flag_is_read_and_reported_as_given(
+    home, tmp_path, monkeypatch, flag, app_view
+):
+    # `status`, `flush` and `stop` use Path(args.data_dir): no `~` expansion. The
+    # runtime blocks must read that directory, and every reported path must name it.
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    if flag == "ABS":
+        flag = str(tmp_path / "abs" / "flagged")
+    raw = Path(flag)
+    pending = raw / "sessions" / "pending"
+    pending.mkdir(parents=True)
+    (pending / "session_1.jsonl").write_text("{}")
+    (raw / ".active").mkdir()
+    status.write_status(raw, _record())
+    probe = _probe(home)
+    monkeypatch.setattr(status_json._app_view, "probe_app_view", lambda *a, **k: probe)
+    seen: list[Path] = []
+
+    def liveness(data_dir: Path) -> status.Liveness:
+        seen.append(data_dir)
+        return status.Liveness(alive=True, pid=7, status=status.read_status(data_dir))
+
+    obj = _build(home, data_dir_flag=flag, app_view=app_view, liveness=liveness)
+    expected_root = os.path.abspath(flag)
+    assert obj["data_root"]["cli"] == {
+        "value": expected_root,
+        "source": "flag:--data-dir",
+    }
+    assert obj["data_root"]["agree"] is (
+        expected_root == obj["data_root"]["app"]["value"]
+    )
+    if app_view:
+        assert seen == [Path(obj["data_root"]["app"]["value"])]
+        assert obj["newest_session_file"]["value"] is None
+        return
+    assert seen == [raw]
+    assert obj["recorder"]["pid"] == 7
+    assert obj["status_file"]["path"] == os.path.join(
+        expected_root, ".active", status.STATUS_FILENAME
+    )
+    assert obj["status_file"]["mtime"] is not None
+    assert obj["newest_session_file"]["value"]["path"] == os.path.join(
+        expected_root, "sessions", "pending", "session_1.jsonl"
+    )
 
 
 def test_config_only_data_dir_reports_config_source_via_pre_apply_env(home):
@@ -1121,12 +1169,14 @@ def test_app_cli_path_without_app_view_uses_read_app_cli_path(home, monkeypatch)
         ("darwin", "unset", False),
         ("darwin", "empty", False),
         ("darwin", "value", False),
+        # The default runner with no `defaults` binary: a skip, not an error.
+        ("darwin", "missing", False),
         ("darwin", "timeout", True),
         ("darwin", "spawn-failed", True),
     ],
 )
 def test_app_cli_path_note_from_the_real_reader_is_classified(
-    home, monkeypatch, platform, result, is_error
+    home, tmp_path, monkeypatch, platform, result, is_error
 ):
     from onoats import app_view
 
@@ -1137,12 +1187,15 @@ def test_app_cli_path_note_from_the_real_reader_is_classified(
         "timeout": app_view.RunResult(None, timed_out=True, error="timeout"),
         "spawn-failed": app_view.RunResult(None, error="spawn-failed:OSError"),
     }
+    if result == "missing":
+        reader = {"runner": None, "defaults_path": str(tmp_path / "no-defaults")}
+    else:
+        reader = {"runner": lambda argv, env, timeout: results[result]}
     real = _real_read_app_cli_path(
-        {"HOME": str(home)},
-        runner=lambda argv, env, timeout: results[result],
-        home=str(home),
-        platform=platform,
+        {"HOME": str(home)}, home=str(home), platform=platform, **reader
     )
+    if result == "missing":
+        assert real[1] == app_view.CLI_PATH_NOTE_MISSING
     monkeypatch.setattr(
         status_json._app_view, "read_app_cli_path", lambda *a, **k: real
     )
