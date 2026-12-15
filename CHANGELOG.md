@@ -15,6 +15,18 @@ Annotated tags exist from `v0.9.0` forward.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The menu bar no longer freezes on a slow CoreAudio answer.** `RecorderModel`
+  read the default input, default output and the full input-device list on the
+  main actor every second, so one slow `coreaudiod` reply (3-8 s observed on
+  macOS 27) stalled the menu click, and the polling added load while the
+  capturer was starting. `AudioDeviceMonitor` now reads them on a background
+  queue, coalesces requests, refreshes on CoreAudio device/default-device
+  notifications plus a 30 s fallback, and the 1 s lifecycle poll never touches
+  CoreAudio. Changing the mic from the picker also sets the default off the main
+  thread.
+
 ## [1.7.2] - 2026-12-14
 
 ### Fixed

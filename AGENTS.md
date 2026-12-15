@@ -372,6 +372,13 @@ which would hand the abandoned task more turns — and the process hard-exits.
   process exit is clean only at status `0`; a requested Stop never masks a
   non-zero exit, and status diagnostics are accepted only from the matching
   generation, spawn floor, and active data directory.
+- **The menu bar never calls CoreAudio on the main actor.** Every CoreAudio
+  read there is a round trip to `coreaudiod` and can stall for seconds.
+  `AudioDeviceMonitor` (in `AudioDevices.swift`) owns the device snapshot: one
+  serial read queue, coalesced requests, notification-driven refresh. Do not
+  call `AudioDevices.*` from `RecorderModel.refresh()` or any other main-actor
+  path. Pinned by `testAudioDeviceMonitorNeverBlocksCallers` and
+  `testModelReadsAudioDevicesOffTheMainActor` in `RecorderModelHarness.swift`.
 - **Native model helpers stay separated by responsibility.** `RecorderModel.swift`
   coordinates observable lifecycle/UI state; `RecorderSystemOps.swift` owns
   process, filesystem, clock, and polling effects; `RecorderRecords.swift` owns

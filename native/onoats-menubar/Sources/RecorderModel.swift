@@ -107,6 +107,7 @@ final class RecorderModel: ObservableObject {
     private var userRequestedStop = false
     private var spawnedAt: Date?
     private var statusPoll: PollHandle?
+    private var audioMonitor: AudioDeviceMonitor?
     private var telemetryPoll: PollHandle?
     private var stopRequestedForPid: Int32?
     private var stopRequestedForStartEpoch: Double?
@@ -176,13 +177,26 @@ final class RecorderModel: ObservableObject {
         systemOps: SystemOps? = nil,
         userDefaults: UserDefaults = .standard,
         resolveDataDir: (() -> URL)? = nil,
-        startPolling: Bool = true
+        startPolling: Bool = true,
+        audioDeviceReader: AudioDeviceMonitor.Reader? = nil
     ) {
         ops = systemOps ?? NativeSystemOps()
         defaults = userDefaults
         dataDirResolver = resolveDataDir ?? Self.resolveDataDir
         nextDataDir = dataDirResolver()
         transcriptPreviewEnabled = userDefaults.bool(forKey: Self.transcriptPreviewDefaultsKey)
+        if startPolling {
+            // CoreAudio is read off the main actor: a slow coreaudiod answer
+            // must never freeze the menu (see AudioDeviceMonitor).
+            let monitor = AudioDeviceMonitor(
+                read: audioDeviceReader ?? { AudioDevices.snapshot() },
+                observeSystem: audioDeviceReader == nil
+            ) { [weak self] snapshot in
+                Task { @MainActor in self?.applyAudioDevices(snapshot) }
+            }
+            audioMonitor = monitor
+            monitor.start()
+        }
         refresh()
         if startPolling {
             statusPoll = ops.schedule(every: 1.0) { [weak self] in self?.refresh() }
@@ -191,6 +205,7 @@ final class RecorderModel: ObservableObject {
     }
 
     deinit {
+        audioMonitor?.stop()
         statusPoll?.cancel()
         telemetryPoll?.cancel()
         quitPoll?.cancel()
@@ -284,11 +299,18 @@ final class RecorderModel: ObservableObject {
         if authority == nil { clearTelemetry() }
     }
 
+    /// Publish a background CoreAudio read. Assigns only what changed so the
+    /// views are not invalidated by identical snapshots.
+    func applyAudioDevices(_ snapshot: AudioDeviceSnapshot) {
+        if micDevice != snapshot.micDevice { micDevice = snapshot.micDevice }
+        if outputDevice != snapshot.outputDevice { outputDevice = snapshot.outputDevice }
+        if inputDevices != snapshot.inputDevices { inputDevices = snapshot.inputDevices }
+        if defaultInputID != snapshot.defaultInputID {
+            defaultInputID = snapshot.defaultInputID
+        }
+    }
+
     func refresh() {
-        micDevice = AudioDevices.defaultInputName()
-        outputDevice = AudioDevices.defaultOutputName()
-        inputDevices = AudioDevices.inputDevices()
-        defaultInputID = AudioDevices.defaultInputID()
         sttService = ConfigStore.readValue(section: "stt", key: "service") ?? "whisper"
 
         let configured = dataDirResolver()
@@ -1009,7 +1031,6 @@ final class RecorderModel: ObservableObject {
 
     func openConfig() { NSWorkspace.shared.open(ConfigStore.configURL) }
     func setMicDevice(_ device: AudioInputDevice) {
-        AudioDevices.setDefaultInput(device.id)
-        refresh()
+        audioMonitor?.setDefaultInput(device.id)
     }
 }

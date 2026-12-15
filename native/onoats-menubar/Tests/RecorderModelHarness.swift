@@ -1785,6 +1785,105 @@ private func testPruningQuarantineStateSpace(_ root: URL) throws {
     }
 }
 
+/// Counts reader calls and records whether any ran on the main thread.
+private final class AudioReaderProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var callCount = 0
+    private var sawMainThread = false
+    let gate = DispatchSemaphore(value: 0)
+    let blockFirstRead: Bool
+
+    init(blockFirstRead: Bool) { self.blockFirstRead = blockFirstRead }
+
+    var calls: Int { lock.lock(); defer { lock.unlock() }; return callCount }
+    var readOnMainThread: Bool { lock.lock(); defer { lock.unlock() }; return sawMainThread }
+
+    func read() -> AudioDeviceSnapshot {
+        lock.lock()
+        callCount += 1
+        let n = callCount
+        if Thread.isMainThread { sawMainThread = true }
+        lock.unlock()
+        if n == 1 && blockFirstRead { _ = gate.wait(timeout: .now() + 10) }
+        return AudioDeviceSnapshot(
+            micDevice: "mic-\(n)", outputDevice: "out",
+            inputDevices: [AudioInputDevice(id: 7, name: "Fake Mic")], defaultInputID: 7)
+    }
+}
+
+private func waitUntil(_ timeout: TimeInterval, _ condition: () -> Bool) -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while !condition() {
+        if Date() > deadline { return false }
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+    }
+    return true
+}
+
+private func testAudioDeviceMonitorNeverBlocksCallers() throws {
+    let probe = AudioReaderProbe(blockFirstRead: true)
+    final class Collected: @unchecked Sendable {
+        let lock = NSLock()
+        private var items: [AudioDeviceSnapshot] = []
+        func add(_ s: AudioDeviceSnapshot) { lock.lock(); items.append(s); lock.unlock() }
+        var count: Int { lock.lock(); defer { lock.unlock() }; return items.count }
+        var lastMic: String? { lock.lock(); defer { lock.unlock() }; return items.last?.micDevice }
+    }
+    let collected = Collected()
+    let monitor = AudioDeviceMonitor(read: { probe.read() }, observeSystem: false) { snapshot in
+        collected.add(snapshot)
+    }
+    func publishedCount() -> Int { collected.count }
+
+    monitor.start()
+    try require(waitUntil(2) { probe.calls == 1 }, "monitor never started its first read")
+
+    // The first read is stuck inside "CoreAudio". A caller must not wait on it.
+    let began = Date()
+    for _ in 0..<200 { monitor.requestRefresh() }
+    try require(Date().timeIntervalSince(began) < 0.5,
+                "requestRefresh blocked while a read was in flight")
+
+    probe.gate.signal()
+    try require(waitUntil(5) { publishedCount() == 2 },
+                "expected the stalled read plus ONE coalesced read, got \(publishedCount())")
+    _ = waitUntil(0.2) { false }  // settle: a third read would show up here
+    try require(probe.calls == 2, "200 requests coalesced into \(probe.calls) reads, expected 2")
+    let last = collected.lastMic
+    try require(last == "mic-2", "latest read was not the one published last: \(last ?? "nil")")
+    try require(!probe.readOnMainThread, "CoreAudio was read on the main thread")
+
+    monitor.stop()
+    monitor.requestRefresh()
+    _ = waitUntil(0.2) { false }
+    try require(probe.calls == 2, "a stopped monitor still read CoreAudio")
+}
+
+@MainActor
+private func testModelReadsAudioDevicesOffTheMainActor(_ root: URL) throws {
+    let directory = root.appendingPathComponent("audio-devices")
+    let ops = FakeSystemOps()
+    let defaults = UserDefaults(suiteName: "onoats.harness.audio-devices")!
+    defaults.removePersistentDomain(forName: "onoats.harness.audio-devices")
+    defaults.set("/fake/onoats", forKey: "cliPath")
+    let probe = AudioReaderProbe(blockFirstRead: false)
+    let model = RecorderModel(
+        systemOps: ops, userDefaults: defaults,
+        resolveDataDir: { directory }, startPolling: true,
+        audioDeviceReader: { probe.read() })
+    try require(waitUntil(5) { model.micDevice == "mic-1" },
+                "the background snapshot never reached the model")
+    try require(model.inputDevices.map(\.name) == ["Fake Mic"] && model.defaultInputID == 7,
+                "snapshot fields were not applied")
+    try require(!probe.readOnMainThread, "CoreAudio was read on the main thread")
+
+    // The 1 s lifecycle poll must not touch CoreAudio at all.
+    let before = probe.calls
+    for _ in 0..<5 { model.refresh() }
+    _ = waitUntil(0.2) { false }
+    try require(probe.calls == before, "refresh() read CoreAudio again")
+}
+
 func testAppVersionLabel() throws {
     try require(appVersionLabel(info: ["CFBundleShortVersionString": "1.7.2", "CFBundleVersion": "2"])
                 == "Onoats 1.7.2 (build 2)", "version and build")
@@ -1842,6 +1941,8 @@ struct RecorderModelHarness {
         try testInvalidCategoryStableTagMatrix(root)
         try testRunLogCollisionReservesFreshPath(home)
         try testPollingDiscipline(root)
+        try testAudioDeviceMonitorNeverBlocksCallers()
+        try testModelReadsAudioDevicesOffTheMainActor(root)
         try testGenerationCacheRequiresPidCommandAndPositiveEpoch(root)
         try testUnknownIdentityProbeKeepsTheLastProvenVerdict(root)
         try testConfigStoreReadIsBoundedAndNeverOverwritesUnreadable(root)
@@ -1850,7 +1951,8 @@ struct RecorderModelHarness {
             "onoats.harness.directory", "onoats.harness.publication-association",
             "onoats.harness.external", "onoats.harness.prestart",
             "onoats.harness.prestart-publication", "onoats.harness.telemetry",
-            "onoats.harness.polling", "onoats.harness.deallocation-complete",
+            "onoats.harness.polling", "onoats.harness.audio-devices",
+            "onoats.harness.deallocation-complete",
             "onoats.harness.generation-cache",
             "onoats.harness.deallocation-failed",
             "onoats.harness.panel-telemetry", "onoats.harness.owned-seminar",

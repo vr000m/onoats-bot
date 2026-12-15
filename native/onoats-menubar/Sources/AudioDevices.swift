@@ -13,12 +13,34 @@
 import CoreAudio
 import Foundation
 
-struct AudioInputDevice: Identifiable, Equatable {
+struct AudioInputDevice: Identifiable, Equatable, Sendable {
     let id: AudioObjectID
     let name: String
 }
 
+/// Everything the menu shows about audio devices, read in one pass.
+struct AudioDeviceSnapshot: Equatable, Sendable {
+    var micDevice = "—"
+    var outputDevice = "—"
+    var inputDevices: [AudioInputDevice] = []
+    var defaultInputID = AudioObjectID(kAudioObjectUnknown)
+}
+
 enum AudioDevices {
+    /// One blocking read of every CoreAudio value the menu displays. Every
+    /// call here is a round trip to coreaudiod and can stall for seconds
+    /// (observed 2026-12: 3-8 s), so it must only run off the main thread —
+    /// see `AudioDeviceMonitor`.
+    static func snapshot() -> AudioDeviceSnapshot {
+        let inputID = defaultDeviceID(input: true)
+        let outputID = defaultDeviceID(input: false)
+        return AudioDeviceSnapshot(
+            micDevice: deviceName(inputID),
+            outputDevice: deviceName(outputID),
+            inputDevices: inputDevices(),
+            defaultInputID: inputID)
+    }
+
     static func defaultInputName() -> String {
         deviceName(defaultDeviceID(input: true))
     }
@@ -112,5 +134,142 @@ enum AudioDevices {
         }
         guard err == noErr, let s = cfStr else { return "<unknown>" }
         return s as String
+    }
+}
+
+/// Keeps an `AudioDeviceSnapshot` current without ever touching CoreAudio on the
+/// caller's thread. The menu bar used to read the devices on the main actor
+/// every second, so one slow coreaudiod answer froze the menu (and the polling
+/// itself added load while the capturer was starting).
+///
+/// Reads run on one serial utility queue and are coalesced: any number of
+/// `requestRefresh()` calls while a read is in flight produce exactly one more
+/// read. A refresh is requested at start, when CoreAudio reports a change to
+/// the device list or the default input/output, after a default-input change
+/// made here, and on a slow fallback timer in case a notification is missed.
+final class AudioDeviceMonitor: @unchecked Sendable {
+    typealias Reader = @Sendable () -> AudioDeviceSnapshot
+
+    static let fallbackInterval: TimeInterval = 30
+
+    private static let selectors: [AudioObjectPropertySelector] = [
+        kAudioHardwarePropertyDevices,
+        kAudioHardwarePropertyDefaultInputDevice,
+        kAudioHardwarePropertyDefaultOutputDevice,
+    ]
+
+    private let readQueue = DispatchQueue(
+        label: "net.varunsingh.onoats.audio-read", qos: .utility)
+    private let eventQueue = DispatchQueue(
+        label: "net.varunsingh.onoats.audio-events", qos: .utility)
+    private let read: Reader
+    private let publish: @Sendable (AudioDeviceSnapshot) -> Void
+    private let observeSystem: Bool
+
+    private let lock = NSLock()
+    private var pending = false
+    private var stopped = false
+    private var listeners: [(address: AudioObjectPropertyAddress, block: AudioObjectPropertyListenerBlock)] = []
+    private var fallbackTimer: DispatchSourceTimer?
+
+    /// `observeSystem: false` skips the CoreAudio listeners and the fallback
+    /// timer (tests drive `requestRefresh()` directly with a fake `read`).
+    init(
+        read: @escaping Reader = { AudioDevices.snapshot() },
+        observeSystem: Bool = true,
+        publish: @escaping @Sendable (AudioDeviceSnapshot) -> Void
+    ) {
+        self.read = read
+        self.observeSystem = observeSystem
+        self.publish = publish
+    }
+
+    func start() {
+        if observeSystem {
+            eventQueue.async { [weak self] in self?.installObservers() }
+        }
+        requestRefresh()
+    }
+
+    func stop() {
+        lock.lock()
+        stopped = true
+        let installed = listeners
+        listeners = []
+        let timer = fallbackTimer
+        fallbackTimer = nil
+        lock.unlock()
+        timer?.cancel()
+        eventQueue.async { [eventQueue] in
+            for entry in installed {
+                var address = entry.address
+                AudioObjectRemovePropertyListenerBlock(
+                    AudioObjectID(kAudioObjectSystemObject), &address, eventQueue, entry.block)
+            }
+        }
+    }
+
+    /// Never blocks: flags a read and returns. Safe from any thread.
+    func requestRefresh() {
+        lock.lock()
+        if stopped || pending {
+            lock.unlock()
+            return
+        }
+        pending = true
+        lock.unlock()
+        readQueue.async { [weak self] in
+            guard let self else { return }
+            // Clear BEFORE reading so an event that lands mid-read schedules
+            // exactly one more read instead of being swallowed.
+            self.lock.lock()
+            self.pending = false
+            let done = self.stopped
+            self.lock.unlock()
+            if done { return }
+            self.publish(self.read())
+        }
+    }
+
+    /// Set the system default input off the caller's thread, then refresh.
+    func setDefaultInput(_ id: AudioObjectID) {
+        readQueue.async { [weak self] in
+            AudioDevices.setDefaultInput(id)
+            self?.requestRefresh()
+        }
+    }
+
+    private func installObservers() {
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        for selector in Self.selectors {
+            var address = AudioObjectPropertyAddress(
+                mSelector: selector,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain)
+            let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                self?.requestRefresh()
+            }
+            guard AudioObjectAddPropertyListenerBlock(system, &address, eventQueue, block) == noErr
+            else { continue }
+            lock.lock()
+            let late = stopped
+            if !late { listeners.append((address, block)) }
+            lock.unlock()
+            if late {
+                AudioObjectRemovePropertyListenerBlock(system, &address, eventQueue, block)
+            }
+        }
+        // Create, store and resume under one lock hold, and only if not
+        // stopped: libdispatch traps when an inactive (never-resumed) source
+        // is released, so a timer must never exist without being resumed.
+        lock.lock()
+        defer { lock.unlock() }
+        guard !stopped else { return }
+        let timer = DispatchSource.makeTimerSource(queue: eventQueue)
+        timer.schedule(
+            deadline: .now() + Self.fallbackInterval, repeating: Self.fallbackInterval)
+        timer.setEventHandler { [weak self] in self?.requestRefresh() }
+        fallbackTimer = timer
+        timer.resume()
     }
 }
