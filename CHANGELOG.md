@@ -15,6 +15,8 @@ Annotated tags exist from `v0.9.0` forward.
 
 ## [Unreleased]
 
+## [1.7.2] - 2026-12-14
+
 ### Fixed
 
 - **Diarization would refuse to start on pipecat 1.18.** 1.18 added an early
