@@ -388,6 +388,18 @@ which would hand the abandoned task more turns — and the process hard-exits.
   (`testPickSurvivesAnAlreadyQueuedSnapshot`);
   `AudioDevices.coreAudioCallCount` lets the harness prove `refresh()` makes no
   CoreAudio call at all, not only none through the injected reader.
+  Reads and sets share one serial `.userInitiated` queue: the pin depends on a
+  set running after every earlier read has published, so do not split them.
+  `start()` waits (up to `micChangeWait`, 3 s, then starts anyway with an
+  `NSLog` warning) for a queued mic change to reach the system, because the
+  capturer binds the default input at launch; `canStart` is false meanwhile
+  (`startDeferred`). Pinned by `testStartWaitsForAPendingMicChange`,
+  `testStartProceedsAfterTheMicChangeTimeout` and
+  `testStartIsImmediateWithNoPendingMicChange`. Opening Settings requests a
+  refresh and shows "reading devices…" until the first snapshot
+  (`audioDevicesLoaded`). The blocking `defaultInput*` helpers were removed so
+  nothing can call them on the main actor. With `startPolling: false` there is
+  no monitor and a pick is display-only.
 - **Native model helpers stay separated by responsibility.** `RecorderModel.swift`
   coordinates observable lifecycle/UI state; `RecorderSystemOps.swift` owns
   process, filesystem, clock, and polling effects; `RecorderRecords.swift` owns

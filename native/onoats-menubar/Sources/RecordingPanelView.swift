@@ -252,6 +252,7 @@ struct RecordingPanelView: View {
                 .keyboardShortcut(.defaultAction)
                 .disabled(!model.canStart)
                 .help(!model.cliAvailable ? "CLI unavailable; see Settings, Diagnostics"
+                      : model.startDeferred ? "Applying the microphone change"
                       : model.canStart ? "Start recording" : "Finishing previous recording")
         case .running(let ours):
             HStack(spacing: 10) {

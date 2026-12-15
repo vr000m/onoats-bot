@@ -1889,7 +1889,7 @@ private func testModelReadsAudioDevicesOffTheMainActor(_ root: URL) throws {
     try require(AudioDevices.coreAudioCallCount == direct,
                 "refresh() called AudioDevices directly (main-actor CoreAudio)")
     // Prove the counter can fail: a real read must move it.
-    _ = AudioDevices.defaultInputName()
+    _ = AudioDevices.inputDevices()
     try require(AudioDevices.coreAudioCallCount > direct, "the CoreAudio call counter is dead")
 }
 
@@ -2011,6 +2011,111 @@ private func testPickSurvivesAnAlreadyQueuedSnapshot(_ root: URL) throws {
     try require(fake.setCalls == [9], "the pick never reached the setter: \(fake.setCalls)")
 }
 
+private final class GatedSetFake: @unchecked Sendable {
+    let lock = NSLock()
+    let setGate = DispatchSemaphore(value: 0)
+    private var sets: [AudioObjectID] = []
+    var setCalls: [AudioObjectID] { lock.lock(); defer { lock.unlock() }; return sets }
+    func read() -> AudioDeviceSnapshot {
+        AudioDeviceSnapshot(
+            micDevice: "mic", outputDevice: "out",
+            inputDevices: [AudioInputDevice(id: 1, name: "Old"), AudioInputDevice(id: 9, name: "New")],
+            defaultInputID: 1)
+    }
+    func set(_ id: AudioObjectID) -> Bool {
+        lock.lock(); sets.append(id); lock.unlock()
+        _ = setGate.wait(timeout: .now() + 10)  // a slow coreaudiod set
+        return true
+    }
+}
+
+@MainActor
+private func makeAudioModel(
+    _ root: URL, _ name: String, _ ops: FakeSystemOps, _ fake: GatedSetFake
+) -> RecorderModel {
+    let defaults = UserDefaults(suiteName: "onoats.harness.audio-devices")!
+    defaults.removePersistentDomain(forName: "onoats.harness.audio-devices")
+    defaults.set("/fake/onoats", forKey: "cliPath")
+    let directory = root.appendingPathComponent(name)
+    return RecorderModel(
+        systemOps: ops, userDefaults: defaults,
+        resolveDataDir: { directory }, startPolling: true,
+        audioDeviceReader: { fake.read() }, audioDeviceSetter: { fake.set($0) })
+}
+
+@MainActor
+private func testStartWaitsForAPendingMicChange(_ root: URL) throws {
+    let ops = FakeSystemOps()
+    let fake = GatedSetFake()
+    defer { fake.setGate.signal() }
+    let model = makeAudioModel(root, "audio-start-waits", ops, fake)
+    try require(waitUntil(5) { model.audioDevicesLoaded }, "first snapshot never applied")
+
+    model.setMicDevice(AudioInputDevice(id: 9, name: "New"))
+    try require(waitUntil(5) { fake.setCalls == [9] }, "the set never started")
+    model.start()
+    _ = waitUntil(0.3) { false }
+    try require(ops.requests.isEmpty, "Start spawned before the mic change reached the system")
+    try require(model.startDeferred && !model.canStart, "a deferred Start still offered Start")
+    model.start()  // a second click while deferred must not queue another spawn
+    fake.setGate.signal()
+    try require(waitUntil(5) { ops.requests.count == 1 && !model.startDeferred },
+                "Start did not proceed once the set finished")
+    _ = waitUntil(0.2) { false }
+    try require(ops.requests.count == 1, "a double click spawned \(ops.requests.count) recorders")
+}
+
+@MainActor
+private func testStartProceedsAfterTheMicChangeTimeout(_ root: URL) throws {
+    let ops = FakeSystemOps()
+    let fake = GatedSetFake()
+    defer { fake.setGate.signal() }
+    let model = makeAudioModel(root, "audio-start-timeout", ops, fake)
+    model.micChangeWait = 0.2
+    try require(waitUntil(5) { model.audioDevicesLoaded }, "first snapshot never applied")
+    model.setMicDevice(AudioInputDevice(id: 9, name: "New"))
+    try require(waitUntil(5) { fake.setCalls == [9] }, "the set never started")
+    model.start()
+    try require(waitUntil(5) { ops.requests.count == 1 && !model.startDeferred },
+                "a wedged set blocked Start past its timeout")
+}
+
+@MainActor
+private func testStartIsImmediateWithNoPendingMicChange(_ root: URL) throws {
+    let ops = FakeSystemOps()
+    let fake = GatedSetFake()
+    let model = makeAudioModel(root, "audio-start-immediate", ops, fake)
+    try require(waitUntil(5) { model.audioDevicesLoaded }, "first snapshot never applied")
+    model.start()
+    try require(ops.requests.count == 1 && !model.startDeferred,
+                "Start deferred with no mic change pending")
+}
+
+private func testMonitorStartIsIdempotentAndStopSilencesSets() throws {
+    let probe = AudioReaderProbe(blockFirstRead: false)
+    let fake = GatedSetFake()
+    let monitor = AudioDeviceMonitor(
+        read: { probe.read() }, observeSystem: false, setDefault: { fake.set($0) }
+    ) { _ in }
+    monitor.start()
+    try require(waitUntil(2) { probe.calls == 1 }, "first read never ran")
+    _ = waitUntil(0.1) { false }
+    monitor.start()  // a second start must not request another read
+    _ = waitUntil(0.2) { false }
+    try require(probe.calls == 1, "a second start() requested another read (\(probe.calls))")
+
+    final class Flag: @unchecked Sendable { var value = false }
+    let immediate = Flag()
+    monitor.whenSetsSettle(timeout: 5) { immediate.value = $0 }
+    try require(immediate.value, "whenSetsSettle did not complete at once with no set pending")
+
+    monitor.stop()
+    monitor.setDefaultInput(9)
+    _ = waitUntil(0.2) { false }
+    try require(fake.setCalls.isEmpty && !monitor.hasPendingSet,
+                "a stopped monitor still changed the default input")
+}
+
 func testAppVersionLabel() throws {
     try require(appVersionLabel(info: ["CFBundleShortVersionString": "1.7.2", "CFBundleVersion": "2"])
                 == "Onoats 1.7.2 (build 2)", "version and build")
@@ -2073,6 +2178,10 @@ struct RecorderModelHarness {
         try testPickedMicSurvivesStaleReads()
         try testSetMicDeviceUpdatesThePickerAtOnce(root)
         try testPickSurvivesAnAlreadyQueuedSnapshot(root)
+        try testStartWaitsForAPendingMicChange(root)
+        try testStartProceedsAfterTheMicChangeTimeout(root)
+        try testStartIsImmediateWithNoPendingMicChange(root)
+        try testMonitorStartIsIdempotentAndStopSilencesSets()
         try testGenerationCacheRequiresPidCommandAndPositiveEpoch(root)
         try testUnknownIdentityProbeKeepsTheLastProvenVerdict(root)
         try testConfigStoreReadIsBoundedAndNeverOverwritesUnreadable(root)

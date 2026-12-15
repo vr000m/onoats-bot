@@ -26,7 +26,11 @@ Annotated tags exist from `v0.9.0` forward.
   notifications plus a 30 s fallback, and the 1 s lifecycle poll never touches
   CoreAudio. Changing the mic from the picker also sets the default off the main
   thread; the picker moves at once and is not flipped back by a slow read that
-  was already running.
+  was already running. Start waits up to 3 s for a mic change that has not
+  reached the system yet, so a recording does not bind the previous device
+  while Settings shows the new one. Opening Settings refreshes the device list,
+  and the picker reads "reading devices…" until the first read returns. A failed
+  mic change is logged.
 
 ## [1.7.2] - 2026-12-14
 

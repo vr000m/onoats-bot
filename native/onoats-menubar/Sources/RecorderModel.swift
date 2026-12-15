@@ -109,6 +109,12 @@ final class RecorderModel: ObservableObject {
     private var statusPoll: PollHandle?
     private var audioMonitor: AudioDeviceMonitor?
     private var latestPickEpoch = 0
+    /// True while `start()` waits for a queued mic change to reach the system.
+    @Published private(set) var startDeferred = false
+    /// How long `start()` waits for a pending mic change before recording anyway.
+    var micChangeWait: TimeInterval = 3
+    /// False until the first background CoreAudio snapshot has been applied.
+    @Published private(set) var audioDevicesLoaded = false
     private var telemetryPoll: PollHandle?
     private var stopRequestedForPid: Int32?
     private var stopRequestedForStartEpoch: Double?
@@ -314,6 +320,7 @@ final class RecorderModel: ObservableObject {
     /// Publish a background CoreAudio read. Assigns only what changed so the
     /// views are not invalidated by identical snapshots.
     func applyAudioDevices(_ snapshot: AudioDeviceSnapshot) {
+        if !audioDevicesLoaded { audioDevicesLoaded = true }
         if outputDevice != snapshot.outputDevice { outputDevice = snapshot.outputDevice }
         if inputDevices != snapshot.inputDevices { inputDevices = snapshot.inputDevices }
         // A snapshot decided before the user's latest pick (already queued on the
@@ -461,13 +468,38 @@ final class RecorderModel: ObservableObject {
     private var canSpawnRecorder: Bool {
         proc == nil && mostRecentRunLogSink == nil && cliAvailable
     }
-    var canStart: Bool { canSpawnRecorder && !automaticRecoveryActive }
+    var canStart: Bool { canSpawnRecorder && !automaticRecoveryActive && !startDeferred }
 
     func start() {
         guard canStart else { return }
         invalidateHeartbeatRecovery(resetBudget: true)
-        beginStart(directory: dataDirResolver(), seminar: seminarMode, automatic: false)
+        let directory = dataDirResolver()
+        let seminar = seminarMode
+        // The capturer binds the system default input at launch, so a mic change
+        // still queued behind a slow CoreAudio read must land first, or the
+        // session records the old device while the picker shows the new one.
+        guard let monitor = audioMonitor, monitor.hasPendingSet else {
+            beginStart(directory: directory, seminar: seminar, automatic: false)
+            return
+        }
+        startDeferred = true
+        monitor.whenSetsSettle(timeout: micChangeWait) { [weak self] landed in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.startDeferred = false
+                    if !landed {
+                        NSLog("onoats: the mic change had not reached CoreAudio after %.1f s; starting anyway",
+                              self.micChangeWait)
+                    }
+                    self.beginStart(directory: directory, seminar: seminar, automatic: false)
+                }
+            }
+        }
     }
+
+    /// Ask for a fresh device read (Settings opened); never blocks.
+    func refreshAudioDevices() { audioMonitor?.requestRefresh() }
 
     private func beginStart(directory pinned: URL, seminar: Bool, automatic: Bool) {
         guard canSpawnRecorder else { return }
@@ -1046,6 +1078,8 @@ final class RecorderModel: ObservableObject {
 
     func openConfig() { NSWorkspace.shared.open(ConfigStore.configURL) }
     func setMicDevice(_ device: AudioInputDevice) {
+        // Without a monitor (startPolling: false, tests only) a pick is display-only:
+        // nothing sets the system default.
         // Show the pick at once; the monitor pins it against stale reads and the
         // next snapshot after the set reports the real default (so a failed set
         // reverts the picker).

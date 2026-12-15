@@ -60,18 +60,6 @@ enum AudioDevices {
             defaultInputID: inputID)
     }
 
-    static func defaultInputName() -> String {
-        deviceName(defaultDeviceID(input: true))
-    }
-
-    static func defaultOutputName() -> String {
-        deviceName(defaultDeviceID(input: false))
-    }
-
-    static func defaultInputID() -> AudioObjectID {
-        defaultDeviceID(input: true)
-    }
-
     /// All devices with at least one input channel, sorted by name.
     static func inputDevices() -> [AudioInputDevice] {
         bump()
@@ -145,8 +133,8 @@ enum AudioDevices {
     }
 
     private static func deviceName(_ deviceID: AudioObjectID) -> String {
-        bump()
         guard deviceID != kAudioObjectUnknown else { return "<none>" }
+        bump()
         var nameAddr = AudioObjectPropertyAddress(
             mSelector: kAudioObjectPropertyName,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -166,7 +154,8 @@ enum AudioDevices {
 /// every second, so one slow coreaudiod answer froze the menu (and the polling
 /// itself added load while the capturer was starting).
 ///
-/// Reads run on one serial utility queue and are coalesced: any number of
+/// Reads and sets share one serial queue (the pick pin relies on a set running
+/// after every earlier read has published) and are coalesced: any number of
 /// `requestRefresh()` calls while a read is in flight produce exactly one more
 /// read. A refresh is requested at start, when CoreAudio reports a change to
 /// the device list or the default input/output, after a default-input change
@@ -184,7 +173,7 @@ final class AudioDeviceMonitor: @unchecked Sendable {
     ]
 
     private let readQueue = DispatchQueue(
-        label: "net.varunsingh.onoats.audio-read", qos: .utility)
+        label: "net.varunsingh.onoats.audio-read", qos: .userInitiated)
     private let eventQueue = DispatchQueue(
         label: "net.varunsingh.onoats.audio-events", qos: .utility)
     private let read: Reader
@@ -199,7 +188,11 @@ final class AudioDeviceMonitor: @unchecked Sendable {
     // readQueue) still describe the old default and would flip the picker back.
     private var pinnedDefault: AudioObjectID?
     private var pickEpoch = 0
+    private var started = false
     private var stopped = false
+    // Sets queued or running. `whenSetsSettle` waiters fire when this reaches 0.
+    private var pendingSets = 0
+    private var settleWaiters: [UUID: @Sendable (Bool) -> Void] = [:]
     private var listeners: [(address: AudioObjectPropertyAddress, block: AudioObjectPropertyListenerBlock)] = []
     private var fallbackTimer: DispatchSourceTimer?
 
@@ -218,6 +211,11 @@ final class AudioDeviceMonitor: @unchecked Sendable {
     }
 
     func start() {
+        lock.lock()
+        let first = !started && !stopped
+        started = true
+        lock.unlock()
+        guard first else { return }
         if observeSystem {
             eventQueue.async { [weak self] in self?.installObservers() }
         }
@@ -285,23 +283,70 @@ final class AudioDeviceMonitor: @unchecked Sendable {
     @discardableResult
     func setDefaultInput(_ id: AudioObjectID) -> Int {
         lock.lock()
+        if stopped {
+            let epoch = pickEpoch
+            lock.unlock()
+            return epoch
+        }
         pickEpoch += 1
         let epoch = pickEpoch
         pinnedDefault = id
+        pendingSets += 1
         lock.unlock()
         readQueue.async { [weak self] in
             guard let self else { return }
-            _ = self.setDefault(id)
+            if !self.setDefault(id) {
+                NSLog("onoats: setting the default input device to %u failed; the picker will revert",
+                      UInt32(id))
+            }
             // Reads run in order on this queue, so every read that could still
             // describe the old default has already published (pinned) by now.
             // Only the latest pick unpins: an earlier pick of the same device
             // (A, B, A) must not drop the pin while later sets are still queued.
             self.lock.lock()
             if self.pickEpoch == epoch { self.pinnedDefault = nil }
+            self.pendingSets -= 1
+            let ready = self.pendingSets == 0 ? self.takeWaitersLocked() : []
             self.lock.unlock()
+            for waiter in ready { waiter(true) }
             self.requestRefresh()
         }
         return epoch
+    }
+
+    /// True while a default-input set is queued or running.
+    var hasPendingSet: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return pendingSets > 0
+    }
+
+    /// Calls `completion(true)` once no default-input set is pending (at once if
+    /// none is), or `completion(false)` after `timeout` if one is still stuck.
+    /// Runs on an arbitrary thread; never blocks the caller.
+    func whenSetsSettle(timeout: TimeInterval, _ completion: @escaping @Sendable (Bool) -> Void) {
+        lock.lock()
+        if pendingSets == 0 {
+            lock.unlock()
+            completion(true)
+            return
+        }
+        let key = UUID()
+        settleWaiters[key] = completion
+        lock.unlock()
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeout) { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let waiter = self.settleWaiters.removeValue(forKey: key)
+            self.lock.unlock()
+            waiter?(false)
+        }
+    }
+
+    private func takeWaitersLocked() -> [@Sendable (Bool) -> Void] {
+        let waiters = Array(settleWaiters.values)
+        settleWaiters = [:]
+        return waiters
     }
 
     private func installObservers() {
