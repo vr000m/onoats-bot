@@ -1,0 +1,200 @@
+# `onoats status --json` contract (v1)
+
+Status: **versioned contract, pinned**. `onoats status --json [--app-view]` prints
+exactly one JSON object on stdout and exits 0, with problems listed inside it. The
+source of truth is `src/onoats/status_json.py`; this page mirrors its `CONTRACT_KEYS`
+table, and `tests/test_status_json_contract_parity.py` fails CI if the two drift.
+
+Non-zero exit happens only when no JSON can be produced (bad arguments, a crash).
+`--app-view` without `--json` is an argument error (exit 2). The human-text
+`onoats status` output is unchanged.
+
+## Versioning policy
+
+`schema_version` is the version of this JSON contract. It is independent of the
+status file's `STATUS_SCHEMA_VERSION` (`src/onoats/status.py`) and starts at `1`.
+
+- Additive-only within a version: new keys may appear, existing keys never change
+  meaning.
+- Any removal, rename or meaning change bumps `schema_version`.
+- Keys are always present. A missing value is `null`, never an absent key.
+- Free text (`stt.endpoint.reason`, `errors[].reason`, `warnings.*.message`) may
+  change within a version; match on the structured keys, not on the text.
+
+## Rules every consumer needs
+
+- **Effective values** are `{value, source}`. Sources are named: `env:<NAME>`,
+  `config:<path>[section.key]`, `default`, `app-default`, `launchctl:<NAME>`,
+  `defaults:<domain>[key]`, `flag:--data-dir`, `env:KODA_DATA_DIR (legacy)`.
+- **Timestamps** are `{iso, epoch}` (`iso` is ISO-8601 UTC, `epoch` is float
+  seconds) or `null`.
+- **Path comparison rule** (used for every `agree`): `~` expanded, made absolute and
+  lexically normalised (`os.path.abspath`); symlinks are NOT resolved. Reported
+  path values are already in that form.
+- **Two data-root rules.** The CLI rule is `ONOATS_DATA_DIR` env > config
+  `[storage].data_dir` > `KODA_DATA_DIR` (deprecated; `legacy_env_used` is true when
+  it decided) > `$XDG_DATA_HOME/onoats` > `~/.local/share/onoats`. The app rule
+  (Onoats.app, `RecorderModel.resolveDataDir`) is config `[storage].data_dir` >
+  `~/.local/share/onoats`; it ignores env, `XDG_DATA_HOME` and `KODA_DATA_DIR`. The
+  app value mirrors the app's line parser: a literal `'...'` string is not unquoted,
+  and an empty `data_dir` counts as unset. Both are reported and never unified.
+- **Pre-apply env.** `main()` runs `_apply_config_data_dir()` before every command,
+  which exports `ONOATS_DATA_DIR` from config. The data-root source is computed from
+  the environment snapshotted BEFORE that, so a config-only `[storage].data_dir`
+  reports a `config:` source, not `env:ONOATS_DATA_DIR`.
+- **`data_root.cli` is always the CLI rule over the caller's own environment**, also
+  under `--app-view` (the app pins `ONOATS_DATA_DIR` to its own root, so evaluating
+  the CLI rule over the app-view env would always agree by construction).
+  `--data-dir X` overrides `data_root.cli` with source `flag:--data-dir`; `agree` is
+  recomputed and `data_root.app` is unaffected.
+- **Two config-path rules.** The app reads the fixed `~/.config/onoats/config.toml`
+  with its home taken from the user database (`pwd`), not `$HOME`, ignoring
+  `XDG_CONFIG_HOME`. The recorder uses `$XDG_CONFIG_HOME/onoats/config.toml` over the
+  env in force (the app-view env under `--app-view`, so a launchctl `XDG_CONFIG_HOME`
+  applies). `category_set` and `stt` come from the recorder's file and their sources
+  name the file or env that decided them, so a consumer edits the right one.
+- **`data_root.used`** (`cli` or `app`) names the root the runtime blocks
+  (`recorder`, `status_file`, `newest_session_file`, `warnings`) were read from: the
+  CLI-rule root by default (`--data-dir` overrides it) and the app-rule root under
+  `--app-view`.
+- **`stt.service.value` is always present and never `null`.** If config cannot be
+  loaded it is the built-in default (`whisper`, source `default`) and the failure is
+  listed in `errors`. It is never derived from or affected by `stt.endpoint`: an
+  unresolved endpoint, or its reason text, never removes or changes it.
+- **`stt.endpoint`** has one fixed key set (`kind`, `path`, `host`, `port`,
+  `display_uri`, `source`, `reason`). `kind` is `uds`, `tcp`, `uri` or `unresolved`;
+  every field that does not apply to that kind is `null`. `display_uri` is redacted
+  (no `user:pass@` userinfo) and query-stripped. `reason` is free text, set only for
+  `unresolved`. The endpoint is resolved only when the effective `stt.service` is
+  `websocket`; otherwise `kind` is `unresolved` with reason `stt.service is <x>`. A
+  lone port is `unresolved` with reason `incomplete endpoint: port without host`.
+  Resolution does no network I/O and never fails the command: any resolver failure
+  (including an invalid `STT_WS_PORT` or a missing `stt_server`) becomes `unresolved`
+  with a redacted reason. No token or userinfo appears anywhere in the output.
+- **`recorder.stopped_at` is `null`** and every `warnings.branches.*.warning_at` is
+  `null` until the status file records those times.
+- **`newest_session_file`** scans `sessions/{pending,claimed,done,failed}` (not
+  `.active/`) with a bounded entry count; `truncated: true` means the bound cut the
+  scan. An empty queue or a scan failure is `value: null` with a `reason`.
+- **`warnings.unparsed`** carries any `warning` text that is not branch grammar (for
+  example the free-form note written while waiting for a permission prompt), so a
+  record with a warning never shows an empty `warnings`.
+- **`onoats.commit_id`** comes from the installed distribution's `direct_url.json`
+  `vcs_info.commit_id`. It is `null` (never absent) for any install without a VCS
+  `direct_url.json` (PyPI, editable, local directory).
+- **`init --categories` replaces the category set.** It regenerates the whole
+  `config.toml` from a template, dropping unknown keys and comments; it is not an
+  add-one operation. This command does not change that.
+- **launchctl domain caveat.** `launchctl getenv` reports the calling process's
+  bootstrap domain, so run `--app-view` from the GUI login session (Terminal, not
+  ssh or a detached daemon) for it to see what Onoats.app sees. Under `--app-view`,
+  a `view.launchctl` of `skipped:*` is the documented signal that the app-view values
+  are unverified.
+- **`--app-view`** builds the environment from an empty mapping: `HOME`, `USER`,
+  `LOGNAME`, `TMPDIR` copied from the caller, `PATH=/usr/bin:/bin`, then the values
+  `launchctl getenv` reports for a fixed allowlist of config env names, then the keys
+  the app pins last (`AUDIO_SOURCE=socket`, `ONOATS_DATA_DIR=<data_root.app.value>`).
+  A launchctl value for a pinned key is ignored and listed in `view.shadowed`.
+  Nothing else from the caller's env passes. The app-rule values (`data_root.app`,
+  `config_path.app`, `view.app_cli_path`) follow the app's own rules regardless of the
+  flag. Env values are never printed, only `view.env_keys`.
+- **`view.launchctl`** is `ok`, `skipped:<reason>` (`not-macos`, `launchctl-missing`,
+  `allowlist-unavailable`), `skipped:partial:<keys or deadline>` (values that were
+  read are still used) under `--app-view`, and `not-requested` without it.
+- **`view.app_cli_path`** is the CLI the app runs: the `cliPath` default in the app's
+  defaults domain (`net.varunsingh.onoats`), else `~/.local/bin/onoats` (source
+  `app-default`).
+
+## Key table
+
+The parity test parses the first column of this table. `*` stands for a dynamic
+object key (a warning branch key, or an array index for `errors`). Types are
+informative; `path` is an absolute string, `timestamp` is `{iso, epoch}`.
+
+| Key | Type | Notes |
+|-----|------|-------|
+| `schema_version` | int | JSON contract version, `1` |
+| `data_root` | object | |
+| `data_root.cli` | object | CLI rule over the caller's pre-apply env |
+| `data_root.cli.value` | path | |
+| `data_root.cli.source` | string | |
+| `data_root.app` | object | app rule |
+| `data_root.app.value` | path | |
+| `data_root.app.source` | string | |
+| `data_root.agree` | bool | path comparison rule |
+| `data_root.used` | cli\|app | root the runtime blocks were read from |
+| `data_root.legacy_env_used` | bool | `KODA_DATA_DIR` decided the CLI value |
+| `config_path` | object | |
+| `config_path.app` | object | |
+| `config_path.app.value` | path | |
+| `config_path.app.source` | string | |
+| `config_path.recorder` | object | |
+| `config_path.recorder.value` | path | |
+| `config_path.recorder.source` | string | |
+| `config_path.agree` | bool | |
+| `category_set` | object | |
+| `category_set.value` | array<string> | sorted |
+| `category_set.source` | string | |
+| `stt` | object | |
+| `stt.service` | object | |
+| `stt.service.value` | string | never null |
+| `stt.service.source` | string | |
+| `stt.endpoint` | object | fixed key set |
+| `stt.endpoint.kind` | uds\|tcp\|uri\|unresolved | |
+| `stt.endpoint.path` | path\|null | `uds` only |
+| `stt.endpoint.host` | string\|null | `tcp` only |
+| `stt.endpoint.port` | int\|null | `tcp` only |
+| `stt.endpoint.display_uri` | string\|null | `uri` only, redacted |
+| `stt.endpoint.source` | string\|null | |
+| `stt.endpoint.reason` | string\|null | `unresolved` only, free text |
+| `stt.legacy_socket_present` | bool | `~/Library/Caches/pipecat-stt/stt.sock` |
+| `recorder` | object | |
+| `recorder.running` | bool | pid-authoritative, identity-checked |
+| `recorder.pid` | int\|null | null unless running |
+| `recorder.stopped_at` | timestamp\|null | null for now |
+| `status_file` | object | |
+| `status_file.path` | path | |
+| `status_file.mtime` | timestamp\|null | |
+| `newest_session_file` | object | |
+| `newest_session_file.value` | object\|null | |
+| `newest_session_file.value.path` | path | |
+| `newest_session_file.value.mtime` | timestamp | |
+| `newest_session_file.value.truncated` | bool | |
+| `newest_session_file.reason` | string\|null | why `value` is null |
+| `warnings` | object | |
+| `warnings.branches` | object | keyed by branch |
+| `warnings.branches.*` | object | |
+| `warnings.branches.*.message` | string | |
+| `warnings.branches.*.warning_at` | timestamp\|null | null for now |
+| `warnings.branches.*.known` | bool | key is in the closed set below |
+| `warnings.unparsed` | string\|null | |
+| `onoats` | object | |
+| `onoats.version` | string | |
+| `onoats.commit_id` | string\|null | |
+| `view` | object | |
+| `view.app_view` | bool | |
+| `view.env_keys` | array<string> | keys supplied, never values |
+| `view.launchctl` | ok\|skipped:<reason>\|not-requested | closed vocabulary |
+| `view.shadowed` | array<string> | |
+| `view.app_cli_path` | object | |
+| `view.app_cli_path.value` | path | |
+| `view.app_cli_path.source` | string | |
+| `errors` | array<object> | always present |
+| `errors.*.where` | string | |
+| `errors.*.reason` | string | |
+
+## Warning branch keys
+
+A closed set, pinned by a test against the producers: `mic` and `system` come from
+capturer zero-run events only; `stt`, `stt-mic` and `stt-system` come from
+`status.stt_branch` (STT recovery). `system` means capturer zero-run only and never
+matches `stt-system`; match keys exactly. An unknown key is reported as-is with
+`known: false`.
+
+| Branch | Producer |
+|--------|----------|
+| `mic` | capturer zero-run |
+| `system` | capturer zero-run |
+| `stt` | shared startup-preflight STT recovery |
+| `stt-mic` | live mic STT recovery |
+| `stt-system` | live system STT recovery |

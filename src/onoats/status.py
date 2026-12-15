@@ -525,6 +525,25 @@ def format_warning_branch(branch: str, message: str) -> str:
     )
 
 
+def _split_warning_entries(warning: str | None) -> tuple[dict[str, str], list[str]]:
+    """Split a merged ``warning`` into ``({branch: message}, unparsed_entries)``.
+
+    The one owner of the entry/field grammar: ``unparsed_entries`` are the
+    ``"; "``-separated parts that carry no ``": "`` separator.
+    """
+    branches: dict[str, str] = {}
+    unparsed: list[str] = []
+    if not warning:
+        return branches, unparsed
+    for part in warning.split(WARNING_ENTRY_DELIMITER):
+        branch, sep, message = part.partition(WARNING_FIELD_DELIMITER)
+        if not sep:
+            unparsed.append(part)
+            continue
+        branches[branch] = message
+    return branches, unparsed
+
+
 def _parse_warning_branches(warning: str | None) -> dict[str, str]:
     """Parse a merged ``warning`` string back into ``{branch: message}``.
 
@@ -536,15 +555,24 @@ def _parse_warning_branches(warning: str | None) -> dict[str, str]:
     attributed to a branch, so it degrades to "no prior warning for that
     slot" instead of corrupting the merge.
     """
-    if not warning:
-        return {}
-    branches: dict[str, str] = {}
-    for part in warning.split(WARNING_ENTRY_DELIMITER):
-        branch, sep, message = part.partition(WARNING_FIELD_DELIMITER)
-        if not sep:
-            continue
-        branches[branch] = message
-    return branches
+    return _split_warning_entries(warning)[0]
+
+
+def parse_warning_branches(warning: str | None) -> dict[str, str]:
+    """Public wrapper over :func:`_parse_warning_branches` (``status --json``)."""
+    return _parse_warning_branches(warning)
+
+
+def unparsed_warning_text(warning: str | None) -> str | None:
+    """The part of ``warning`` that is not branch grammar, or ``None``.
+
+    The free-form note ``write_prestart_waiting`` writes has no ``": "`` entry,
+    so :func:`_parse_warning_branches` drops it; ``status --json`` reports it
+    here so a record with a warning never shows an empty ``warnings`` block.
+    """
+    unparsed = _split_warning_entries(warning)[1]
+    text = WARNING_ENTRY_DELIMITER.join(unparsed)
+    return text or None
 
 
 def _is_well_formed_warning(warning: str) -> bool:

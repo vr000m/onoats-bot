@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -407,6 +408,220 @@ def test_status_socket_hides_portaudio_config_lines(capsys, _isolate_env, monkey
     out = capsys.readouterr().out
     assert rc == 0
     assert "configured mic (PortAudio)" not in out
+
+
+# Captured by running the PRE-change ``cli.main(["status"])`` (``git archive`` of
+# the base commit) against a controlled data dir; ``<DATA>`` stands for it.
+_GOLDEN_STATUS_EMPTY = (
+    "Data dir: <DATA>\n"
+    "PID file: <DATA>/.active/onoats.pid\n"
+    "Status file: <DATA>/.active/onoats.status.json\n"
+    "Recorder: not running (no valid pid file)\n"
+    "  configured mic (PortAudio): <system default> (default)\n"
+    "  configured system (PortAudio): <not configured> (default)\n"
+)
+_GOLDEN_STATUS_STALE = (
+    "Data dir: <DATA>\n"
+    "PID file: <DATA>/.active/onoats.pid\n"
+    "Status file: <DATA>/.active/onoats.status.json\n"
+    "Recorder: stale pid file (pid 4242 not running)\n"
+    "  note: stale status file (claims running, pid not alive) \u2014 reporting stopped\n"
+    "  audio source: socket\n"
+    "  STT: ws test\n"
+    "  mic device: Mic (uid=m)\n"
+    "  system device: Sys (uid=s)\n"
+    "  warning: mic: silent; stt-system: down\n"
+    "  last rotation: 1700000000.0\n"
+    "  configured mic (PortAudio): <system default> (default)\n"
+    "  configured system (PortAudio): <not configured> (default)\n"
+)
+
+
+@pytest.fixture
+def _golden_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("AUDIO_SOURCE", raising=False)
+    monkeypatch.setattr(cli, "_process_alive", lambda pid: False)
+    return tmp_path / "data"
+
+
+def test_human_status_output_is_byte_identical_to_pre_change(capsys, _golden_env):
+    data = _golden_env
+    assert cli.main(["status"]) == 0
+    out = capsys.readouterr().out
+    assert out == _GOLDEN_STATUS_EMPTY.replace("<DATA>", str(data))
+
+    from onoats import status as status_file
+
+    pid_path = cli._pid_path(data)
+    pid_path.parent.mkdir(parents=True, exist_ok=True)
+    pid_path.write_text("4242\nonoats-bot\ncmd\n0.0\n", encoding="utf-8")
+    status_file.write_status(
+        data,
+        status_file.StatusRecord(
+            schema=status_file.STATUS_SCHEMA_VERSION,
+            pid=4242,
+            start_time=1.0,
+            audio_source="socket",
+            stt_label="ws test",
+            running=True,
+            last_rotation_time=1700000000.0,
+            warning="mic: silent; stt-system: down",
+            mic_device="Mic (uid=m)",
+            system_device="Sys (uid=s)",
+        ),
+    )
+    assert cli.main(["status"]) == 0
+    out = capsys.readouterr().out
+    assert out == _GOLDEN_STATUS_STALE.replace("<DATA>", str(data))
+
+
+def test_human_status_emits_no_json_and_flags_are_off_by_default(capsys, _golden_env):
+    assert cli.main(["status"]) == 0
+    assert not capsys.readouterr().out.lstrip().startswith("{")
+
+
+def test_status_json_prints_one_object_and_exits_zero(
+    capsys, _isolate_env, monkeypatch
+):
+    import json
+
+    from onoats import app_view
+
+    monkeypatch.setattr(
+        app_view,
+        "read_app_cli_path",
+        lambda *a, **k: (app_view.Resolved("/x/onoats", "app-default"), None),
+    )
+    rc = cli.main(["status", "--json"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert out.endswith("\n")
+    obj = json.loads(out)
+    assert obj["schema_version"] == 1
+    assert obj["view"]["app_view"] is False
+    assert obj["view"]["launchctl"] == "not-requested"
+
+
+def test_status_json_data_dir_flag_sets_flag_source(
+    capsys, _isolate_env, monkeypatch, tmp_path
+):
+    import json
+
+    from onoats import app_view
+
+    monkeypatch.setattr(
+        app_view,
+        "read_app_cli_path",
+        lambda *a, **k: (app_view.Resolved("/x/onoats", "app-default"), None),
+    )
+    flagged = tmp_path / "flagged"
+    rc = cli.main(["status", "--json", "--data-dir", str(flagged)])
+    obj = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert obj["data_root"]["cli"] == {
+        "value": str(flagged),
+        "source": "flag:--data-dir",
+    }
+    assert obj["data_root"]["used"] == "cli"
+    assert obj["status_file"]["path"].startswith(str(flagged))
+
+
+def test_status_json_app_view_flag_reaches_probe(capsys, _isolate_env, monkeypatch):
+    import json
+
+    from onoats import app_view
+
+    seen = {}
+
+    def fake_probe(caller_env, *, app_data_root, **kw):
+        seen["env"] = dict(caller_env)
+        return app_view.AppViewProbe(
+            env={},
+            sources={},
+            env_keys=(),
+            launchctl="skipped:not-macos",
+            shadowed=(),
+            app_cli_path=app_view.Resolved("/a/onoats", "app-default"),
+        )
+
+    monkeypatch.setattr(app_view, "probe_app_view", fake_probe)
+    rc = cli.main(["status", "--json", "--app-view"])
+    obj = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert obj["view"]["app_view"] is True
+    assert obj["view"]["launchctl"] == "skipped:not-macos"
+    assert obj["data_root"]["used"] == "app"
+    assert "ONOATS_DATA_DIR" in seen["env"]
+
+
+def test_status_app_view_without_json_exits_2(capsys, _isolate_env):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["status", "--app-view"])
+    assert exc.value.code == 2
+    captured = capsys.readouterr()
+    assert "--app-view requires --json" in captured.err
+    assert captured.out == ""
+
+
+def test_status_help_lists_json_flags(capsys):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["status", "--help"])
+    assert exc.value.code == 0
+    out = capsys.readouterr().out
+    assert "--json" in out and "--app-view" in out
+
+
+def test_main_snapshots_env_before_applying_config_data_dir(monkeypatch, tmp_path):
+    monkeypatch.delenv("ONOATS_DATA_DIR", raising=False)
+    monkeypatch.setattr(cli, "_PRE_APPLY_ENV", None)
+    seen = {}
+
+    def fake_apply():
+        seen["pre"] = dict(cli._PRE_APPLY_ENV or {})
+        os.environ["ONOATS_DATA_DIR"] = str(tmp_path / "applied")
+
+    monkeypatch.setattr(cli, "_apply_config_data_dir", fake_apply)
+    monkeypatch.setitem(cli._HANDLERS, "status", lambda rest: 0)
+    rc = cli.main(["status"])
+    assert rc == 0
+    assert "ONOATS_DATA_DIR" not in seen["pre"]
+    assert cli._PRE_APPLY_ENV is not None
+    assert "ONOATS_DATA_DIR" not in cli._PRE_APPLY_ENV
+
+
+def test_status_json_config_only_data_dir_reports_config_source_end_to_end(
+    capsys, tmp_path, monkeypatch
+):
+    import json
+
+    from onoats import app_view
+
+    home = tmp_path / "home"
+    cfg_dir = tmp_path / "cfg" / "onoats"
+    cfg_dir.mkdir(parents=True)
+    root = tmp_path / "cfgroot"
+    (cfg_dir / "config.toml").write_text(
+        f'[storage]\ndata_dir = "{root}"\n', encoding="utf-8"
+    )
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.delenv("ONOATS_DATA_DIR", raising=False)
+    monkeypatch.delenv("KODA_DATA_DIR", raising=False)
+    monkeypatch.setattr(
+        app_view,
+        "read_app_cli_path",
+        lambda *a, **k: (app_view.Resolved("/x/onoats", "app-default"), None),
+    )
+    rc = cli.main(["status", "--json"])
+    obj = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    cfg_path = tmp_path / "cfg" / "onoats" / "config.toml"
+    assert obj["data_root"]["cli"] == {
+        "value": str(root),
+        "source": f"config:{cfg_path}[storage.data_dir]",
+    }
+    assert obj["status_file"]["path"].startswith(str(root))
 
 
 # ---------------------------------------------------------------------------

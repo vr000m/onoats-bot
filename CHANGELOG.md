@@ -15,6 +15,11 @@ Annotated tags exist from `v0.9.0` forward.
 
 ## [Unreleased]
 
+### Added
+
+- **`onoats status --json [--app-view]`**: one machine-readable object with the effective data root (CLI rule and Onoats.app rule, with sources and `agree`), config path, category set, STT service and endpoint, recorder liveness, status-file and newest-session mtimes, warning branches, onoats version and `commit_id`. Exits 0 with problems listed in `errors`. `--app-view` resolves values as Onoats.app launched by launchd would, from an empty environment plus a fixed `launchctl getenv` allowlist. Versioned contract: [`docs/status-json-contract.md`](docs/status-json-contract.md) (`schema_version` 1, independent of the status-file schema). `recorder.stopped_at` and `warning_at` are `null` for now. The human `onoats status` output is unchanged.
+- `status.parse_warning_branches`, a public wrapper over the warning-grammar parser.
+
 ### Changed
 
 - **The recorder and Settings have a more compact layout.** Switch between System, Light, and Dark while the panel is open. During recording, Flush is on the left and Stop Recording is on the right.

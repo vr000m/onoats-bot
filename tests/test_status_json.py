@@ -1,0 +1,902 @@
+"""``onoats.status_json``: the one machine-readable ``status --json`` report.
+
+Hermetic: tmp data dir and HOME, explicit ``pre_apply_env`` mappings, an injected
+liveness callable, and ``_app_view`` probes monkeypatched so no ``launchctl`` or
+``defaults`` is ever spawned.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+import pytest
+from onoats import cli, effective, status, status_json
+from onoats.app_view import AppViewProbe
+
+_CLEARED = (
+    "ONOATS_DATA_DIR",
+    "KODA_DATA_DIR",
+    "XDG_DATA_HOME",
+    "XDG_CONFIG_HOME",
+    "ONOATS_CATEGORIES",
+    "STT_SERVICE",
+    "STT_WS_SOCKET",
+    "STT_WS_HOST",
+    "STT_WS_PORT",
+    "STT_WS_URI",
+    "STT_WS_DEFAULT_SOCKET",
+    "STT_WS_TOKEN",
+    "AUDIO_SOURCE",
+)
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    h = tmp_path / "home"
+    h.mkdir()
+    for name in _CLEARED:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HOME", str(h))
+    monkeypatch.setattr(effective, "app_home", lambda: str(h))
+    default_cli = effective.Resolved(
+        str(h / ".local" / "bin" / "onoats"), "app-default"
+    )
+    monkeypatch.setattr(
+        status_json._app_view,
+        "read_app_cli_path",
+        lambda caller_env=None, **kw: (default_cli, None),
+    )
+    return h
+
+
+def _env(home: Path, **extra: str) -> dict[str, str]:
+    return {"HOME": str(home), **extra}
+
+
+def _config(home: Path, text: str) -> Path:
+    path = home / ".config" / "onoats" / "config.toml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _not_running(data_dir: Path) -> status.Liveness:
+    return status.Liveness(alive=False, pid=None, status=None)
+
+
+def _build(home: Path, env: dict[str, str] | None = None, **kw):
+    kw.setdefault("liveness", _not_running)
+    return status_json.build_status(
+        pre_apply_env=_env(home) if env is None else env, **kw
+    )
+
+
+def _record(**kw) -> status.StatusRecord:
+    base = dict(
+        schema=status.STATUS_SCHEMA_VERSION,
+        pid=4242,
+        start_time=1.0,
+        audio_source="socket",
+        stt_label="x",
+        running=True,
+    )
+    base.update(kw)
+    return status.StatusRecord(**base)
+
+
+def _probe(home: Path, **kw) -> AppViewProbe:
+    base = dict(
+        env={"HOME": str(home)},
+        sources={},
+        env_keys=("HOME",),
+        launchctl="ok",
+        shadowed=(),
+        app_cli_path=effective.Resolved(
+            "/app/onoats", "defaults:net.varunsingh.onoats[cliPath]"
+        ),
+        cli_path_note=None,
+    )
+    base.update(kw)
+    return AppViewProbe(**base)
+
+
+def _flatten(obj, prefix=""):
+    """Every dotted key path in ``obj``; ``*`` for dynamic warning/error keys."""
+    paths = set()
+    if isinstance(obj, dict) and set(obj) == {"iso", "epoch"}:
+        return paths
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            seg = "*" if prefix == "warnings.branches" else k
+            p = f"{prefix}.{seg}" if prefix else seg
+            paths.add(p)
+            paths |= _flatten(v, p)
+    elif isinstance(obj, list):
+        for item in obj:
+            paths |= _flatten(item, f"{prefix}.*" if prefix else "*")
+    return paths
+
+
+# ---------------------------------------------------------------------------
+# Whole document
+# ---------------------------------------------------------------------------
+
+
+def test_render_is_one_json_object_with_trailing_newline(home):
+    text = status_json.render(_build(home))
+    assert text.endswith("\n") and not text.endswith("\n\n")
+    obj = json.loads(text)
+    assert isinstance(obj, dict)
+    assert obj["schema_version"] == status_json.SCHEMA_VERSION == 1
+
+
+def test_every_contract_key_present_even_when_null(home):
+    obj = _build(home)
+    paths = _flatten(obj)
+    # Keys under optional/dynamic parents are only present when the parent is.
+    skipped = ("newest_session_file.value.", "warnings.branches.*", "errors.*")
+    for key in status_json.CONTRACT_KEYS:
+        if key.startswith(skipped):
+            continue
+        assert key in paths, f"{key} absent from the output"
+    assert obj["newest_session_file"]["value"] is None
+    assert obj["recorder"]["stopped_at"] is None
+
+
+def test_populated_document_has_every_contract_key(home):
+    data = home / "data"
+    (data / "sessions" / "pending").mkdir(parents=True)
+    (data / "sessions" / "pending" / "session_1.jsonl").write_text("{}")
+    live = status.Liveness(
+        alive=True, pid=7, status=_record(warning="mic: silent; stt: down")
+    )
+    obj = _build(home, _env(home, ONOATS_DATA_DIR=str(data)), liveness=lambda d: live)
+    obj["errors"].append({"where": "w", "reason": "r"})
+    paths = _flatten(obj)
+    missing = [k for k in status_json.CONTRACT_KEYS if k not in paths]
+    assert missing == []
+    assert paths <= set(status_json.CONTRACT_KEYS)
+
+
+def test_missing_config_exits_zero_with_error_inside_json(home, capsys, monkeypatch):
+    monkeypatch.setenv("ONOATS_DATA_DIR", str(home / "data"))
+    rc = cli.main(["status", "--json"])
+    assert rc == 0
+    obj = json.loads(capsys.readouterr().out)
+    assert any(
+        e["where"] == "config" and "not found" in e["reason"] for e in obj["errors"]
+    )
+
+
+def test_invalid_config_toml_exits_zero_with_error_and_default_service(
+    home, capsys, monkeypatch
+):
+    _config(home, "this is = = not toml [")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    rc = cli.main(["status", "--json"])
+    assert rc == 0
+    obj = json.loads(capsys.readouterr().out)
+    assert any(e["where"] == "config" for e in obj["errors"])
+    assert obj["stt"]["service"]["value"] == "whisper"
+    assert obj["stt"]["service"]["source"] == "default"
+
+
+def test_liveness_exception_becomes_error_not_crash(home):
+    def boom(_d):
+        raise RuntimeError("pid helper exploded")
+
+    obj = _build(home, liveness=boom)
+    assert obj["recorder"] == {"running": False, "pid": None, "stopped_at": None}
+    assert any(e["where"] == "recorder" for e in obj["errors"])
+
+
+def test_recorder_running_uses_injected_liveness(home):
+    live = status.Liveness(alive=True, pid=99, status=None)
+    obj = _build(home, liveness=lambda d: live)
+    assert obj["recorder"]["running"] is True
+    assert obj["recorder"]["pid"] == 99
+
+
+def test_recorder_pid_null_unless_running(home):
+    live = status.Liveness(alive=False, pid=99, status=None)
+    assert _build(home, liveness=lambda d: live)["recorder"]["pid"] is None
+
+
+def test_default_liveness_reads_pid_file_without_process_check(home, tmp_path):
+    data = tmp_path / "d"
+    pid_path = data / ".active" / "onoats.pid"
+    pid_path.parent.mkdir(parents=True)
+    pid_path.write_text("4242\nonoats-bot\ncmd\n0.0\n", encoding="utf-8")
+    obj = status_json.build_status(
+        pre_apply_env=_env(home, ONOATS_DATA_DIR=str(data)),
+    )
+    assert obj["recorder"]["running"] is False
+    assert obj["recorder"]["pid"] is None
+
+
+# ---------------------------------------------------------------------------
+# data_root
+# ---------------------------------------------------------------------------
+
+
+def test_data_root_agree_false_without_app_view(home):
+    env = _env(home, ONOATS_DATA_DIR=str(home / "elsewhere"))
+    dr = _build(home, env)["data_root"]
+    assert dr["cli"] == {
+        "value": str(home / "elsewhere"),
+        "source": "env:ONOATS_DATA_DIR",
+    }
+    assert dr["app"]["value"] == str(home / ".local" / "share" / "onoats")
+    assert dr["agree"] is False
+    assert dr["used"] == "cli"
+    assert dr["legacy_env_used"] is False
+
+
+def test_data_root_agree_true_when_paths_match(home):
+    env = _env(home, ONOATS_DATA_DIR=str(home / ".local" / "share" / "onoats"))
+    assert _build(home, env)["data_root"]["agree"] is True
+
+
+def test_data_root_agree_false_under_app_view_cli_rule_uses_caller_env(
+    home, monkeypatch
+):
+    seen = {}
+
+    def fake_probe(caller_env, *, app_data_root, **kw):
+        seen["app_data_root"] = app_data_root
+        pinned = {"HOME": str(home), "ONOATS_DATA_DIR": app_data_root}
+        return _probe(home, env=pinned, env_keys=("HOME", "ONOATS_DATA_DIR"))
+
+    monkeypatch.setattr(status_json._app_view, "probe_app_view", fake_probe)
+    env = _env(home, ONOATS_DATA_DIR=str(home / "caller-root"))
+    obj = _build(home, env, app_view=True)
+    dr = obj["data_root"]
+    assert dr["cli"]["value"] == str(home / "caller-root")
+    assert dr["cli"]["source"] == "env:ONOATS_DATA_DIR"
+    assert dr["agree"] is False
+    assert dr["used"] == "app"
+    assert seen["app_data_root"] == dr["app"]["value"]
+    assert obj["status_file"]["path"].startswith(dr["app"]["value"])
+
+
+def test_data_dir_flag_overrides_cli_value_and_recomputes_agree(home):
+    app_root = str(home / ".local" / "share" / "onoats")
+    obj = _build(home, _env(home, KODA_DATA_DIR="/legacy"), data_dir_flag=app_root)
+    dr = obj["data_root"]
+    assert dr["cli"] == {"value": app_root, "source": "flag:--data-dir"}
+    assert dr["agree"] is True
+    assert dr["app"]["value"] == app_root
+    assert dr["legacy_env_used"] is False
+    assert obj["status_file"]["path"].startswith(app_root)
+
+
+def test_data_dir_flag_is_normalised(home):
+    obj = _build(home, data_dir_flag="~/x/../flagged")
+    assert obj["data_root"]["cli"]["value"] == str(home / "flagged")
+
+
+def test_config_only_data_dir_reports_config_source_via_pre_apply_env(home):
+    cfg = _config(home, f'[storage]\ndata_dir = "{home}/cfgroot"\n')
+    env = _env(home)
+    obj = _build(home, env)
+    assert obj["data_root"]["cli"]["value"] == str(home / "cfgroot")
+    assert obj["data_root"]["cli"]["source"] == f"config:{cfg}[storage.data_dir]"
+
+
+def test_post_apply_env_would_mislabel_but_snapshot_does_not(home):
+    _config(home, f'[storage]\ndata_dir = "{home}/cfgroot"\n')
+    post_apply = _env(home, ONOATS_DATA_DIR=str(home / "cfgroot"))
+    assert _build(home, post_apply)["data_root"]["cli"]["source"] == (
+        "env:ONOATS_DATA_DIR"
+    )
+    assert _build(home, _env(home))["data_root"]["cli"]["source"].startswith("config:")
+
+
+def test_koda_data_dir_sets_legacy_env_used(home):
+    obj = _build(home, _env(home, KODA_DATA_DIR=str(home / "old")))
+    dr = obj["data_root"]
+    assert dr["legacy_env_used"] is True
+    assert dr["cli"]["source"] == "env:KODA_DATA_DIR (legacy)"
+    assert dr["cli"]["value"] == str(home / "old")
+
+
+def test_pre_apply_env_defaults_to_os_environ(home, monkeypatch):
+    monkeypatch.setenv("ONOATS_DATA_DIR", str(home / "fromenv"))
+    obj = status_json.build_status(liveness=_not_running)
+    assert obj["data_root"]["cli"]["source"] == "env:ONOATS_DATA_DIR"
+
+
+def test_build_status_does_not_mutate_process_env(home, monkeypatch):
+    monkeypatch.setenv("ONOATS_DATA_DIR", str(home / "d"))
+    before = dict(os.environ)
+    _build(home, _env(home, STT_SERVICE="websocket"))
+    assert dict(os.environ) == before
+
+
+# ---------------------------------------------------------------------------
+# stt endpoint
+# ---------------------------------------------------------------------------
+
+_WS = {"STT_SERVICE": "websocket"}
+
+
+def _endpoint(home, **env):
+    return _build(home, _env(home, **_WS, **env))["stt"]["endpoint"]
+
+
+def test_endpoint_key_set_is_fixed_in_every_kind(home):
+    cases = [
+        {"STT_WS_SOCKET": str(home / "s.sock")},
+        {"STT_WS_HOST": "h", "STT_WS_PORT": "1"},
+        {"STT_WS_URI": "wss://h/x"},
+        {"STT_WS_PORT": "1"},
+    ]
+    for env in cases:
+        assert tuple(_endpoint(home, **env)) == status_json.ENDPOINT_KEYS
+    non_ws = _build(home)["stt"]["endpoint"]
+    assert tuple(non_ws) == status_json.ENDPOINT_KEYS
+
+
+def test_endpoint_uds(home):
+    sock = str(home / "s.sock")
+    ep = _endpoint(home, STT_WS_SOCKET=sock)
+    assert ep["kind"] == "uds"
+    assert ep["path"] == sock
+    assert ep["source"] == "env:STT_WS_SOCKET"
+    assert ep["host"] is ep["port"] is ep["display_uri"] is ep["reason"] is None
+
+
+def test_endpoint_tcp(home):
+    ep = _endpoint(home, STT_WS_HOST="stt.example", STT_WS_PORT="9000")
+    assert (ep["kind"], ep["host"], ep["port"]) == ("tcp", "stt.example", 9000)
+    assert ep["path"] is ep["display_uri"] is ep["reason"] is None
+
+
+def test_endpoint_default_tcp_has_default_source(home):
+    ep = _endpoint(home)
+    assert ep["kind"] == "tcp"
+    assert ep["source"] == "default"
+
+
+def test_endpoint_uri_is_redacted_and_query_stripped(home):
+    ep = _endpoint(home, STT_WS_URI="wss://user:s3cret@h.example:8/p?token=QQQ#frag")
+    assert ep["kind"] == "uri"
+    assert ep["source"] == "env:STT_WS_URI"
+    assert "user" not in ep["display_uri"]
+    assert "s3cret" not in ep["display_uri"]
+    assert "QQQ" not in ep["display_uri"]
+    assert "?" not in ep["display_uri"]
+    assert "h.example" in ep["display_uri"]
+    assert ep["path"] is ep["host"] is ep["port"] is ep["reason"] is None
+
+
+def test_endpoint_lone_port_is_unresolved(home):
+    ep = _endpoint(home, STT_WS_PORT="9000")
+    assert ep["kind"] == "unresolved"
+    assert ep["reason"] == "incomplete endpoint: port without host"
+    assert ep["source"] == "env:STT_WS_PORT"
+
+
+def test_endpoint_lone_host_is_unresolved(home):
+    ep = _endpoint(home, STT_WS_HOST="h")
+    assert ep["kind"] == "unresolved"
+    assert ep["reason"] == "incomplete endpoint: host without port"
+
+
+def test_endpoint_non_websocket_service_is_unresolved_with_reason(home):
+    ep = _build(home, _env(home, STT_SERVICE="whisper"))["stt"]["endpoint"]
+    assert ep["kind"] == "unresolved"
+    assert ep["reason"] == "stt.service is whisper"
+    assert ep["source"] is None
+
+
+def test_endpoint_resolver_exception_becomes_unresolved(home):
+    obj = _build(home, _env(home, **_WS, STT_WS_HOST="h", STT_WS_PORT="not-a-port"))
+    ep = obj["stt"]["endpoint"]
+    assert ep["kind"] == "unresolved"
+    assert ep["reason"]
+    assert obj["stt"]["service"]["value"] == "websocket"
+
+
+def test_endpoint_resolve_effective_exception_never_fails_command(home, monkeypatch):
+    real = status_json._effective.resolve_effective
+
+    def raising(env, **kw):
+        snap = real(env, **kw)
+        return type(snap)(
+            **{**snap.__dict__, "endpoint": None, "endpoint_error": "boom: redacted"}
+        )
+
+    monkeypatch.setattr(status_json._effective, "resolve_effective", raising)
+    ep = _endpoint(home)
+    assert (ep["kind"], ep["reason"]) == ("unresolved", "boom: redacted")
+
+
+def test_stt_service_never_null_when_config_cannot_load(home):
+    _config(home, "broken = = toml")
+    obj = _build(home, _env(home, XDG_CONFIG_HOME=str(home / ".config")))
+    assert obj["stt"]["service"] == {"value": "whisper", "source": "default"}
+    assert obj["errors"]
+
+
+def test_unresolved_endpoint_never_changes_service(home):
+    obj = _build(home, _env(home, **_WS, STT_WS_PORT="9000"))
+    assert obj["stt"]["endpoint"]["kind"] == "unresolved"
+    assert obj["stt"]["service"]["value"] == "websocket"
+
+
+def test_token_and_userinfo_never_appear_anywhere(home):
+    token = "TOKEN-SENTINEL-8841"
+    secret = "PASSWORD-SENTINEL-2207"
+    env = _env(
+        home,
+        **_WS,
+        STT_WS_TOKEN=token,
+        STT_WS_URI=f"wss://alice:{secret}@h.example/p?token={token}&k=v",
+    )
+    text = status_json.render(_build(home, env))
+    assert token not in text
+    assert secret not in text
+    assert "alice" not in text
+    bad = _env(
+        home, **_WS, STT_WS_TOKEN=token, STT_WS_HOST=f"u:{secret}@h", STT_WS_PORT="x"
+    )
+    text = status_json.render(_build(home, bad))
+    assert token not in text and secret not in text
+
+
+def test_legacy_socket_present_reflects_filesystem(home):
+    assert _build(home)["stt"]["legacy_socket_present"] is False
+    import socket
+
+    sock_path = home / "Library" / "Caches" / "pipecat-stt" / "stt.sock"
+    sock_path.parent.mkdir(parents=True)
+    s = socket.socket(socket.AF_UNIX)
+    try:
+        # AF_UNIX paths are short; bind through a relative chdir.
+        cwd = os.getcwd()
+        os.chdir(sock_path.parent)
+        try:
+            s.bind("stt.sock")
+        finally:
+            os.chdir(cwd)
+        assert _build(home)["stt"]["legacy_socket_present"] is True
+    finally:
+        s.close()
+
+
+# ---------------------------------------------------------------------------
+# config_path / category_set
+# ---------------------------------------------------------------------------
+
+
+def test_config_path_agree_and_sources(home):
+    obj = _build(home)
+    cp = obj["config_path"]
+    assert cp["app"] == {
+        "value": str(home / ".config" / "onoats" / "config.toml"),
+        "source": "app-default",
+    }
+    assert cp["agree"] is True
+    other = _build(home, _env(home, XDG_CONFIG_HOME=str(home / "xdg")))["config_path"]
+    assert other["recorder"]["source"] == "env:XDG_CONFIG_HOME"
+    assert other["agree"] is False
+
+
+def test_category_set_comes_from_recorder_file(home):
+    cfg = _config(home, '[categories]\nset = ["b", "a"]\n')
+    cs = _build(home)["category_set"]
+    assert cs["value"] == ["a", "b", "uncategorized"]
+    assert cs["source"] == f"config:{cfg}[categories.set]"
+
+
+# ---------------------------------------------------------------------------
+# newest_session_file
+# ---------------------------------------------------------------------------
+
+
+def _sessions(data: Path, sub: str = "pending") -> Path:
+    d = data / "sessions" / sub
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def test_newest_session_empty_queue(tmp_path):
+    out = status_json._newest_session_file(tmp_path)
+    assert out == {"value": None, "reason": "empty queue"}
+    _sessions(tmp_path)
+    assert status_json._newest_session_file(tmp_path)["reason"] == "empty queue"
+
+
+def test_newest_session_picks_newest_across_queue_dirs(tmp_path):
+    old = _sessions(tmp_path, "done") / "session_old.jsonl"
+    new = _sessions(tmp_path, "failed") / "session_new.jsonl"
+    old.write_text("{}")
+    new.write_text("{}")
+    os.utime(old, (1_000_000, 1_000_000))
+    os.utime(new, (2_000_000, 2_000_000))
+    out = status_json._newest_session_file(tmp_path)
+    assert out["reason"] is None
+    assert out["value"]["path"] == str(new)
+    assert out["value"]["mtime"] == status_json.timestamp(2_000_000)
+    assert out["value"]["truncated"] is False
+
+
+def test_newest_session_excludes_active_and_ignores_other_names(tmp_path):
+    active = tmp_path / ".active"
+    active.mkdir()
+    (active / "session_live.jsonl").write_text("{}")
+    pending = _sessions(tmp_path)
+    (pending / "notes.txt").write_text("x")
+    (pending / "session_x.tmp").write_text("x")
+    (pending / "other_1.jsonl").write_text("x")
+    (pending / "session_dir.jsonl").mkdir()
+    assert status_json._newest_session_file(tmp_path)["value"] is None
+    (pending / "session_ok.jsonl").write_text("{}")
+    out = status_json._newest_session_file(tmp_path)
+    assert out["value"]["path"] == str(pending / "session_ok.jsonl")
+
+
+def test_newest_session_symlink_is_not_followed(tmp_path):
+    pending = _sessions(tmp_path)
+    target = tmp_path / "elsewhere.jsonl"
+    target.write_text("{}")
+    (pending / "session_link.jsonl").symlink_to(target)
+    assert status_json._newest_session_file(tmp_path)["value"] is None
+
+
+def test_newest_session_truncation_bound(tmp_path, monkeypatch):
+    monkeypatch.setattr(status_json, "MAX_SESSION_SCAN_ENTRIES", 3)
+    pending = _sessions(tmp_path)
+    for i in range(6):
+        (pending / f"session_{i}.jsonl").write_text("{}")
+    out = status_json._newest_session_file(tmp_path)
+    assert out["value"]["truncated"] is True
+
+
+def test_newest_session_truncated_before_any_session_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(status_json, "MAX_SESSION_SCAN_ENTRIES", 0)
+    pending = _sessions(tmp_path)
+    (pending / "session_late.jsonl").write_text("{}")
+    out = status_json._newest_session_file(tmp_path)
+    assert out["value"] is None
+    assert out["reason"] == "scan truncated before any session file"
+
+
+def test_newest_session_scan_error_is_reported_not_raised(tmp_path, monkeypatch):
+    _sessions(tmp_path)
+
+    def boom(_path):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(status_json.os, "scandir", boom)
+    out = status_json._newest_session_file(tmp_path)
+    assert out["value"] is None
+    assert out["reason"].startswith("scan error:")
+
+
+def test_build_status_survives_scan_helper_crash(home, monkeypatch):
+    def boom(_d):
+        raise RuntimeError("kaboom")
+
+    monkeypatch.setattr(status_json, "_newest_session_file", boom)
+    obj = _build(home)
+    assert obj["newest_session_file"]["value"] is None
+    assert obj["newest_session_file"]["reason"].startswith("scan error:")
+
+
+# ---------------------------------------------------------------------------
+# warnings
+# ---------------------------------------------------------------------------
+
+
+def _warnings(home, warning):
+    live = status.Liveness(alive=True, pid=1, status=_record(warning=warning))
+    return _build(home, liveness=lambda d: live)["warnings"]
+
+
+def test_warnings_empty_when_no_record_or_warning(home):
+    assert _build(home)["warnings"] == {"branches": {}, "unparsed": None}
+    assert _warnings(home, None) == {"branches": {}, "unparsed": None}
+
+
+def test_warnings_known_and_unknown_branch_keys(home):
+    w = _warnings(home, "mic: silent; weird: odd")
+    assert w["branches"]["mic"] == {
+        "message": "silent",
+        "warning_at": None,
+        "known": True,
+    }
+    assert w["branches"]["weird"]["known"] is False
+    assert w["unparsed"] is None
+
+
+def test_warnings_unparsed_free_form_note(home):
+    w = _warnings(home, "waiting for the permission prompt")
+    assert w["branches"] == {}
+    assert w["unparsed"] == "waiting for the permission prompt"
+
+
+def test_warnings_unparsed_alongside_branches(home):
+    w = _warnings(home, "mic: silent; free note")
+    assert list(w["branches"]) == ["mic"]
+    assert w["unparsed"] == "free note"
+
+
+def test_stt_system_is_distinct_from_system(home):
+    w = _warnings(home, "stt-system: down; system: zeros")
+    assert w["branches"]["stt-system"]["message"] == "down"
+    assert w["branches"]["system"]["message"] == "zeros"
+    assert w["branches"]["stt-system"]["known"] is True
+    assert w["branches"]["system"]["known"] is True
+    unknown = _warnings(home, "system-stt: x")
+    assert unknown["branches"]["system-stt"]["known"] is False
+
+
+def test_warning_branch_keys_equal_real_producers():
+    produced = {"mic", "system"} | {
+        status.stt_branch(None),
+        status.stt_branch("mic"),
+        status.stt_branch("system"),
+    }
+    assert set(status_json.WARNING_BRANCH_KEYS) == produced
+    assert len(status_json.WARNING_BRANCH_KEYS) == len(produced)
+    assert status.stt_branch("system") != "system"
+
+
+def test_capturer_producers_in_cli_are_only_mic_and_system():
+    src = Path(cli.__file__).read_text(encoding="utf-8")
+    assert 'if branch in ("mic", "system")' in src
+
+
+def test_parse_warning_branches_public_matches_private_and_unparsed_is_remainder():
+    cases = [
+        None,
+        "",
+        "mic: a",
+        "mic: a; system: b",
+        "note only",
+        "mic: a; note; stt: c",
+        "a: b: c; ; x",
+    ]
+    for w in cases:
+        assert status.parse_warning_branches(w) == status._parse_warning_branches(w)
+    assert status.unparsed_warning_text(None) is None
+    assert status.unparsed_warning_text("mic: a") is None
+    assert status.unparsed_warning_text("mic: a; note; other") == "note; other"
+    assert status.unparsed_warning_text("just a note") == "just a note"
+
+
+def test_warning_at_and_stopped_at_are_null(home):
+    w = _warnings(home, "mic: x; stt: y")
+    assert all(b["warning_at"] is None for b in w["branches"].values())
+    assert _build(home)["recorder"]["stopped_at"] is None
+
+
+# ---------------------------------------------------------------------------
+# onoats.version / commit_id
+# ---------------------------------------------------------------------------
+
+
+class _FakeDist:
+    version = "9.9.9"
+
+    def __init__(self, direct_url):
+        self._direct_url = direct_url
+
+    def read_text(self, name):
+        assert name == "direct_url.json"
+        return self._direct_url
+
+
+def _patch_dist(monkeypatch, dist):
+    from importlib import metadata
+
+    monkeypatch.setattr(metadata, "distribution", lambda name: dist)
+
+
+def test_commit_id_null_for_non_vcs_install(monkeypatch):
+    for raw in (
+        None,
+        "",
+        json.dumps({"url": "file:///x", "dir_info": {"editable": True}}),
+        "not json",
+        json.dumps([1]),
+        json.dumps({"vcs_info": {"vcs": "git"}}),
+    ):
+        _patch_dist(monkeypatch, _FakeDist(raw))
+        assert status_json._install_info() == ("9.9.9", None)
+
+
+def test_commit_id_from_vcs_direct_url(monkeypatch):
+    raw = json.dumps(
+        {"url": "https://x/y.git", "vcs_info": {"vcs": "git", "commit_id": "abc123"}}
+    )
+    _patch_dist(monkeypatch, _FakeDist(raw))
+    assert status_json._install_info() == ("9.9.9", "abc123")
+
+
+def test_install_info_when_distribution_missing(monkeypatch):
+    from importlib import metadata
+
+    def missing(name):
+        raise metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(metadata, "distribution", missing)
+    assert status_json._install_info() == ("unknown", None)
+
+
+def test_onoats_block_has_version_and_commit_key(home):
+    block = _build(home)["onoats"]
+    assert set(block) == {"version", "commit_id"}
+    assert isinstance(block["version"], str) and block["version"]
+
+
+# ---------------------------------------------------------------------------
+# view / app_view
+# ---------------------------------------------------------------------------
+
+
+def test_view_without_app_view(home):
+    view = _build(home)["view"]
+    assert view["app_view"] is False
+    assert view["launchctl"] == "not-requested"
+    assert view["env_keys"] == [] and view["shadowed"] == []
+
+
+def test_app_cli_path_without_app_view_uses_read_app_cli_path(home, monkeypatch):
+    calls = []
+
+    def fake(caller_env=None, **kw):
+        calls.append(dict(caller_env))
+        return effective.Resolved("/custom/onoats", "defaults:d[cliPath]"), None
+
+    monkeypatch.setattr(status_json._app_view, "read_app_cli_path", fake)
+    monkeypatch.setattr(
+        status_json._app_view,
+        "probe_app_view",
+        lambda *a, **k: pytest.fail("probe must not run without --app-view"),
+    )
+    obj = _build(home)
+    assert obj["view"]["app_cli_path"] == {
+        "value": "/custom/onoats",
+        "source": "defaults:d[cliPath]",
+    }
+    assert calls and calls[0]["HOME"] == str(home)
+
+
+@pytest.mark.parametrize("note", ["defaults-unset-or-failed:rc=1", "not-macos"])
+def test_app_cli_path_default_fallback_adds_no_error(home, monkeypatch, note):
+    monkeypatch.setattr(
+        status_json._app_view,
+        "read_app_cli_path",
+        lambda caller_env=None, **kw: (effective.Resolved("/d", "app-default"), note),
+    )
+    assert not [e for e in _build(home)["errors"] if e["where"] == "view.app_cli_path"]
+
+
+def test_app_cli_path_failure_note_is_an_error(home, monkeypatch):
+    monkeypatch.setattr(
+        status_json._app_view,
+        "read_app_cli_path",
+        lambda caller_env=None, **kw: (
+            effective.Resolved("/d", "app-default"),
+            "defaults timed out",
+        ),
+    )
+    errs = _build(home)["errors"]
+    assert {"where": "view.app_cli_path", "reason": "defaults timed out"} in errs
+
+
+@pytest.mark.parametrize(
+    "launchctl",
+    [
+        "ok",
+        "skipped:not-macos",
+        "skipped:launchctl-missing",
+        "skipped:partial:A,deadline",
+    ],
+)
+def test_app_view_launchctl_vocabulary_and_shadowed(home, monkeypatch, launchctl):
+    probe = _probe(
+        home,
+        launchctl=launchctl,
+        shadowed=("AUDIO_SOURCE", "ONOATS_DATA_DIR"),
+        env_keys=("AUDIO_SOURCE", "HOME", "ONOATS_DATA_DIR"),
+    )
+    monkeypatch.setattr(status_json._app_view, "probe_app_view", lambda *a, **k: probe)
+    view = _build(home, app_view=True)["view"]
+    assert view["app_view"] is True
+    assert view["launchctl"] == launchctl
+    assert view["shadowed"] == ["AUDIO_SOURCE", "ONOATS_DATA_DIR"]
+    assert view["env_keys"] == ["AUDIO_SOURCE", "HOME", "ONOATS_DATA_DIR"]
+    assert view["app_cli_path"] == {
+        "value": "/app/onoats",
+        "source": "defaults:net.varunsingh.onoats[cliPath]",
+    }
+
+
+def test_app_view_resolves_recorder_values_over_probe_env(home, monkeypatch):
+    probe = _probe(home, env={"HOME": str(home), "STT_SERVICE": "websocket"})
+    monkeypatch.setattr(status_json._app_view, "probe_app_view", lambda *a, **k: probe)
+    obj = _build(home, _env(home, STT_SERVICE="whisper"), app_view=True)
+    assert obj["stt"]["service"]["value"] == "websocket"
+    obj = _build(home, _env(home, STT_SERVICE="websocket"))
+    assert obj["stt"]["service"]["value"] == "websocket"
+
+
+def test_app_view_env_values_never_printed(home, monkeypatch):
+    probe = _probe(
+        home,
+        env={"HOME": str(home), "STT_WS_TOKEN": "SECRET-VALUE-1"},
+        env_keys=("HOME",),
+    )
+    monkeypatch.setattr(status_json._app_view, "probe_app_view", lambda *a, **k: probe)
+    assert "SECRET-VALUE-1" not in status_json.render(_build(home, app_view=True))
+
+
+# ---------------------------------------------------------------------------
+# timestamp
+# ---------------------------------------------------------------------------
+
+
+def test_timestamp_shape():
+    ts = status_json.timestamp(1_700_000_000.5)
+    assert ts == {"iso": "2023-11-14T22:13:20.500000Z", "epoch": 1_700_000_000.5}
+    assert status_json.timestamp(0) == {"iso": "1970-01-01T00:00:00Z", "epoch": 0.0}
+    assert status_json.timestamp(None) is None
+
+
+def test_timestamp_out_of_range_epoch_is_null():
+    for bad in (1e30, -1e30, float("inf"), float("nan")):
+        assert status_json.timestamp(bad) is None
+
+
+def test_status_file_mtime_is_timestamp_or_null(home, tmp_path):
+    data = tmp_path / "d"
+    env = _env(home, ONOATS_DATA_DIR=str(data))
+    assert _build(home, env)["status_file"]["mtime"] is None
+    path = status.status_path(data)
+    path.parent.mkdir(parents=True)
+    path.write_text("{}")
+    os.utime(path, (1_700_000_000, 1_700_000_000))
+    sf = _build(home, env)["status_file"]
+    assert sf["path"] == str(path)
+    assert sf["mtime"] == status_json.timestamp(1_700_000_000)
+
+
+# ---------------------------------------------------------------------------
+# read_app_cli_path (app_view)
+# ---------------------------------------------------------------------------
+
+
+def test_read_app_cli_path_default_off_macos(tmp_path):
+    from onoats import app_view
+
+    res, note = app_view.read_app_cli_path(
+        {"HOME": str(tmp_path)}, home=str(tmp_path), platform="linux"
+    )
+    assert res == effective.Resolved(
+        str(tmp_path / ".local" / "bin" / "onoats"), "app-default"
+    )
+    assert note == "not-macos"
+
+
+def test_read_app_cli_path_uses_injected_runner_and_never_spawns(tmp_path):
+    from onoats import app_view
+
+    seen = []
+
+    def runner(argv, env, timeout):
+        seen.append(argv)
+        return app_view.RunResult(0, "/Users/x/bin/onoats\n")
+
+    res, note = app_view.read_app_cli_path(
+        {"HOME": str(tmp_path)}, runner=runner, home=str(tmp_path), platform="darwin"
+    )
+    assert seen and seen[0][0] == app_view.DEFAULTS_PATH
+    assert res.value == "/Users/x/bin/onoats"
+    assert res.source == "defaults:net.varunsingh.onoats cliPath"
+    assert note is None

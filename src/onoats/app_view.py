@@ -15,6 +15,9 @@ platform=None) -> AppViewProbe``: never raises. Every failure becomes a recorded
 reason. ``caller_env`` defaults to ``os.environ``; ``app_data_root`` is the value of
 ``data_root.app`` (the app pins ``ONOATS_DATA_DIR`` to it).
 
+``read_app_cli_path(caller_env=None, *, runner=None, ...) -> (Resolved, note | None)``:
+the ``cliPath`` read alone, for ``status --json`` without ``--app-view``.
+
 ``AppViewProbe`` (frozen): ``env`` (the mapping to hand ``effective.resolve_effective``),
 ``sources`` (key -> ``caller`` | ``fixed`` | ``launchctl`` | ``app-pinned``),
 ``env_keys`` (sorted tuple of the keys in ``env``), ``launchctl`` (status string, see
@@ -432,6 +435,32 @@ def _read_cli_path(
             normalize_path(value, home), f"defaults:{APP_BUNDLE_ID} {CLI_PATH_KEY}"
         ),
         None,
+    )
+
+
+def read_app_cli_path(
+    caller_env: Mapping[str, str] | None = None,
+    *,
+    runner: Runner | None = None,
+    call_timeout: float = CALL_TIMEOUT_SEC,
+    defaults_path: str = DEFAULTS_PATH,
+    home: str | None = None,
+    platform: str | None = None,
+) -> tuple[Resolved, str | None]:
+    """The app's ``cliPath`` alone (no launchctl spawn). Never raises.
+
+    The app rule applies with or without ``--app-view``, so ``status --json`` calls
+    this on its own when no probe was requested. Returns ``(Resolved, note)``.
+    """
+    caller = os.environ if caller_env is None else caller_env
+    plat = sys.platform if platform is None else platform
+    return _read_cli_path(
+        runner if runner is not None else _default_runner,
+        build_child_env(caller),
+        call_timeout,
+        defaults_path,
+        home if home is not None else app_home(),
+        plat == "darwin",
     )
 
 

@@ -37,6 +37,11 @@ PID_FILENAME = "onoats.pid"
 # ---------------------------------------------------------------------------
 
 
+# The process environment as it was before ``main`` applied config.toml's
+# ``[storage].data_dir``; ``status --json`` needs it to name the data-root source.
+_PRE_APPLY_ENV: dict[str, str] | None = None
+
+
 def _apply_config_data_dir() -> None:
     """Export ``ONOATS_DATA_DIR`` from config.toml ``[storage].data_dir`` so every
     downstream resolver (store, queue, recorder, flush, status) sees the
@@ -1706,6 +1711,33 @@ def _cmd_devices(rest: list[str]) -> int:
     return 0
 
 
+def _status_json(data_dir_flag: str | None, app_view: bool) -> int:
+    """``onoats status --json``: exactly one JSON object on stdout, exit 0."""
+    from onoats import status as status_file
+    from onoats import status_json
+    from onoats._vendor.pid import fingerprint_matches, read_pid_record
+
+    def liveness(data_dir: Path) -> status_file.Liveness:
+        rec = read_pid_record(_pid_path(data_dir))
+        return status_file.resolve_liveness(
+            data_dir,
+            read_pid=_read_pid,
+            process_alive=lambda pid: (
+                _process_alive(pid)
+                and (rec is None or rec.pid != pid or fingerprint_matches(rec))
+            ),
+        )
+
+    obj = status_json.build_status(
+        data_dir_flag=data_dir_flag,
+        app_view=app_view,
+        pre_apply_env=_PRE_APPLY_ENV,
+        liveness=liveness,
+    )
+    sys.stdout.write(status_json.render(obj))
+    return 0
+
+
 def _cmd_status(rest: list[str]) -> int:
     """Report recorder pid / running state + the resolved data dir."""
     parser = argparse.ArgumentParser(prog="onoats status")
@@ -1714,7 +1746,21 @@ def _cmd_status(rest: list[str]) -> int:
         default=None,
         help="Data dir override (else $ONOATS_DATA_DIR / XDG default).",
     )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print one machine-readable JSON object (see docs/status-json-contract.md).",
+    )
+    parser.add_argument(
+        "--app-view",
+        action="store_true",
+        help="With --json: resolve values as Onoats.app launched by launchd would.",
+    )
     args = parser.parse_args(rest)
+    if args.app_view and not args.json:
+        parser.error("--app-view requires --json")
+    if args.json:
+        return _status_json(args.data_dir, args.app_view)
     data_dir = Path(args.data_dir) if args.data_dir else _resolve_data_dir()
 
     from onoats import status as status_file
@@ -1854,6 +1900,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     # Honor config.toml [storage].data_dir for every command (env still wins).
     # `init` writes config to XDG_CONFIG_HOME, unaffected by the data dir.
+    global _PRE_APPLY_ENV
+    _PRE_APPLY_ENV = dict(os.environ)
     if command != "init":
         _apply_config_data_dir()
     return handler(rest)
