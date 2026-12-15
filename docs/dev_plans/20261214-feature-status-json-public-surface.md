@@ -195,6 +195,13 @@ PR 1 — `onoats status --json [--app-view]` (read-only):
   `stt-mic`, `stt-system` (STT recovery, from `status.stt_branch`). `system` means
   capturer zero-run only and never matches `stt-system`; consumers must match keys
   exactly. An unknown key is reported as-is with `known: false`.
+- Consumer guarantees pinned by the contract page and tests: `stt.service.value` is
+  always present and is never derived from or affected by `stt.endpoint` (an
+  unresolved endpoint, or its reason text, never removes or changes it; the reason
+  string is free text and may change within a version). `view.launchctl` is present
+  in every output: `ok` or `skipped:<reason>` under `--app-view`, and
+  `not-requested` without it. Under `--app-view` a `skipped:*` value is the
+  documented signal that the app-view values are unverified.
 - The STT endpoint resolves with no network I/O and never fails the whole command:
   an `ImportError` or any resolver failure yields `{unresolved: "<redacted reason>"}`.
   No token or `user:pass@` userinfo appears in the output (use `_redact`).
