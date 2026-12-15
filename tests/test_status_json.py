@@ -632,6 +632,69 @@ def test_tcp_host_never_carries_userinfo(home, host, shown, from_config):
         assert secret not in text
 
 
+# Malformed and well-formed URI shapes; ``shown`` is the whole display_uri.
+_URI_SHAPES = [
+    ("ws//USERX:PWSECRET@h", "h"),
+    ("ws//USERX@h:1/p", "h:1/p"),
+    ("ws:/USERX:PWSECRET@h", "h"),
+    ("USERX:PWSECRET@h", "h"),
+    ("/USERX:PWSECRET@h/p", "h/p"),
+    ("ws//USERX:PW?SECRET@h/x?token=QTOKEN", "h/x"),
+    ("ws//USERX:PW#SECRET@h", "h"),
+    ("ws://USERX:PWSECRET/x@h", "ws://h"),
+    ("ws://USERX/x:PWSECRET@h/p", "ws://h/p"),
+    ("ws://USERX:PWSECRET@h/x?token=QTOKEN", "ws://h/x"),
+    ("ws://USERX:PW@SECRET@[::1]:9/p", "ws://[::1]:9/p"),
+    ("ws ://USERX:PWSECRET@h", "h"),
+    ("ws://h:1/p", "ws://h:1/p"),
+    ("wss://h/x", "wss://h/x"),
+    ("wss://[::1]:9/p", "wss://[::1]:9/p"),
+    ("wss://[fe80::1%25en0]:9/p", "wss://[fe80::1%25en0]:9/p"),
+    ("unix:///tmp/s.sock", "unix:///tmp/s.sock"),
+    ("/tmp/s.sock", "/tmp/s.sock"),
+]
+
+
+@pytest.mark.parametrize("from_config", [False, True])
+@pytest.mark.parametrize(("uri", "shown"), _URI_SHAPES)
+def test_uri_endpoint_never_carries_userinfo(home, uri, shown, from_config):
+    if from_config:
+        _config(home, f"[stt]\nservice = \"websocket\"\nws_uri = '{uri}'\n")
+        obj = _build(home, _env(home))
+    else:
+        obj = _build(home, _env(home, **_WS, STT_WS_URI=uri))
+    ep = obj["stt"]["endpoint"]
+    assert (ep["kind"], ep["display_uri"]) == ("uri", shown)
+    assert ep["source"].startswith("config:" if from_config else "env:STT_WS_URI")
+    text = status_json.render(obj)
+    for secret in ("USERX", "PWSECRET", "SECRET", "QTOKEN"):
+        assert secret not in text
+
+
+def test_display_uri_drops_userinfo_across_the_shape_space():
+    prefixes = ["", "ws://", "ws//", "ws:/", "ws:", "//", "/", "ws:///", "x/"]
+    prefixes += ["ws/", "w s://", "ws ://", "wss:\\\\", "WS+x.y://"]
+    users = ["u:SECRET", "SECRET", "u:SE/CRET", "u:SE?CRET", "u:SE#CRET"]
+    users += ["u/x:SECRET", "u:SECRET@x", "u:SE:CRET", "u:SE%40CRET", "u:SE CRET"]
+    users += ["u:SE[CRET", "u:SE]CRET", "u:SE?a#CRET", "u:SE/?#CRET"]
+    hosts = ["h", "h:1/p", "[::1]:9/p", "h/x?token=T", "h/a@b", "h:bad/?q=1", "h#f"]
+    leaked = [
+        (uri, shown)
+        for prefix in prefixes
+        for user in users
+        for host in hosts
+        for uri in [f"{prefix}{user}@{host}"]
+        for shown in [status_json._display_uri(uri)]
+        if "SE" in shown or "CRET" in shown
+    ]
+    assert leaked == []
+
+
+def test_display_uri_keeps_uris_without_userinfo_byte_identical():
+    for uri in ("ws://h:1/p", "wss://h/x", "wss://[::1]:9/p", "/tmp/a.sock"):
+        assert status_json._display_uri(uri) == uri
+
+
 def test_legacy_socket_present_reflects_filesystem(home):
     assert _build(home)["stt"]["legacy_socket_present"] is False
     import socket
@@ -648,8 +711,39 @@ def test_legacy_socket_present_reflects_filesystem(home):
         finally:
             os.chdir(cwd)
         assert _build(home)["stt"]["legacy_socket_present"] is True
+        ep = _endpoint(home)
+        assert (ep["kind"], ep["path"]) == ("uds", str(sock_path))
+        assert ep["source"] == "default:legacy-socket"
     finally:
         s.close()
+
+
+def test_endpoint_default_socket_source_names_its_env_var(home):
+    ep = _endpoint(home, STT_WS_DEFAULT_SOCKET=str(home / "d.sock"))
+    assert (ep["kind"], ep["path"]) == ("uds", str(home / "d.sock"))
+    assert ep["source"] == "env:STT_WS_DEFAULT_SOCKET"
+
+
+def test_every_endpoint_origin_has_a_source_rule():
+    from onoats.stt import endpoint
+
+    handled = set(status_json._DEFAULT_ORIGIN_SOURCES) | {endpoint.ORIGIN_EXPLICIT}
+    assert handled == set(endpoint.ORIGINS)
+    assert len(endpoint.ORIGINS) == len(set(endpoint.ORIGINS))
+
+
+def test_unknown_endpoint_origin_is_unresolved_not_default(home, monkeypatch):
+    from onoats.stt import endpoint
+
+    monkeypatch.setattr(
+        endpoint,
+        "select_endpoint",
+        lambda env, **kw: endpoint.EndpointSelection(None, "h", 1, None, "new-kind"),
+    )
+    ep = _endpoint(home)
+    assert ep["kind"] == "unresolved"
+    assert ep["source"] is None
+    assert ep["reason"] == "unknown endpoint origin: new-kind"
 
 
 # ---------------------------------------------------------------------------

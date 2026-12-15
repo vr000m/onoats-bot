@@ -90,7 +90,9 @@ status file's `STATUS_SCHEMA_VERSION` (`src/onoats/status.py`) and starts at `1`
 - **`stt.endpoint`** has one fixed key set (`kind`, `path`, `host`, `port`,
   `display_uri`, `source`, `reason`). `kind` is `uds`, `tcp`, `uri` or `unresolved`;
   every field that does not apply to that kind is `null`. `display_uri` is redacted
-  (no `user:pass@` userinfo) and cut at its first `?` or `#`, also when the port is
+  (no `user:pass@` userinfo; any text up to the last `@`, after a leading
+  `scheme://` if there is one, is dropped, so a malformed value such as `ws//u:p@h`
+  keeps no credentials) and cut at its first `?` or `#`, also when the port is
   not a number. `reason` is free text, set only for
   `unresolved`. The endpoint is resolved only when the effective `stt.service` is
   `websocket`; otherwise `kind` is `unresolved` with reason `stt.service is <x>`. A
@@ -178,7 +180,7 @@ informative; `path` is an absolute string, `timestamp` is `{iso, epoch}`.
 | `stt.endpoint.path` | path\|null | `uds` only |
 | `stt.endpoint.host` | string\|null | `tcp` only, text up to the last `@` dropped |
 | `stt.endpoint.port` | int\|null | `tcp` only |
-| `stt.endpoint.display_uri` | string\|null | `uri` only, redacted |
+| `stt.endpoint.display_uri` | string\|null | `uri` only, redacted, text up to the last `@` dropped |
 | `stt.endpoint.source` | string\|null | |
 | `stt.endpoint.reason` | string\|null | `unresolved` only, free text |
 | `stt.legacy_socket_present` | bool | `~/Library/Caches/pipecat-stt/stt.sock` |
@@ -214,7 +216,7 @@ informative; `path` is an absolute string, `timestamp` is `{iso, epoch}`.
 | `view.app_cli_path.value` | path | |
 | `view.app_cli_path.source` | string | |
 | `errors` | array<object> | always present |
-| `errors.*.where` | string | |
+| `errors.*.where` | string | one of the error locations below |
 | `errors.*.reason` | string | |
 
 ## Warning branch keys
@@ -232,3 +234,26 @@ matches `stt-system`; match keys exactly. An unknown key is reported as-is with
 | `stt` | shared startup-preflight STT recovery |
 | `stt-mic` | live mic STT recovery |
 | `stt-system` | live system STT recovery |
+
+## Error locations
+
+`errors[*].where` names the part of the report an error affected. The set is
+pinned by a test against the code that emits it; consumers may match on it
+exactly. New locations may be added within a version (additive-only), so treat an
+unknown value as a generic error. `errors[*].reason` is free text.
+
+| Where | Emitted when |
+|-------|--------------|
+| `status_json` | assembling the report itself failed |
+| `data_root.app` | the app data root could not be resolved |
+| `data_root.cli` | the CLI data-root rule failed, or (under `--app-view`) a caller config error decided `data_root.cli` |
+| `config` | the config file is missing, unreadable or invalid |
+| `config_path` | the config path could not be resolved |
+| `stt.service` | the STT service setting could not be read |
+| `stt.ws_socket` | `STT_WS_SOCKET` / `[stt].ws_socket` could not be read |
+| `stt.ws_host` | `STT_WS_HOST` / `[stt].ws_host` could not be read |
+| `stt.ws_port` | `STT_WS_PORT` / `[stt].ws_port` could not be read |
+| `stt.ws_uri` | `STT_WS_URI` / `[stt].ws_uri` could not be read |
+| `category_set` | the category set could not be read |
+| `view.app_cli_path` | reading the app's `cliPath` default failed |
+| `recorder` | the recorder liveness check failed |

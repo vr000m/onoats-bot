@@ -46,6 +46,7 @@ from __future__ import annotations
 import datetime as _dt
 import json
 import os
+import re
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -61,6 +62,24 @@ SCHEMA_VERSION = 1
 DATA_ROOT_USED = ("cli", "app")
 ENDPOINT_KINDS = ("uds", "tcp", "uri", "unresolved")
 ENDPOINT_KEYS = ("kind", "path", "host", "port", "display_uri", "source", "reason")
+
+# Every ``errors[*].where`` value the report can carry (from this module and
+# ``effective.resolve_effective``). Consumers may match on them.
+ERROR_WHERES = (
+    "status_json",
+    "data_root.app",
+    _effective.WHERE_DATA_ROOT_CLI,
+    _effective.WHERE_CONFIG,
+    _effective.WHERE_CONFIG_PATH,
+    "stt.service",
+    "stt.ws_socket",
+    "stt.ws_host",
+    "stt.ws_port",
+    "stt.ws_uri",
+    "category_set",
+    "view.app_cli_path",
+    "recorder",
+)
 
 # The closed set of warning branch keys: capturer zero-run events
 # (``status.CAPTURE_WARNING_BRANCHES``) and the STT recovery branches from
@@ -247,6 +266,40 @@ def _display_host(host: str) -> str:
     return host.rpartition("@")[2]
 
 
+_SCHEME_PREFIX = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+
+
+def _display_uri(uri: str) -> str:
+    """``display_uri`` plus a structural userinfo cut, then the query strip.
+
+    ``display_uri`` recognises userinfo only after a well-formed ``scheme://``
+    (or as a bare leading ``user:pass@``), so a malformed value such as
+    ``ws//u:p@h``, ``/u:p@h`` or ``ws://u/x:p@h`` keeps its credentials.
+    Without a ``scheme://`` everything up to the last ``@`` is dropped before
+    ``display_uri`` runs, since a password there may contain ``?`` or ``#`` and
+    the query strip would otherwise cut inside it. With one, any ``@`` that
+    ``display_uri`` leaves ends the userinfo: the text after ``scheme://`` up to
+    the last ``@`` is dropped. An ``@`` that really belongs to a path (or to the
+    query of a malformed value, or of a URI whose port is not numeric) is
+    over-redacted; that is preferred to printing a credential in a report meant
+    to be pasted.
+    """
+    if not _SCHEME_PREFIX.match(uri):
+        uri = uri.rpartition("@")[2]
+    shown = display_uri(uri)
+    if "@" in shown:
+        prefix = _SCHEME_PREFIX.match(shown)
+        shown = (prefix.group(0) if prefix else "") + shown.rpartition("@")[2]
+    return _no_query(shown)
+
+
+_DEFAULT_ORIGIN_SOURCES = {
+    _endpoint.ORIGIN_DEFAULT_SOCKET: "env:STT_WS_DEFAULT_SOCKET",
+    _endpoint.ORIGIN_LEGACY_SOCKET: "default:legacy-socket",
+    _endpoint.ORIGIN_DEFAULT_TCP: "default",
+}
+
+
 def _endpoint_block(
     snapshot: _effective.EffectiveSnapshot,
     attribute: Callable[[str], str] = lambda source: source,
@@ -266,25 +319,21 @@ def _endpoint_block(
     if sel is None:
         return block("unresolved", reason="endpoint not resolved")
     ws = snapshot.stt_ws
-    if sel.origin == "explicit":
+    if sel.origin == _endpoint.ORIGIN_EXPLICIT:
         if sel.uri:
             source = ws["uri"].source
         elif sel.socket_path:
             source = ws["socket"].source
         else:
             source = ws["host"].source if sel.host else ws["port"].source
-    elif sel.origin == "default-socket":
-        source = "env:STT_WS_DEFAULT_SOCKET"
-    elif sel.origin == "legacy-socket":
-        source = "default:legacy-socket"
+    elif sel.origin in _DEFAULT_ORIGIN_SOURCES:
+        source = _DEFAULT_ORIGIN_SOURCES[sel.origin]
     else:
-        source = "default"
+        return block("unresolved", reason=f"unknown endpoint origin: {sel.origin}")
     source = attribute(source)
     kind = _endpoint.endpoint_kind(sel)
     if kind == "uri":
-        return block(
-            "uri", display_uri=_no_query(display_uri(str(sel.uri))), source=source
-        )
+        return block("uri", display_uri=_display_uri(str(sel.uri)), source=source)
     if kind == "uds":
         return block(
             "uds", path=_effective.normalize_path(str(sel.socket_path)), source=source

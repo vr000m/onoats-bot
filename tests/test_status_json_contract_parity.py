@@ -8,10 +8,11 @@ in only one place, a different branch set, endpoint vocabulary or schema version
 
 from __future__ import annotations
 
+import ast
 import re
 from pathlib import Path
 
-from onoats import app_view, status_json
+from onoats import app_view, effective, status_json
 
 _DOC = Path(__file__).resolve().parents[1] / "docs" / "status-json-contract.md"
 _TEXT = _DOC.read_text(encoding="utf-8")
@@ -280,3 +281,66 @@ def test_doc_names_the_app_pinned_keys():
         in _TEXT
     )
     assert f"`{app_view.PINNED_DATA_DIR}=" in _TEXT
+
+
+def test_error_locations_table_equals_error_wheres():
+    doc = [_ticked(cells[0]) for cells in _table("Error locations")]
+    assert len(doc) == len(set(doc))
+    assert doc == list(status_json.ERROR_WHERES)
+    assert len(status_json.ERROR_WHERES) == len(set(status_json.ERROR_WHERES))
+
+
+def _emitted_wheres() -> tuple[set[str], list[re.Pattern[str]]]:
+    """Every ``where`` the report's emitters can write, read from their source.
+
+    The first argument of each ``note(...)`` call and each ``{"where": ...}``
+    literal in ``status_json`` and ``effective``. An f-string becomes a pattern.
+    """
+    literals: set[str] = set()
+    patterns: list[re.Pattern[str]] = []
+
+    def take(node: ast.expr) -> None:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            literals.add(node.value)
+        elif isinstance(node, ast.Name) and node.id.startswith("WHERE_"):
+            literals.add(getattr(effective, node.id))
+        elif isinstance(node, ast.Attribute) and node.attr.startswith("WHERE_"):
+            literals.add(getattr(effective, node.attr))
+        elif isinstance(node, ast.JoinedStr):
+            rx = "".join(
+                re.escape(v.value) if isinstance(v, ast.Constant) else "[a-z_]+"
+                for v in node.values
+            )
+            patterns.append(re.compile(rx))
+        elif not (isinstance(node, ast.Name) and node.id == "where"):
+            raise AssertionError(f"unrecognised where expression: {ast.dump(node)}")
+
+    for module in (status_json, effective):
+        tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "note"
+                and node.args
+            ):
+                take(node.args[0])
+            elif isinstance(node, ast.Dict):
+                for key, value in zip(node.keys, node.values, strict=True):
+                    if isinstance(key, ast.Constant) and key.value == "where":
+                        take(value)
+    return literals, patterns
+
+
+def test_every_emitted_where_is_a_documented_error_location(tmp_path):
+    literals, patterns = _emitted_wheres()
+    ws_fields = effective.resolve_effective({"HOME": str(tmp_path)}).stt_ws
+    literals |= {f"stt.ws_{name}" for name in ws_fields}
+    declared = set(status_json.ERROR_WHERES)
+    assert literals - declared == set()
+    for rx in patterns:
+        assert any(rx.fullmatch(w) for w in declared), rx.pattern
+    unemitted = {
+        w for w in declared - literals if not any(rx.fullmatch(w) for rx in patterns)
+    }
+    assert unemitted == set()

@@ -22,8 +22,9 @@ default_host=DEFAULT_HOST, default_port=DEFAULT_PORT) -> EndpointSelection``
     when ``stt_server`` is absent; callers decide how to report that.
 
 ``EndpointSelection`` is a NamedTuple ``(socket_path, host, port, uri, origin)``;
-``origin`` is one of ``"explicit"``, ``"default-socket"``, ``"legacy-socket"``,
-``"default-tcp"``.
+``origin`` is one of ``ORIGINS``: ``ORIGIN_EXPLICIT`` (``"explicit"``),
+``ORIGIN_DEFAULT_SOCKET`` (``"default-socket"``), ``ORIGIN_LEGACY_SOCKET``
+(``"legacy-socket"``), ``ORIGIN_DEFAULT_TCP`` (``"default-tcp"``).
 
 ``layer_ws_env(base, *, socket=None, host=None, port=None, uri=None) -> dict``
     Copy of ``base`` with config-file ``[stt]`` ws_* values layered in. The
@@ -48,6 +49,17 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 9565
 DEFAULT_LEGACY_SOCKET = "~/Library/Caches/pipecat-stt/stt.sock"
 
+ORIGIN_EXPLICIT = "explicit"
+ORIGIN_DEFAULT_SOCKET = "default-socket"
+ORIGIN_LEGACY_SOCKET = "legacy-socket"
+ORIGIN_DEFAULT_TCP = "default-tcp"
+ORIGINS = (
+    ORIGIN_EXPLICIT,
+    ORIGIN_DEFAULT_SOCKET,
+    ORIGIN_LEGACY_SOCKET,
+    ORIGIN_DEFAULT_TCP,
+)
+
 
 class EndpointSelection(NamedTuple):
     socket_path: str | None
@@ -71,7 +83,7 @@ def select_endpoint(
     host = resolved["host"]
     port = resolved["port"]
     uri = resolved["uri"]
-    origin = "explicit"
+    origin = ORIGIN_EXPLICIT
 
     # ``port is None`` matters: a lone port is an incomplete endpoint the
     # preflight reports, not "nothing configured" to be replaced by the default
@@ -81,13 +93,13 @@ def select_endpoint(
         legacy = os.path.expanduser(legacy_socket)
         if default_socket:
             socket_path = os.path.expanduser(default_socket)
-            origin = "default-socket"
+            origin = ORIGIN_DEFAULT_SOCKET
         elif Path(legacy).is_socket():
             socket_path = legacy
-            origin = "legacy-socket"
+            origin = ORIGIN_LEGACY_SOCKET
         else:
             host, port = default_host, default_port
-            origin = "default-tcp"
+            origin = ORIGIN_DEFAULT_TCP
     return EndpointSelection(socket_path, host, port, uri, origin)
 
 
