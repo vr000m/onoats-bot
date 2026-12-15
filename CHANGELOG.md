@@ -35,6 +35,10 @@ Annotated tags exist from `v0.9.0` forward.
   is off for Onoats (checked with `AVCaptureDevice.authorizationStatus`, read
   with the device snapshot). System-audio access has no public check, so it
   is not covered.
+  The 1 s lifecycle poll no longer reads `config.toml`, the status and PID files
+  or runs the `ps` identity probe on the main thread (a slow disk or a stalled
+  `ps` could freeze the menu for up to a second per tick); a result that is
+  overtaken by a spawn, an exit or a directory change is discarded.
 
 ## [1.7.2] - 2026-12-14
 

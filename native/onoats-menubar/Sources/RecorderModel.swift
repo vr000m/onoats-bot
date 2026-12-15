@@ -16,7 +16,7 @@ enum RecorderState: Equatable {
 
 @MainActor
 final class RecorderModel: ObservableObject {
-    static let statusSchemaVersion = 2
+    nonisolated static let statusSchemaVersion = 2
     static let sttServices = ["whisper", "websocket", "deepgram"]
     static let seminarCategory = "seminars"
     static let dataDirEnvironment = "ONOATS_DATA_DIR"
@@ -58,7 +58,9 @@ final class RecorderModel: ObservableObject {
     @Published var sttService = "whisper"
     @Published var seminarMode = false
     @Published var dataDirDisplay = ""
-    @Published private(set) var activeDataDir: URL?
+    @Published private(set) var activeDataDir: URL? {
+        didSet { invalidateBackgroundRefresh() }
+    }
     @Published private(set) var nextDataDir: URL
     @Published private(set) var activeDataDirDisplay: String?
     @Published private(set) var nextDataDirDisplay = ""
@@ -99,8 +101,10 @@ final class RecorderModel: ObservableObject {
 
     private let ops: SystemOps
     private let defaults: UserDefaults
-    private let dataDirResolver: () -> URL
-    private var proc: ProcessHandle?
+    private let dataDirResolver: @Sendable () -> URL
+    private var proc: ProcessHandle? {
+        didSet { invalidateBackgroundRefresh() }
+    }
     private var auxiliary: [ObjectIdentifier: ProcessHandle] = [:]
     private var quitRequestedAt: Date?
     private var quitPoll: PollHandle?
@@ -175,7 +179,7 @@ final class RecorderModel: ObservableObject {
         return false
     }
 
-    static func resolveDataDir() -> URL {
+    nonisolated static func resolveDataDir() -> URL {
         if let value = ConfigStore.readValue(section: "storage", key: "data_dir") {
             return URL(fileURLWithPath: (value as NSString).expandingTildeInPath)
         }
@@ -185,14 +189,14 @@ final class RecorderModel: ObservableObject {
     init(
         systemOps: SystemOps? = nil,
         userDefaults: UserDefaults = .standard,
-        resolveDataDir: (() -> URL)? = nil,
+        resolveDataDir: (@Sendable () -> URL)? = nil,
         startPolling: Bool = true,
         audioDeviceReader: AudioDeviceMonitor.Reader? = nil,
         audioDeviceSetter: AudioDeviceMonitor.Setter? = nil
     ) {
         ops = systemOps ?? NativeSystemOps()
         defaults = userDefaults
-        dataDirResolver = resolveDataDir ?? Self.resolveDataDir
+        dataDirResolver = resolveDataDir ?? { Self.resolveDataDir() }
         nextDataDir = dataDirResolver()
         transcriptPreviewEnabled = userDefaults.bool(forKey: Self.transcriptPreviewDefaultsKey)
         if startPolling {
@@ -214,7 +218,7 @@ final class RecorderModel: ObservableObject {
         }
         refresh()
         if startPolling {
-            statusPoll = ops.schedule(every: 1.0) { [weak self] in self?.refresh() }
+            statusPoll = ops.schedule(every: 1.0) { [weak self] in self?.refreshInBackground() }
             telemetryPoll = ops.schedule(every: 0.25) { [weak self] in self?.refreshTelemetry() }
         }
     }
@@ -232,6 +236,7 @@ final class RecorderModel: ObservableObject {
         url.path.replacingOccurrences(of: NSHomeDirectory(), with: "~")
     }
     private func refreshDirectoryDisplays(configured: URL) {
+        invalidateBackgroundRefresh()
         if configured.standardizedFileURL != nextDataDir.standardizedFileURL {
             schemaDrift = false
         }
@@ -264,40 +269,59 @@ final class RecorderModel: ObservableObject {
     private func processAlive(
         _ pid: Int32, storedCmdline: String, startEpoch: Double
     ) -> Bool {
+        let result = Self.probeAlive(
+            pid, storedCmdline: storedCmdline, startEpoch: startEpoch,
+            prior: identityVerdict, reader: mainActorReader())
+        identityVerdict = result.verdict
+        return result.alive
+    }
+
+    /// Whether the recorded PID is still the recorder, and the verdict to keep.
+    /// Pure of model state so the lifecycle poll can run it off the main actor.
+    nonisolated fileprivate static func probeAlive(
+        _ pid: Int32, storedCmdline: String, startEpoch: Double,
+        prior: IdentityVerdict?, reader: BackgroundReader
+    ) -> (alive: Bool, verdict: IdentityVerdict?) {
         guard !storedCmdline.isEmpty, startEpoch.isFinite, startEpoch > 0 else {
-            return false
+            return (false, prior)
         }
-        guard ops.processIsAlive(pid) else {
-            identityVerdict = nil
-            return false
-        }
+        guard reader.processIsAlive(pid) else { return (false, nil) }
         // A PID may be recycled while a cached fingerprint is still fresh.
         // Revalidate the live command on every lifecycle refresh; the PID file's
         // positive epoch still keys downstream status and telemetry authority.
         let generation = IdentityVerdict(
             pid: pid, cmdline: storedCmdline, startEpoch: startEpoch, alive: true)
-        switch ops.commandLine(pid) {
+        switch reader.commandLine(pid) {
         case .command(let live):
             let matches = live == storedCmdline
-            identityVerdict = IdentityVerdict(
-                pid: pid, cmdline: storedCmdline, startEpoch: startEpoch, alive: matches)
-            return matches
+            return (matches, IdentityVerdict(
+                pid: pid, cmdline: storedCmdline, startEpoch: startEpoch, alive: matches))
         case .absent:
-            identityVerdict = nil
-            return false
+            return (false, nil)
         case .unknown:
             // A stalled probe proves nothing: keep the last proven verdict for
             // this exact generation (so a slow `ps` cannot flip a live recorder
             // to Stopped and invite a second Start). With no prior proof the
             // refresh fails closed.
-            if let prior = identityVerdict, prior.sameGeneration(as: generation) {
-                return prior.alive
+            if let prior, prior.sameGeneration(as: generation) {
+                return (prior.alive, prior)
             }
-            return false
+            return (false, prior)
         }
     }
 
-    private struct IdentityVerdict {
+    /// Reads through `ops` on the main actor. Only for inline use: the closures
+    /// trap if called from another thread.
+    private func mainActorReader() -> BackgroundReader {
+        BackgroundReader(
+            readData: { [ops] url, maxBytes in
+                MainActor.assumeIsolated { ops.readData(at: url, maxBytes: maxBytes) }
+            },
+            processIsAlive: { [ops] pid in MainActor.assumeIsolated { ops.processIsAlive(pid) } },
+            commandLine: { [ops] pid in MainActor.assumeIsolated { ops.commandLine(pid) } })
+    }
+
+    fileprivate struct IdentityVerdict {
         let pid: Int32
         let cmdline: String
         let startEpoch: Double
@@ -335,17 +359,103 @@ final class RecorderModel: ObservableObject {
         }
     }
 
-    func refresh() {
-        sttService = ConfigStore.readValue(section: "stt", key: "service") ?? "whisper"
+    /// Everything the lifecycle poll reads from disk and the process table.
+    fileprivate struct RefreshFacts {
+        let sttService: String
+        let configured: URL
+        let directory: URL
+        let status: StatusRecordRead
+        let pid: RecorderPidRecord?
+        let alive: Bool
+        let verdict: IdentityVerdict?
+    }
 
-        let configured = dataDirResolver()
+    /// The blocking half of a refresh: config, status and PID file reads and the
+    /// `ps` identity probe. Takes copies of the model state it needs and touches
+    /// none, so it can run on a background queue.
+    nonisolated fileprivate static func gatherRefresh(
+        resolveDataDir: @Sendable () -> URL, activeDataDir: URL?, prior: IdentityVerdict?,
+        reader: BackgroundReader
+    ) -> RefreshFacts {
+        let stt = ConfigStore.readValue(section: "stt", key: "service") ?? "whisper"
+        let configured = resolveDataDir()
         let directory = activeDataDir ?? configured
+        let status = RecorderRecordReader.status(
+            under: directory, expectedSchema: statusSchemaVersion, read: reader.readData)
+        let pid = RecorderRecordReader.pid(under: directory, read: reader.readData)
+        var verdict = prior
+        var alive = false
+        if let pid {
+            let result = probeAlive(
+                pid.pid, storedCmdline: pid.cmdline, startEpoch: pid.startEpoch,
+                prior: prior, reader: reader)
+            alive = result.alive
+            verdict = result.verdict
+        }
+        return RefreshFacts(
+            sttService: stt, configured: configured, directory: directory,
+            status: status, pid: pid, alive: alive, verdict: verdict)
+    }
+
+    /// Bumped by anything that changes what a poll decided on (a spawn, an exit,
+    /// a directory change, a synchronous refresh): a background result gathered
+    /// before the bump is dropped instead of applied over newer state.
+    private var refreshGeneration = 0
+    private var backgroundRefreshInFlight = false
+    private let refreshQueue = DispatchQueue(
+        label: "net.varunsingh.onoats.refresh", qos: .userInitiated)
+
+    private func invalidateBackgroundRefresh() { refreshGeneration &+= 1 }
+
+    /// The 1 s lifecycle poll. With a background reader the blocking reads run off
+    /// the main actor and are applied on it; without one (test fakes) it is the
+    /// inline `refresh()`. Skips a tick while the previous read is still running.
+    func refreshInBackground() {
+        guard let reader = ops.backgroundReader else {
+            refresh()
+            return
+        }
+        guard !backgroundRefreshInFlight else { return }
+        backgroundRefreshInFlight = true
+        let generation = refreshGeneration
+        let resolve = dataDirResolver
+        let activeDir = activeDataDir
+        let prior = identityVerdict
+        refreshQueue.async { [weak self] in
+            let facts = Self.gatherRefresh(
+                resolveDataDir: resolve, activeDataDir: activeDir, prior: prior, reader: reader)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.backgroundRefreshInFlight = false
+                    guard generation == self.refreshGeneration else { return }
+                    self.applyRefresh(facts)
+                }
+            }
+        }
+    }
+
+    func refresh() {
+        invalidateBackgroundRefresh()
+        applyRefresh(Self.gatherRefresh(
+            resolveDataDir: dataDirResolver, activeDataDir: activeDataDir,
+            prior: identityVerdict, reader: mainActorReader()))
+    }
+
+    private func applyRefresh(_ facts: RefreshFacts) {
+        sttService = facts.sttService
+        let configured = facts.configured
+        let directory = facts.directory
         refreshDirectoryDisplays(configured: configured)
-        let status = readStatus(under: directory)
-        let pid = readPid(under: directory)
-        let alive = pid.map {
-            processAlive($0.pid, storedCmdline: $0.cmdline, startEpoch: $0.startEpoch)
-        } ?? false
+        let status: StatusRecord?
+        switch facts.status {
+        case .missingOrInvalid: schemaDrift = false; status = nil
+        case .unsupportedSchema: schemaDrift = true; status = nil
+        case .record(let record): schemaDrift = false; status = record
+        }
+        identityVerdict = facts.verdict
+        let pid = facts.pid
+        let alive = facts.alive
         if proc == nil, alive, activeDataDir == nil {
             activeDataDir = directory
             activeDataDirDisplay = displayPath(directory)

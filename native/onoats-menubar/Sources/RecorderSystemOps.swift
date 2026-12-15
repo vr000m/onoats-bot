@@ -76,8 +76,20 @@ enum CommandLineProbe: Equatable {
 }
 
 /// All process, signal, file, clock and polling effects used by the model.
+/// The reads the 1 s lifecycle poll makes, runnable off the main actor so a slow
+/// disk or a stalled `ps` cannot freeze the menu. Closures are `@Sendable` and
+/// nonisolated; a conformer whose reads need the main actor offers none.
+struct BackgroundReader: Sendable {
+    let readData: @Sendable (URL, Int) -> Data?
+    let processIsAlive: @Sendable (Int32) -> Bool
+    let commandLine: @Sendable (Int32) -> CommandLineProbe
+}
+
 @MainActor
 protocol SystemOps: AnyObject {
+    /// Off-main-actor versions of `readData`/`processIsAlive`/`commandLine`, or nil
+    /// (the model then polls inline on the main actor, as test fakes do).
+    var backgroundReader: BackgroundReader? { get }
     func spawn(
         _ request: ProcessRequest,
         onExit: @escaping @MainActor (ProcessHandle) -> Void
@@ -106,6 +118,7 @@ protocol SystemOps: AnyObject {
 }
 
 extension SystemOps {
+    var backgroundReader: BackgroundReader? { nil }
     func terminateApplication() { NSApp.terminate(nil) }
     func contentsOfDirectory(at url: URL) -> [URL] {
         (try? FileManager.default.contentsOfDirectory(
@@ -261,18 +274,25 @@ final class NativeSystemOps: SystemOps {
         return handle
     }
 
-    func processIsAlive(_ pid: Int32) -> Bool { kill(pid, 0) == 0 || errno == EPERM }
+    nonisolated func processIsAlive(_ pid: Int32) -> Bool { kill(pid, 0) == 0 || errno == EPERM }
+
+    var backgroundReader: BackgroundReader? {
+        BackgroundReader(
+            readData: { [self] url, maxBytes in readData(at: url, maxBytes: maxBytes) },
+            processIsAlive: { [self] pid in processIsAlive(pid) },
+            commandLine: { [self] pid in commandLine(pid) })
+    }
 
     /// Upper bound on the main-actor wait for one `ps` identity probe. A stalled
     /// `ps` is killed and yields `.unknown` (identity unproven: the model keeps
     /// its last proven verdict for that generation) instead of freezing the
     /// menu bar; the next lifecycle refresh probes again.
-    var commandLineTimeout: TimeInterval = 1.0
+    nonisolated(unsafe) var commandLineTimeout: TimeInterval = 1.0
     /// Test seam: the identity probe executable (production: `/bin/ps`).
-    var commandLineExecutable = URL(fileURLWithPath: "/bin/ps")
-    static let commandLineMaxBytes = 64 * 1024
+    nonisolated(unsafe) var commandLineExecutable = URL(fileURLWithPath: "/bin/ps")
+    nonisolated static let commandLineMaxBytes = 64 * 1024
 
-    func commandLine(_ pid: Int32) -> CommandLineProbe {
+    nonisolated func commandLine(_ pid: Int32) -> CommandLineProbe {
         let process = Process()
         process.executableURL = commandLineExecutable
         process.arguments = ["-p", "\(pid)", "-o", "command="]
@@ -306,14 +326,14 @@ final class NativeSystemOps: SystemOps {
 
     /// Terminate, then kill, then reap a probe that missed its deadline, each
     /// step bounded: a `ps` that ignores SIGTERM must not outlive the probe.
-    private func stopStalledProbe(_ process: Process, exited: DispatchSemaphore) {
+    private nonisolated func stopStalledProbe(_ process: Process, exited: DispatchSemaphore) {
         process.terminate()
         if exited.wait(timeout: .now() + 0.2) == .success { return }
         kill(process.processIdentifier, SIGKILL)
         _ = exited.wait(timeout: .now() + 0.5)
     }
 
-    private func openRegularFile(at url: URL) -> FileHandle? {
+    private nonisolated func openRegularFile(at url: URL) -> FileHandle? {
         let descriptor = Darwin.open(
             url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
         guard descriptor >= 0 else { return nil }
@@ -327,7 +347,7 @@ final class NativeSystemOps: SystemOps {
         }
         return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
     }
-    func readData(at url: URL, maxBytes: Int) -> Data? {
+    nonisolated func readData(at url: URL, maxBytes: Int) -> Data? {
         guard maxBytes > 0,
               let handle = openRegularFile(at: url) else { return nil }
         defer { try? handle.close() }

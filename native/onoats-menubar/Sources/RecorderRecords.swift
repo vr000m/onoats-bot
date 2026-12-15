@@ -36,10 +36,22 @@ enum RecorderRecordReader {
     static func status(
         under directory: URL, expectedSchema: Int, using ops: SystemOps
     ) -> StatusRecordRead {
+        status(under: directory, expectedSchema: expectedSchema,
+               read: { ops.readData(at: $0, maxBytes: $1) })
+    }
+
+    static func pid(under directory: URL, using ops: SystemOps) -> RecorderPidRecord? {
+        pid(under: directory, read: { ops.readData(at: $0, maxBytes: $1) })
+    }
+
+    /// The parsing is pure; `read` is the bounded file read, so the lifecycle
+    /// poll can run it off the main actor.
+    nonisolated static func status(
+        under directory: URL, expectedSchema: Int, read: (URL, Int) -> Data?
+    ) -> StatusRecordRead {
         let url = directory.appendingPathComponent(".active/onoats.status.json")
-        guard let data = ops.readData(
-            at: url, maxBytes: recorderAuthorityRecordMaxBytes
-        ) else { return .missingOrInvalid }
+        guard let data = read(url, recorderAuthorityRecordMaxBytes)
+        else { return .missingOrInvalid }
         if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let schema = object["schema"] as? Int,
            schema != expectedSchema {
@@ -51,11 +63,11 @@ enum RecorderRecordReader {
         return .record(record)
     }
 
-    static func pid(under directory: URL, using ops: SystemOps) -> RecorderPidRecord? {
+    nonisolated static func pid(
+        under directory: URL, read: (URL, Int) -> Data?
+    ) -> RecorderPidRecord? {
         let url = directory.appendingPathComponent(".active/onoats.pid")
-        guard let data = ops.readData(
-            at: url, maxBytes: recorderAuthorityRecordMaxBytes
-        ),
+        guard let data = read(url, recorderAuthorityRecordMaxBytes),
               let text = String(data: data, encoding: .utf8) else { return nil }
         let lines = text.trimmingCharacters(in: .whitespacesAndNewlines)
             .components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespaces) }

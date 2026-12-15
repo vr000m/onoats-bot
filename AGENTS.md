@@ -407,6 +407,19 @@ which would hand the abandoned task more turns — and the process hard-exits.
   The monitor snapshot also carries `micAccess` (`AVCaptureDevice.authorizationStatus`,
   read off the main actor); the panel and Settings warn when it is denied or
   restricted. System-audio access has no public preflight, so it is not checked.
+  The 1 s lifecycle poll is `refreshInBackground()`: the config, status and PID
+  reads and the `ps` identity probe (`gatherRefresh`) run on a serial queue
+  through `SystemOps.backgroundReader`, then `applyRefresh` runs on the main
+  actor. A result gathered before a spawn, exit, directory change or inline
+  `refresh()` (`refreshGeneration`) is dropped, and a tick is skipped while a read
+  is in flight. `refresh()` itself stays synchronous for action paths and tests;
+  fakes offer no `backgroundReader`, so they poll inline. Anything the gather
+  calls must be `nonisolated` and `@Sendable` (the data-dir resolver included): a
+  main-actor closure called from the queue traps under
+  `-Xfrontend -enable-actor-data-race-checks`. Pinned by
+  `testLifecyclePollRunsItsReadsOffTheMainActor` and
+  `testStaleBackgroundResultIsDropped`. `refreshTelemetry()` (4 Hz) still reads on
+  the main actor.
 - **Native model helpers stay separated by responsibility.** `RecorderModel.swift`
   coordinates observable lifecycle/UI state; `RecorderSystemOps.swift` owns
   process, filesystem, clock, and polling effects; `RecorderRecords.swift` owns

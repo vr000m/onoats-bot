@@ -2167,6 +2167,75 @@ private func testMicAccessReachesTheModelAndBlocksOnlyWhenOff(_ root: URL) throw
                 "the background snapshot's mic access never reached the model")
 }
 
+/// A real `NativeSystemOps` over a temp directory whose `ps` is a stub that logs
+/// each call and answers after `delay` seconds, so the poll's blocking probe is
+/// observable.
+@MainActor
+private func makeBackgroundPollFixture(
+    _ root: URL, _ name: String, psDelay: Double
+) throws -> (model: RecorderModel, directory: URL, pidFile: URL, psLog: URL) {
+    let fm = FileManager.default
+    let base = root.appendingPathComponent(name)
+    let directory = base.appendingPathComponent("data")
+    try fm.createDirectory(
+        at: directory.appendingPathComponent(".active"), withIntermediateDirectories: true)
+    let cmdline = "onoats bot --fixture"
+    let psLog = base.appendingPathComponent("ps.log")
+    let script = base.appendingPathComponent("ps-stub.sh")
+    try """
+        #!/bin/sh
+        echo run >> '\(psLog.path)'
+        sleep \(psDelay)
+        printf '%s\\n' '\(cmdline)'
+        """.write(to: script, atomically: true, encoding: .utf8)
+    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+    let ops = NativeSystemOps()
+    ops.commandLineExecutable = script
+    ops.commandLineTimeout = 5
+    let defaults = UserDefaults(suiteName: "onoats.harness.background-poll")!
+    defaults.removePersistentDomain(forName: "onoats.harness.background-poll")
+    let model = RecorderModel(
+        systemOps: ops, userDefaults: defaults,
+        resolveDataDir: { directory }, startPolling: false)
+    let pidFile = directory.appendingPathComponent(".active/onoats.pid")
+    try "\(getpid())\nonoats-bot\n\(cmdline)\n1700000000.0\n"
+        .write(to: pidFile, atomically: true, encoding: .utf8)
+    return (model, directory, pidFile, psLog)
+}
+
+@MainActor
+private func testLifecyclePollRunsItsReadsOffTheMainActor(_ root: URL) throws {
+    let fixture = try makeBackgroundPollFixture(root, "bg-poll", psDelay: 0.6)
+    let model = fixture.model
+    try require(model.state == .stopped, "fixture model did not start stopped")
+    let began = Date()
+    for _ in 0..<5 { model.refreshInBackground() }
+    try require(Date().timeIntervalSince(began) < 0.3,
+                "the poll blocked the main actor on the ps probe")
+    try require(model.state == .stopped, "the poll applied before its reads finished")
+    try require(waitUntil(5) { model.state == .running(ours: false) },
+                "the background result never reached the model")
+    let runs = (try? String(contentsOf: fixture.psLog, encoding: .utf8))?
+        .split(separator: "\n").count ?? 0
+    try require(runs == 1, "ticks during an in-flight read were not coalesced (\(runs) ps runs)")
+}
+
+@MainActor
+private func testStaleBackgroundResultIsDropped(_ root: URL) throws {
+    let fixture = try makeBackgroundPollFixture(root, "bg-stale", psDelay: 0.6)
+    let model = fixture.model
+    model.refreshInBackground()  // gathers a live recorder (the pid file exists)
+    // The probe has started, so the pid file was already read as live.
+    try require(waitUntil(5) { FileManager.default.fileExists(atPath: fixture.psLog.path) },
+                "the background probe never started")
+    try FileManager.default.removeItem(at: fixture.pidFile)
+    model.refresh()  // an inline refresh sees it gone and bumps the generation
+    try require(model.state == .stopped, "inline refresh did not see the recorder gone")
+    _ = waitUntil(1.5) { false }  // the stale result arrives and must be dropped
+    try require(model.state == .stopped,
+                "a background result gathered before a newer refresh was applied over it")
+}
+
 func testAppVersionLabel() throws {
     try require(appVersionLabel(info: ["CFBundleShortVersionString": "1.7.2", "CFBundleVersion": "2"])
                 == "Onoats 1.7.2 (build 2)", "version and build")
@@ -2235,6 +2304,8 @@ struct RecorderModelHarness {
         try testStartIsImmediateWithNoPendingMicChange(root)
         try testMonitorStartIsIdempotentAndStopSilencesSets()
         try testMicAccessReachesTheModelAndBlocksOnlyWhenOff(root)
+        try testLifecyclePollRunsItsReadsOffTheMainActor(root)
+        try testStaleBackgroundResultIsDropped(root)
         try testGenerationCacheRequiresPidCommandAndPositiveEpoch(root)
         try testUnknownIdentityProbeKeepsTheLastProvenVerdict(root)
         try testConfigStoreReadIsBoundedAndNeverOverwritesUnreadable(root)
@@ -2244,6 +2315,7 @@ struct RecorderModelHarness {
             "onoats.harness.external", "onoats.harness.prestart",
             "onoats.harness.prestart-publication", "onoats.harness.telemetry",
             "onoats.harness.polling", "onoats.harness.audio-devices",
+            "onoats.harness.background-poll",
             "onoats.harness.deallocation-complete",
             "onoats.harness.generation-cache",
             "onoats.harness.deallocation-failed",
