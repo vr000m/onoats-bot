@@ -7,9 +7,10 @@ table, and `tests/test_status_json_contract_parity.py` fails CI if the two drift
 
 Non-zero exit happens only when no JSON can be produced (bad arguments, a crash).
 If assembling the report itself fails (for example the working directory was
-deleted), the command still prints one object with every key: arrays and keyed
-objects are empty, every other value is `null` whatever its type below, and
-`errors` holds one entry with `where` set to `status_json`.
+deleted), the command still prints one object with every key the presence rule
+below requires: arrays and keyed objects are empty, every other value is `null`
+whatever its type below (so `newest_session_file.value` is `null` and its children
+are absent), and `errors` holds one entry with `where` set to `status_json`.
 `--app-view` without `--json` is an argument error (exit 2). The human-text
 `onoats status` output is unchanged.
 
@@ -21,7 +22,9 @@ status file's `STATUS_SCHEMA_VERSION` (`src/onoats/status.py`) and starts at `1`
 - Additive-only within a version: new keys may appear, existing keys never change
   meaning.
 - Any removal, rename or meaning change bumps `schema_version`.
-- Keys are always present. A missing value is `null`, never an absent key.
+- Keys are always present. A missing value is `null`, never an absent key. The one
+  exception: the children of an `object|null` key (today only
+  `newest_session_file.value`) are present exactly when that key is an object.
 - Free text (`stt.endpoint.reason`, `errors[].reason`, `warnings.*.message`) may
   change within a version; match on the structured keys, not on the text.
 
@@ -58,7 +61,8 @@ status file's `STATUS_SCHEMA_VERSION` (`src/onoats/status.py`) and starts at `1`
   under `--app-view` (the app pins `ONOATS_DATA_DIR` to its own root, so evaluating
   the CLI rule over the app-view env would always agree by construction).
   `--data-dir X` overrides `data_root.cli` with source `flag:--data-dir`; `agree` is
-  recomputed and `data_root.app` is unaffected.
+  recomputed, `data_root.app` is unaffected, and no `data_root.cli` error is
+  reported for the env or config value the flag replaced.
 - **Two config-path rules.** The app reads the fixed `~/.config/onoats/config.toml`
   with its home taken from the user database (`pwd`), not `$HOME`, ignoring
   `XDG_CONFIG_HOME`. The recorder uses `$XDG_CONFIG_HOME/onoats/config.toml` over the

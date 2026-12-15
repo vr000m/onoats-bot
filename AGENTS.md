@@ -844,7 +844,8 @@ feature rather than failing a test you'd notice:
 
 - **The kickstart cooldown is process-wide and label-keyed**, not
   per-`WebSocketSTTService`-instance. It lives in `src/onoats/stt/launchd.py`
-  (a leaf module: no `runtime`/`status`/`dual` imports) so both the startup
+  (no `runtime`/`status`/`dual` imports; its one `onoats` import is
+  `onoats.config`, so it is not a true leaf, see Leaf modules) so both the startup
   preflight (`runtime._preflight_stt_ws`) and the live reconnect path
   (`websocket_stt_service._ensure_connected`) stamp the *same* registry.
   `dual.py` builds two instances (mic + system) against one physical server,
@@ -1051,7 +1052,8 @@ truth (`CONTRACT_KEYS`, `WARNING_BRANCH_KEYS`, `SCHEMA_VERSION`) and
 are easy to break:
 
 - **One JSON object, exit 0, errors inside it.** Non-zero only when no JSON can be
-  produced. Every key is always present (`null`, never absent); additive-only within
+  produced. Every key is always present (`null`, never absent), except the children
+  of an `object|null` key, present exactly when it is an object; additive-only within
   a version, anything else bumps `SCHEMA_VERSION` (independent of
   `STATUS_SCHEMA_VERSION`). If `build_status` itself raises, `cli._status_json`
   prints `status_json.failure_status` (built from `CONTRACT_KEYS`, so the keys
@@ -1099,7 +1101,8 @@ its scope; this list is a pointer, not the contract itself.
 
 - `src/onoats/stt/launchd.py` — `kickstart_stt_server()` (the
   `launchctl kickstart` shellout) and the shared, process-wide,
-  label-keyed kickstart cooldown/health registry.
+  label-keyed kickstart cooldown/health registry. The one exception to the
+  rule above: it imports `onoats.config` (see "Not leaves" below).
 - `src/onoats/stt/endpoint.py` — STT websocket endpoint selection
   (`select_endpoint`, `layer_ws_env`, `endpoint_kind`) over a caller-supplied env,
   shared by `runtime._resolve_stt_ws_target` and `status_json`. No `onoats`

@@ -16,6 +16,7 @@ import pytest
 
 from onoats import cli, effective, status, status_json
 from onoats.app_view import AppViewProbe
+from onoats.app_view import read_app_cli_path as _real_read_app_cli_path
 
 _CLEARED = (
     "ONOATS_DATA_DIR",
@@ -317,6 +318,24 @@ def test_app_view_keeps_a_caller_config_error_that_decided_data_root_cli(
     assert len(caller_errors) == (1 if reported else 0)
     config_errors = [e for e in obj["errors"] if e["where"] == "config"]
     assert len(config_errors) == (1 if same_file else 0)
+
+
+@pytest.mark.parametrize("app_view", [False, True])
+@pytest.mark.parametrize("flag", [None, "/tmp/flag"])
+def test_data_root_cli_resolver_error_is_reported_only_when_the_rule_decides(
+    home, monkeypatch, app_view, flag
+):
+    probe = _probe(home, env={"HOME": str(home)})
+    monkeypatch.setattr(status_json._app_view, "probe_app_view", lambda *a, **k: probe)
+    env = _env(home, ONOATS_DATA_DIR="~nosuchuserx/d")
+    obj = _build(home, env, app_view=app_view, data_dir_flag=flag)
+    cli_errors = [e for e in obj["errors"] if e["where"] == "data_root.cli"]
+    assert len(cli_errors) == (0 if flag else 1)
+    if flag:
+        assert obj["data_root"]["cli"] == {
+            "value": "/tmp/flag",
+            "source": "flag:--data-dir",
+        }
 
 
 def test_data_dir_flag_overrides_cli_value_and_recomputes_agree(home):
@@ -927,15 +946,49 @@ def test_deeply_nested_config_is_json_not_a_traceback(home, capsys, monkeypatch)
     assert any(e["where"] == "config" for e in obj["errors"])
 
 
+def _required_contract_paths(obj) -> set[str]:
+    """The contract's presence rule: every non-dynamic key, except the children of an
+    ``object|null`` key whose value is null."""
+
+    def value_at(key):
+        cur = obj
+        for part in key.split("."):
+            cur = cur[part]
+        return cur
+
+    null_parents = [
+        k
+        for k, t in status_json.CONTRACT_KEYS.items()
+        if t == "object|null" and value_at(k) is None
+    ]
+    return {
+        k
+        for k in status_json.CONTRACT_KEYS
+        if "*" not in k and not any(k.startswith(p + ".") for p in null_parents)
+    }
+
+
+@pytest.mark.parametrize("doc", ["empty", "populated", "failure"])
+def test_documents_carry_exactly_the_keys_the_presence_rule_requires(home, doc):
+    if doc == "failure":
+        obj = status_json.failure_status(RuntimeError("boom"))
+    elif doc == "populated":
+        data = home / "data"
+        (data / "sessions" / "pending").mkdir(parents=True)
+        (data / "sessions" / "pending" / "session_1.jsonl").write_text("{}")
+        obj = _build(home, _env(home, ONOATS_DATA_DIR=str(data)))
+        assert obj["newest_session_file"]["value"] is not None
+    else:
+        obj = _build(home)
+        assert obj["newest_session_file"]["value"] is None
+    present = {p for p in _flatten(obj) if "*" not in p}
+    assert present == _required_contract_paths(obj)
+
+
 def test_failure_status_carries_exactly_the_contract_keys():
     obj = status_json.failure_status(RuntimeError("boom"))
     paths = _flatten(obj)
-    nullable_parents = ("newest_session_file.value.",)
-    expected = {
-        k
-        for k in status_json.CONTRACT_KEYS
-        if "*" not in k and not k.startswith(nullable_parents)
-    } | {"errors.*.where", "errors.*.reason"}
+    expected = _required_contract_paths(obj) | {"errors.*.where", "errors.*.reason"}
     assert paths == expected
     assert obj["schema_version"] == status_json.SCHEMA_VERSION
     assert obj["errors"] == [{"where": "status_json", "reason": "boom"}]
@@ -1062,15 +1115,41 @@ def test_app_cli_path_without_app_view_uses_read_app_cli_path(home, monkeypatch)
 
 
 @pytest.mark.parametrize(
-    "note", ["defaults-unset-or-failed:rc=1", "defaults-empty", "not-macos"]
+    ("platform", "result", "is_error"),
+    [
+        ("linux", None, False),
+        ("darwin", "unset", False),
+        ("darwin", "empty", False),
+        ("darwin", "value", False),
+        ("darwin", "timeout", True),
+        ("darwin", "spawn-failed", True),
+    ],
 )
-def test_app_cli_path_default_fallback_adds_no_error(home, monkeypatch, note):
-    monkeypatch.setattr(
-        status_json._app_view,
-        "read_app_cli_path",
-        lambda caller_env=None, **kw: (effective.Resolved("/d", "app-default"), note),
+def test_app_cli_path_note_from_the_real_reader_is_classified(
+    home, monkeypatch, platform, result, is_error
+):
+    from onoats import app_view
+
+    results = {
+        "unset": app_view.RunResult(1, ""),
+        "empty": app_view.RunResult(0, "\n"),
+        "value": app_view.RunResult(0, "/opt/onoats\n"),
+        "timeout": app_view.RunResult(None, timed_out=True, error="timeout"),
+        "spawn-failed": app_view.RunResult(None, error="spawn-failed:OSError"),
+    }
+    real = _real_read_app_cli_path(
+        {"HOME": str(home)},
+        runner=lambda argv, env, timeout: results[result],
+        home=str(home),
+        platform=platform,
     )
-    assert not [e for e in _build(home)["errors"] if e["where"] == "view.app_cli_path"]
+    monkeypatch.setattr(
+        status_json._app_view, "read_app_cli_path", lambda *a, **k: real
+    )
+    errs = [e for e in _build(home)["errors"] if e["where"] == "view.app_cli_path"]
+    assert errs == (
+        [{"where": "view.app_cli_path", "reason": real[1]}] if is_error else []
+    )
 
 
 def test_app_cli_path_failure_note_is_an_error(home, monkeypatch):

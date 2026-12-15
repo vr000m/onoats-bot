@@ -19,8 +19,9 @@ process environment as it was BEFORE ``cli.main`` ran ``_apply_config_data_dir()
 ``cli._identity_checked_liveness`` (the identity-checked pid helpers live in ``cli``).
 
 ``failure_status(exc) -> dict``: the last-resort object when ``build_status``
-itself raised: every non-dynamic ``CONTRACT_KEYS`` path present, objects nested,
-arrays and keyed objects empty, every other value ``null``, and one ``errors``
+itself raised: every non-dynamic ``CONTRACT_KEYS`` path the presence rule requires,
+objects nested, arrays and keyed objects empty, every other value ``null`` (so an
+``object|null`` key is ``null`` and its children are absent), and one ``errors``
 entry ``{"where": "status_json", "reason": <redacted text>}``.
 
 ``render(obj) -> str``: the exact stdout text (one JSON object plus a newline).
@@ -29,7 +30,8 @@ Constants (pinned by tests): ``SCHEMA_VERSION``, ``CONTRACT_KEYS`` (dotted key p
 type text), ``WARNING_BRANCH_KEYS``, ``ENDPOINT_KINDS``, ``ENDPOINT_KEYS``,
 ``DATA_ROOT_USED``, ``MAX_SESSION_SCAN_ENTRIES``.
 
-Rules: every key is always present (``null`` when there is no value); every
+Rules: every key is always present (``null`` when there is no value), except the
+children of an ``object|null`` key, present exactly when it is an object; every
 timestamp is ``{iso, epoch}`` or ``null``; every path is ``~``-expanded, absolute and
 lexically normalised (symlinks NOT resolved), and ``agree`` compares paths in that
 form. ``recorder.stopped_at`` and every ``warning_at`` are ``null`` until the status
@@ -403,6 +405,9 @@ def build_status(
     # under --app-view the pinned ONOATS_DATA_DIR would make it equal the app root
     # by construction, and the report exists to show when they differ.
     caller_snapshot = _effective.resolve_effective(caller_env)
+    # --data-dir decides data_root.cli, so a resolver failure of the CLI rule it
+    # replaced is not a failure of anything reported.
+    report_cli_rule_errors = not data_dir_flag
     probe: _app_view.AppViewProbe | None = None
     if app_view:
         probe = _app_view.probe_app_view(caller_env, app_data_root=app_root.value)
@@ -411,14 +416,15 @@ def build_status(
         # precedence; --data-dir overrides it) is otherwise lost, unless the
         # recorder snapshot already reports the same failure of the same file.
         caller_config_decides = (
-            not data_dir_flag and caller_snapshot.config_decides_data_root_cli
+            report_cli_rule_errors and caller_snapshot.config_decides_data_root_cli
         )
         same_config = (
             caller_snapshot.config_path.value == recorder_snapshot.config_path.value
         )
         for err in caller_snapshot.errors:
             if err["where"] == _effective.WHERE_DATA_ROOT_CLI:
-                errors.append(err)
+                if report_cli_rule_errors:
+                    errors.append(err)
             elif (
                 err["where"] in _effective.CONFIG_ERROR_WHERES
                 and caller_config_decides
@@ -433,7 +439,11 @@ def build_status(
                 )
     else:
         recorder_snapshot = caller_snapshot
-    errors.extend(recorder_snapshot.errors)
+    errors.extend(
+        err
+        for err in recorder_snapshot.errors
+        if report_cli_rule_errors or err["where"] != _effective.WHERE_DATA_ROOT_CLI
+    )
 
     cli_root = caller_snapshot.data_root_cli
     legacy_used = caller_snapshot.legacy_env_used
@@ -454,11 +464,7 @@ def build_status(
         cli_path, cli_note = probe.app_cli_path, probe.cli_path_note
     else:
         cli_path, cli_note = _app_view.read_app_cli_path(caller_env)
-    # An unset or empty ``cliPath`` is the app's own default, not a failure
-    # (``RecorderModel.cliPath`` treats an empty override as absent).
-    if cli_note and not cli_note.startswith(
-        ("defaults-unset", "defaults-empty", "not-macos")
-    ):
+    if cli_note and not _app_view.is_benign_cli_path_note(cli_note):
         note("view.app_cli_path", cli_note)
 
     legacy_socket = Path(os.path.expanduser(_endpoint.DEFAULT_LEGACY_SOCKET))

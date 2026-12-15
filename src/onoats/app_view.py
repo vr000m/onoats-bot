@@ -26,8 +26,14 @@ the ``cliPath`` read alone, for ``status --json`` without ``--app-view``.
 ``env_keys`` (sorted tuple of the keys in ``env``), ``launchctl`` (status string, see
 below), ``shadowed`` (sorted tuple of pinned keys for which launchctl reported a
 value that was ignored), ``app_cli_path`` (``effective.Resolved``), ``cli_path_note``
-(reason text when ``cliPath`` fell back to the default through a failure, else
-``None``), ``notes`` (tuple of human-readable skip/failure details).
+(reason text whenever ``cliPath`` fell back to the default, else ``None``), ``notes``
+(tuple of human-readable skip/failure details).
+
+``is_benign_cli_path_note(note) -> bool``: the one classifier of a ``cliPath`` note.
+True for the fallbacks that are the app's own default rather than a failure
+(``CLI_PATH_NOTE_NOT_MACOS``, ``CLI_PATH_NOTE_EMPTY``, a note starting with
+``CLI_PATH_NOTE_UNSET_PREFIX``); ``RecorderModel.cliPath`` treats an empty override
+as absent.
 
 launchctl status vocabulary (exactly, ``LAUNCHCTL_VOCABULARY``): ``ok`` |
 ``skipped:<reason>`` | ``skipped:partial:<keys-or-deadline>`` | ``not-requested``.
@@ -72,6 +78,10 @@ DEFAULTS_PATH = "/usr/bin/defaults"
 APP_BUNDLE_ID = "net.varunsingh.onoats"
 CLI_PATH_KEY = "cliPath"
 DEFAULT_CLI_RELATIVE = ".local/bin/onoats"
+
+CLI_PATH_NOTE_NOT_MACOS = "not-macos"
+CLI_PATH_NOTE_EMPTY = "defaults-empty"
+CLI_PATH_NOTE_UNSET_PREFIX = "defaults-unset-or-failed:"
 
 CALL_TIMEOUT_SEC = 2.0
 OVERALL_TIMEOUT_SEC = 8.0
@@ -427,7 +437,7 @@ def _read_cli_path(
 ) -> tuple[Resolved, str | None]:
     default = Resolved(os.path.join(home, DEFAULT_CLI_RELATIVE), "app-default")
     if not macos:
-        return default, "not-macos"
+        return default, CLI_PATH_NOTE_NOT_MACOS
     if _tool_missing(defaults_path) and runner is _default_runner:
         return default, "defaults-missing"
     if timeout <= 0:
@@ -441,15 +451,21 @@ def _read_cli_path(
         return default, f"defaults-{result.error}"
     if result.returncode != 0:
         # `defaults read` exits non-zero for an unset key; the app uses its default.
-        return default, f"defaults-unset-or-failed:rc={result.returncode}"
+        return default, f"{CLI_PATH_NOTE_UNSET_PREFIX}rc={result.returncode}"
     value = _clean_value(result.stdout).strip()
     if not value:
-        return default, "defaults-empty"
+        return default, CLI_PATH_NOTE_EMPTY
     return (
         Resolved(
             normalize_path(value, home), f"defaults:{APP_BUNDLE_ID}[{CLI_PATH_KEY}]"
         ),
         None,
+    )
+
+
+def is_benign_cli_path_note(note: str) -> bool:
+    return note in (CLI_PATH_NOTE_NOT_MACOS, CLI_PATH_NOTE_EMPTY) or note.startswith(
+        CLI_PATH_NOTE_UNSET_PREFIX
     )
 
 
