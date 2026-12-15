@@ -41,7 +41,7 @@ Decisions already taken with the owner (grill, 2026-12-14):
    stamping (Phases 4-5). PR 2 is stacked on PR 1 (own branch
    `feature/status-stamps-heartbeat`, cut after PR 1 merges); in PR 1,
    `recorder.stopped_at` and every `warning_at` are `null` and documented so.
-   Phase 4 touches no PR 1 file and may be cut as its own small PR earlier.
+   Phase 4 has no hunks that conflict with PR 1 and may be cut as its own small PR earlier.
 4. Config resolution under `--app-view`: no refactor of `OnoatsConfig`.
    `effective.py` imports `onoats.config` and runs it under a temporarily swapped,
    scrubbed `os.environ` (one context manager, restored in `finally`, CLI-only),
@@ -52,6 +52,17 @@ Decisions already taken with the owner (grill, 2026-12-14):
    only bare `SILENCE_TIMEOUT_SEC`). Out of scope: recorded as an adjacent defect,
    its current behaviour (including the heartbeat clamp) pinned by a test, and
    koda is told.
+7. Runtime blocks (`recorder`, `status_file`, `newest_session_file`, `warnings`)
+   read the CLI-rule data root by default (`--data-dir` overrides) and the app-rule
+   root under `--app-view`; `data_root.used` (`cli` or `app`) names it, and tests
+   cover `agree=false` in both modes.
+8. launchctl status vocabulary stays closed: `ok | skipped:<reason> |
+   not-requested`. A per-key failure or an overall-deadline hit is
+   `skipped:partial:<keys or deadline>` (values that were read are still used).
+9. Round-2 mechanical rulings: the endpoint leaf raises and only `status_json`
+   converts to `unresolved`; the heartbeat detector no longer reads env itself;
+   the first terminal `stopped_at` wins; app-pinned keys are applied last in the
+   app-view env.
 
 Facts that shape the design (verified in the working tree, 2026-12-14):
 
@@ -162,21 +173,31 @@ PR 1 — `onoats status --json [--app-view]` (read-only):
     database (`pwd`), not `$HOME`. Recorder rule = the Python rule evaluated over
     the app-view env, so a launchctl `XDG_CONFIG_HOME` applies.
   - `data_root`: `{cli: {value, source}, app: {value, source}, agree: bool,
-    legacy_env_used: bool}`. `legacy_env_used` is true when `KODA_DATA_DIR`
-    decided the CLI value. The app value mirrors the app's line parser (literal
+    used: "cli"|"app", legacy_env_used: bool}`. `used` names the root the runtime
+    blocks below were read from: the CLI-rule root by default (`--data-dir`
+    overrides it) and the app-rule root under `--app-view`. `legacy_env_used` is
+    true when `KODA_DATA_DIR` decided the CLI value. The app value mirrors the app's line parser (literal
     `'...'` strings, empty `data_dir` treated as unset), with tests for each case.
   - `category_set`, `stt.service`: `{value, source}`; the source names the file or
     env that decided it (the recorder rule's file, so a consumer edits the right
-    one).
-  - `stt.endpoint`: `{kind: uds, path, source}`, `{kind: tcp, host, port, source}`,
-    `{kind: uri, display_uri, source}` (`display_uri` redacted and query-stripped
-    via `_redact.display_uri`), or `{unresolved: <reason>}`. Resolved only when the
-    effective `stt.service` is `websocket` (as the recorder does); otherwise
-    `{unresolved: "stt.service is <x>"}`. Plus `stt.legacy_socket_present`.
+    one). If config cannot be loaded, `stt.service.value` is the built-in default
+    (`whisper`, source `default`) and the failure is listed in the top-level
+    `errors` array (`[{where, reason}]`, always present); `stt.service.value` is
+    never `null`.
+  - `stt.endpoint`: one fixed key set `{kind, path, host, port, display_uri,
+    source, reason}`, with `kind` one of `uds`, `tcp`, `uri`, `unresolved` and every
+    field not applicable to that kind `null` (`display_uri` is redacted and
+    query-stripped via `_redact.display_uri`; `reason` is free text, set only for
+    `unresolved`). Resolved only when the effective `stt.service` is `websocket`
+    (as the recorder does); otherwise `kind: unresolved, reason: "stt.service is
+    <x>"`. A lone port (no host, socket or URI) is `kind: unresolved, reason:
+    "incomplete endpoint: port without host"`. Plus `stt.legacy_socket_present`.
   - `recorder`: `running`, `pid` (identity-checked as in `_cmd_status`),
     `stopped_at` (`null` in PR 1).
   - `status_file`: `path`, `mtime`.
-  - `newest_session_file`: `{path, mtime, truncated}` or `null`. Scans the four
+  - `newest_session_file`: `{value, reason}` where `value` is `{path, mtime,
+    truncated}` or `null` and `reason` explains a `null` (empty queue, scan error).
+    Scans the four
     queue subdirs `pending`, `claimed`, `done`, `failed` (not `.active/`) with a
     bounded entry count; `truncated: true` when the bound cut the scan.
   - `warnings`: `{branches: {<key>: {message, warning_at, known}}, unparsed: <str|null>}`.
@@ -185,8 +206,11 @@ PR 1 — `onoats status --json [--app-view]` (read-only):
     shows an empty `warnings`. `warning_at` is `null` until PR 2.
   - `onoats`: `version`; `commit_id` (`null`, never absent, for any install without
     a VCS `direct_url.json`).
-  - `view`: `app_view: bool`, `env_keys` supplied, `launchctl` (`ok` or
-    `skipped:<reason>`), `app_cli_path: {value, source}` (the CLI the app runs: the
+  - `view`: `app_view: bool`, `env_keys` supplied, `launchctl` (`ok`,
+    `skipped:<reason>` or `not-requested`; any per-key failure or deadline hit is
+    `skipped:partial:<keys or deadline>`, with the values that were read still
+    used), `shadowed` (launchctl values ignored because the app pins that key, i.e.
+    `AUDIO_SOURCE` and `ONOATS_DATA_DIR`), `app_cli_path: {value, source}` (the CLI the app runs: the
     `cliPath` default in the app's defaults domain, else `~/.local/bin/onoats`).
     `launchctl getenv` reports the calling process's bootstrap domain, so run it
     from the GUI session; this is documented in the contract page.
@@ -208,8 +232,10 @@ PR 1 — `onoats status --json [--app-view]` (read-only):
 - `--app-view` resolves every value as Onoats.app launched by launchd would see
   it. The env is built deny-by-default: start from an EMPTY mapping; copy only
   `HOME`, `USER`, `LOGNAME`, `TMPDIR` from the caller; set `PATH=/usr/bin:/bin`;
-  set `AUDIO_SOURCE=socket` (as the app does, `RecorderModel.swift:477`); then add
-  values reported by `launchctl getenv` for a fixed allowlist of keys. Nothing else
+  then add values reported by `launchctl getenv` for a fixed allowlist of keys;
+  then apply the keys the app pins last, as `RecorderModel.swift:476-479` does:
+  `AUDIO_SOURCE=socket` and `ONOATS_DATA_DIR=<data_root.app.value>` (a launchctl
+  value for either is reported in `view.shadowed`). Nothing else
   from the caller's env passes (this also covers `AUDIO_SOURCE`,
   `MIC_INPUT_DEVICE`, `SILENCE_TIMEOUT_SEC`, `STT_SERVICE` and every other name
   config reads, none of which match a prefix scrub). `KODA_DATA_DIR` is
@@ -226,9 +252,17 @@ PR 1 — `onoats status --json [--app-view]` (read-only):
   policy matches the intended allowlist.
 - `effective.py` imports `onoats.config` and evaluates it under a swapped, scrubbed
   `os.environ` (restored in `finally`); it is not a stdlib-only leaf and is not
-  labelled one. The STT endpoint selection goes in the leaf `stt/endpoint.py`
-  (no `onoats` imports; parameters, not module globals, for the legacy socket and
-  default host/port) so `runtime` and `status_json` share one implementation.
+  labelled one. Every read (config properties, `_ws_env` layering, the endpoint
+  resolution) happens inside the `with` block, and the context manager returns a
+  plain resolved snapshot (values plus sources), never an `OnoatsConfig` or any
+  object that reads env later; a test reads the snapshot after the block exits.
+  The `launchctl` and `defaults` spawns run BEFORE the swap (it changes the
+  process environment). The STT endpoint selection goes in the leaf
+  `stt/endpoint.py` (no `onoats` imports; parameters, not module globals, for the
+  legacy socket and default host/port) so `runtime` and `status_json` share one
+  implementation. The leaf raises on invalid input (for example a non-numeric
+  `STT_WS_PORT`, as `resolve_endpoint_from_env` does today); the recorder lets that
+  propagate unchanged, and only `status_json` converts it to `kind: unresolved`.
 - Importing `onoats.cli` and `onoats.status_json` must not import pipecat, mlx,
   `stt_server` or `websockets` (checked in `tests/test_onoats_imports.py`
   subprocess-style). `stt_server` is imported lazily, only when a websocket
@@ -250,6 +284,12 @@ PR 2 — heartbeat and warning stamps (stacked on PR 1):
   of `<= 0`, deliberately. `cfg.audio_heartbeat_sec` / `_tuning_float` is not the
   resolver for the env layers. Document in AGENTS.md, `docs/configuration.md` and
   the config docstring that 0 does not disable the heartbeat.
+- Non-finite values (`nan`, `inf`) count as non-numeric. `DualSilenceDetector`
+  no longer reads env itself: `heartbeat_threshold=None` means the built-in 120 s
+  with no env read (the resolver owns every layer; `dual.py` is the only
+  constructor). The resolver runs in `RecorderSessionConfig.capture()`, which
+  `__main__.py:161` (single-input recorder) also calls, so a bad env value logs its
+  WARNING there too even though that recorder ignores it; accepted.
 - The heartbeat clamp (threshold `>=` silence timeout -> half the timeout) is
   unchanged; the silence timeout is still read only from bare `SILENCE_TIMEOUT_SEC`
   (adjacent dead config key, out of scope); a test pins the current clamp behaviour.
@@ -262,10 +302,17 @@ PR 2 — heartbeat and warning stamps (stacked on PR 1):
   branch's message is set or changes (an unchanged re-set keeps the original time)
   and drops it when the branch clears. `write_running(warning=...)` stamps the
   branches it sets and carries existing `warning_at` entries forward together with
-  the branches it carries. Every writer that sets `running=False` stamps
-  `stopped_at` (`write_stopped`, `write_prestart_failure`, `stamp_supervisor_failure`)
-  and leaves `warning` and `warning_at` untouched. A branch present in `warning`
-  without a `warning_at` entry reports `warning_at: null`.
+  the branches it carries. `write_stopped` stamps `stopped_at` and leaves
+  `warning` and `warning_at` untouched. `stamp_supervisor_failure` keeps an
+  existing `stopped_at` (the first terminal stamp wins, matching the native
+  first-terminal-event rule) and stamps only when absent. `write_prestart_failure`
+  and `write_prestart_waiting` build fresh records: empty `warning_at`;
+  `write_prestart_failure` stamps `stopped_at`, and the waiting note surfaces
+  through `unparsed` with no time. "Unchanged" compares the sanitized message
+  (`format_warning_branch` output, which rewrites `"; "`), in `set_warning_branch`
+  and for a branch carried by `write_running`. A branch present in `warning` with
+  no `warning_at` entry reports `warning_at: null`. `StatusRecord` is frozen but
+  gains a mutable `dict` field, making it unhashable; nothing hashes it today.
 - Swift: `RecorderRecords.swift` gains `warning_at: [String: Double]?` and
   `stopped_at: Double?`, in the same order as the Python fields
   (`test_status_record_fields_match_swift` pins it); the menu bar does not use them.
@@ -315,12 +362,12 @@ data-dir rule; making 0 disable the heartbeat; wiring `[tuning].silence_timeout_
 ### Phase 1: Effective-value resolvers (PR 1)
 
 **Impl files:** `src/onoats/effective.py, src/onoats/stt/endpoint.py, src/onoats/runtime.py, src/onoats/init.py`
-**Test files:** `tests/test_effective.py, tests/test_stt_endpoint.py, tests/test_runtime_preflight.py, tests/test_recording_integration.py`
+**Test files:** `tests/test_effective.py, tests/test_stt_endpoint.py, tests/test_runtime_preflight.py`
 **Test command:** `uv run pytest tests/test_effective.py tests/test_stt_endpoint.py tests/test_runtime_preflight.py -q`
 **Goal:** Every reported value is computed by one owner, and the STT endpoint selection has exactly one implementation shared with the recorder, with recorder behaviour unchanged.
 
-- New `onoats/stt/endpoint.py` leaf (no `onoats` imports): endpoint selection and default (explicit endpoint > `STT_WS_DEFAULT_SOCKET` > live legacy socket > `127.0.0.1:9565`) over a caller-supplied env; the legacy socket path and default host/port are parameters with module defaults. `runtime._resolve_stt_ws_target` calls it passing `runtime._LEGACY_STT_WS_SOCKET` at call time (so the monkeypatches at `tests/test_runtime_preflight.py:2663,2685,2696` keep working) and keeps its cleartext-token warning and token read. Callers `runtime.py:109`, `init.py:248-257` and `tests/test_recording_integration.py:2287` keep working. `stt_server` imported lazily; failure returns an unresolved result.
-- New `onoats/effective.py` (imports `onoats.config`; not a leaf): context manager that runs `OnoatsConfig` under a swapped, scrubbed `os.environ` (restored in `finally`); pure helpers for the app-rule config path and data root (home from `pwd`; mirror of the Swift line parser for `[storage].data_dir`) and the CLI-rule data root from a pre-apply env snapshot.
+- New `onoats/stt/endpoint.py` leaf (no `onoats` imports): endpoint selection and default (explicit endpoint > `STT_WS_DEFAULT_SOCKET` > live legacy socket > `127.0.0.1:9565`) over a caller-supplied env; the legacy socket path and default host/port are parameters with module defaults. `runtime._resolve_stt_ws_target` calls it passing `runtime._LEGACY_STT_WS_SOCKET` at call time (so the monkeypatches at `tests/test_runtime_preflight.py:2663,2685,2696` keep working) and keeps its cleartext-token warning and token read. Callers `runtime.py:109`, `init.py:248-257` and `tests/test_recording_integration.py:2287` keep working (the last is covered by the full suite, not this phase's command). `stt_server` imported lazily; failure returns an unresolved result.
+- New `onoats/effective.py` (imports `onoats.config`; not a leaf): context manager that runs `OnoatsConfig` under a swapped, scrubbed `os.environ` (restored in `finally`) and returns a plain resolved snapshot, with every read inside the block; pure helpers for the app-rule config path and data root (home from `pwd`; mirror of the Swift line parser for `[storage].data_dir`) and the CLI-rule data root from a pre-apply env snapshot.
 - Table-driven parity tests over env x config x legacy-socket states: `category_set`, `stt_service`, `data_dir`, ws_* values and endpoint vs `OnoatsConfig` / `runtime` under the real env.
 - Behaviour of the recorder must be unchanged (existing preflight tests stay green).
 
@@ -331,7 +378,7 @@ data-dir rule; making 0 disable the heartbeat; wiring `[tuning].silence_timeout_
 **Test command:** `uv run pytest tests/test_app_view.py -q`
 **Goal:** The app-view environment is built deny-by-default and the launchctl and defaults spawns satisfy the process-boundary checklist.
 
-- Build the env from an empty mapping (rules in Requirements). `launchctl getenv KEY` per allowlisted key; the allowlist is derived from an AST scan of string literals read as env names in `config/__init__.py` (the config module's env names, e.g. `ONOATS_DATA_DIR`, `ONOATS_CATEGORIES`, `ONOATS_AUDIO_HEARTBEAT_SEC`, `ONOATS_DIARIZATION*`, `ONOATS_SPEAKER_ME/THEM`, `STT_SERVICE`, `STT_MODEL`, `STT_LANGUAGE`, `STT_WS_*`, `STT_LAUNCHD_LABEL`, `MIC_INPUT_DEVICE`, `SYSTEM_INPUT_DEVICE`, `SILENCE_TIMEOUT_SEC`, `SEGMENT_HINT_THRESHOLD`) plus `STT_WS_DEFAULT_SOCKET`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, minus an explicit exclusion list (`STT_WS_TOKEN` and any API-key name, the per-Start supervisor keys `ONOATS_CAPTURER_*`, `ONOATS_MIC_SOCKET`, `ONOATS_SYSTEM_SOCKET`, and `KODA_DATA_DIR`). A test fails when a config env name is on neither list. One shared deadline; each call bounded; empty output means unset.
+- Build the env from an empty mapping (rules in Requirements), applying the app-pinned keys last and recording shadowed launchctl values. `launchctl getenv KEY` per allowlisted key, run before any env swap; the allowlist is derived from an AST scan of `config/__init__.py` that recognises exactly these forms: the first argument of `_env_or` / `_env_or_with_source` / `_source_of`, the second argument of `_tuning_float`, `"NAME" in os.environ`, and `os.environ.get("NAME")` / `os.getenv("NAME")` with a literal (a variable argument at `config/__init__.py:575` is listed by hand); config keys such as `"audio_heartbeat_sec"` must not be picked up (the config module's env names, e.g. `ONOATS_DATA_DIR`, `ONOATS_CATEGORIES`, `ONOATS_AUDIO_HEARTBEAT_SEC`, `ONOATS_DIARIZATION*`, `ONOATS_SPEAKER_ME/THEM`, `STT_SERVICE`, `STT_MODEL`, `STT_LANGUAGE`, `STT_WS_*`, `STT_LAUNCHD_LABEL`, `MIC_INPUT_DEVICE`, `SYSTEM_INPUT_DEVICE`, `SILENCE_TIMEOUT_SEC`, `SEGMENT_HINT_THRESHOLD`) plus `STT_WS_DEFAULT_SOCKET`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, minus an explicit exclusion list (`STT_WS_TOKEN` and any API-key name, the per-Start supervisor keys `ONOATS_CAPTURER_*`, `ONOATS_MIC_SOCKET`, `ONOATS_SYSTEM_SOCKET`, and `KODA_DATA_DIR`). A test fails when a config env name is on neither list. One shared deadline; each call bounded; empty output means unset; a per-key failure or deadline hit yields `skipped:partial:<detail>`.
 - `/usr/bin/defaults read net.varunsingh.onoats cliPath` through the same bounded runner (argv only).
 - Own runner and env builder (no import of `stt/launchd.py`).
 - Non-macOS or missing `/bin/launchctl` or `/usr/bin/defaults`: skip with a recorded reason, not an error.
@@ -346,33 +393,33 @@ data-dir rule; making 0 disable the heartbeat; wiring `[tuning].silence_timeout_
 **Goal:** One JSON object, exit 0 with errors inside it, no heavy imports, human `onoats status` byte-identical.
 
 - `main()` snapshots the env before `_apply_config_data_dir()`; `_cmd_status` gains `--json` and `--app-view` (the latter requires the former) and keeps the human path untouched. `status_json.py` assembles the object from Phases 1-2 plus `status.read_status` / `resolve_liveness` and a public wrapper `status.parse_warning_branches` over `_parse_warning_branches`.
-- Newest session file: bounded scan of the four queue subdirs with a `truncated` flag; failure reports `null` with a reason.
+- Runtime blocks read from `data_root.used` (CLI root by default, app root under `--app-view`); tests cover `agree=false` in both modes. Newest session file: bounded scan of the four queue subdirs with a `truncated` flag; an empty queue or failure reports `value: null` with a `reason`.
 - Contract page and parity test (key table vs module constants). The page pins: the `schema_version` policy, the path-comparison rule, the timestamp shape, the closed warning-branch key set (test compares it to the producers: `cli` capturer events and `status.stt_branch`), `commit_id: null` for non-VCS installs, the `init --categories` replace semantics, the two data-root and two config-path rules, and the launchctl domain caveat.
 - `recorder.stopped_at` and `warnings.*.warning_at` are rendered `null` in this PR.
 - No heartbeat claim in the docs here: Phase 4 owns the `docs/configuration.md` `[tuning]` note, so the PR order does not matter. Update AGENTS.md (the new contract, leaf modules list) and CHANGELOG.
 
-### Phase 4: Heartbeat wiring (PR 2; shares no source or test file with PR 1, may ship alone)
+### Phase 4: Heartbeat wiring (PR 2; no hunks conflicting with PR 1, may ship alone)
 
 **Impl files:** `src/onoats/processors/dual_silence_detector.py, src/onoats/dual.py, src/onoats/runtime.py, src/onoats/config/__init__.py, docs/configuration.md, AGENTS.md, CHANGELOG.md`
 **Test files:** `tests/test_heartbeat_threshold.py, tests/test_dual_socket_source.py, tests/test_config.py`
 **Test command:** `uv run pytest tests/test_heartbeat_threshold.py tests/test_dual_socket_source.py tests/test_config.py -q`
 **Goal:** The config key stops being dead without changing behaviour for any existing install (config `0.0` still yields 120 s).
 
-- One per-layer resolver (precedence in Requirements) feeding `RecorderSessionConfig.heartbeat_sec`, captured once per Start; `dual.py` passes it to `DualSilenceDetector`; the detector's own env read becomes the legacy layer inside the resolver.
+- One per-layer resolver (precedence in Requirements) feeding `RecorderSessionConfig.heartbeat_sec`, captured once per Start; `dual.py` passes it to `DualSilenceDetector`; the detector stops reading env (`None` means 120 s) and the bare `AUDIO_HEARTBEAT_SEC` becomes the legacy layer inside the resolver; `nan`/`inf` count as non-numeric.
 - Tests (new `tests/test_heartbeat_threshold.py`): default 120 with config `0.0`; positive config takes effect; `ONOATS_AUDIO_HEARTBEAT_SEC` beats `AUDIO_HEARTBEAT_SEC` beats config; env `0`/non-numeric falls through to the next valid layer; one WARNING for non-numeric; clamp against the silence timeout unchanged; the value reaches the detector via the session config.
 - Docs: `docs/configuration.md` `[tuning]` note; adjacent dead key `silence_timeout_sec` recorded.
 
 ### Phase 5: Warning and stop stamps (PR 2, stacked on PR 1)
 
-**Impl files:** `src/onoats/status.py, native/onoats-menubar/Sources/RecorderRecords.swift, docs/status-json-contract.md, src/onoats/status_json.py, AGENTS.md, CHANGELOG.md`
+**Impl files:** `src/onoats/status.py, native/onoats-menubar/Sources/RecorderRecords.swift, native/onoats-menubar/Tests/RecorderModelHarness.swift, docs/status-json-contract.md, src/onoats/status_json.py, AGENTS.md, CHANGELOG.md`
 **Test files:** `tests/test_status_file.py, tests/test_native_contract_parity.py, tests/test_status_json.py`
 **Test command:** `uv run pytest tests/test_status_file.py tests/test_native_contract_parity.py tests/test_status_json.py -q`
 **Validation cmd:** `bash native/test_recorder_model.sh`
 **Goal:** `warning` survives a stop, is dated per branch, and every writer and reader of the record handles the new fields.
 
 - Add `warning_at` and `stopped_at` to `StatusRecord`, `read_status` parsing and the writers per the stamping rules in Requirements; schema stays 2.
-- Swift: add the two fields to `RecorderRecords.swift` in the same order as Python; add a harness case reading a record that contains them.
-- Tests per writer: `set_warning_branch` set/change/unchanged/clear; `write_running(warning=...)` and carry-forward; `stopped_at` from every `running=False` writer; `read_status` round-trip through `replace()`; a record with a warning but no `warning_at`.
+- Swift: add the two fields to `RecorderRecords.swift` in the same order as Python; add a harness case in `native/onoats-menubar/Tests/RecorderModelHarness.swift` (it builds records at ~L189-197) reading a record that contains them.
+- Tests per writer, including the per-writer rules in Requirements (fresh records, first-terminal `stopped_at` wins, sanitized-message comparison): `set_warning_branch` set/change/unchanged/clear; `write_running(warning=...)` and carry-forward; `stopped_at` from every `running=False` writer; `read_status` round-trip through `replace()`; a record with a warning but no `warning_at`.
 - `status --json` fills `recorder.stopped_at` and `warnings.branches.*.warning_at`; update the contract page and tests that asserted `null`.
 
 ## Technical Specifications
@@ -438,8 +485,8 @@ data-dir rule; making 0 disable the heartbeat; wiring `[tuning].silence_timeout_
 
 - `onoats status --json` prints one JSON object with the documented keys, exits 0 with errors inside it, and leaves `onoats status` output byte-identical.
 - `--app-view` builds its env from an empty mapping and reports launchctl-provided values with their sources; nothing else from the caller's env (including `AUDIO_SOURCE`, `STT_SERVICE`, `XDG_*`, `KODA_DATA_DIR`) reaches the resolvers.
-- `data_root` and `config_path` report both rules with sources and `agree`; `legacy_env_used` is set when `KODA_DATA_DIR` decided; a config-only data dir reports a `config:` source.
-- `stt.endpoint` covers `uds`, `tcp`, `uri` and `unresolved`; no secret or userinfo appears in any output; the launchctl and defaults spawns pass the process-boundary checklist with regression tests.
+- `data_root` and `config_path` report both rules with sources and `agree`; `data_root.used` names the root the runtime blocks read, in both modes; `legacy_env_used` is set when `KODA_DATA_DIR` decided; a config-only data dir reports a `config:` source.
+- `stt.endpoint` has one fixed key set covering `uds`, `tcp`, `uri` and `unresolved` (including a lone port); `stt.service.value` is never null; `view.launchctl` stays within `ok | skipped:* | not-requested`; no secret or userinfo appears in any output; the launchctl and defaults spawns pass the process-boundary checklist with regression tests.
 - Importing `onoats.cli` and `onoats.status_json` pulls in no pipecat, mlx, `stt_server` or `websockets` module.
 - Heartbeat: config `audio_heartbeat_sec` and `ONOATS_AUDIO_HEARTBEAT_SEC` take effect when positive, invalid layers fall through, and a `0.0` config behaves exactly as today (120 s).
 - A stopped record keeps `warning` and carries per-branch `warning_at` and `stopped_at` (epoch) from every writer; `STATUS_SCHEMA_VERSION` is still 2; Swift and Python record fields match; the menu bar harness passes with a record containing the new keys.
