@@ -18,18 +18,20 @@ Annotated tags exist from `v0.9.0` forward.
 ### Fixed
 
 - **The capturer no longer adds load to a slow `coreaudiod` while starting the
-  mic.** Start could take 9-11 s and occasionally 36-40 s, with `coreaudiod`
-  itself waiting on one internal lock. The capturer now (a) installs its
-  device-change listener, its first CoreAudio call, on the bounded bind thread
-  instead of the main thread, so a stall there reaches the 5 s guard and
-  `BindWatch`; (b) does not start the background retry bind while the first CoreAudio
-  call is still running or the first bind is merely slow (under 12 s), only
-  when the bind looks stuck; (c) skips the
-  post-start "is the default input still this device" round trip unless a
-  device-change notification arrived; and (d) reads the device name and UID
-  once instead of six times for the `capturing from` line and status event.
-  Capturer log lines now carry a local timestamp, and startup stages are
-  logged with their offset from launch.
+  mic, and a stalled first CoreAudio call is now visible.** Start could take
+  9-11 s and occasionally 36-40 s, with `coreaudiod` itself waiting on one
+  internal lock. The capturer now (a) installs its device-change listener, its
+  first CoreAudio call and the slow HAL client initialisation, on the bind thread
+  and logs a WARNING every 5 s while it is pending (cap 60 s), instead of
+  blocking the main thread silently; the system-audio start still waits for it,
+  so the mic reaches `AudioDeviceStart` before the tap as before; (b) does not
+  start the background retry bind while that call is running or the youngest
+  bind is under 12 s old, only when a bind looks stuck; (c) skips the post-start
+  "is the default input still this device" round trip unless a device-change
+  notification arrived (the counter is read before the lookup); and (d) reads the
+  device name and UID once instead of six times for the `capturing from` line
+  and status event. Capturer log lines now carry a local timestamp, and startup
+  stages are logged with their offset from launch.
 
 ## [1.7.2] - 2026-12-14
 

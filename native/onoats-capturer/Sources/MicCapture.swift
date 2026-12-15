@@ -220,6 +220,7 @@ final class MicCapture {
     // this process then waits on, so a retry bind started meanwhile only queues
     // behind it and doubles the requests to coreaudiod once it completes.
     private var halInitPending = false
+    private var loggedRetryHold = false  // rebindQueue only
 
     /// How long start() waits for the first bind before carrying on without it.
     /// AudioDeviceStart has been seen blocked >60 s in coreaudiod's IO-thread
@@ -233,6 +234,9 @@ final class MicCapture {
     /// sends its own requests into the same lock and finishes later than the
     /// first. Genuine stalls (40-60 s, 2026-09-25) still get a retry at 15 s.
     private static let stuckBindSec = 12.0
+    /// Hard cap on how long start() holds the system-audio start for the first
+    /// CoreAudio call (HAL client initialisation). Seen 10-27 s under load.
+    private static let halInitCapSec = 60.0
 
     // IOProc → worker handoff (same realtime constraint as SystemCapture:
     // the IO callback only memcpys; the worker resamples/chunks).
@@ -308,16 +312,28 @@ final class MicCapture {
         // device change) no longer wedges the main thread: start() returns,
         // the capturer reaches "streaming", and retries run in the background.
         //
-        // The device-change listener goes in on this same thread, BEFORE the
-        // first bind, so a default input change during a stalled bind can still
-        // trigger a rebind. It used to be installed on the main thread, but it is
-        // the capturer's first CoreAudio call and so pays for the HAL client's
-        // initialisation (a round trip per device; 2026-12-14 it blocked the main
-        // thread for ~27 s, before this bound and BindWatch could see it).
+        // Two phases, in this order, because the mic must reach AudioDeviceStart
+        // BEFORE main.swift creates the system tap (2026-09-26 bisect: tap first
+        // stalls the mic start for minutes):
+        //  1. The device-change listener install goes in first, on this thread, so
+        //     a default input change during a stalled bind can still trigger a
+        //     rebind. It is the capturer's first CoreAudio call and pays for the
+        //     HAL client's initialisation (a round trip per device; 10-27 s under
+        //     load, 2026-12-14). start() waits for it, logging every
+        //     startTimeoutSec so the stall is visible, up to halInitCapSec.
+        //  2. Only then does the startTimeoutSec bound on the bind itself begin,
+        //     exactly as when the install ran on the main thread.
         let outcome = InitialBindOutcome()
+        let halReady = DispatchSemaphore(value: 0)
         let done = DispatchSemaphore(value: 0)
+        // Set here, not on the thread, so a retry can never see "not pending"
+        // just because the thread has not been scheduled yet.
+        bindLock.lock()
+        halInitPending = true
+        bindLock.unlock()
         DispatchQueue.global().async { [self] in
             installDeviceListener()
+            halReady.signal()
             runTrackedBind {
                 do {
                     try bind()
@@ -327,6 +343,20 @@ final class MicCapture {
                 }
             }
             done.signal()
+        }
+        let halWaitStart = MonotonicClock.nowNanos()
+        while halReady.wait(timeout: .now() + Self.startTimeoutSec) == .timedOut {
+            let waited = Double(MonotonicClock.nowNanos() &- halWaitStart) / 1e9
+            logLine(
+                "WARNING mic: first CoreAudio call (device-change listener install) "
+                    + "still pending after \(Int(waited))s; holding the system-audio "
+                    + "start so the mic reaches AudioDeviceStart first")
+            if waited >= Self.halInitCapSec {
+                logLine(
+                    "ERROR mic: first CoreAudio call still pending after "
+                        + "\(Int(Self.halInitCapSec))s; continuing on paced silence")
+                break
+            }
         }
         if done.wait(timeout: .now() + Self.startTimeoutSec) == .timedOut {
             outcome.markTimedOut()
@@ -359,11 +389,17 @@ final class MicCapture {
         // A bind that is slow but not stuck is left to finish: duplicating it
         // adds load to a coreaudiod that is already the bottleneck. The same
         // attempt number is re-checked on the next tick.
-        if halInitIsPending() {
-            scheduleStallRetry(attempt: attempt)
-            return
-        }
-        if let age = oldestInFlightBindAgeSec(), age < Self.stuckBindSec {
+        // Judge by the YOUNGEST in-flight bind, so a retry that has just been
+        // started is also left to finish instead of being piled on every tick.
+        if halInitIsPending()
+            || (youngestInFlightBindAgeSec().map { $0 < Self.stuckBindSec } ?? false)
+        {
+            if !loggedRetryHold {
+                loggedRetryHold = true
+                logLine(
+                    "mic: retry bind held while the first CoreAudio call or a bind "
+                        + "under \(Int(Self.stuckBindSec))s is still running")
+            }
             scheduleStallRetry(attempt: attempt)
             return
         }
@@ -399,11 +435,11 @@ final class MicCapture {
         return try body()
     }
 
-    private func oldestInFlightBindAgeSec() -> Double? {
+    private func youngestInFlightBindAgeSec() -> Double? {
         bindLock.lock()
         defer { bindLock.unlock() }
-        guard let oldest = inFlightBinds.values.min() else { return nil }
-        return Double(MonotonicClock.nowNanos() &- oldest) / 1e9
+        guard let youngest = inFlightBinds.values.max() else { return nil }
+        return Double(MonotonicClock.nowNanos() &- youngest) / 1e9
     }
 
     private func halInitIsPending() -> Bool {
@@ -413,9 +449,6 @@ final class MicCapture {
     }
 
     private func installDeviceListener() {
-        bindLock.lock()
-        halInitPending = true
-        bindLock.unlock()
         defer {
             bindLock.lock()
             halInitPending = false
@@ -449,15 +482,20 @@ final class MicCapture {
     private func bind() throws -> Bool {
         let watch = BindWatch()
         defer { watch.finish() }
+        // Read the change counter BEFORE the lookup: a change that lands between
+        // the lookup and the commit then always shows as a changed count. Reading
+        // it after the lookup could miss a change that was notified in between,
+        // and the rebind that notification queued would discard itself behind
+        // this bind, leaving the mic on the old device.
+        bindLock.lock()
+        let changeAtLookup = defaultChangeCount
+        let listening = listenerInstalled
+        bindLock.unlock()
         watch.step("default input lookup")
         let device = defaultInputDeviceID()
         guard device != kAudioObjectUnknown else {
             throw CapturerError("no default input device")
         }
-        bindLock.lock()
-        let changeAtLookup = defaultChangeCount
-        let listening = listenerInstalled
-        bindLock.unlock()
 
         // The device's input-side stream format (what the IOProc will deliver).
         watch.step("stream format")
