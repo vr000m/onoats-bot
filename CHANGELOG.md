@@ -22,7 +22,8 @@ Annotated tags exist from `v0.9.0` forward.
   9-11 s and occasionally 36-40 s, with `coreaudiod` itself waiting on one
   internal lock. The capturer now (a) installs its device-change listener, its
   first CoreAudio call and the slow HAL client initialisation, on the bind thread
-  and logs a WARNING every 5 s while it is pending (cap 60 s), instead of
+  and logs a WARNING every 5 s while it is pending (the Start fails loudly at
+  60 s), instead of
   blocking the main thread silently; the system-audio start still waits for it,
   so the mic reaches `AudioDeviceStart` before the tap as before; (b) does not
   start the background retry bind while that call is running or the youngest

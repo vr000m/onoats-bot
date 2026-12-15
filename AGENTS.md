@@ -202,7 +202,7 @@ registry dep, not a git pin).
   quiet, 12-40 s when loaded), so `MicCapture` must not multiply requests or hide
   stalls. The first CoreAudio call (the device-change listener install, which
   pays for HAL client initialisation) runs on the first-bind thread and
-  `start()` waits for it, logging every 5 s up to 60 s, BEFORE the 5 s bind bound
+  `start()` waits for it, logging every 5 s and failing the Start loudly at 60 s, BEFORE the 5 s bind bound
   starts; the system tap is only created after that, because the mic must reach
   `AudioDeviceStart` first (2026-09-26 bisect). A retry bind is held while that
   call is pending or while the youngest bind is under `stuckBindSec` (12 s): a

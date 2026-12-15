@@ -352,10 +352,13 @@ final class MicCapture {
                     + "still pending after \(Int(waited))s; holding the system-audio "
                     + "start so the mic reaches AudioDeviceStart first")
             if waited >= Self.halInitCapSec {
-                logLine(
-                    "ERROR mic: first CoreAudio call still pending after "
-                        + "\(Int(Self.halInitCapSec))s; continuing on paced silence")
-                break
+                // Fail loud (the supervisor surfaces the start failure) rather
+                // than let the tap start ahead of the mic and leave a silent "me"
+                // branch. Before this change the main thread blocked here with no
+                // bound at all and the supervisor failed the Start after its wait.
+                throw CapturerError(
+                    "first CoreAudio call (device-change listener install) still "
+                        + "pending after \(Int(Self.halInitCapSec))s")
             }
         }
         if done.wait(timeout: .now() + Self.startTimeoutSec) == .timedOut {
