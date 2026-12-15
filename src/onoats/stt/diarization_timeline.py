@@ -422,6 +422,54 @@ def _inline_handler_runs_stt_once(tree: object) -> bool:
     return True
 
 
+def _is_speech_buffer_stop(node: object) -> bool:
+    """``self._speech_buffer.stop()``."""
+    import ast
+
+    return (
+        isinstance(node, ast.Call)
+        and not node.args
+        and not node.keywords
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "stop"
+        and _is_self_attr(node.func.value, "_speech_buffer")
+    )
+
+
+def _is_empty_segment_guard(stmt: object, segment_names: set[str]) -> bool:
+    """``if not segment: self._segment_count -= 1; return`` with no ``else``.
+
+    The one early exit pipecat 1.18 added besides the ``is_usable`` drop: a stop
+    with no audio kept (a turn spoken while muted) queues nothing, so no
+    ``run_stt`` call will pop the span the STT appended for it. The body must
+    be exactly the count decrement then a bare ``return``:
+    ``WebSocketSTTService._drop_span_of_empty_segment`` recognises the drop by
+    that decrement, so the probe pins the same two statements.
+    """
+    import ast
+
+    if not (
+        isinstance(stmt, ast.If)
+        and isinstance(stmt.test, ast.UnaryOp)
+        and isinstance(stmt.test.op, ast.Not)
+        and isinstance(stmt.test.operand, ast.Name)
+        and stmt.test.operand.id in segment_names
+        and not stmt.orelse
+        and len(stmt.body) == 2
+    ):
+        return False
+    count, ret = stmt.body
+    return (
+        isinstance(count, ast.AugAssign)
+        and isinstance(count.op, ast.Sub)
+        and _is_self_attr(count.target, "_segment_count")
+        and isinstance(count.value, ast.Constant)
+        and count.value.value == 1
+        and isinstance(ret, ast.Return)
+        and ret.value is None
+    )
+
+
 def _stop_handler_puts_one_segment(tree: object) -> bool:
     """True iff the VAD-stop handler puts its segment on EVERY stop it does not drop.
 
@@ -430,7 +478,11 @@ def _stop_handler_puts_one_segment(tree: object) -> bool:
     must be one top-level ``await self._segment_queue.put(<segment>)``
     statement (not under a branch or loop), and every ``return`` / ``raise``
     in the handler must sit in an ``if not self.is_usable:`` block - any
-    other early exit would leave the STT's span without a segment.
+    other early exit would leave the STT's span without a segment. The one
+    other exit allowed is pipecat 1.18's empty-segment guard
+    (:func:`_is_empty_segment_guard`), which the STT undoes itself, and only
+    when it precedes the put and tests the result of
+    ``self._speech_buffer.stop()``.
     """
     import ast
 
@@ -449,8 +501,23 @@ def _stop_handler_puts_one_segment(tree: object) -> bool:
 
     if sum(_is_put_stmt(stmt) for stmt in fn.body) != 1:
         return False
+    segment_names: set[str] = set()
+    seen_put = False
     for stmt in fn.body:
+        if _is_put_stmt(stmt):
+            seen_put = True
+            continue
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+            and _is_speech_buffer_stop(stmt.value)
+        ):
+            segment_names.add(stmt.targets[0].id)
+            continue
         if _is_usable_guard(stmt):
+            continue
+        if not seen_put and _is_empty_segment_guard(stmt, segment_names):
             continue
         if any(isinstance(n, (ast.Return, ast.Raise)) for n in ast.walk(stmt)):
             return False

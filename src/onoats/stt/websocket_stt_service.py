@@ -411,17 +411,40 @@ class WebSocketSTTService(SegmentedSTTService):
     # ------------------------------------------------------------------
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        count_before: int | None = None
         if self._stamp_segment_samples:
-            self._track_segment_span(frame)
+            count_before = self._track_segment_span(frame)
         await super().process_frame(frame, direction)
+        if count_before is not None:
+            self._drop_span_of_empty_segment(count_before)
 
-    def _track_segment_span(self, frame: Frame) -> None:
+    def _drop_span_of_empty_segment(self, count_before: int) -> None:
+        """Undo this stop's span when pipecat 1.18+ queued no segment for it.
+
+        A stop with no audio kept (a turn spoken while muted) returns early
+        after decrementing ``_segment_count``, so no ``run_stt`` call will pop
+        the span appended for it and every later span would pair with the
+        wrong segment. ``segmented_stt_orders_spans`` accepts only that exact
+        two-statement guard, so the decrement is the signal. The span is the
+        queue's tail: it was appended last, and a consumer only pops the head,
+        so it is still there unless its own segment ran. Older pipecat never
+        decrements, so this is a no-op there.
+        """
+        if getattr(self, "_segment_count", count_before) < count_before:
+            if self._span_queue:
+                self._span_queue.pop()
+
+    def _track_segment_span(self, frame: Frame) -> int | None:
         """Count samples and queue the VAD span BEFORE ``super()`` runs.
 
         The entry must be appended here, ahead of ``super().process_frame``:
         on pipecat <= 1.8 that call runs ``run_stt`` inline for a VAD-stop
         frame, so an entry appended afterwards would be missing when
         ``run_stt`` pops it.
+
+        Returns pipecat's segment count when this call appended a span for a
+        VAD stop (so ``process_frame`` can undo it, see
+        :meth:`_drop_span_of_empty_segment`), else ``None``.
         """
         counter = self._sample_counter
         if isinstance(frame, StartFrame):
@@ -447,7 +470,7 @@ class WebSocketSTTService(SegmentedSTTService):
             if not getattr(self, "is_usable", True):
                 # pipecat 1.9+ drops the segment of a service that can no
                 # longer work: no run_stt call will pop an entry.
-                return
+                return None
             if start is None:
                 logger.error(
                     f"{self.name}: VAD stop without a recorded VAD start; "
@@ -456,6 +479,8 @@ class WebSocketSTTService(SegmentedSTTService):
                 self._span_queue.append(None)
             else:
                 self._span_queue.append((start, end))
+            return getattr(self, "_segment_count", None)
+        return None
 
     # ------------------------------------------------------------------
     # STTService contract

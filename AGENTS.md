@@ -590,7 +590,9 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   `asyncio.Queue()` built in `__init__`, one handler task created by `start`,
   that handler as the queue's only reader, one unconditional segment `put`
   per VAD stop (only the `not self.is_usable` drop, which the STT mirrors,
-  may exit early; any other `put` is the `None` sentinel), the reader one
+  and pipecat 1.18's `if not segment: self._segment_count -= 1; return`, whose
+  span the STT undoes by seeing that decrement, may exit early; any other
+  `put` is the `None` sentinel), the reader one
   sentinel-ended loop of one exact shape whose `try` starts with the hand-off
   and whose other statements are inert in its own frame, and one `run_stt`
   reference in the whole class, in the reader or in the helper only the reader

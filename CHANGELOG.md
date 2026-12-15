@@ -15,6 +15,16 @@ Annotated tags exist from `v0.9.0` forward.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Diarization would refuse to start on pipecat 1.18.** 1.18 added an early
+  return to the VAD-stop handler for a stop that kept no audio (a turn spoken
+  while the STT is muted): it queues no segment, so the span onoats had already
+  recorded for that stop would have been paired with a later segment. The order
+  probe (`segmented_stt_orders_spans`) now accepts exactly that guard and the STT
+  drops the stranded span when it sees pipecat's segment count decrease. Any
+  looser early exit is still refused.
+
 ### Changed
 
 - The menu-bar Settings panel now shows the app version and build number

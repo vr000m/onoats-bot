@@ -336,6 +336,64 @@ def test_segment_dropped_by_an_unusable_service_leaves_no_span(monkeypatch):
     assert svc._vad_start_sample is None
 
 
+def _stub_pipecat_stop(monkeypatch, *, empty: bool) -> None:
+    """Stand in for pipecat 1.18's stop handler: an empty segment (a turn spoken
+    while muted) decrements ``_segment_count`` and queues nothing; otherwise the
+    count is untouched (pipecat <= 1.17 queues even an empty segment)."""
+
+    async def _process_frame(self, frame, direction):
+        if empty and isinstance(frame, VADUserStoppedSpeakingFrame):
+            self._segment_count -= 1
+
+    monkeypatch.setattr(SegmentedSTTService, "process_frame", _process_frame)
+
+
+def _drive_stop(svc) -> None:
+    async def _go():
+        for f in (_vad_start(), _vad_stop()):
+            if isinstance(f, VADUserStartedSpeakingFrame):
+                svc._segment_count += 1  # pipecat counts at VAD start
+            await svc.process_frame(f, FrameDirection.DOWNSTREAM)
+
+    asyncio.run(_go())
+
+
+def test_empty_segment_dropped_by_pipecat_leaves_no_span(monkeypatch):
+    """pipecat 1.18 returns early on a stop with no audio kept and queues no
+    segment, so no ``run_stt`` pops the span appended for it. The span must be
+    undone, and only that one: earlier outstanding spans keep their order."""
+    _stub_pipecat_stop(monkeypatch, empty=True)
+    svc = _svc()
+    svc._segment_count = 0
+    svc._span_queue.append((1, 2))  # an earlier segment still waiting
+    _drive_stop(svc)
+    assert list(svc._span_queue) == [(1, 2)]
+
+
+def test_segment_pipecat_queues_keeps_its_span(monkeypatch):
+    _stub_pipecat_stop(monkeypatch, empty=False)
+    svc = _svc()
+    svc._segment_count = 0
+    svc._span_queue.append((1, 2))
+    _drive_stop(svc)
+    assert len(svc._span_queue) == 2
+    assert svc._span_queue[0] == (1, 2)
+
+
+def test_empty_segment_of_an_unusable_service_pops_nothing(monkeypatch):
+    """No span was appended for an unusable service's stop, so the empty-segment
+    undo must not eat an earlier outstanding span."""
+    monkeypatch.setattr(
+        WebSocketSTTService, "is_usable", property(lambda self: False), raising=False
+    )
+    _stub_pipecat_stop(monkeypatch, empty=True)
+    svc = _svc()
+    svc._segment_count = 0
+    svc._span_queue.append((1, 2))
+    _drive_stop(svc)
+    assert list(svc._span_queue) == [(1, 2)]
+
+
 def test_run_stt_with_empty_slot_is_unstamped_without_crash():
     """``run_stt`` called with no captured span (no VAD frames at all) must
     yield an unstamped frame and not raise."""
