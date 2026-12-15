@@ -344,6 +344,24 @@ def test_invalid_toml_is_recorded_and_defaults_are_used(clean_env, absent_legacy
     assert snap.endpoint_error is None
 
 
+def test_non_utf8_config_is_recorded_not_raised(clean_env, absent_legacy):
+    path = _write_config(clean_env, "")
+    path.write_bytes(b'[stt]\nservice = "\xff"\n')
+    snap = _resolve(clean_env, absent_legacy)
+    assert [e["where"] for e in snap.errors] == ["config"]
+    assert snap.stt_service == effective.Resolved("whisper", "default")
+
+
+def test_config_path_is_absolute_and_lexical_for_a_relative_xdg_home(
+    clean_env, absent_legacy, monkeypatch
+):
+    monkeypatch.chdir(clean_env)
+    snap = _resolve(clean_env, absent_legacy, XDG_CONFIG_HOME="a/../cfg/")
+    assert snap.config_path == effective.Resolved(
+        str(clean_env / "cfg" / "onoats" / "config.toml"), "env:XDG_CONFIG_HOME"
+    )
+
+
 def test_non_numeric_ws_port_gives_a_redacted_endpoint_error(clean_env, absent_legacy):
     snap = _resolve(
         clean_env,

@@ -310,7 +310,10 @@ def resolve_effective(
         errors.append({"where": where, "reason": reason})
 
     with swapped_environ(env):
-        path = str(_config.config_toml_path())
+        # Reported in the documented comparison form (absolute, lexical): a relative
+        # or ``..``-bearing ``XDG_CONFIG_HOME`` must not leak into the value, the
+        # ``config:`` source labels or ``config_path.agree``.
+        path = normalize_path(str(_config.config_toml_path()))
         config_path = Resolved(
             path,
             "env:XDG_CONFIG_HOME"
@@ -318,13 +321,18 @@ def resolve_effective(
             else "default",
         )
         raw: dict[str, Any] = {}
-        try:
-            if os.path.exists(path):
-                with open(path, "rb") as fh:
-                    raw = tomllib.load(fh)
-        except (OSError, tomllib.TOMLDecodeError) as exc:
-            raw = {}
-            note("config", exc)
+        # Bounded, non-blocking read (a FIFO cannot hang the report) that also
+        # turns invalid UTF-8 into a reason: ``tomllib.load`` raises
+        # ``UnicodeDecodeError`` (a ``ValueError``, not an ``OSError``), which
+        # would escape this never-raises function as a traceback.
+        text, read_reason = _read_bounded_text(path)
+        if read_reason:
+            note("config", read_reason)
+        elif text is not None:
+            try:
+                raw = tomllib.loads(text)
+            except tomllib.TOMLDecodeError as exc:
+                note("config", exc)
         cfg = _config.OnoatsConfig(raw=raw)
 
         service = Resolved(_config._DEFAULTS["stt"]["service"], "default")

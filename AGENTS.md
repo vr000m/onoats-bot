@@ -1063,6 +1063,14 @@ are easy to break:
   (CLI vs Onoats.app). `data_root.cli` is always the CLI rule over the caller's own
   env, also under `--app-view`; `data_root.used` names the root the runtime blocks
   were read from.
+- **Paths and sources are reported in one form.** Every reported path (config path,
+  endpoint socket, data roots) goes through `effective.normalize_path` (absolute,
+  lexical, `~` expanded), so `agree` and the `config:<path>` labels never see a raw
+  relative `XDG_CONFIG_HOME` or socket. Under `--app-view` a value that
+  `launchctl getenv` supplied is labelled `launchctl:<NAME>` by
+  `status_json._launchctl_attribution` (from `AppViewProbe.sources`), never
+  `env:<NAME>`. `render` stays ASCII-safe (a lone surrogate in a path must not
+  stop the JSON from printing).
 - **No heavy imports.** `import onoats.cli` and `import onoats.status_json` must not
   pull in pipecat, mlx, `stt_server` or `websockets`; `stt_server` loads lazily
   through `stt/endpoint.py` only when a websocket endpoint is resolved.

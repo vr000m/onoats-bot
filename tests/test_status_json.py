@@ -348,6 +348,13 @@ def test_endpoint_uds(home):
     assert ep["host"] is ep["port"] is ep["display_uri"] is ep["reason"] is None
 
 
+def test_endpoint_uds_relative_socket_path_is_absolute(home, monkeypatch):
+    monkeypatch.chdir(home)
+    ep = _endpoint(home, STT_WS_SOCKET="run/../s.sock")
+    assert ep["kind"] == "uds"
+    assert ep["path"] == str(home / "s.sock")
+
+
 def test_endpoint_tcp(home):
     ep = _endpoint(home, STT_WS_HOST="stt.example", STT_WS_PORT="9000")
     assert (ep["kind"], ep["host"], ep["port"]) == ("tcp", "stt.example", 9000)
@@ -483,6 +490,34 @@ def test_config_path_agree_and_sources(home):
     other = _build(home, _env(home, XDG_CONFIG_HOME=str(home / "xdg")))["config_path"]
     assert other["recorder"]["source"] == "env:XDG_CONFIG_HOME"
     assert other["agree"] is False
+
+
+def test_relative_or_dotdot_xdg_config_home_is_reported_normalised(home, monkeypatch):
+    cfg = home / "cfg" / "onoats" / "config.toml"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text('[stt]\nservice = "whisper"\n', encoding="utf-8")
+    monkeypatch.chdir(home)
+    for raw in ("cfg", "cfg/../cfg/", str(home / "x" / ".." / "cfg")):
+        obj = _build(home, _env(home, XDG_CONFIG_HOME=raw))
+        assert obj["config_path"]["recorder"]["value"] == str(cfg)
+        assert obj["stt"]["service"]["source"] == f"config:{cfg}[stt.service]"
+        assert not [e for e in obj["errors"] if e["where"] == "config"]
+
+
+def test_non_utf8_config_is_an_error_inside_the_json_not_a_crash(home):
+    path = _config(home, "")
+    path.write_bytes(b'[stt]\nservice = "\xff\xfe"\n')
+    obj = _build(home, _env(home, XDG_CONFIG_HOME=str(home / ".config")))
+    assert any(e["where"] == "config" for e in obj["errors"])
+    assert obj["stt"]["service"] == {"value": "whisper", "source": "default"}
+
+
+def test_fifo_config_does_not_hang_the_report(home):
+    path = home / ".config" / "onoats" / "config.toml"
+    path.parent.mkdir(parents=True)
+    os.mkfifo(path)
+    obj = _build(home, _env(home, XDG_CONFIG_HOME=str(home / ".config")))
+    assert any(e["where"] == "config" for e in obj["errors"])
 
 
 def test_category_set_comes_from_recorder_file(home):
@@ -767,7 +802,9 @@ def test_app_cli_path_without_app_view_uses_read_app_cli_path(home, monkeypatch)
     assert calls and calls[0]["HOME"] == str(home)
 
 
-@pytest.mark.parametrize("note", ["defaults-unset-or-failed:rc=1", "not-macos"])
+@pytest.mark.parametrize(
+    "note", ["defaults-unset-or-failed:rc=1", "defaults-empty", "not-macos"]
+)
 def test_app_cli_path_default_fallback_adds_no_error(home, monkeypatch, note):
     monkeypatch.setattr(
         status_json._app_view,
@@ -825,6 +862,59 @@ def test_app_view_resolves_recorder_values_over_probe_env(home, monkeypatch):
     assert obj["stt"]["service"]["value"] == "websocket"
     obj = _build(home, _env(home, STT_SERVICE="websocket"))
     assert obj["stt"]["service"]["value"] == "websocket"
+
+
+def test_app_view_attributes_launchctl_supplied_values_to_launchctl(home, monkeypatch):
+    probe = _probe(
+        home,
+        env={
+            "HOME": str(home),
+            "STT_SERVICE": "websocket",
+            "STT_WS_HOST": "h",
+            "STT_WS_PORT": "9",
+            "ONOATS_CATEGORIES": "a,b",
+            "XDG_CONFIG_HOME": str(home / ".config"),
+        },
+        sources={
+            "HOME": "caller",
+            "STT_SERVICE": "launchctl",
+            "STT_WS_HOST": "launchctl",
+            "STT_WS_PORT": "caller",
+            "ONOATS_CATEGORIES": "launchctl",
+            "XDG_CONFIG_HOME": "launchctl",
+        },
+    )
+    monkeypatch.setattr(status_json._app_view, "probe_app_view", lambda *a, **k: probe)
+    obj = _build(home, app_view=True)
+    assert obj["stt"]["service"]["source"] == "launchctl:STT_SERVICE"
+    assert obj["category_set"]["source"] == "launchctl:ONOATS_CATEGORIES"
+    assert obj["config_path"]["recorder"]["source"] == "launchctl:XDG_CONFIG_HOME"
+    ep = obj["stt"]["endpoint"]
+    assert ep["kind"] == "tcp"
+    assert ep["source"] == "launchctl:STT_WS_HOST"
+
+
+def test_launchctl_attribution_leaves_other_sources_alone():
+    probe = _probe(Path("/h"), sources={"STT_SERVICE": "launchctl", "HOME": "caller"})
+    attribute = status_json._launchctl_attribution(probe)
+    assert attribute("env:STT_SERVICE") == "launchctl:STT_SERVICE"
+    assert attribute("env:HOME") == "env:HOME"
+    assert attribute("env:STT_MODEL") == "env:STT_MODEL"
+    assert attribute("config:/c[stt.service]") == "config:/c[stt.service]"
+    assert attribute("default") == "default"
+    assert status_json._launchctl_attribution(None)("env:STT_SERVICE") == (
+        "env:STT_SERVICE"
+    )
+
+
+def test_render_survives_lone_surrogates_in_paths(home):
+    obj = _build(home)
+    obj["newest_session_file"] = {"value": {"path": "/d/s\udcff.jsonl"}, "reason": None}
+    text = status_json.render(obj)
+    text.encode("utf-8")  # a strict UTF-8 stdout can write it
+    assert (
+        json.loads(text)["newest_session_file"]["value"]["path"] == "/d/s\udcff.jsonl"
+    )
 
 
 def test_app_view_env_values_never_printed(home, monkeypatch):

@@ -24,7 +24,9 @@ status file's `STATUS_SCHEMA_VERSION` (`src/onoats/status.py`) and starts at `1`
 ## Rules every consumer needs
 
 - **Effective values** are `{value, source}`. Sources are named: `env:<NAME>`,
-  `config:<path>[section.key]`, `default`, `app-default`, `launchctl:<NAME>`,
+  `config:<path>[section.key]`, `default`, `default:legacy-socket` (the STT endpoint
+  is a live legacy socket), `app-default`, `launchctl:<NAME>` (under `--app-view`, a
+  value `launchctl getenv` supplied; the shell's own `env:<NAME>` is not used there),
   `defaults:<domain>[key]`, `flag:--data-dir`, `env:KODA_DATA_DIR (legacy)`.
 - **Timestamps** are `{iso, epoch}` (`iso` is ISO-8601 UTC, `epoch` is float
   seconds) or `null`.

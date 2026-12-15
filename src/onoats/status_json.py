@@ -144,7 +144,10 @@ Liveness = Callable[[Path], _status.Liveness]
 
 
 def render(obj: Mapping[str, Any]) -> str:
-    return json.dumps(obj, indent=2, ensure_ascii=False) + "\n"
+    # ASCII-safe on purpose: paths and env values come from ``os.fsdecode`` and may
+    # carry lone surrogates, which a strict UTF-8 stdout cannot encode (the command
+    # would die with no JSON). ``\uXXXX`` escapes decode to the same values.
+    return json.dumps(obj, indent=2) + "\n"
 
 
 def timestamp(epoch: float | None) -> dict[str, Any] | None:
@@ -161,8 +164,33 @@ def timestamp(epoch: float | None) -> dict[str, Any] | None:
     }
 
 
-def _pair(resolved: _effective.Resolved) -> dict[str, Any]:
-    return {"value": resolved.value, "source": resolved.source}
+def _pair(
+    resolved: _effective.Resolved,
+    attribute: Callable[[str], str] = lambda source: source,
+) -> dict[str, Any]:
+    return {"value": resolved.value, "source": attribute(resolved.source)}
+
+
+def _launchctl_attribution(
+    probe: _app_view.AppViewProbe | None,
+) -> Callable[[str], str]:
+    """Relabel ``env:<NAME>`` as ``launchctl:<NAME>`` for values launchctl supplied.
+
+    Under ``--app-view`` the resolvers read a plain environment, so they can only
+    say ``env:<NAME>``; the probe knows which of those names launchctl (not the
+    caller's shell) provided. A consumer told ``env:`` would look in the wrong place.
+    """
+    names = frozenset(
+        key
+        for key, origin in (probe.sources if probe else {}).items()
+        if origin == "launchctl"
+    )
+
+    def attribute(source: str) -> str:
+        name = source.removeprefix("env:") if source.startswith("env:") else None
+        return f"launchctl:{name}" if name in names else source
+
+    return attribute
 
 
 def _install_info() -> tuple[str, str | None]:
@@ -188,7 +216,10 @@ def _install_info() -> tuple[str, str | None]:
     return version, commit_id
 
 
-def _endpoint_block(snapshot: _effective.EffectiveSnapshot) -> dict[str, Any]:
+def _endpoint_block(
+    snapshot: _effective.EffectiveSnapshot,
+    attribute: Callable[[str], str] = lambda source: source,
+) -> dict[str, Any]:
     def block(kind: str, **fields: Any) -> dict[str, Any]:
         out: dict[str, Any] = dict.fromkeys(ENDPOINT_KEYS)
         out["kind"] = kind
@@ -217,11 +248,14 @@ def _endpoint_block(snapshot: _effective.EffectiveSnapshot) -> dict[str, Any]:
         source = "default:legacy-socket"
     else:
         source = "default"
+    source = attribute(source)
     kind = _endpoint.endpoint_kind(sel)
     if kind == "uri":
         return block("uri", display_uri=display_uri(str(sel.uri)), source=source)
     if kind == "uds":
-        return block("uds", path=sel.socket_path, source=source)
+        return block(
+            "uds", path=_effective.normalize_path(str(sel.socket_path)), source=source
+        )
     if kind == "tcp":
         return block("tcp", host=sel.host, port=sel.port, source=source)
     if sel.port is not None and not sel.host:
@@ -350,6 +384,7 @@ def build_status(
         legacy_used = False
     used = "app" if app_view else "cli"
     data_dir = Path(app_root.value if app_view else cli_root.value)
+    attribute = _launchctl_attribution(probe)
 
     config_recorder = recorder_snapshot.config_path
     if not os.path.exists(config_recorder.value):
@@ -359,7 +394,11 @@ def build_status(
         cli_path, cli_note = probe.app_cli_path, probe.cli_path_note
     else:
         cli_path, cli_note = _app_view.read_app_cli_path(caller_env)
-    if cli_note and not cli_note.startswith(("defaults-unset", "not-macos")):
+    # An unset or empty ``cliPath`` is the app's own default, not a failure
+    # (``RecorderModel.cliPath`` treats an empty override as absent).
+    if cli_note and not cli_note.startswith(
+        ("defaults-unset", "defaults-empty", "not-macos")
+    ):
         note("view.app_cli_path", cli_note)
 
     legacy_socket = Path(os.path.expanduser(_endpoint.DEFAULT_LEGACY_SOCKET))
@@ -400,16 +439,16 @@ def build_status(
         },
         "config_path": {
             "app": _pair(app_config),
-            "recorder": _pair(config_recorder),
+            "recorder": _pair(config_recorder, attribute),
             "agree": app_config.value == config_recorder.value,
         },
         "category_set": {
             "value": list(recorder_snapshot.category_set.value),
-            "source": recorder_snapshot.category_set.source,
+            "source": attribute(recorder_snapshot.category_set.source),
         },
         "stt": {
-            "service": _pair(recorder_snapshot.stt_service),
-            "endpoint": _endpoint_block(recorder_snapshot),
+            "service": _pair(recorder_snapshot.stt_service, attribute),
+            "endpoint": _endpoint_block(recorder_snapshot, attribute),
             "legacy_socket_present": legacy_present,
         },
         "recorder": {"running": running, "pid": pid, "stopped_at": None},
