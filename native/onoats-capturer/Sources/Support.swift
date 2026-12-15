@@ -8,8 +8,34 @@
 import Foundation
 import Darwin
 
+/// Local wall-clock `HH:MM:SS.mmm`, the same clock the supervisor's own log
+/// timestamps use, so a capturer line can be placed against `spawning capturer`.
+func clockStamp() -> String {
+    var tv = timeval()
+    gettimeofday(&tv, nil)
+    var secs = tv.tv_sec
+    var parts = tm()
+    localtime_r(&secs, &parts)
+    return String(
+        format: "%02d:%02d:%02d.%03d", Int(parts.tm_hour), Int(parts.tm_min),
+        Int(parts.tm_sec), Int(tv.tv_usec) / 1000)
+}
+
 func logLine(_ s: String) {
-    FileHandle.standardError.write(("onoats-capturer: " + s + "\n").data(using: .utf8)!)
+    FileHandle.standardError.write(
+        ("onoats-capturer: " + clockStamp() + " " + s + "\n").data(using: .utf8)!)
+}
+
+/// Startup stage marks: elapsed seconds since the first mark (taken at the top
+/// of main.swift), so one log shows where the Start-to-streaming time goes.
+enum StartupClock {
+    private static let launchNs = MonotonicClock.nowNanos()
+
+    static func mark(_ stage: String) {
+        let launch = launchNs  // force the lazy init BEFORE reading "now"
+        let sec = Double(MonotonicClock.nowNanos() &- launch) / 1e9
+        logLine("startup: \(stage) (+\(String(format: "%.2f", sec))s)")
+    }
 }
 
 /// Machine-parseable event line for the supervisor's stderr reader

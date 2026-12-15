@@ -91,7 +91,7 @@ func defaultInputDeviceFieldDescription() -> String {
 /// step still in flight once `stallWarnSec` passes, which is the only signal
 /// when a call never returns. Diagnostic only: it never changes bind behaviour.
 private final class BindWatch {
-    static let slowStepSec = 1.0
+    static let slowStepSec = 0.05
     static let stallWarnSec = 5.0
 
     private let lock = NSLock()
