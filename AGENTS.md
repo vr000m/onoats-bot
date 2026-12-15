@@ -106,7 +106,7 @@ the GitHub `pypi` environment. One-time prerequisites: a PyPI trusted
 publisher (project `onoats`, repo `vr000m/onoats-bot`, workflow
 `release.yml`, environment `pypi`) and the GitHub `pypi` environment itself.
 PyPI rejects direct-URL `Requires-Dist` entries — dependencies must come
-from PyPI (this is why `pipecat-local-stt-server` is a `>=0.6.0,<0.7`
+from PyPI (this is why `pipecat-local-stt-server` is a `>=0.7.0,<0.8`
 registry dep, not a git pin).
 
 ## Supervisor ↔ capturer lifecycle (`cli._run_socket_supervisor`)
@@ -590,7 +590,9 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   `asyncio.Queue()` built in `__init__`, one handler task created by `start`,
   that handler as the queue's only reader, one unconditional segment `put`
   per VAD stop (only the `not self.is_usable` drop, which the STT mirrors,
-  may exit early; any other `put` is the `None` sentinel), the reader one
+  and pipecat 1.18's `if not segment: self._segment_count -= 1; return`, whose
+  span the STT undoes by seeing that decrement, may exit early; any other
+  `put` is the `None` sentinel), the reader one
   sentinel-ended loop of one exact shape whose `try` starts with the hand-off
   and whose other statements are inert in its own frame, and one `run_stt`
   reference in the whole class, in the reader or in the helper only the reader

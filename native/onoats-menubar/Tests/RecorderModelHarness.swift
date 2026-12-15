@@ -1785,6 +1785,18 @@ private func testPruningQuarantineStateSpace(_ root: URL) throws {
     }
 }
 
+func testAppVersionLabel() throws {
+    try require(appVersionLabel(info: ["CFBundleShortVersionString": "1.7.2", "CFBundleVersion": "2"])
+                == "Onoats 1.7.2 (build 2)", "version and build")
+    try require(appVersionLabel(info: ["CFBundleShortVersionString": " 1.7.2 "]) == "Onoats 1.7.2",
+                "version without build, trimmed")
+    try require(appVersionLabel(info: ["CFBundleShortVersionString": "1.7.2", "CFBundleVersion": ""])
+                == "Onoats 1.7.2", "blank build omitted")
+    try require(appVersionLabel(info: ["CFBundleShortVersionString": 7]) == "Onoats dev build",
+                "non-string version")
+    try require(appVersionLabel(info: nil) == "Onoats dev build", "no bundle info")
+}
+
 @main
 struct RecorderModelHarness {
     @MainActor
@@ -1802,6 +1814,7 @@ struct RecorderModelHarness {
         let home = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         let root = home.appendingPathComponent("data")
+        try testAppVersionLabel()
         try testStartAuxiliaryStateSpace(root)
         try testExitDiagnosticIdentityStateSpace(root)
         try testHeartbeatAutomaticRecovery(root)

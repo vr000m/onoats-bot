@@ -15,7 +15,33 @@ Annotated tags exist from `v0.9.0` forward.
 
 ## [Unreleased]
 
+## [1.7.2] - 2026-12-14
+
+### Fixed
+
+- **Diarization would refuse to start on pipecat 1.18.** 1.18 added an early
+  return to the VAD-stop handler for a stop that kept no audio (a turn spoken
+  while the STT is muted): it queues no segment, so the span onoats had already
+  recorded for that stop would have been paired with a later segment. The order
+  probe (`segmented_stt_orders_spans`) now accepts exactly that guard and the STT
+  drops the stranded span when it sees pipecat's segment count decrease. Any
+  looser early exit is still refused.
+
 ### Changed
+
+- The menu-bar Settings panel now shows the app version and build number
+  (read from the bundle's Info.plist) above Quit, so you can tell which
+  Onoats build is running.
+- Update `pipecat-local-stt-server` to the 0.7 series (`>=0.7.0,<0.8`). The
+  client API onoats uses is unchanged. Server behaviour that changes for
+  `[stt].language`: a language code the active backend does not serve now fails
+  that decode (onoats logs a `decode failed` warning, emits a non-fatal error frame and
+  transcribes nothing for that utterance)
+  instead of falling back, notably on Moonshine, which serves `en`. Use
+  `language = "auto"` or a code the backend supports.
+
+- The local-models page lists Cohere Transcribe 2 in the toolbar model table
+  with its default model, port and licence, and links the v0.7.0 backend guide.
 
 - `uv.lock` now pins pipecat-ai 1.17.0 (was 1.12.0), so CI and the release workflow run against the shape the diarization order probe was fixed for. The newest-pipecat drift job still covers releases after it.
 

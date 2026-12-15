@@ -1223,6 +1223,77 @@ def test_segmented_stt_orders_spans_false_unless_each_stop_puts_one_segment(
     assert dt.segmented_stt_orders_spans() is False
 
 
+async def _stop_with_empty_guard(self, frame):  # pragma: no cover - never run
+    segment = self._speech_buffer.stop()
+    if not segment:
+        self._segment_count -= 1
+        return
+    if not self.is_usable:
+        return
+    await self._segment_queue.put((segment, self._segment_count))
+
+
+async def _stop_empty_guard_after_put(self, frame):  # pragma: no cover
+    segment = self._speech_buffer.stop()
+    await self._segment_queue.put((segment, self._segment_count))
+    if not segment:
+        self._segment_count -= 1
+        return
+
+
+async def _stop_empty_guard_without_decrement(self, frame):  # pragma: no cover
+    segment = self._speech_buffer.stop()
+    if not segment:
+        return
+    await self._segment_queue.put((segment, self._segment_count))
+
+
+async def _stop_empty_guard_extra_work(self, frame):  # pragma: no cover
+    segment = self._speech_buffer.stop()
+    if not segment:
+        self._segment_count -= 1
+        await self.something_else()
+        return
+    await self._segment_queue.put((segment, self._segment_count))
+
+
+async def _stop_guard_tests_unrelated_name(self, frame):  # pragma: no cover
+    segment = self._speech_buffer.stop()
+    if not self.flag:
+        self._segment_count -= 1
+        return
+    await self._segment_queue.put((segment, self._segment_count))
+
+
+def test_segmented_stt_orders_spans_true_for_pipecat_1_18_empty_segment_guard(
+    monkeypatch,
+):
+    """pipecat 1.18 returns early, after decrementing the count, when a stop
+    kept no audio. The STT undoes that stop's span itself, so the guard in
+    exactly that shape is sound."""
+    _patch_queued_shape(monkeypatch, stop_handler=_stop_with_empty_guard)
+    assert dt.segmented_stt_orders_spans() is True
+
+
+@pytest.mark.parametrize(
+    "stop_handler",
+    [
+        _stop_empty_guard_after_put,
+        _stop_empty_guard_without_decrement,
+        _stop_empty_guard_extra_work,
+        _stop_guard_tests_unrelated_name,
+    ],
+    ids=["after-put", "no-decrement", "extra-work", "unrelated-test"],
+)
+def test_segmented_stt_orders_spans_false_for_a_looser_empty_segment_guard(
+    monkeypatch, stop_handler
+):
+    """The STT recognises the drop by the count decrement, so only the exact
+    ``if not segment: self._segment_count -= 1; return`` before the put counts."""
+    _patch_queued_shape(monkeypatch, stop_handler=stop_handler)
+    assert dt.segmented_stt_orders_spans() is False
+
+
 def test_segmented_stt_orders_spans_false_with_a_second_segment_producer(
     monkeypatch,
 ):
