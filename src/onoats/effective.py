@@ -1,0 +1,409 @@
+"""Effective-value resolvers for ``onoats status --json``.
+
+Not a leaf: this module imports ``onoats.config`` and evaluates it under a
+temporarily swapped, caller-supplied ``os.environ`` so the report can show what
+the recorder (or Onoats.app) would resolve, without refactoring ``OnoatsConfig``.
+CLI-only: the swap is process-wide, so never call it from the recorder path or
+a program with other threads that read the environment.
+
+Public API
+----------
+``Resolved``: ``NamedTuple(value, source)``. Sources are ``env:<NAME>``,
+``config:<path>[section.key]``, ``default``, ``app-default``,
+``env:KODA_DATA_DIR (legacy)``.
+
+``swapped_environ(env)``: context manager. Replaces the ``os.environ`` object
+with a plain ``dict(env)`` (the real process environment is not touched) and
+restores the original in ``finally``. Serialised by a re-entrant lock.
+
+``resolve_effective(env, *, legacy_socket=DEFAULT_LEGACY_SOCKET) ->
+EffectiveSnapshot``: runs every read inside ``swapped_environ(env)`` and returns
+a plain frozen snapshot (never an ``OnoatsConfig``); nothing in it reads the
+environment later. Never raises: a failed read is listed in ``errors`` and the
+value falls back to the built-in default.
+
+``EffectiveSnapshot`` fields: ``config_path`` (``Resolved``, the recorder rule:
+``$XDG_CONFIG_HOME/onoats/config.toml``), ``category_set`` (``Resolved``, value a
+sorted tuple), ``stt_service`` (``Resolved``, never ``None``; ``whisper`` and
+source ``default`` when config cannot be loaded), ``data_root_cli``
+(``Resolved``, CLI rule, normalised path), ``legacy_env_used`` (bool, true when
+``KODA_DATA_DIR`` decided ``data_root_cli``), ``stt_ws`` (mapping ``socket`` /
+``host`` / ``port`` / ``uri`` to ``Resolved`` with a ``str | None`` value; env
+over config ``[stt]``), ``endpoint`` (``EndpointSelection | None``; ``None``
+unless the effective service is ``websocket``), ``endpoint_error`` (redacted
+text when selection raised, else ``None``; callers convert it to ``unresolved``),
+``errors`` (tuple of ``{"where", "reason"}`` dicts).
+
+App-rule helpers (mirror ``RecorderModel.resolveDataDir`` / ``ConfigStore``):
+``app_home()``, ``app_config_path(home=None) -> Resolved``,
+``app_data_root(home=None) -> tuple[Resolved, str | None]`` (the second item is
+a note when the config could not be used), ``read_app_config_value(text, section,
+key) -> str | None`` (the Swift line parser), ``normalize_path(raw, home=None)``
+(expanduser + abspath; symlinks not resolved).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import stat
+import threading
+import tomllib
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, field
+from typing import Any, NamedTuple
+
+from onoats import config as _config
+from onoats._redact import safe_exc_text
+from onoats.stt import endpoint as _endpoint
+
+MAX_CONFIG_BYTES = 1 << 20
+_LEGACY_DATA_DIR_ENV = "KODA_DATA_DIR"
+_ENDPOINT_ENV_KEYS = (
+    "STT_WS_URI",
+    "STT_WS_SOCKET",
+    "STT_WS_HOST",
+    "STT_WS_PORT",
+    "STT_WS_DEFAULT_SOCKET",
+)
+
+_ENV_LOCK = threading.RLock()
+
+
+class Resolved(NamedTuple):
+    value: Any
+    source: str
+
+
+@dataclass(frozen=True)
+class EffectiveSnapshot:
+    config_path: Resolved
+    category_set: Resolved
+    stt_service: Resolved
+    data_root_cli: Resolved
+    legacy_env_used: bool
+    stt_ws: Mapping[str, Resolved]
+    endpoint: _endpoint.EndpointSelection | None
+    endpoint_error: str | None
+    errors: tuple[dict[str, str], ...] = field(default=())
+
+
+@contextlib.contextmanager
+def swapped_environ(env: Mapping[str, str]) -> Iterator[None]:
+    with _ENV_LOCK:
+        original = os.environ
+        os.environ = dict(env)  # type: ignore[assignment]
+        try:
+            yield
+        finally:
+            os.environ = original
+
+
+# ---------------------------------------------------------------------------
+# Paths
+# ---------------------------------------------------------------------------
+
+
+def app_home() -> str:
+    """Home as Onoats.app sees it: the user database, not ``$HOME``."""
+    try:
+        import pwd
+
+        return pwd.getpwuid(os.getuid()).pw_dir
+    except (ImportError, KeyError):
+        return os.path.expanduser("~")
+
+
+def normalize_path(raw: str, home: str | None = None) -> str:
+    """Expand ``~`` (against ``home`` when given) and make absolute.
+
+    Lexical only (``os.path.abspath``); symlinks are NOT resolved. This is the
+    comparison form used for every ``agree`` and for every reported path.
+    """
+    if home is not None and (raw == "~" or raw.startswith("~/")):
+        raw = home + raw[1:]
+    else:
+        raw = os.path.expanduser(raw)
+    return os.path.abspath(raw)
+
+
+def app_config_path(home: str | None = None) -> Resolved:
+    home = app_home() if home is None else home
+    return Resolved(
+        os.path.abspath(os.path.join(home, ".config", "onoats", "config.toml")),
+        "app-default",
+    )
+
+
+def read_app_config_value(text: str, section: str, key: str) -> str | None:
+    """Mirror of ``ConfigStore.readValuePresence``/``readValue`` (Swift).
+
+    Not TOML: plain ``[section]`` headers, first matching ``key = value`` line,
+    a double-quoted value with ``\\`` escapes, otherwise the raw text up to a
+    ``#``. A single-quoted literal is NOT understood, so ``'x'`` is returned
+    with its quotes. An empty or unterminated value returns ``None``, as an
+    absent key does.
+    """
+    current = ""
+    for raw_line in text.split("\n"):
+        line = raw_line.strip()
+        if line.startswith("[") and line.endswith("]"):
+            current = line[1:-1].strip(" \t")
+            continue
+        if current != section or line.startswith("#"):
+            continue
+        eq = line.find("=")
+        if eq < 0:
+            continue
+        if line[:eq].strip(" \t") != key:
+            continue
+        value = line[eq + 1 :].strip(" \t")
+        if value.startswith('"'):
+            body: list[str] = []
+            escaped = False
+            closed = False
+            for ch in value[1:]:
+                if escaped:
+                    body.append(ch)
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    closed = True
+                    break
+                else:
+                    body.append(ch)
+            if not closed:
+                return None
+            value = "".join(body)
+        elif "#" in value:
+            value = value[: value.index("#")].strip(" \t")
+        return value or None
+    return None
+
+
+def _read_bounded_text(path: str) -> tuple[str | None, str | None]:
+    """Bounded no-block read of a regular file (symlinks followed, like the app).
+
+    Returns ``(text, None)``, ``(None, None)`` when absent, or ``(None, reason)``.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None, None
+    except OSError as exc:
+        return None, f"unreadable: {exc.strerror or type(exc).__name__}"
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_CONFIG_BYTES:
+            return None, "unreadable: not a regular file or too large"
+        data = b""
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            data += chunk
+            if len(data) > MAX_CONFIG_BYTES:
+                return None, "unreadable: too large"
+    except OSError as exc:
+        return None, f"unreadable: {exc.strerror or type(exc).__name__}"
+    finally:
+        os.close(fd)
+    try:
+        return data.decode("utf-8"), None
+    except UnicodeDecodeError:
+        return None, "unreadable: invalid UTF-8"
+
+
+def app_data_root(home: str | None = None) -> tuple[Resolved, str | None]:
+    """The app rule: config ``[storage].data_dir`` > ``~/.local/share/onoats``.
+
+    Env, ``XDG_DATA_HOME`` and ``KODA_DATA_DIR`` are ignored. Returns the
+    resolved root and, when the config file could not be used, a note.
+    """
+    home = app_home() if home is None else home
+    config = app_config_path(home).value
+    text, note = _read_bounded_text(config)
+    if text is not None:
+        value = read_app_config_value(text, "storage", "data_dir")
+        if value:
+            return (
+                Resolved(
+                    normalize_path(value, home), f"config:{config}[storage.data_dir]"
+                ),
+                None,
+            )
+    default = normalize_path(os.path.join(home, ".local", "share", "onoats"))
+    return Resolved(default, "app-default"), note
+
+
+# ---------------------------------------------------------------------------
+# Recorder / CLI rules over a supplied environment
+# ---------------------------------------------------------------------------
+
+
+def _cfg_source(
+    env_name: str, file_value: Any, path: str, section: str, key: str
+) -> str:
+    """Provenance label built from ``config._env_or_with_source`` (one owner)."""
+    label = _config._env_or_with_source(env_name, file_value)[1]
+    if label == "from env":
+        return f"env:{env_name}"
+    if label == "from config":
+        return f"config:{path}[{section}.{key}]"
+    return "default"
+
+
+def _cli_data_root(
+    cfg: _config.OnoatsConfig, config_path: str
+) -> tuple[Resolved, bool]:
+    """CLI rule: ``ONOATS_DATA_DIR`` > config > ``KODA_DATA_DIR`` > XDG > default.
+
+    ``cfg`` is evaluated over the environment as it was before
+    ``cli._apply_config_data_dir`` ran, so a config-only value keeps a
+    ``config:`` source.
+    """
+    env_value = os.environ.get("ONOATS_DATA_DIR", "").strip()
+    if env_value:
+        return Resolved(normalize_path(env_value), "env:ONOATS_DATA_DIR"), False
+    configured = cfg.data_dir
+    if configured:
+        return (
+            Resolved(
+                normalize_path(str(configured)),
+                f"config:{config_path}[storage.data_dir]",
+            ),
+            False,
+        )
+    legacy = os.environ.get(_LEGACY_DATA_DIR_ENV, "").strip()
+    if legacy:
+        return (
+            Resolved(normalize_path(legacy), f"env:{_LEGACY_DATA_DIR_ENV} (legacy)"),
+            True,
+        )
+    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    if xdg:
+        return (
+            Resolved(
+                normalize_path(os.path.join(os.path.expanduser(xdg), "onoats")),
+                "env:XDG_DATA_HOME",
+            ),
+            False,
+        )
+    return (
+        Resolved(
+            normalize_path(os.path.join("~", ".local", "share", "onoats")), "default"
+        ),
+        False,
+    )
+
+
+def resolve_effective(
+    env: Mapping[str, str],
+    *,
+    legacy_socket: str = _endpoint.DEFAULT_LEGACY_SOCKET,
+) -> EffectiveSnapshot:
+    errors: list[dict[str, str]] = []
+
+    def note(where: str, exc: BaseException | str) -> None:
+        reason = exc if isinstance(exc, str) else safe_exc_text(exc)
+        errors.append({"where": where, "reason": reason})
+
+    with swapped_environ(env):
+        path = str(_config.config_toml_path())
+        config_path = Resolved(
+            path,
+            "env:XDG_CONFIG_HOME"
+            if os.environ.get("XDG_CONFIG_HOME", "").strip()
+            else "default",
+        )
+        raw: dict[str, Any] = {}
+        try:
+            if os.path.exists(path):
+                with open(path, "rb") as fh:
+                    raw = tomllib.load(fh)
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            raw = {}
+            note("config", exc)
+        cfg = _config.OnoatsConfig(raw=raw)
+
+        service = Resolved(_config._DEFAULTS["stt"]["service"], "default")
+        try:
+            service = Resolved(
+                cfg.stt_service,
+                _cfg_source(
+                    "STT_SERVICE",
+                    raw.get("stt", {}).get("service"),
+                    path,
+                    "stt",
+                    "service",
+                ),
+            )
+        except Exception as exc:
+            note("stt.service", exc)
+
+        categories = Resolved(tuple(_config._DEFAULTS["categories"]["set"]), "default")
+        try:
+            cats = sorted(cfg.category_set)
+            env_cats = os.environ.get("ONOATS_CATEGORIES", "").strip()
+            file_cats = raw.get("categories", {}).get("set")
+            if env_cats and any(c.strip() for c in env_cats.split(",")):
+                src = "env:ONOATS_CATEGORIES"
+            elif env_cats:
+                src = "default"
+            elif isinstance(file_cats, list) and any(str(c).strip() for c in file_cats):
+                src = f"config:{path}[categories.set]"
+            else:
+                src = "default"
+            categories = Resolved(tuple(cats), src)
+        except Exception as exc:
+            note("category_set", exc)
+
+        data_root = Resolved(normalize_path("~/.local/share/onoats"), "default")
+        legacy_used = False
+        try:
+            data_root, legacy_used = _cli_data_root(cfg, path)
+        except Exception as exc:
+            note("data_root.cli", exc)
+
+        ws: dict[str, Resolved] = {}
+        ws_values: dict[str, Any] = {}
+        for name, env_name in (
+            ("socket", "STT_WS_SOCKET"),
+            ("host", "STT_WS_HOST"),
+            ("port", "STT_WS_PORT"),
+            ("uri", "STT_WS_URI"),
+        ):
+            try:
+                value = getattr(cfg, f"stt_ws_{name}")
+                file_value = raw.get("stt", {}).get(f"ws_{name}")
+                source = _cfg_source(env_name, file_value, path, "stt", f"ws_{name}")
+                ws_values[name] = value
+                ws[name] = Resolved(None if value in (None, "") else str(value), source)
+            except Exception as exc:
+                note(f"stt.ws_{name}", exc)
+                ws[name] = Resolved(None, "default")
+
+        selection = None
+        endpoint_error = None
+        if service.value == "websocket":
+            base = {k: os.environ[k] for k in _ENDPOINT_ENV_KEYS if k in os.environ}
+            ws_env = _endpoint.layer_ws_env(base, **ws_values)
+            try:
+                selection = _endpoint.select_endpoint(
+                    ws_env, legacy_socket=legacy_socket
+                )
+            except Exception as exc:
+                endpoint_error = safe_exc_text(exc)
+
+    return EffectiveSnapshot(
+        config_path=config_path,
+        category_set=categories,
+        stt_service=service,
+        data_root_cli=data_root,
+        legacy_env_used=legacy_used,
+        stt_ws=ws,
+        endpoint=selection,
+        endpoint_error=endpoint_error,
+        errors=tuple(errors),
+    )
