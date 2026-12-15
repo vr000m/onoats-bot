@@ -1,3 +1,4 @@
+import CoreAudio
 import Foundation
 
 private struct HarnessFailure: Error, CustomStringConvertible {
@@ -1877,11 +1878,79 @@ private func testModelReadsAudioDevicesOffTheMainActor(_ root: URL) throws {
                 "snapshot fields were not applied")
     try require(!probe.readOnMainThread, "CoreAudio was read on the main thread")
 
-    // The 1 s lifecycle poll must not touch CoreAudio at all.
+    // The 1 s lifecycle poll must not touch CoreAudio at all, through the
+    // injected reader OR directly: AudioDevices counts every round trip.
     let before = probe.calls
+    let direct = AudioDevices.coreAudioCallCount
     for _ in 0..<5 { model.refresh() }
     _ = waitUntil(0.2) { false }
     try require(probe.calls == before, "refresh() read CoreAudio again")
+    try require(AudioDevices.coreAudioCallCount == direct,
+                "refresh() called AudioDevices directly (main-actor CoreAudio)")
+    // Prove the counter can fail: a real read must move it.
+    _ = AudioDevices.defaultInputName()
+    try require(AudioDevices.coreAudioCallCount > direct, "the CoreAudio call counter is dead")
+}
+
+private func testPickedMicSurvivesStaleReads() throws {
+    final class Log: @unchecked Sendable {
+        let lock = NSLock()
+        private var ids: [AudioObjectID] = []
+        private var current: AudioObjectID = 1
+        let gate = DispatchSemaphore(value: 0)
+        private var reads = 0
+        var setCalls: [AudioObjectID] = []
+        func read() -> AudioDeviceSnapshot {
+            lock.lock(); reads += 1; let n = reads; let now = current; lock.unlock()
+            if n == 1 { _ = gate.wait(timeout: .now() + 10) }  // a stuck read, old default
+            return AudioDeviceSnapshot(
+                micDevice: "mic-\(now)", outputDevice: "out",
+                inputDevices: [AudioInputDevice(id: 1, name: "Old"), AudioInputDevice(id: 7, name: "New")],
+                defaultInputID: now)
+        }
+        func set(_ id: AudioObjectID, ok: Bool) -> Bool {
+            lock.lock(); setCalls.append(id); if ok { current = id }; lock.unlock(); return ok
+        }
+        func publish(_ s: AudioDeviceSnapshot) { lock.lock(); ids.append(s.defaultInputID); lock.unlock() }
+        var published: [AudioObjectID] { lock.lock(); defer { lock.unlock() }; return ids }
+    }
+    for succeeds in [true, false] {
+        let log = Log()
+        let monitor = AudioDeviceMonitor(
+            read: { log.read() }, observeSystem: false,
+            setDefault: { log.set($0, ok: succeeds) }
+        ) { log.publish($0) }
+        monitor.start()
+        try require(waitUntil(2) { log.published.isEmpty }, "unexpected early publish")
+        monitor.setDefaultInput(7)  // queued behind the stuck read
+        log.gate.signal()
+        try require(waitUntil(5) { log.published.count >= 2 && log.setCalls == [7] },
+                    "expected the stuck read then a post-set read")
+        let seen = log.published
+        // The stuck read described the old default (1) but must publish the pick (7).
+        try require(seen.first == 7, "stale read flipped the picker back: \(seen)")
+        // The post-set read is authoritative: 7 if the set worked, 1 if it failed.
+        try require(seen.last == (succeeds ? 7 : 1),
+                    "post-set read did not report the real default (set ok=\(succeeds)): \(seen)")
+        monitor.stop()
+    }
+}
+
+@MainActor
+private func testSetMicDeviceUpdatesThePickerAtOnce(_ root: URL) throws {
+    let directory = root.appendingPathComponent("audio-devices-set")
+    let defaults = UserDefaults(suiteName: "onoats.harness.audio-devices")!
+    defaults.removePersistentDomain(forName: "onoats.harness.audio-devices")
+    defaults.set("/fake/onoats", forKey: "cliPath")
+    let probe = AudioReaderProbe(blockFirstRead: true)  // snapshot never arrives in time
+    let model = RecorderModel(
+        systemOps: FakeSystemOps(), userDefaults: defaults,
+        resolveDataDir: { directory }, startPolling: true,
+        audioDeviceReader: { probe.read() })
+    model.setMicDevice(AudioInputDevice(id: 9, name: "Picked"))
+    try require(model.defaultInputID == 9 && model.micDevice == "Picked",
+                "the picker did not move until a CoreAudio read finished")
+    probe.gate.signal()
 }
 
 func testAppVersionLabel() throws {
@@ -1943,6 +2012,8 @@ struct RecorderModelHarness {
         try testPollingDiscipline(root)
         try testAudioDeviceMonitorNeverBlocksCallers()
         try testModelReadsAudioDevicesOffTheMainActor(root)
+        try testPickedMicSurvivesStaleReads()
+        try testSetMicDeviceUpdatesThePickerAtOnce(root)
         try testGenerationCacheRequiresPidCommandAndPositiveEpoch(root)
         try testUnknownIdentityProbeKeepsTheLastProvenVerdict(root)
         try testConfigStoreReadIsBoundedAndNeverOverwritesUnreadable(root)

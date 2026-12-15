@@ -25,7 +25,8 @@ Annotated tags exist from `v0.9.0` forward.
   queue, coalesces requests, refreshes on CoreAudio device/default-device
   notifications plus a 30 s fallback, and the 1 s lifecycle poll never touches
   CoreAudio. Changing the mic from the picker also sets the default off the main
-  thread.
+  thread; the picker moves at once and is not flipped back by a slow read that
+  was already running.
 
 ## [1.7.2] - 2026-12-14
 

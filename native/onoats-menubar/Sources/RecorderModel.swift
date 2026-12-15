@@ -178,7 +178,8 @@ final class RecorderModel: ObservableObject {
         userDefaults: UserDefaults = .standard,
         resolveDataDir: (() -> URL)? = nil,
         startPolling: Bool = true,
-        audioDeviceReader: AudioDeviceMonitor.Reader? = nil
+        audioDeviceReader: AudioDeviceMonitor.Reader? = nil,
+        audioDeviceSetter: AudioDeviceMonitor.Setter? = nil
     ) {
         ops = systemOps ?? NativeSystemOps()
         defaults = userDefaults
@@ -190,9 +191,14 @@ final class RecorderModel: ObservableObject {
             // must never freeze the menu (see AudioDeviceMonitor).
             let monitor = AudioDeviceMonitor(
                 read: audioDeviceReader ?? { AudioDevices.snapshot() },
-                observeSystem: audioDeviceReader == nil
+                observeSystem: audioDeviceReader == nil,
+                // An injected reader means a test: never change the real default input.
+                setDefault: audioDeviceSetter ?? Self.defaultInputSetter(real: audioDeviceReader == nil)
             ) { [weak self] snapshot in
-                Task { @MainActor in self?.applyAudioDevices(snapshot) }
+                // Main-queue FIFO, so snapshots apply in the order they were read.
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { self?.applyAudioDevices(snapshot) }
+                }
             }
             audioMonitor = monitor
             monitor.start()
@@ -301,6 +307,11 @@ final class RecorderModel: ObservableObject {
 
     /// Publish a background CoreAudio read. Assigns only what changed so the
     /// views are not invalidated by identical snapshots.
+    private static func defaultInputSetter(real: Bool) -> AudioDeviceMonitor.Setter {
+        if real { return { AudioDevices.setDefaultInput($0) } }
+        return { _ in true }
+    }
+
     func applyAudioDevices(_ snapshot: AudioDeviceSnapshot) {
         if micDevice != snapshot.micDevice { micDevice = snapshot.micDevice }
         if outputDevice != snapshot.outputDevice { outputDevice = snapshot.outputDevice }
@@ -1031,6 +1042,11 @@ final class RecorderModel: ObservableObject {
 
     func openConfig() { NSWorkspace.shared.open(ConfigStore.configURL) }
     func setMicDevice(_ device: AudioInputDevice) {
+        // Show the pick at once; the monitor pins it against stale reads and the
+        // next snapshot after the set reports the real default (so a failed set
+        // reverts the picker).
+        defaultInputID = device.id
+        micDevice = device.name
         audioMonitor?.setDefaultInput(device.id)
     }
 }

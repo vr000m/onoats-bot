@@ -379,6 +379,12 @@ which would hand the abandoned task more turns — and the process hard-exits.
   call `AudioDevices.*` from `RecorderModel.refresh()` or any other main-actor
   path. Pinned by `testAudioDeviceMonitorNeverBlocksCallers` and
   `testModelReadsAudioDevicesOffTheMainActor` in `RecorderModelHarness.swift`.
+  A picked mic shows at once and is pinned in the monitor against reads that
+  were queued ahead of the set (pinned reads publish the pick; the first read
+  after the set is authoritative, so a failed set reverts the picker). Pinned by
+  `testPickedMicSurvivesStaleReads` and `testSetMicDeviceUpdatesThePickerAtOnce`;
+  `AudioDevices.coreAudioCallCount` lets the harness prove `refresh()` makes no
+  CoreAudio call at all, not only none through the injected reader.
 - **Native model helpers stay separated by responsibility.** `RecorderModel.swift`
   coordinates observable lifecycle/UI state; `RecorderSystemOps.swift` owns
   process, filesystem, clock, and polling effects; `RecorderRecords.swift` owns

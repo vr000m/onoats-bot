@@ -27,6 +27,21 @@ struct AudioDeviceSnapshot: Equatable, Sendable {
 }
 
 enum AudioDevices {
+    /// Number of CoreAudio round trips made through this type, so a test can
+    /// prove a code path (the 1 s `refresh()` poll) makes none.
+    private static let calls = NSLock()
+    nonisolated(unsafe) private static var callTotal = 0
+    private static func bump() {
+        calls.lock()
+        callTotal += 1
+        calls.unlock()
+    }
+    static var coreAudioCallCount: Int {
+        calls.lock()
+        defer { calls.unlock() }
+        return callTotal
+    }
+
     /// One blocking read of every CoreAudio value the menu displays. Every
     /// call here is a round trip to coreaudiod and can stall for seconds
     /// (observed 2026-12: 3-8 s), so it must only run off the main thread —
@@ -55,6 +70,7 @@ enum AudioDevices {
 
     /// All devices with at least one input channel, sorted by name.
     static func inputDevices() -> [AudioInputDevice] {
+        bump()
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -76,6 +92,7 @@ enum AudioDevices {
     /// Set the macOS default input device (system-wide). Returns false on error.
     @discardableResult
     static func setDefaultInput(_ id: AudioObjectID) -> Bool {
+        bump()
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultInputDevice,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -89,6 +106,7 @@ enum AudioDevices {
     // ------------------------------------------------------------- internals
 
     private static func defaultDeviceID(input: Bool) -> AudioObjectID {
+        bump()
         var addr = AudioObjectPropertyAddress(
             mSelector: input
                 ? kAudioHardwarePropertyDefaultInputDevice
@@ -103,6 +121,7 @@ enum AudioDevices {
     }
 
     private static func hasInputChannels(_ id: AudioObjectID) -> Bool {
+        bump()
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyStreamConfiguration,
             mScope: kAudioDevicePropertyScopeInput,
@@ -122,6 +141,7 @@ enum AudioDevices {
     }
 
     private static func deviceName(_ deviceID: AudioObjectID) -> String {
+        bump()
         guard deviceID != kAudioObjectUnknown else { return "<none>" }
         var nameAddr = AudioObjectPropertyAddress(
             mSelector: kAudioObjectPropertyName,
@@ -149,6 +169,7 @@ enum AudioDevices {
 /// made here, and on a slow fallback timer in case a notification is missed.
 final class AudioDeviceMonitor: @unchecked Sendable {
     typealias Reader = @Sendable () -> AudioDeviceSnapshot
+    typealias Setter = @Sendable (AudioObjectID) -> Bool
 
     static let fallbackInterval: TimeInterval = 30
 
@@ -165,9 +186,14 @@ final class AudioDeviceMonitor: @unchecked Sendable {
     private let read: Reader
     private let publish: @Sendable (AudioDeviceSnapshot) -> Void
     private let observeSystem: Bool
+    private let setDefault: Setter
 
     private let lock = NSLock()
     private var pending = false
+    // The input the user just picked, until the set has completed and a fresh read
+    // has been requested. Reads in between (a stuck one ahead of the set on
+    // readQueue) still describe the old default and would flip the picker back.
+    private var pinnedDefault: AudioObjectID?
     private var stopped = false
     private var listeners: [(address: AudioObjectPropertyAddress, block: AudioObjectPropertyListenerBlock)] = []
     private var fallbackTimer: DispatchSourceTimer?
@@ -177,10 +203,12 @@ final class AudioDeviceMonitor: @unchecked Sendable {
     init(
         read: @escaping Reader = { AudioDevices.snapshot() },
         observeSystem: Bool = true,
+        setDefault: @escaping Setter = { AudioDevices.setDefaultInput($0) },
         publish: @escaping @Sendable (AudioDeviceSnapshot) -> Void
     ) {
         self.read = read
         self.observeSystem = observeSystem
+        self.setDefault = setDefault
         self.publish = publish
     }
 
@@ -225,17 +253,34 @@ final class AudioDeviceMonitor: @unchecked Sendable {
             self.lock.lock()
             self.pending = false
             let done = self.stopped
+            let pinned = self.pinnedDefault
             self.lock.unlock()
             if done { return }
-            self.publish(self.read())
+            var snapshot = self.read()
+            if let pinned {
+                snapshot.defaultInputID = pinned
+                if let picked = snapshot.inputDevices.first(where: { $0.id == pinned }) {
+                    snapshot.micDevice = picked.name
+                }
+            }
+            self.publish(snapshot)
         }
     }
 
     /// Set the system default input off the caller's thread, then refresh.
     func setDefaultInput(_ id: AudioObjectID) {
+        lock.lock()
+        pinnedDefault = id
+        lock.unlock()
         readQueue.async { [weak self] in
-            AudioDevices.setDefaultInput(id)
-            self?.requestRefresh()
+            guard let self else { return }
+            _ = self.setDefault(id)
+            // Reads run in order on this queue, so every read that could still
+            // describe the old default has already published (pinned) by now.
+            self.lock.lock()
+            if self.pinnedDefault == id { self.pinnedDefault = nil }
+            self.lock.unlock()
+            self.requestRefresh()
         }
     }
 
