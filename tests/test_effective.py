@@ -18,6 +18,7 @@ import warnings
 from pathlib import Path
 
 import pytest
+
 from onoats import cli, effective, runtime
 from onoats import config as onoats_config
 from onoats._vendor import store
@@ -92,9 +93,8 @@ def test_swapped_environ_swaps_then_restores_the_same_object():
 
 def test_swapped_environ_restores_when_the_body_raises():
     original = os.environ
-    with pytest.raises(RuntimeError):
-        with effective.swapped_environ({"A": "1"}):
-            raise RuntimeError("boom")
+    with pytest.raises(RuntimeError), effective.swapped_environ({"A": "1"}):
+        raise RuntimeError("boom")
     assert os.environ is original
 
 
@@ -422,6 +422,47 @@ def test_sources_distinguish_env_config_and_default(
     )
     assert snap.stt_ws["host"] == effective.Resolved("envhost", "env:STT_WS_HOST")
     assert snap.stt_ws["port"] == effective.Resolved(None, "default")
+
+
+@pytest.mark.parametrize(
+    ("line", "env_value", "expected_value", "from_config"),
+    [
+        # Falsy values OnoatsConfig.stt_service replaces with the built-in default.
+        ("service = false", None, "whisper", False),
+        ("service = 0", None, "whisper", False),
+        ('service = ""', None, "whisper", False),
+        ("service = []", None, "whisper", False),
+        ("", None, "whisper", False),
+        # Truthy values are used, even when they normalise to "" or the default.
+        ('service = "Deepgram"', None, "deepgram", True),
+        ('service = "whisper"', None, "whisper", True),
+        ('service = "  "', None, "", True),
+        ("service = 1", None, "1", True),
+        # The env var wins over any config value.
+        ("service = false", "websocket", "websocket", False),
+        ('service = "deepgram"', "websocket", "websocket", False),
+    ],
+)
+def test_stt_service_source_names_the_input_whose_value_is_used(
+    clean_env, monkeypatch, absent_legacy, line, env_value, expected_value, from_config
+):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(clean_env / ".config"))
+    cfg_path = _write_config(clean_env, f"[stt]\n{line}\n")
+    env = dict(os.environ)
+    if env_value is not None:
+        env["STT_SERVICE"] = env_value
+    snap = effective.resolve_effective(env, legacy_socket=absent_legacy)
+    with effective.swapped_environ(env):
+        real = onoats_config.OnoatsConfig(raw=tomllib.loads(f"[stt]\n{line}\n"))
+        assert snap.stt_service.value == real.stt_service == expected_value
+    if env_value is not None:
+        expected_source = "env:STT_SERVICE"
+    elif from_config:
+        expected_source = f"config:{cfg_path}[stt.service]"
+    else:
+        expected_source = "default"
+    assert snap.stt_service.source == expected_source
+    assert snap.errors == ()
 
 
 def test_config_path_default_source_uses_home(clean_env, absent_legacy):

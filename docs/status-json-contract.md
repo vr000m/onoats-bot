@@ -58,7 +58,11 @@ status file's `STATUS_SCHEMA_VERSION` (`src/onoats/status.py`) and starts at `1`
   data root and config by the rules above from the environment snapshotted before
   that point, so a config-only `[storage].data_dir` reports a `config:` source, not
   `env:ONOATS_DATA_DIR`, and a config.toml that cannot be read or parsed is listed
-  in `errors` instead of stopping the command.
+  in `errors` instead of stopping the command. A `config` entry in `errors` does not
+  claim the recorder would start: the recorder's own config loader may refuse the
+  same file (invalid UTF-8, a FIFO) or accept one this report does not read (larger
+  than its 1 MiB read bound), while the report falls back to defaults for the
+  affected values.
 - **`data_root.cli` is always the CLI rule over the caller's own environment**, also
   under `--app-view` (the app pins `ONOATS_DATA_DIR` to its own root, so evaluating
   the CLI rule over the app-view env would always agree by construction).
@@ -97,6 +101,9 @@ status file's `STATUS_SCHEMA_VERSION` (`src/onoats/status.py`) and starts at `1`
   `unresolved`. The endpoint is resolved only when the effective `stt.service` is
   `websocket`; otherwise `kind` is `unresolved` with reason `stt.service is <x>`. A
   lone port is `unresolved` with reason `incomplete endpoint: port without host`.
+  For `tcp`, `source` names where the host came from; the port may come from a
+  different input (`STT_WS_PORT`, `[stt].ws_port`, or under `--app-view` a launchctl
+  `STT_WS_PORT`), which is not reported separately.
   Resolution does no network I/O and never fails the command: any resolver failure
   (including an invalid `STT_WS_PORT` or a missing `stt_server`) becomes `unresolved`
   with a redacted reason. No token or userinfo appears anywhere in the output.
@@ -134,12 +141,16 @@ status file's `STATUS_SCHEMA_VERSION` (`src/onoats/status.py`) and starts at `1`
 - **`view.launchctl`** is `ok`, `skipped:<reason>` (`not-macos`, `launchctl-missing`,
   `allowlist-unavailable`), `skipped:partial:<keys-or-deadline>` (comma-joined keys
   whose read failed, plus `deadline` when the time budget ran out; values that were
-  read are still used) under `--app-view`, and `not-requested` without it.
+  read are still used) under `--app-view`, and `not-requested` without it. A value
+  longer than 4096 characters counts as a failed read and is not used, never
+  shortened.
 - **`view.app_cli_path`** is the CLI the app runs: the `cliPath` default in the app's
   defaults domain (`net.varunsingh.onoats`), else `~/.local/bin/onoats` (source
   `app-default`). As in the app, an empty `cliPath` counts as unset and any other
-  value is used verbatim (surrounding spaces are kept). A missing `defaults` tool
-  is a skip, not an error: the default is reported and nothing is added to `errors`.
+  value is used verbatim (surrounding spaces are kept); a value longer than 4096
+  characters is not used: the default is reported and the reason is listed in
+  `errors`. A missing `defaults` tool is a skip, not an error: the default is
+  reported and nothing is added to `errors`.
 
 ## Key table
 

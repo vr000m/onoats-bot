@@ -43,7 +43,9 @@ launchctl status vocabulary (exactly, ``LAUNCHCTL_VOCABULARY``): ``ok`` |
 ``--app-view``); it is exported as ``LAUNCHCTL_NOT_REQUESTED``. Reasons
 (``LAUNCHCTL_SKIP_REASONS``): ``not-macos``, ``launchctl-missing``,
 ``allowlist-unavailable``. Partial detail: comma-joined failing keys, with
-``deadline`` listed when the shared deadline cut the probe short.
+``deadline`` listed when the shared deadline cut the probe short. A value longer
+than ``MAX_VALUE_CHARS`` is a failing key (not applied), never a shortened value;
+a ``cliPath`` that long falls back to the default with ``CLI_PATH_NOTE_TOO_LONG``.
 
 Runner contract: ``runner(argv, env, timeout) -> RunResult``. Tests inject a fake;
 the default is ``run_bounded``.
@@ -85,6 +87,7 @@ CLI_PATH_NOTE_NOT_MACOS = "not-macos"
 CLI_PATH_NOTE_MISSING = "defaults-missing"
 CLI_PATH_NOTE_EMPTY = "defaults-empty"
 CLI_PATH_NOTE_UNSET_PREFIX = "defaults-unset-or-failed:"
+CLI_PATH_NOTE_TOO_LONG = "defaults-value-too-long"
 
 CALL_TIMEOUT_SEC = 2.0
 OVERALL_TIMEOUT_SEC = 8.0
@@ -403,9 +406,14 @@ def run_bounded(
 # ---------------------------------------------------------------------------
 
 
-def _clean_value(text: str) -> str:
+def _clean_value(text: str) -> str | None:
+    """The value minus line endings, or ``None`` when it is longer than the cap.
+
+    A longer value is reported as a failed key, never shortened: a shortened value
+    would resolve to something other than what the app hands the recorder.
+    """
     value = text.strip("\r\n")
-    return value[:MAX_VALUE_CHARS]
+    return value if len(value) <= MAX_VALUE_CHARS else None
 
 
 def _default_runner(
@@ -457,7 +465,9 @@ def _read_cli_path(
         return default, f"{CLI_PATH_NOTE_UNSET_PREFIX}rc={result.returncode}"
     # `defaults read` prints the string plus one newline; RecorderModel.cliPath uses
     # the string untrimmed, so spaces are part of the path.
-    value = result.stdout.removesuffix("\n")[:MAX_VALUE_CHARS]
+    value = result.stdout.removesuffix("\n")
+    if len(value) > MAX_VALUE_CHARS:
+        return default, CLI_PATH_NOTE_TOO_LONG
     if not value:
         return default, CLI_PATH_NOTE_EMPTY
     return (
@@ -587,7 +597,12 @@ def probe_app_view(
                 # on macOS). Presence matters: STT_LAUNCHD_LABEL set-but-empty
                 # disables self-healing in OnoatsConfig.
                 if result.stdout:
-                    launchctl_values[name] = _clean_value(result.stdout)
+                    value = _clean_value(result.stdout)
+                    if value is None:
+                        failed.append(name)
+                        notes.append(f"launchctl-value-too-long:{name}")
+                        continue
+                    launchctl_values[name] = value
             if failed or deadline_hit:
                 detail = list(failed) + (["deadline"] if deadline_hit else [])
                 status = LAUNCHCTL_PARTIAL + ",".join(detail)

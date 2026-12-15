@@ -294,14 +294,55 @@ def test_set_but_empty_launchctl_value_is_kept_as_present() -> None:
     assert probe.sources["STT_LAUNCHD_LABEL"] == "launchctl"
 
 
-def test_value_strips_only_line_endings_and_is_capped() -> None:
-    long = "x" * (app_view.MAX_VALUE_CHARS + 50)
+def test_value_strips_only_line_endings() -> None:
+    runner = FakeRunner(launchctl={"A": RunResult(0, "  spaced \r\n")})
+    probe = _probe(runner, allowlist=("A",))
+    assert probe.env["A"] == "  spaced "
+    assert probe.launchctl == "ok"
+
+
+# Every length a value can have once it fits the byte cap: at the char cap, one
+# over, and the longest that still fits MAX_OUTPUT_BYTES with its newline.
+_LENGTH_CELLS = (
+    (app_view.MAX_VALUE_CHARS - 1, True),
+    (app_view.MAX_VALUE_CHARS, True),
+    (app_view.MAX_VALUE_CHARS + 1, False),
+    (app_view.MAX_OUTPUT_BYTES - 1, False),
+)
+
+
+@pytest.mark.parametrize(("length", "kept"), _LENGTH_CELLS)
+def test_over_long_launchctl_value_is_a_failed_key_never_shortened(
+    length, kept
+) -> None:
+    value = "x" * length
     runner = FakeRunner(
-        launchctl={"A": RunResult(0, "  spaced \r\n"), "B": RunResult(0, long + "\n")}
+        launchctl={"A": RunResult(0, value + "\n"), "B": RunResult(0, "b\n")}
     )
     probe = _probe(runner, allowlist=("A", "B"))
-    assert probe.env["A"] == "  spaced "
-    assert probe.env["B"] == "x" * app_view.MAX_VALUE_CHARS
+    assert probe.env["B"] == "b"
+    if kept:
+        assert probe.env["A"] == value
+        assert probe.sources["A"] == "launchctl"
+        assert probe.launchctl == "ok"
+    else:
+        assert "A" not in probe.env
+        assert "A" not in probe.sources
+        assert probe.launchctl == "skipped:partial:A"
+        assert "launchctl-value-too-long:A" in probe.notes
+
+
+@pytest.mark.parametrize(("length", "kept"), _LENGTH_CELLS)
+def test_over_long_cli_path_falls_back_with_a_failure_note(length, kept) -> None:
+    value = "/" + "x" * (length - 1)
+    probe = _probe(FakeRunner(defaults=RunResult(0, value + "\n")))
+    if kept:
+        assert probe.app_cli_path == (value, f"defaults:{APP_BUNDLE_ID}[cliPath]")
+        assert probe.cli_path_note is None
+    else:
+        assert probe.app_cli_path == ("/home/u/.local/bin/onoats", "app-default")
+        assert probe.cli_path_note == app_view.CLI_PATH_NOTE_TOO_LONG
+        assert not app_view.is_benign_cli_path_note(probe.cli_path_note)
 
 
 @pytest.mark.parametrize(

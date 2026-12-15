@@ -486,6 +486,31 @@ def test_endpoint_tcp(home):
     assert ep["path"] is ep["display_uri"] is ep["reason"] is None
 
 
+@pytest.mark.parametrize(
+    ("config_line", "env", "port", "source_key"),
+    [
+        ("ws_host = 'cfg-host'", {"STT_WS_PORT": "7000"}, 7000, "config-host"),
+        ("ws_host = 'cfg-host'\nws_port = 7001", {}, 7001, "config-host"),
+        ("ws_port = 7002", {"STT_WS_HOST": "env-host"}, 7002, "env-host"),
+        ("", {"STT_WS_HOST": "env-host", "STT_WS_PORT": "7003"}, 7003, "env-host"),
+    ],
+)
+def test_tcp_endpoint_source_is_the_host_source_whatever_set_the_port(
+    home, config_line, env, port, source_key
+):
+    # Contract page, `stt.endpoint`: a tcp `source` names the host's input only.
+    path = _config(home, f"[stt]\nservice = 'websocket'\n{config_line}\n")
+    ep = _build(home, _env(home, **env))["stt"]["endpoint"]
+    assert (ep["kind"], ep["port"]) == ("tcp", port)
+    assert (
+        ep["source"]
+        == {
+            "config-host": f"config:{path}[stt.ws_host]",
+            "env-host": "env:STT_WS_HOST",
+        }[source_key]
+    )
+
+
 def test_endpoint_default_tcp_has_default_source(home):
     ep = _endpoint(home)
     assert ep["kind"] == "tcp"
@@ -1298,6 +1323,7 @@ def test_app_cli_path_without_app_view_uses_read_app_cli_path(home, monkeypatch)
         ("darwin", "missing", False),
         ("darwin", "timeout", True),
         ("darwin", "spawn-failed", True),
+        ("darwin", "too-long", True),
     ],
 )
 def test_app_cli_path_note_from_the_real_reader_is_classified(
@@ -1311,6 +1337,7 @@ def test_app_cli_path_note_from_the_real_reader_is_classified(
         "value": app_view.RunResult(0, "/opt/onoats\n"),
         "timeout": app_view.RunResult(None, timed_out=True, error="timeout"),
         "spawn-failed": app_view.RunResult(None, error="spawn-failed:OSError"),
+        "too-long": app_view.RunResult(0, "/" + "x" * app_view.MAX_VALUE_CHARS + "\n"),
     }
     if result == "missing":
         reader = {"runner": None, "defaults_path": str(tmp_path / "no-defaults")}

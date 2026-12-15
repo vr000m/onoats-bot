@@ -385,7 +385,10 @@ def resolve_effective(
                 cfg.stt_service,
                 _cfg_source(
                     "STT_SERVICE",
-                    raw.get("stt", {}).get("service"),
+                    # ``or None`` mirrors the ``or _DEFAULTS`` in
+                    # ``OnoatsConfig.stt_service``: a falsy value (false, 0) is
+                    # not used, so it must not be reported as the source.
+                    raw.get("stt", {}).get("service") or None,
                     path,
                     "stt",
                     "service",
