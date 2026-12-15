@@ -1,6 +1,6 @@
 # Task: Public machine-readable status surface (`onoats status --json`) + heartbeat wiring + warning timestamps
 
-**Status**: Not Started
+**Status**: In Progress (PR 1, Phases 1-3, implemented and review-gauntlet reviewed; PR 2 not started)
 **Component**: recorder, cli
 **Plan format**: 2
 **Assigned to**: Claude
@@ -95,7 +95,7 @@ Facts that shape the design (verified in the working tree, 2026-12-14):
   onoats default (`STT_WS_DEFAULT_SOCKET`, else a live legacy socket
   `~/Library/Caches/pipecat-stt/stt.sock`, else `127.0.0.1:9565`). `_ws_env(cfg)`
   (`runtime.py:556`) layers config `[stt]` ws_* over env.
-- Status file: `STATUS_SCHEMA_VERSION = 2` (`status.py:97`); `read_status`
+- Status file: `STATUS_SCHEMA_VERSION = 2` (`status.py:101`); `read_status`
   returns `None` for any other schema (`status.py:260`), and the Swift reader
   rejects it too (`RecorderRecords.swift:44-45`); `tests/test_native_contract_parity.py`
   pins the version. `write_stopped` copies the prior record, so `warning` persists
@@ -427,7 +427,7 @@ data-dir rule; making 0 disable the heartbeat; wiring `[tuning].silence_timeout_
 ### Files to Modify
 - `src/onoats/cli.py` - `main()` env snapshot before `_apply_config_data_dir()`; `_cmd_status`: `--json`, `--app-view`; human path untouched.
 - `src/onoats/runtime.py` - `_resolve_stt_ws_target` delegates selection to the leaf (passes `_LEGACY_STT_WS_SOCKET` at call time); `RecorderSessionConfig.heartbeat_sec` (PR 2).
-- `src/onoats/init.py` - only if it calls the moved defaults (`:248-257`).
+- `src/onoats/init.py` - not touched (it does not call the moved defaults).
 - `src/onoats/status.py` - `StatusRecord` fields, `read_status` parsing, `set_warning_branch`, `write_running`, `write_stopped`, `write_prestart_failure`, `stamp_supervisor_failure`, public `parse_warning_branches` wrapper.
 - `src/onoats/processors/dual_silence_detector.py`, `src/onoats/dual.py`, `src/onoats/config/__init__.py` - heartbeat resolver and wiring.
 - `native/onoats-menubar/Sources/RecorderRecords.swift` (and the `native/test_recorder_model.sh` harness) - two new fields, a harness case.
@@ -472,7 +472,8 @@ data-dir rule; making 0 disable the heartbeat; wiring `[tuning].silence_timeout_
 - Manual: run `onoats status --json` and `--app-view` on this Mac with and without a recorder running; compare `data_root.app` with what Onoats.app actually pins.
 
 ### Test Results
-- (fill during implementation)
+- PR 1 (Phases 1-3), 2026-12-15: full suite 10568 passed, 13 skipped, 2 deselected (the two `mlx_whisper` tests in `tests/test_stt_config_wiring.py` fail on `main` too, environmental). `ruff format`, `ruff check` and `scripts/check_review_markers.py` clean. Review-gauntlet ran 10 rounds and ended at its cap.
+- Phases 4-5 (PR 2): pending.
 
 ### Edge Cases Tested
 - Config missing, unreadable or invalid TOML; empty category list; `KODA_DATA_DIR` only; `XDG_DATA_HOME` set; `[storage].data_dir` with `~`, with a literal `'...'` string, and empty; config-only data dir reports a `config:` source; `--data-dir` with `--json`.
@@ -493,7 +494,7 @@ data-dir rule; making 0 disable the heartbeat; wiring `[tuning].silence_timeout_
 - `uv run ruff format`, `uv run ruff check`, `python3 scripts/check_review_markers.py` and the full suite pass for each PR; koda is sent the SHA, flag names and JSON shape per PR.
 - Code reviewed and approved; docs updated.
 
-<!-- reviewed: 2026-12-14 @ 6ef52ac6a521cc41f927800c4b1111bb7f81548d -->
+<!-- reviewed: 2026-12-14 @ bd3c2720512fda3e860087a7dec4417c27a1815e -->
 
 <!-- /review-plan writes the marker line above. Everything below is the workspace: edits here do NOT invalidate the marker. -->
 
