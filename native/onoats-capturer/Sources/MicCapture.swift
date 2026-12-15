@@ -48,7 +48,13 @@ func defaultInputDeviceID() -> AudioObjectID {
 func defaultInputDeviceIdentity() -> (id: AudioObjectID, name: String, uid: String)? {
     let deviceID = defaultInputDeviceID()
     guard deviceID != kAudioObjectUnknown else { return nil }
+    return deviceIdentity(deviceID)
+}
 
+/// id + name + UID of one device. Each string is a round trip to coreaudiod,
+/// so a caller that needs both the log text and the status-file text reads
+/// this once and formats twice (see `inputDeviceDescription`).
+func deviceIdentity(_ deviceID: AudioObjectID) -> (id: AudioObjectID, name: String, uid: String) {
     func stringProp(_ selector: AudioObjectPropertySelector) -> String {
         var propAddr = AudioObjectPropertyAddress(
             mSelector: selector,
@@ -70,7 +76,11 @@ func defaultInputDeviceIdentity() -> (id: AudioObjectID, name: String, uid: Stri
 /// a glance.
 func defaultInputDeviceDescription() -> String {
     guard let dev = defaultInputDeviceIdentity() else { return "<no default input device>" }
-    return "\"\(dev.name)\" (uid=\(dev.uid), id=\(dev.id))"
+    return inputDeviceDescription(dev)
+}
+
+func inputDeviceDescription(_ dev: (id: AudioObjectID, name: String, uid: String)) -> String {
+    "\"\(dev.name)\" (uid=\(dev.uid), id=\(dev.id))"
 }
 
 /// Status-file field shape for the device event: `<name> (uid=<uid>)` —
@@ -78,7 +88,11 @@ func defaultInputDeviceDescription() -> String {
 /// (status schema v2; release-plan Phase 5).
 func defaultInputDeviceFieldDescription() -> String {
     guard let dev = defaultInputDeviceIdentity() else { return "<no default input device>" }
-    return "\(dev.name) (uid=\(dev.uid))"
+    return inputDeviceFieldDescription(dev)
+}
+
+func inputDeviceFieldDescription(_ dev: (id: AudioObjectID, name: String, uid: String)) -> String {
+    "\(dev.name) (uid=\(dev.uid))"
 }
 
 /// Times the steps of `MicCapture.bind()` so a HAL stall is attributable.
@@ -192,6 +206,15 @@ final class MicCapture {
     // second IOProc feeding duplicate chunks.
     private let bindLock = NSLock()
     private var bindClosed = false
+    // Default-input change notifications seen (bindLock). A bind compares the
+    // count at its device lookup with the count at commit, so the common case
+    // needs no second round trip to coreaudiod; only a changed count pays for
+    // the old synchronous "is the default still this device" lookup.
+    private var defaultChangeCount: UInt64 = 0
+    // Binds currently running, token -> start time (bindLock). retryStalledBind
+    // uses it so a merely slow first bind is not duplicated.
+    private var inFlightBinds: [UInt64: UInt64] = [:]
+    private var nextBindToken: UInt64 = 0
 
     /// How long start() waits for the first bind before carrying on without it.
     /// AudioDeviceStart has been seen blocked >60 s in coreaudiod's IO-thread
@@ -199,6 +222,12 @@ final class MicCapture {
     private static let startTimeoutSec = 5.0
     private static let stallRetryIntervalSec = 10.0
     private static let maxStallRetries = 3
+    /// A bind older than this counts as stuck and may be duplicated by a retry;
+    /// a younger one is only slow. Under a contended coreaudiod (2026-12: 36-40 s
+    /// Starts; the binds that finished took 3-12 s) a second concurrent bind
+    /// sends its own requests into the same lock and finishes later than the
+    /// first. Genuine stalls (40-60 s, 2026-09-25) still get a retry at 15 s.
+    private static let stuckBindSec = 12.0
 
     // IOProc → worker handoff (same realtime constraint as SystemCapture:
     // the IO callback only memcpys; the worker resamples/chunks).
@@ -223,6 +252,9 @@ final class MicCapture {
     private lazy var deviceListener: AudioObjectPropertyListenerBlock = {
         [weak self] _, _ in
         guard let self else { return }
+        self.bindLock.lock()
+        self.defaultChangeCount &+= 1
+        self.bindLock.unlock()
         self.rebindQueue.async { self.rebind(reason: "default input device changed") }
     }
 
@@ -263,19 +295,6 @@ final class MicCapture {
         }
         chunker.activate()
 
-        // The device-change listener goes in BEFORE the first bind so a default
-        // input change during a stalled bind can still trigger a rebind.
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultInputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain)
-        let err = AudioObjectAddPropertyListenerBlock(
-            AudioObjectID(kAudioObjectSystemObject), &addr, rebindQueue, deviceListener)
-        if err == noErr {
-            listenerInstalled = true
-        } else {
-            logLine("WARNING mic: could not install device-change listener (\(fourCC(err)))")
-        }
         running = true
 
         // First bind on a fresh thread with a bounded wait. A bind that is still
@@ -283,14 +302,24 @@ final class MicCapture {
         // coreaudiod for 60+ s on the built-in mic, healed only by an unrelated
         // device change) no longer wedges the main thread: start() returns,
         // the capturer reaches "streaming", and retries run in the background.
+        //
+        // The device-change listener goes in on this same thread, BEFORE the
+        // first bind, so a default input change during a stalled bind can still
+        // trigger a rebind. It used to be installed on the main thread, but it is
+        // the capturer's first CoreAudio call and so pays for the HAL client's
+        // initialisation (a round trip per device; 2026-12-14 it blocked the main
+        // thread for ~27 s, before this bound and BindWatch could see it).
         let outcome = InitialBindOutcome()
         let done = DispatchSemaphore(value: 0)
         DispatchQueue.global().async { [self] in
-            do {
-                try bind()
-                outcome.finish(error: nil)
-            } catch {
-                outcome.finish(error: error)
+            runTrackedBind {
+                installDeviceListener()
+                do {
+                    try bind()
+                    outcome.finish(error: nil)
+                } catch {
+                    outcome.finish(error: error)
+                }
             }
             done.signal()
         }
@@ -322,15 +351,74 @@ final class MicCapture {
                     + "the branch stays on paced silence until the default input changes")
             return
         }
+        // A bind that is slow but not stuck is left to finish: duplicating it
+        // adds load to a coreaudiod that is already the bottleneck. The same
+        // attempt number is re-checked on the next tick.
+        if let age = oldestInFlightBindAgeSec(), age < Self.stuckBindSec {
+            scheduleStallRetry(attempt: attempt)
+            return
+        }
         logLine("WARNING mic: not bound yet; retry \(attempt)/\(Self.maxStallRetries)")
         DispatchQueue.global().async { [weak self] in
-            do { try self?.bind() } catch { logLine("mic: stall retry failed (\(error))") }
+            do { _ = try self?.runTrackedBind { try self?.bind() } } catch {
+                logLine("mic: stall retry failed (\(error))")
+            }
         }
+        scheduleStallRetry(attempt: attempt + 1)
+    }
+
+    /// Runs on rebindQueue only.
+    private func scheduleStallRetry(attempt: Int) {
         let timer = DispatchSource.makeTimerSource(queue: rebindQueue)
         timer.schedule(deadline: .now() + Self.stallRetryIntervalSec)
-        timer.setEventHandler { [weak self] in self?.retryStalledBind(attempt: attempt + 1) }
+        timer.setEventHandler { [weak self] in self?.retryStalledBind(attempt: attempt) }
         timer.resume()
         retryTimer = timer
+    }
+
+    private func runTrackedBind<T>(_ body: () throws -> T) rethrows -> T {
+        bindLock.lock()
+        nextBindToken &+= 1
+        let token = nextBindToken
+        inFlightBinds[token] = MonotonicClock.nowNanos()
+        bindLock.unlock()
+        defer {
+            bindLock.lock()
+            inFlightBinds[token] = nil
+            bindLock.unlock()
+        }
+        return try body()
+    }
+
+    private func oldestInFlightBindAgeSec() -> Double? {
+        bindLock.lock()
+        defer { bindLock.unlock() }
+        guard let oldest = inFlightBinds.values.min() else { return nil }
+        return Double(MonotonicClock.nowNanos() &- oldest) / 1e9
+    }
+
+    private func installDeviceListener() {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        let err = AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject), &addr, rebindQueue, deviceListener)
+        guard err == noErr else {
+            logLine("WARNING mic: could not install device-change listener (\(fourCC(err)))")
+            return
+        }
+        bindLock.lock()
+        let closed = bindClosed
+        if !closed { listenerInstalled = true }
+        bindLock.unlock()
+        if closed {
+            // stop() ran while the install was blocked: nothing will remove it later.
+            AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject), &addr, rebindQueue, deviceListener)
+            return
+        }
+        StartupClock.mark("mic device-change listener installed")
     }
 
     /// Bind an IOProc to the CURRENT default input device.
@@ -343,6 +431,10 @@ final class MicCapture {
         guard device != kAudioObjectUnknown else {
             throw CapturerError("no default input device")
         }
+        bindLock.lock()
+        let changeAtLookup = defaultChangeCount
+        let listening = listenerInstalled
+        bindLock.unlock()
 
         // The device's input-side stream format (what the IOProc will deliver).
         watch.step("stream format")
@@ -401,9 +493,17 @@ final class MicCapture {
         // Commit only if nothing else has bound (or stop() ran) meanwhile and the
         // default input is still the device we bound; otherwise this is a late
         // straggler and must tear its own IOProc down.
-        let currentDefault = defaultInputDeviceID()
         bindLock.lock()
-        let stale = bindClosed || ioProcID != nil || currentDefault != device
+        var defaultMoved = listening && defaultChangeCount != changeAtLookup
+        bindLock.unlock()
+        // Without a listener (not installed yet, or the install failed) nothing
+        // reports a change, so ask coreaudiod. With one, a notification that
+        // arrives right after this commit still triggers a rebind.
+        if defaultMoved || !listening {
+            defaultMoved = defaultInputDeviceID() != device
+        }
+        bindLock.lock()
+        let stale = bindClosed || ioProcID != nil || defaultMoved
         if !stale {
             deviceID = device
             ioProcID = proc
@@ -415,14 +515,18 @@ final class MicCapture {
             logLine("mic: discarded a superseded bind after \(String(format: "%.1f", watch.finish()))s")
             return false
         }
+        // One identity read (name + UID) for both lines; each used to re-read the
+        // default device and both strings, six round trips on the start path.
+        watch.step("device identity")
+        let identity = deviceIdentity(device)
         let bindSec = watch.finish()
         logLine(
-            "mic: capturing from \(defaultInputDeviceDescription()) at "
+            "mic: capturing from \(inputDeviceDescription(identity)) at "
                 + "\(Int(format.sampleRate)) Hz / \(format.channelCount) ch "
                 + "(bind \(String(format: "%.2f", bindSec))s)")
         // Re-emitted on every successful bind (initial + rebind) so a mid-session
         // default-input change updates the status file's mic_device.
-        emitEvent("device", "branch=mic hint=\(defaultInputDeviceFieldDescription())")
+        emitEvent("device", "branch=mic hint=\(inputDeviceFieldDescription(identity))")
         return true
     }
 
@@ -520,20 +624,21 @@ final class MicCapture {
         quiesce()
         bindLock.lock()
         bindClosed = true
+        let hadListener = listenerInstalled
+        listenerInstalled = false
         bindLock.unlock()
         rebindQueue.sync {
             running = false
             retryTimer?.cancel()
             retryTimer = nil
         }
-        if listenerInstalled {
+        if hadListener {
             var addr = AudioObjectPropertyAddress(
                 mSelector: kAudioHardwarePropertyDefaultInputDevice,
                 mScope: kAudioObjectPropertyScopeGlobal,
                 mElement: kAudioObjectPropertyElementMain)
             AudioObjectRemovePropertyListenerBlock(
                 AudioObjectID(kAudioObjectSystemObject), &addr, rebindQueue, deviceListener)
-            listenerInstalled = false
         }
         // Serialize the final unbind with any in-flight rebind() — both touch
         // deviceID/ioProcID, and an unbind racing a rebind on another thread

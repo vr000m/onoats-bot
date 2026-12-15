@@ -15,6 +15,21 @@ Annotated tags exist from `v0.9.0` forward.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The capturer no longer adds load to a slow `coreaudiod` while starting the
+  mic.** Start could take 9-11 s and occasionally 36-40 s, with `coreaudiod`
+  itself waiting on one internal lock. The capturer now (a) installs its
+  device-change listener, its first CoreAudio call, on the bounded bind thread
+  instead of the main thread, so a stall there reaches the 5 s guard and
+  `BindWatch`; (b) does not start the background retry bind while the first one
+  is merely slow (under 12 s), only when it looks stuck; (c) skips the
+  post-start "is the default input still this device" round trip unless a
+  device-change notification arrived; and (d) reads the device name and UID
+  once instead of six times for the `capturing from` line and status event.
+  Capturer log lines now carry a local timestamp, and startup stages are
+  logged with their offset from launch.
+
 ## [1.7.2] - 2026-12-14
 
 ### Fixed
