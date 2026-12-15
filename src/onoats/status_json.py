@@ -52,11 +52,11 @@ DATA_ROOT_USED = ("cli", "app")
 ENDPOINT_KINDS = ("uds", "tcp", "uri", "unresolved")
 ENDPOINT_KEYS = ("kind", "path", "host", "port", "display_uri", "source", "reason")
 
-# The closed set of warning branch keys: capturer zero-run events (``mic`` and
-# ``system`` only) and the STT recovery branches from ``status.stt_branch``.
+# The closed set of warning branch keys: capturer zero-run events
+# (``status.CAPTURE_WARNING_BRANCHES``) and the STT recovery branches from
+# ``status.stt_branch``.
 WARNING_BRANCH_KEYS: tuple[str, ...] = (
-    "mic",
-    "system",
+    *_status.CAPTURE_WARNING_BRANCHES,
     _status.stt_branch(None),
     _status.stt_branch("mic"),
     _status.stt_branch("system"),
@@ -216,6 +216,17 @@ def _install_info() -> tuple[str, str | None]:
     return version, commit_id
 
 
+def _no_query(text: str) -> str:
+    """Cut ``text`` at its first ``?`` or ``#``.
+
+    ``display_uri`` keeps the query when the port is not numeric
+    (``ws://h:bad/?token=X``). This report is meant to be pasted, so it drops
+    everything from the first query or fragment delimiter whatever the port.
+    """
+    cuts = [i for i in (text.find("?"), text.find("#")) if i >= 0]
+    return text[: min(cuts)] if cuts else text
+
+
 def _endpoint_block(
     snapshot: _effective.EffectiveSnapshot,
     attribute: Callable[[str], str] = lambda source: source,
@@ -251,7 +262,9 @@ def _endpoint_block(
     source = attribute(source)
     kind = _endpoint.endpoint_kind(sel)
     if kind == "uri":
-        return block("uri", display_uri=display_uri(str(sel.uri)), source=source)
+        return block(
+            "uri", display_uri=_no_query(display_uri(str(sel.uri))), source=source
+        )
     if kind == "uds":
         return block(
             "uds", path=_effective.normalize_path(str(sel.socket_path)), source=source
@@ -330,11 +343,12 @@ def _warnings_block(warning: str | None) -> dict[str, Any]:
 
 
 def _default_liveness(data_dir: Path) -> _status.Liveness:
-    from onoats._vendor.pid import read_pid_file
+    from onoats._vendor.pid import PID_FILENAME, read_pid_file
 
+    # The pid file sits next to the status file in ``.active``.
     return _status.resolve_liveness(
         data_dir,
-        read_pid=lambda d: read_pid_file(d / ".active" / "onoats.pid"),
+        read_pid=lambda d: read_pid_file(_status.status_path(d).parent / PID_FILENAME),
         process_alive=lambda _pid: False,
     )
 
@@ -368,11 +382,11 @@ def build_status(
     if app_view:
         probe = _app_view.probe_app_view(caller_env, app_data_root=app_root.value)
         recorder_snapshot = _effective.resolve_effective(probe.env)
-        # The caller's config decides data_root.cli unless ONOATS_DATA_DIR or
-        # --data-dir does. Unless the recorder snapshot already reports the same
-        # failure of the same file, a caller config failure is otherwise lost.
+        # A caller config failure that changed data_root.cli (effective owns the
+        # precedence; --data-dir overrides it) is otherwise lost, unless the
+        # recorder snapshot already reports the same failure of the same file.
         caller_config_decides = (
-            not data_dir_flag and not caller_env.get("ONOATS_DATA_DIR", "").strip()
+            not data_dir_flag and caller_snapshot.config_decides_data_root_cli
         )
         same_config = (
             caller_snapshot.config_path.value == recorder_snapshot.config_path.value
@@ -437,10 +451,7 @@ def build_status(
         record, running, pid = None, False, None
 
     status_path = _status.status_path(data_dir)
-    try:
-        status_mtime = timestamp(os.stat(status_path).st_mtime)
-    except OSError:
-        status_mtime = None
+    status_mtime = timestamp(_status.status_file_mtime(data_dir))
 
     try:
         newest = _newest_session_file(data_dir)

@@ -288,6 +288,38 @@ def test_cli_data_root_matches_the_real_cli_rule_across_the_state_space(
     assert mismatches == []
 
 
+def test_config_decides_data_root_cli_iff_the_cli_reads_the_config(
+    clean_env, absent_legacy, monkeypatch
+):
+    """The flag status_json uses to keep a caller config failure is true exactly
+    when the CLI's own data-root step consults config.toml."""
+    real_load = onoats_config.load_config
+    reads = []
+    monkeypatch.setattr(
+        onoats_config, "load_config", lambda *a, **k: reads.append(1) or real_load()
+    )
+    _write_config(clean_env, '[storage]\ndata_dir = "/abs/cfg"\n')
+    seen = set()
+    for onoats_env, koda, xdg in itertools.product(
+        _ROOT_ONOATS_ENV, _ROOT_KODA_ENV, _ROOT_XDG_DATA
+    ):
+        env = _base_env(clean_env)
+        for name, value in (
+            ("ONOATS_DATA_DIR", onoats_env),
+            ("KODA_DATA_DIR", koda),
+            ("XDG_DATA_HOME", xdg),
+        ):
+            if value is not None:
+                env[name] = value
+        reads.clear()
+        with effective.swapped_environ(env):
+            cli._apply_config_data_dir()
+        snap = effective.resolve_effective(env, legacy_socket=absent_legacy)
+        assert snap.config_decides_data_root_cli is bool(reads), (onoats_env, koda, xdg)
+        seen.add(bool(reads))
+    assert seen == {True, False}
+
+
 _ENDPOINT_ENV_EXTRA = {
     "default-socket": {"STT_SERVICE": "websocket", "STT_WS_DEFAULT_SOCKET": "~/d.sock"},
     "padded": {"STT_SERVICE": "websocket", "STT_WS_HOST": " h ", "STT_WS_PORT": " 9 "},

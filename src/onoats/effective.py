@@ -32,7 +32,9 @@ source ``default`` when config cannot be loaded), ``data_root_cli``
 over config ``[stt]``), ``endpoint`` (``EndpointSelection | None``; ``None``
 unless the effective service is ``websocket``), ``endpoint_error`` (redacted
 text when selection raised, else ``None``; callers convert it to ``unresolved``),
-``errors`` (tuple of ``{"where", "reason"}`` dicts).
+``errors`` (tuple of ``{"where", "reason"}`` dicts), ``config_decides_data_root_cli``
+(bool, true when no ``ONOATS_DATA_DIR`` outranks config.toml in the CLI rule, so a
+config read or parse failure changed ``data_root_cli``).
 
 App-rule helpers (mirror ``RecorderModel.resolveDataDir`` / ``ConfigStore``):
 ``app_home()``, ``app_config_path(home=None) -> Resolved``,
@@ -79,6 +81,7 @@ class EffectiveSnapshot:
     endpoint: _endpoint.EndpointSelection | None
     endpoint_error: str | None
     errors: tuple[dict[str, str], ...] = field(default=())
+    config_decides_data_root_cli: bool = False
 
 
 @contextlib.contextmanager
@@ -128,6 +131,17 @@ def app_config_path(home: str | None = None) -> Resolved:
     )
 
 
+# Foundation's ``CharacterSet.whitespaces`` (tab plus Unicode category Zs) and
+# ``.whitespacesAndNewlines`` (adds U+000A-U+000D, U+0085, U+2028, U+2029).
+# ``str.strip()`` differs: it keeps U+00A0 and the other non-ASCII spaces out of
+# ``" \t"`` and strips U+001C-U+001F, which Swift keeps.
+SWIFT_WHITESPACES = (
+    "\t \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008"
+    "\u2009\u200a\u202f\u205f\u3000"
+)
+SWIFT_WHITESPACES_AND_NEWLINES = SWIFT_WHITESPACES + "\n\x0b\x0c\r\x85\u2028\u2029"
+
+
 def read_app_config_value(text: str, section: str, key: str) -> str | None:
     """Mirror of ``ConfigStore.readValuePresence``/``readValue`` (Swift).
 
@@ -135,22 +149,28 @@ def read_app_config_value(text: str, section: str, key: str) -> str | None:
     a double-quoted value with ``\\`` escapes, otherwise the raw text up to a
     ``#``. A single-quoted literal is NOT understood, so ``'x'`` is returned
     with its quotes. An empty or unterminated value returns ``None``, as an
-    absent key does.
+    absent key does. Trimming uses Swift's whitespace sets, and a leading BOM
+    is dropped as Foundation's UTF-8 decode drops it.
+
+    Not mirrored: Swift compares grapheme clusters, so a combining mark right
+    after ``\\``, ``"``, ``=`` or ``#`` makes that character ordinary text there
+    and not here. ``tests/test_native_contract_parity.py`` runs the Swift
+    reader over a shared vector table.
     """
     current = ""
-    for raw_line in text.split("\n"):
-        line = raw_line.strip()
+    for raw_line in text.removeprefix("\ufeff").split("\n"):
+        line = raw_line.strip(SWIFT_WHITESPACES_AND_NEWLINES)
         if line.startswith("[") and line.endswith("]"):
-            current = line[1:-1].strip(" \t")
+            current = line[1:-1].strip(SWIFT_WHITESPACES)
             continue
         if current != section or line.startswith("#"):
             continue
         eq = line.find("=")
         if eq < 0:
             continue
-        if line[:eq].strip(" \t") != key:
+        if line[:eq].strip(SWIFT_WHITESPACES) != key:
             continue
-        value = line[eq + 1 :].strip(" \t")
+        value = line[eq + 1 :].strip(SWIFT_WHITESPACES)
         if value.startswith('"'):
             body: list[str] = []
             escaped = False
@@ -170,7 +190,7 @@ def read_app_config_value(text: str, section: str, key: str) -> str | None:
                 return None
             value = "".join(body)
         elif "#" in value:
-            value = value[: value.index("#")].strip(" \t")
+            value = value[: value.index("#")].strip(SWIFT_WHITESPACES)
         return value or None
     return None
 
@@ -249,16 +269,16 @@ def _cfg_source(
 
 def _cli_data_root(
     cfg: _config.OnoatsConfig, config_path: str
-) -> tuple[Resolved, bool]:
+) -> tuple[Resolved, bool, bool]:
     """CLI rule: ``ONOATS_DATA_DIR`` > config > ``KODA_DATA_DIR`` > XDG > default.
 
     ``cfg`` is evaluated over the environment as it was before
     ``cli._apply_config_data_dir`` ran, so a config-only value keeps a
-    ``config:`` source.
+    ``config:`` source. Returns ``(root, legacy_used, config_consulted)``.
     """
     env_value = os.environ.get("ONOATS_DATA_DIR", "").strip()
     if env_value:
-        return Resolved(normalize_path(env_value), "env:ONOATS_DATA_DIR"), False
+        return Resolved(normalize_path(env_value), "env:ONOATS_DATA_DIR"), False, False
     # ``cli._apply_config_data_dir`` exports the raw value and ``store`` strips it,
     # so a padded value names the stripped path and a blank one falls through.
     configured = str(cfg.data_dir or "").strip()
@@ -269,11 +289,13 @@ def _cli_data_root(
                 f"config:{config_path}[storage.data_dir]",
             ),
             False,
+            True,
         )
     legacy = os.environ.get(_LEGACY_DATA_DIR_ENV, "").strip()
     if legacy:
         return (
             Resolved(normalize_path(legacy), f"env:{_LEGACY_DATA_DIR_ENV} (legacy)"),
+            True,
             True,
         )
     xdg = os.environ.get("XDG_DATA_HOME", "").strip()
@@ -284,12 +306,14 @@ def _cli_data_root(
                 "env:XDG_DATA_HOME",
             ),
             False,
+            True,
         )
     return (
         Resolved(
             normalize_path(os.path.join("~", ".local", "share", "onoats")), "default"
         ),
         False,
+        True,
     )
 
 
@@ -373,8 +397,9 @@ def resolve_effective(
 
         data_root = Resolved(normalize_path("~/.local/share/onoats"), "default")
         legacy_used = False
+        config_decides = False
         try:
-            data_root, legacy_used = _cli_data_root(cfg, path)
+            data_root, legacy_used, config_decides = _cli_data_root(cfg, path)
         except Exception as exc:
             note("data_root.cli", exc)
 
@@ -417,4 +442,5 @@ def resolve_effective(
         endpoint=selection,
         endpoint_error=endpoint_error,
         errors=tuple(errors),
+        config_decides_data_root_cli=config_decides,
     )

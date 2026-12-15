@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 
 import pytest
+
 from onoats import cli, effective, status, status_json
 from onoats.app_view import AppViewProbe
 
@@ -216,6 +218,18 @@ def test_default_liveness_reads_pid_file_without_process_check(home, tmp_path):
     assert obj["recorder"]["pid"] is None
 
 
+def test_default_liveness_reads_the_cli_pid_path(home, tmp_path, monkeypatch):
+    from onoats._vendor import pid as vendor_pid
+
+    seen = []
+    monkeypatch.setattr(
+        vendor_pid, "read_pid_file", lambda path: seen.append(path) or None
+    )
+    data = tmp_path / "d"
+    status_json.build_status(pre_apply_env=_env(home, ONOATS_DATA_DIR=str(data)))
+    assert seen == [cli._pid_path(data)]
+
+
 # ---------------------------------------------------------------------------
 # data_root
 # ---------------------------------------------------------------------------
@@ -412,6 +426,28 @@ def test_endpoint_uri_is_redacted_and_query_stripped(home):
     assert "?" not in ep["display_uri"]
     assert "h.example" in ep["display_uri"]
     assert ep["path"] is ep["host"] is ep["port"] is ep["reason"] is None
+
+
+@pytest.mark.parametrize(
+    ("uri", "shown"),
+    [
+        ("ws://alice:PWSECRET@h:bad/?token=QTOKEN", "ws://h:bad/"),
+        ("wss://h:443x/v1?token=QTOKEN", "wss://h:443x/v1"),
+        ("wss://h:${PORT}/v1?token=QTOKEN", "wss://h:${PORT}/v1"),
+        ("ws://alice:PWSECRET@h:bad#QTOKEN", "ws://h:bad"),
+        ("ws://h:443x/p#frag?token=QTOKEN", "ws://h:443x/p"),
+        ("ws://h:bad?token=QTOKEN#f", "ws://h:bad"),
+        ("wss://h:8/v1?token=QTOKEN", "wss://h:8/v1"),
+        ("wss://h/v1", "wss://h/v1"),
+    ],
+)
+def test_endpoint_uri_drops_query_and_fragment_for_any_port_shape(home, uri, shown):
+    obj = _build(home, _env(home, **_WS, STT_WS_URI=uri))
+    ep = obj["stt"]["endpoint"]
+    assert (ep["kind"], ep["display_uri"]) == ("uri", shown)
+    text = status_json.render(obj)
+    assert "QTOKEN" not in text
+    assert "PWSECRET" not in text
 
 
 def test_endpoint_lone_port_is_unresolved(home):
@@ -734,7 +770,7 @@ def test_stt_system_is_distinct_from_system(home):
 
 
 def test_warning_branch_keys_equal_real_producers():
-    produced = {"mic", "system"} | {
+    produced = set(status.CAPTURE_WARNING_BRANCHES) | {
         status.stt_branch(None),
         status.stt_branch("mic"),
         status.stt_branch("system"),
@@ -744,9 +780,51 @@ def test_warning_branch_keys_equal_real_producers():
     assert status.stt_branch("system") != "system"
 
 
-def test_capturer_producers_in_cli_are_only_mic_and_system():
-    src = Path(cli.__file__).read_text(encoding="utf-8")
-    assert 'if branch in ("mic", "system")' in src
+def test_capture_warning_branches_are_the_capturer_chunker_labels():
+    sources = Path(cli.__file__).resolve().parents[2] / "native" / "onoats-capturer"
+    labels = set()
+    for name in ("MicCapture.swift", "SystemCapture.swift"):
+        text = (sources / "Sources" / name).read_text(encoding="utf-8")
+        labels |= set(re.findall(r'FrameChunker\(\s*label:\s*"([^"]+)"', text))
+    assert labels == set(status.CAPTURE_WARNING_BRANCHES)
+
+
+@pytest.mark.parametrize("event", ["zero-run-warning", "zero-run-clear"])
+def test_supervisor_admits_exactly_the_capture_warning_branches(tmp_path, event):
+    """Drive the real stderr reader: only the owned branch keys reach the status."""
+    import asyncio
+    import logging
+
+    candidates = (
+        *status.CAPTURE_WARNING_BRANCHES,
+        *(k for k in status_json.WARNING_BRANCH_KEYS if k.startswith("stt")),
+        "bogus",
+        "?",
+    )
+    admitted = set()
+    for branch in candidates:
+        data_dir = tmp_path / f"d-{branch}"
+        data_dir.mkdir()
+        status.write_running(data_dir, pid=1, audio_source="socket", stt_label="x")
+        if event == "zero-run-clear":
+            status.set_warning_branch(data_dir, branch, "seeded")
+
+        async def drain(data_dir=data_dir, branch=branch):
+            reader = asyncio.StreamReader()
+            reader.feed_data(f"ONOATS-EVENT {event} branch={branch} hint=h\n".encode())
+            reader.feed_eof()
+            await cli._drain_capturer_stderr(
+                reader, data_dir, logging.getLogger("test")
+            )
+
+        asyncio.run(drain())
+        record = status.read_status(data_dir)
+        assert record is not None
+        branches = status.parse_warning_branches(record.warning)
+        if (event == "zero-run-warning") == (branch in branches):
+            admitted.add(branch)
+    assert admitted == set(status.CAPTURE_WARNING_BRANCHES)
+    assert admitted <= set(status_json.WARNING_BRANCH_KEYS)
 
 
 def test_parse_warning_branches_public_matches_private_and_unparsed_is_remainder():
@@ -1018,6 +1096,56 @@ def test_status_file_mtime_is_timestamp_or_null(home, tmp_path):
     sf = _build(home, env)["status_file"]
     assert sf["path"] == str(path)
     assert sf["mtime"] == status_json.timestamp(1_700_000_000)
+
+
+def _status_leaf(shape: str, path: Path, tmp_path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if shape == "regular":
+        path.write_text("{}")
+    elif shape == "at-cap":
+        path.write_bytes(b" " * status.STATUS_MAX_BYTES)
+    elif shape == "oversized":
+        path.write_bytes(b" " * (status.STATUS_MAX_BYTES + 1))
+    elif shape == "symlink":
+        target = tmp_path / "elsewhere.json"
+        target.write_text("{}")
+        path.symlink_to(target)
+    elif shape == "dangling-symlink":
+        path.symlink_to(tmp_path / "missing.json")
+    elif shape == "fifo":
+        os.mkfifo(path)
+    elif shape == "directory":
+        path.mkdir()
+    if path.exists() or path.is_symlink():
+        os.utime(path, (1_700_000_000, 1_700_000_000), follow_symlinks=False)
+
+
+@pytest.mark.parametrize(
+    ("shape", "has_mtime"),
+    [
+        ("absent", False),
+        ("regular", True),
+        ("at-cap", True),
+        ("oversized", False),
+        ("symlink", False),
+        ("dangling-symlink", False),
+        ("fifo", False),
+        ("directory", False),
+    ],
+)
+def test_status_file_mtime_follows_the_status_reader_acceptance_rule(
+    home, tmp_path, shape, has_mtime
+):
+    data = tmp_path / "d"
+    path = status.status_path(data)
+    _status_leaf(shape, path, tmp_path)
+    obj = _build(home, _env(home, ONOATS_DATA_DIR=str(data)))
+    mtime = obj["status_file"]["mtime"]
+    assert (mtime is not None) is has_mtime
+    # One rule: an mtime is reported exactly when the status reader opens the file.
+    assert (mtime is not None) is (status._read_status_bytes(path) is not None)
+    if has_mtime:
+        assert mtime == status_json.timestamp(1_700_000_000)
 
 
 # ---------------------------------------------------------------------------

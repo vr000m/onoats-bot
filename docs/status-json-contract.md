@@ -69,13 +69,16 @@ status file's `STATUS_SCHEMA_VERSION` (`src/onoats/status.py`) and starts at `1`
 - **`stt.endpoint`** has one fixed key set (`kind`, `path`, `host`, `port`,
   `display_uri`, `source`, `reason`). `kind` is `uds`, `tcp`, `uri` or `unresolved`;
   every field that does not apply to that kind is `null`. `display_uri` is redacted
-  (no `user:pass@` userinfo) and query-stripped. `reason` is free text, set only for
+  (no `user:pass@` userinfo) and cut at its first `?` or `#`, also when the port is
+  not a number. `reason` is free text, set only for
   `unresolved`. The endpoint is resolved only when the effective `stt.service` is
   `websocket`; otherwise `kind` is `unresolved` with reason `stt.service is <x>`. A
   lone port is `unresolved` with reason `incomplete endpoint: port without host`.
   Resolution does no network I/O and never fails the command: any resolver failure
   (including an invalid `STT_WS_PORT` or a missing `stt_server`) becomes `unresolved`
   with a redacted reason. No token or userinfo appears anywhere in the output.
+- **`status_file.mtime`** is `null` unless the status file is one the status reader
+  accepts: a regular file, not a symlink, of at most 1 MiB.
 - **`recorder.stopped_at` is `null`** and every `warnings.branches.*.warning_at` is
   `null` until the status file records those times.
 - **`newest_session_file`** scans `sessions/{pending,claimed,done,failed}` (not

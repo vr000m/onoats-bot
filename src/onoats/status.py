@@ -225,12 +225,14 @@ def write_status(data_dir: Path, record: StatusRecord) -> Path:
     return path
 
 
-def _read_status_bytes(path: Path) -> bytes | None:
-    """Bounded, non-blocking, no-follow read of a regular file; ``None`` otherwise.
+def _open_status_file(path: Path) -> tuple[int, os.stat_result] | None:
+    """The one acceptance rule for the status file: ``(fd, fstat)`` or ``None``.
 
-    ``write_status`` only ever ``os.replace``s a regular file into place, so a
-    symlink, FIFO, device or oversized file at the leaf is not ours. A
-    pathname read would follow the symlink or block forever on the FIFO.
+    Non-blocking, no-follow open of a regular file no larger than
+    ``STATUS_MAX_BYTES``. ``write_status`` only ever ``os.replace``s a regular
+    file into place, so a symlink, FIFO, device or oversized file at the leaf is
+    not ours. A pathname read would follow the symlink or block forever on the
+    FIFO. The caller closes the descriptor.
     """
     flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
     flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -240,8 +242,36 @@ def _read_status_bytes(path: Path) -> bytes | None:
         return None
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > STATUS_MAX_BYTES:
-            return None
+    except OSError:
+        os.close(fd)
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_size > STATUS_MAX_BYTES:
+        os.close(fd)
+        return None
+    return fd, info
+
+
+def status_file_mtime(data_dir: Path) -> float | None:
+    """mtime of the status file, or ``None`` when ``read_status`` would not read it.
+
+    Same acceptance rule as the reader (``_open_status_file``), so a symlink,
+    FIFO or oversized file reports no mtime, as it reports no status.
+    """
+    opened = _open_status_file(status_path(data_dir))
+    if opened is None:
+        return None
+    fd, info = opened
+    os.close(fd)
+    return info.st_mtime
+
+
+def _read_status_bytes(path: Path) -> bytes | None:
+    """Bounded read of a file ``_open_status_file`` accepts; ``None`` otherwise."""
+    opened = _open_status_file(path)
+    if opened is None:
+        return None
+    fd, _info = opened
+    try:
         chunks: list[bytes] = []
         total = 0
         while chunk := os.read(fd, 65536):
@@ -485,6 +515,10 @@ def _write_warning_field(
 # Live-session recoveries are per-instance and use ``stt_branch(name)`` below,
 # so mic's and system's independent warnings cannot clobber each other.
 STT_WARNING_BRANCH = "stt"
+
+# Capture warning branch keys: the capturer's zero-run events name its two
+# ``Resampler`` branches, and the supervisor admits exactly these.
+CAPTURE_WARNING_BRANCHES: tuple[str, ...] = ("mic", "system")
 
 
 def stt_branch(instance: str | None = None) -> str:

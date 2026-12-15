@@ -1058,7 +1058,10 @@ are easy to break:
   taken before it; `--app-view` without `--json` is an argparse error.
 - **`cli.main()` snapshots `os.environ` before `_apply_config_data_dir()`.** That
   snapshot is the only source of `data_root.cli.source`; without it a config-only
-  `[storage].data_dir` would read as `env:ONOATS_DATA_DIR`.
+  `[storage].data_dir` would read as `env:ONOATS_DATA_DIR`. A well-formed
+  `status --json` argv (`cli._is_status_json`) skips the apply altogether, so an
+  unreadable, non-UTF-8 or FIFO config.toml, or an unknown `~user` in
+  `XDG_CONFIG_HOME`, is reported in `errors` instead of a traceback or a hang.
 - **Two data-root rules and two config-path rules are reported, never unified**
   (CLI vs Onoats.app). `data_root.cli` is always the CLI rule over the caller's own
   env, also under `--app-view`; `data_root.used` names the root the runtime blocks

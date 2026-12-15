@@ -22,12 +22,16 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import io
 import math
 import os
 import signal
 import sys
 from pathlib import Path
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
+
+if TYPE_CHECKING:
+    from onoats import status as status_module
 
 PID_FILENAME = "onoats.pid"
 
@@ -479,10 +483,10 @@ async def _drain_capturer_stderr(
                 # because of a delimiter the choke point would have made
                 # harmless.
                 hint = fields.get("hint", "no detail provided")
-                if branch in ("mic", "system"):
+                if branch in status_file.CAPTURE_WARNING_BRANCHES:
                     status_file.set_warning_branch(data_dir, branch, hint)
             elif event_type == "zero-run-clear":
-                if branch in ("mic", "system"):
+                if branch in status_file.CAPTURE_WARNING_BRANCHES:
                     status_file.set_warning_branch(data_dir, branch, None)
             elif event_type == "device":
                 desc = fields.get("hint", "")
@@ -1711,35 +1715,42 @@ def _cmd_devices(rest: list[str]) -> int:
     return 0
 
 
-def _status_json(data_dir_flag: str | None, app_view: bool) -> int:
-    """``onoats status --json``: exactly one JSON object on stdout, exit 0."""
+def _identity_checked_liveness(data_dir: Path) -> status_module.Liveness:
+    """The pid-authoritative ``status.Liveness`` both status outputs report.
+
+    Aliveness is identity-checked (cmdline fingerprint), so a recycled pid behind
+    a stale pid file is never reported as running. One owner, so ``status`` and
+    ``status --json`` cannot disagree on running/pid.
+    """
     from onoats import status as status_file
-    from onoats import status_json
     from onoats._vendor.pid import fingerprint_matches, read_pid_record
 
-    def liveness(data_dir: Path) -> status_file.Liveness:
-        rec = read_pid_record(_pid_path(data_dir))
-        return status_file.resolve_liveness(
-            data_dir,
-            read_pid=_read_pid,
-            process_alive=lambda pid: (
-                _process_alive(pid)
-                and (rec is None or rec.pid != pid or fingerprint_matches(rec))
-            ),
-        )
+    rec = read_pid_record(_pid_path(data_dir))
+    return status_file.resolve_liveness(
+        data_dir,
+        read_pid=_read_pid,
+        process_alive=lambda pid: (
+            _process_alive(pid)
+            and (rec is None or rec.pid != pid or fingerprint_matches(rec))
+        ),
+    )
+
+
+def _status_json(data_dir_flag: str | None, app_view: bool) -> int:
+    """``onoats status --json``: exactly one JSON object on stdout, exit 0."""
+    from onoats import status_json
 
     obj = status_json.build_status(
         data_dir_flag=data_dir_flag,
         app_view=app_view,
         pre_apply_env=_PRE_APPLY_ENV,
-        liveness=liveness,
+        liveness=_identity_checked_liveness,
     )
     sys.stdout.write(status_json.render(obj))
     return 0
 
 
-def _cmd_status(rest: list[str]) -> int:
-    """Report recorder pid / running state + the resolved data dir."""
+def _status_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="onoats status")
     parser.add_argument(
         "--data-dir",
@@ -1756,6 +1767,31 @@ def _cmd_status(rest: list[str]) -> int:
         action="store_true",
         help="With --json: resolve values as Onoats.app launched by launchd would.",
     )
+    return parser
+
+
+def _is_status_json(command: str, rest: list[str]) -> bool:
+    """True when argv is a well-formed ``status --json`` invocation.
+
+    Parsed silently with the handler's own parser, so an abbreviation such as
+    ``--js`` counts and a malformed argv (which the handler will reject) does not.
+    """
+    if command != "status":
+        return False
+    try:
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            args = _status_parser().parse_args(rest)
+    except SystemExit:
+        return False
+    return bool(args.json)
+
+
+def _cmd_status(rest: list[str]) -> int:
+    """Report recorder pid / running state + the resolved data dir."""
+    parser = _status_parser()
     args = parser.parse_args(rest)
     if args.app_view and not args.json:
         parser.error("--app-view requires --json")
@@ -1771,19 +1807,7 @@ def _cmd_status(rest: list[str]) -> int:
 
     # pid-authoritative verdict; the status file supplies the rich detail and the
     # off-diagonal staleness note (see status.resolve_liveness — the 4-cell table).
-    # The injected aliveness is identity-checked (cmdline fingerprint) so a
-    # recycled pid behind a stale pid file is never reported as RUNNING.
-    from onoats._vendor.pid import fingerprint_matches, read_pid_record
-
-    rec = read_pid_record(_pid_path(data_dir))
-    live = status_file.resolve_liveness(
-        data_dir,
-        read_pid=_read_pid,
-        process_alive=lambda pid: (
-            _process_alive(pid)
-            and (rec is None or rec.pid != pid or fingerprint_matches(rec))
-        ),
-    )
+    live = _identity_checked_liveness(data_dir)
     st = live.status
 
     if live.alive:
@@ -1900,9 +1924,12 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     # Honor config.toml [storage].data_dir for every command (env still wins).
     # `init` writes config to XDG_CONFIG_HOME, unaffected by the data dir.
+    # `status --json` resolves the data root itself from _PRE_APPLY_ENV and must
+    # print one JSON object whatever the config holds; the apply would raise on
+    # invalid UTF-8 or an unknown ~user, and block on a FIFO.
     global _PRE_APPLY_ENV
     _PRE_APPLY_ENV = dict(os.environ)
-    if command != "init":
+    if command != "init" and not _is_status_json(command, rest):
         _apply_config_data_dir()
     return handler(rest)
 
