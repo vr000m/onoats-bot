@@ -237,6 +237,16 @@ def _no_query(text: str) -> str:
     return text[: min(cuts)] if cuts else text
 
 
+def _display_host(host: str) -> str:
+    """Drop anything up to the last ``@`` of a bare host.
+
+    ``redact_uri`` only recognises a leading ``user:pass@`` (it leaves ``u@h``
+    alone), and no hostname or IP literal can contain ``@``, so everything
+    before the last one is userinfo.
+    """
+    return host.rpartition("@")[2]
+
+
 def _endpoint_block(
     snapshot: _effective.EffectiveSnapshot,
     attribute: Callable[[str], str] = lambda source: source,
@@ -280,7 +290,9 @@ def _endpoint_block(
             "uds", path=_effective.normalize_path(str(sel.socket_path)), source=source
         )
     if kind == "tcp":
-        return block("tcp", host=sel.host, port=sel.port, source=source)
+        return block(
+            "tcp", host=_display_host(str(sel.host)), port=sel.port, source=source
+        )
     if sel.port is not None and not sel.host:
         reason = "incomplete endpoint: port without host"
     elif sel.host and sel.port is None:

@@ -845,7 +845,8 @@ feature rather than failing a test you'd notice:
 - **The kickstart cooldown is process-wide and label-keyed**, not
   per-`WebSocketSTTService`-instance. It lives in `src/onoats/stt/launchd.py`
   (no `runtime`/`status`/`dual` imports; its one `onoats` import is
-  `onoats.config`, so it is not a true leaf, see Leaf modules) so both the startup
+  `onoats.config`, so it is not a true leaf, see "Not leaves" under Leaf modules)
+  so both the startup
   preflight (`runtime._preflight_stt_ws`) and the live reconnect path
   (`websocket_stt_service._ensure_connected`) stamp the *same* registry.
   `dual.py` builds two instances (mic + system) against one physical server,
@@ -1072,6 +1073,8 @@ are easy to break:
   (CLI vs Onoats.app). `data_root.cli` is always the CLI rule over the caller's own
   env, also under `--app-view`; `data_root.used` names the root the runtime blocks
   were read from.
+- **The package `.env` is a known unmodelled input** (recorder loads it at import,
+  `resolve_effective` does not); the contract page says so.
 - **Paths and sources are reported in one form.** Every reported path (config path,
   endpoint socket, data roots) goes through `effective.normalize_path` (absolute,
   lexical, `~` expanded), so `agree` and the `config:<path>` labels never see a raw
@@ -1083,8 +1086,9 @@ are easy to break:
 - **No heavy imports.** `import onoats.cli` and `import onoats.status_json` must not
   pull in pipecat, mlx, `stt_server` or `websockets`; `stt_server` loads lazily
   through `stt/endpoint.py` only when a websocket endpoint is resolved.
-- **Secrets never print.** The endpoint and every warning message go through
-  `_redact.display_uri`, the app-view env contributes only key names, and
+- **Secrets never print.** The endpoint URI and every warning message go through
+  `_redact.display_uri`, a tcp host drops everything up to its last `@`
+  (`status_json._display_host`), the app-view env contributes only key names, and
   `STT_WS_TOKEN` is not on the launchctl allowlist.
 - `status.parse_warning_branches` is the public wrapper over the one warning-grammar
   parser (`_split_warning_entries`); do not add a second parser.
@@ -1101,10 +1105,6 @@ and third-party only) — that both sides import from as a shared meeting
 point with no cycle. Check a leaf module's own docstring before assuming
 its scope; this list is a pointer, not the contract itself.
 
-- `src/onoats/stt/launchd.py` — `kickstart_stt_server()` (the
-  `launchctl kickstart` shellout) and the shared, process-wide,
-  label-keyed kickstart cooldown/health registry. The one exception to the
-  rule above: it imports `onoats.config` (see "Not leaves" below).
 - `src/onoats/stt/endpoint.py` — STT websocket endpoint selection
   (`select_endpoint`, `layer_ws_env`, `endpoint_kind`) over a caller-supplied env,
   shared by `runtime._resolve_stt_ws_target` and `status_json`. No `onoats`
@@ -1186,8 +1186,11 @@ Not leaves, despite living next to them: `src/onoats/effective.py` imports
 `onoats.config` and evaluates it under a swapped `os.environ`; `src/onoats/app_view.py`
 imports `onoats.effective`; `src/onoats/status_json.py` imports both plus `status`.
 All three are CLI-only (the env swap is process-wide) and must never be imported by
-the recorder path. `stt/launchd.py` imports `onoats.config` and is likewise not a
-true leaf.
+the recorder path. `src/onoats/stt/launchd.py` — `kickstart_stt_server()` (the
+`launchctl kickstart` shellout) and the shared, process-wide, label-keyed kickstart
+cooldown/health registry — plays the same meeting-point role for `runtime` and
+`websocket_stt_service`, but imports `onoats.config` (and no `runtime`/`status`/`dual`),
+so it is not a true leaf either.
 
 ## Wire-format contract
 

@@ -75,6 +75,10 @@ status file's `STATUS_SCHEMA_VERSION` (`src/onoats/status.py`) and starts at `1`
   env in force (the app-view env under `--app-view`, so a launchctl `XDG_CONFIG_HOME`
   applies). `category_set` and `stt` come from the recorder's file and their sources
   name the file or env that decided them, so a consumer edits the right one.
+- **Unmodelled input: the package `.env`.** The recorder entrypoints load a `.env`
+  next to the installed package (`src/.env` in a checkout) at import, without
+  overriding env already set. This report does not read it, so in a checkout with
+  such a file `category_set` and `stt` can differ from what the recorder resolves.
 - **`data_root.used`** (`cli` or `app`) names the root the runtime blocks
   (`recorder`, `status_file`, `newest_session_file`, `warnings`) were read from: the
   CLI-rule root by default (`--data-dir` overrides it) and the app-rule root under
@@ -172,7 +176,7 @@ informative; `path` is an absolute string, `timestamp` is `{iso, epoch}`.
 | `stt.endpoint` | object | fixed key set |
 | `stt.endpoint.kind` | uds\|tcp\|uri\|unresolved | |
 | `stt.endpoint.path` | path\|null | `uds` only |
-| `stt.endpoint.host` | string\|null | `tcp` only |
+| `stt.endpoint.host` | string\|null | `tcp` only, text up to the last `@` dropped |
 | `stt.endpoint.port` | int\|null | `tcp` only |
 | `stt.endpoint.display_uri` | string\|null | `uri` only, redacted |
 | `stt.endpoint.source` | string\|null | |

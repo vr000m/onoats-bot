@@ -601,6 +601,37 @@ def test_token_and_userinfo_never_appear_anywhere(home):
     assert token not in text and secret not in text
 
 
+@pytest.mark.parametrize("from_config", [False, True])
+@pytest.mark.parametrize(
+    ("host", "shown"),
+    [
+        ("stt.example", "stt.example"),
+        ("10.0.0.1", "10.0.0.1"),
+        ("[::1]", "[::1]"),
+        ("::1", "::1"),
+        ("USERX:PWSECRET@stt.example", "stt.example"),
+        ("USERX@stt.example", "stt.example"),
+        (":PWSECRET@stt.example", "stt.example"),
+        ("@stt.example", "stt.example"),
+        ("USERX:PWSECRET@[::1]", "[::1]"),
+        ("USERX:PW@SECRET@10.0.0.1", "10.0.0.1"),
+    ],
+)
+def test_tcp_host_never_carries_userinfo(home, host, shown, from_config):
+    if from_config:
+        _config(
+            home, f'[stt]\nservice = "websocket"\nws_host = "{host}"\nws_port = 9\n'
+        )
+        obj = _build(home, _env(home))
+    else:
+        obj = _build(home, _env(home, **_WS, STT_WS_HOST=host, STT_WS_PORT="9"))
+    ep = obj["stt"]["endpoint"]
+    assert (ep["kind"], ep["host"], ep["port"]) == ("tcp", shown, 9)
+    text = status_json.render(obj)
+    for secret in ("USERX", "PWSECRET", "SECRET@"):
+        assert secret not in text
+
+
 def test_legacy_socket_present_reflects_filesystem(home):
     assert _build(home)["stt"]["legacy_socket_present"] is False
     import socket
@@ -969,7 +1000,7 @@ def test_plain_warning_text_is_unchanged_by_redaction(home):
 
 
 # ---------------------------------------------------------------------------
-# Totality: inputs that used to escape as a traceback
+# Totality: malformed inputs still yield one JSON object, never a traceback
 # ---------------------------------------------------------------------------
 
 
