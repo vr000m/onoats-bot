@@ -44,9 +44,12 @@ Annotated tags exist from `v0.9.0` forward.
   Every capturer stderr line (log or event) replaces control characters with
   spaces, so a newline in a device name can no longer forge an event line, and
   is written with `write(2)`, so a closed stderr pipe drops the line instead of
-  aborting the capturer. While the supervisor's socket wait is extended, the
+  aborting the capturer (SIGPIPE is ignored before the first stderr write).
+  While the supervisor's socket wait is extended, the
   status note and the timeout error now name a slow `coreaudiod` as well as the
-  system-audio permission prompt.
+  system-audio permission prompt. `native/live_run_check.sh run` builds only the
+  capturer, runs `onoats bot` with it and tees a log; `report <log>` lists which
+  startup, rebind and stall paths that log exercised.
 
 ## [1.7.2] - 2026-12-14
 

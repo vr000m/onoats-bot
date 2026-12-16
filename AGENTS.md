@@ -241,7 +241,14 @@ registry dep, not a git pin).
   tap start while the first call is pending. `MicCapture` has no executable
   harness: the source-shape pins in `tests/test_capturer_mic_liveness.py` guard
   these orderings, and the evidence for timing is the timestamped capturer log
-  (`startup:` lines per stage).
+  (`startup:` lines per stage; `native/live_run_check.sh report <log>` shows
+  which startup, rebind and stall paths a log exercised). The supervisor's
+  permission-wait extension (+120 s after the 10 s base socket wait,
+  `cli._PERMISSION_WAIT_EXTRA_SEC`) also covers the mic-start hold of up to 65 s
+  (`halInitCapSec` + `startTimeoutSec`) before the sockets exist, and a parity
+  test pins that the hold fits inside the wait. Capturer stderr lines are
+  scrubbed of control characters and written with `write(2)` after SIGPIPE is
+  ignored; do not reintroduce `FileHandle` stderr writes.
 - **Failure stamps are floor-guarded.** `status.stamp_supervisor_failure` takes
   `not_before`, and the supervisor passes `stamp_floor`, minted before this Start's
   first status write (so the prompt-pending waiting record still counts). A record

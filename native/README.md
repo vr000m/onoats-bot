@@ -465,7 +465,9 @@ times, then Ctrl-C. `report` prints the quiet-start offsets, then a HIT / `--`
 line for each path: bind, default-input rebind, slow bind steps, the 5 s stall
 WARNING, the slow first CoreAudio call, the retry hold, stall retries, the
 exhaustion ERROR, the 60 s cap, the no-listener retry, the slow-start status
-note and a clean shutdown. The slow paths only fire when the Start takes more
+note and a clean shutdown, then lists any ERROR, Traceback or unexpected-exit
+lines under "problems" (the exhaustion ERROR also appears there when that path
+is hit). The slow paths only fire when the Start takes more
 than 5 s (connect AirPods, or play audio from several apps while starting); a
 `--` there means the path was not exercised, not that it passed. Last run
 2026-12-15: quiet start (0.35-0.79 s) and four input switches HIT; every slow
