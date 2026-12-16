@@ -306,6 +306,7 @@ final class AudioDeviceMonitor: @unchecked Sendable {
     func stop() {
         lock.lock()
         stopped = true
+        resolveWaiters = [:]
         let installed = listeners
         listeners = []
         let timer = fallbackTimer
@@ -459,10 +460,15 @@ final class AudioDeviceMonitor: @unchecked Sendable {
     /// wake is only a prompt; the outcome can change again before the caller
     /// runs, so the caller re-reads `micChange` when it acts. There is no
     /// timeout here (the caller owns its deadline). Returns a key for
-    /// `cancelWake`.
+    /// `cancelWake`. A stopped monitor never calls a wake: `stop()` drops the
+    /// registered ones, and this registers none after it, returning nil.
     @discardableResult
     func whenMicChangeResolves(_ wake: @escaping @Sendable () -> Void) -> UUID? {
         lock.lock()
+        if stopped {
+            lock.unlock()
+            return nil
+        }
         if record.outcome != nil {
             lock.unlock()
             wake()

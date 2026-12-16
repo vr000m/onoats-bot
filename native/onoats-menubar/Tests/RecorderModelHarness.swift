@@ -3729,6 +3729,13 @@ private func testSetQueuedBeforeStopDoesNotRun() throws {
                         && runner.count == 0 && monitor.micChange.outcome == nil,
                     "the monitor acted after stop() (\(stopLands)): \(box.sets) sets, "
                         + "\(woken.count) wakes, outcome \(String(describing: monitor.micChange.outcome))")
+        // A stopped monitor holds no wake, before or after stop().
+        let late = WakeCount()
+        try require(monitor.registeredWakeCount == 0
+                        && monitor.whenMicChangeResolves({ late.add() }) == nil
+                        && late.count == 0 && monitor.registeredWakeCount == 0,
+                    "a stopped monitor retained or ran a wake (\(stopLands)): "
+                        + "\(monitor.registeredWakeCount) registered, \(late.count) run")
     }
 }
 
