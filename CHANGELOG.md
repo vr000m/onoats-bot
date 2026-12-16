@@ -23,15 +23,16 @@ Annotated tags exist from `v0.9.0` forward.
   macOS 27) stalled the menu click, and the polling added load while the
   capturer was starting. `AudioDeviceMonitor` now reads them on a background
   queue, coalesces requests, refreshes on CoreAudio device/default-device
-  notifications plus a 30 s fallback, and the 1 s lifecycle poll never touches
-  CoreAudio. Changing the mic from the picker also sets the default off the main
-  thread; the picker moves at once and is not flipped back (to the old ID or
-  name) by a slow read that was already running, and it always lists the mic it
-  shows as selected (under a name that can be stale until the change's own read
-  returns). Start waits up to 3 s until macOS reports the picked mic as
-  the default, so a recording does not bind the previous device while Settings
-  shows the new one (the panel and the menu-bar icon read "Starting…"
-  meanwhile). The wait decides on what macOS reports at that moment (a mic
+  notifications plus a 30 s fallback (and when `coreaudiod` itself restarts,
+  which makes everything known about devices stale), and the 1 s lifecycle
+  poll never touches CoreAudio. Changing the mic from the picker also sets the
+  default off the main thread; the picker moves at once and is not flipped back
+  (to the old ID or name) by a slow read that was already running, and it
+  always lists the mic it shows as selected (under a name that can be stale
+  until the change's own read returns). Start waits up to 3 s until macOS
+  reports the picked mic as the default, so a recording does not bind the
+  previous device while Settings shows the new one (the panel and the menu-bar
+  icon read "Starting…" meanwhile). The wait decides on what macOS reports at that moment (a mic
   unplugged after it showed, a device change since it showed, a change while the
   device list was being read, or an earlier pick landing late, does not count as
   the new mic, and after a device change even a rejected change waits for the
