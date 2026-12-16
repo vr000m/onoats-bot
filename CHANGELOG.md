@@ -24,20 +24,22 @@ Annotated tags exist from `v0.9.0` forward.
   capturer was starting. `AudioDeviceMonitor` now reads them on a background
   queue, coalesces requests, refreshes on CoreAudio device/default-device
   notifications plus a 30 s fallback (and when `coreaudiod` itself restarts,
-  which makes everything known about devices stale), and the 1 s lifecycle
-  poll never touches CoreAudio. Changing the mic from the picker also sets the
-  default off the main thread; the picker moves at once and is not flipped back
-  (to the old ID or name) by a slow read that was already running, and it
-  always lists the mic it shows as selected (under a name that can be stale
-  until the change's own read returns). Start waits up to 3 s until macOS
-  reports the picked mic as the default, so a recording does not bind the
-  previous device while Settings shows the new one (the panel and the menu-bar
-  icon read "Starting…" meanwhile). The wait decides on what macOS reports at that moment (a mic
-  unplugged after it showed, a device change since it showed, a change while the
-  device list was being read, or an earlier pick landing late, does not count as
-  the new mic, and after a device change even a rejected change waits for the
-  next read), the outcome is read again in the step that launches the recorder,
-  and a mic picked during the wait is waited for instead. A mic change still
+  which makes everything known about devices stale and drops the app's
+  notification registrations, so they are registered again), and the 1 s
+  lifecycle poll never touches CoreAudio. Changing the mic from the picker
+  also sets the default off the main thread; the picker moves at once and is
+  not flipped back (to the old ID or name) by a slow read that was already
+  running, and it always lists the mic it shows as selected (under a name that
+  can be stale until the change's own read returns). Start waits up to 3 s
+  until macOS reports the picked mic as the default, so a recording does not
+  bind the previous device while Settings shows the new one (the panel and the
+  menu-bar icon read "Starting…" meanwhile). The wait decides on what macOS
+  reports at that moment (a mic unplugged after it showed, a device change
+  since it showed, a change while the device list was being read, or an earlier
+  pick landing late, does not count as the new mic, and after a device change
+  even a rejected change waits for the next read), the outcome is read again
+  in the step that launches the recorder, and a mic picked during the wait is
+  waited for instead. A mic change still
   queued when the app quits is dropped (one that runs while Quit waits for a
   Stop or Flush helper still applies). If macOS rejects the change, or it is not
   confirmed in time, the recording starts anyway and the panel says it uses, or

@@ -413,7 +413,13 @@ which would hand the abandoned task more turns — and the process hard-exits.
   after unlocking, so two concurrent callers could queue the older pick's set
   last: the CoreAudio default would end on the older pick while the record
   (which only the latest pick's own set updates) waits for the newer one. Do not
-  call it from off the main actor. Every CoreAudio device notification goes
+  call it from off the main actor. `coreaudiod` restarting
+  (`kAudioHardwarePropertyServiceRestarted`) is a device change and also
+  re-registers every listener, because CoreAudio documents that a client's
+  added listeners "must be re-established by the client" after a restart
+  (`serviceRestarted()`, `reinstallListeners()`; the harness runs with
+  `observeSystem: false`, so only the real HAL exercises this path). Every
+  CoreAudio device notification goes
   through `noteDeviceChange()`, which counts it, withdraws what earlier reads
   saw of the pick (`seen = .withdrawn`) and queues a read (one already queued
   serves). A confirmation exists only if a settled read after both the pick's

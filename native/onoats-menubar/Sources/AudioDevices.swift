@@ -497,15 +497,17 @@ final class AudioDeviceMonitor: @unchecked Sendable {
         return resolveWaiters.count
     }
 
-    private func installObservers() {
+    /// Adds one listener per selector. Runs on `eventQueue` only.
+    private func installListeners() {
         let system = AudioObjectID(kAudioObjectSystemObject)
         for selector in Self.selectors {
             var address = AudioObjectPropertyAddress(
                 mSelector: selector,
                 mScope: kAudioObjectPropertyScopeGlobal,
                 mElement: kAudioObjectPropertyElementMain)
+            let restart = selector == kAudioHardwarePropertyServiceRestarted
             let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-                self?.noteDeviceChange()
+                if restart { self?.serviceRestarted() } else { self?.noteDeviceChange() }
             }
             guard AudioObjectAddPropertyListenerBlock(system, &address, eventQueue, block) == noErr
             else { continue }
@@ -517,6 +519,40 @@ final class AudioDeviceMonitor: @unchecked Sendable {
                 AudioObjectRemovePropertyListenerBlock(system, &address, eventQueue, block)
             }
         }
+    }
+
+    /// `coreaudiod` restarted. CoreAudio documents that a client's added
+    /// listeners (this one included) are gone after a restart and "must be
+    /// re-established by the client", so besides treating it as a device change
+    /// the monitor registers them again. Without that, every later device
+    /// notification is lost and only the slow fallback timer refreshes.
+    private func serviceRestarted() {
+        noteDeviceChange()
+        eventQueue.async { [weak self] in self?.reinstallListeners() }
+    }
+
+    /// Runs on `eventQueue`, after the restart notification's block returned.
+    private func reinstallListeners() {
+        lock.lock()
+        let old = listeners
+        listeners = []
+        let done = stopped
+        lock.unlock()
+        // Best effort: the restarted HAL may already have dropped them, and one
+        // it kept must not be registered twice.
+        for entry in old {
+            var address = entry.address
+            AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject), &address, eventQueue, entry.block)
+        }
+        guard !done else { return }
+        installListeners()
+        // A change between the restart and the new registrations went unseen.
+        requestRefresh()
+    }
+
+    private func installObservers() {
+        installListeners()
         // Create, store and resume under one lock hold, and only if not
         // stopped: libdispatch traps when an inactive (never-resumed) source
         // is released, so a timer must never exist without being resumed.
