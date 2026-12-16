@@ -12,7 +12,9 @@ enum RecorderState: Equatable {
     case stopping
     case failed(reason: String, detail: String?)
 
-    /// The menu shows a recorder: the panel offers Stop, not Start.
+    /// The lifecycle has a recorder (starting, running or stopping), so a user
+    /// Start is refused. The menu renders `RecorderModel.displayState`, which
+    /// also reads Starting while a Start waits for a mic change.
     var showsRecorder: Bool {
         switch self {
         case .stopped, .failed: return false
@@ -53,9 +55,9 @@ final class RecorderModel: ObservableObject {
         return environment
     }
 
-    /// A waiting Start is spent once the menu shows a recorder, so that
+    /// A waiting Start is spent once the state has a recorder, so that
     /// recorder exiting before the Start decides cannot revive the click.
-    @Published var state: RecorderState = .stopped {
+    @Published private(set) var state: RecorderState = .stopped {
         didSet { if state.showsRecorder { retirePendingStart() } }
     }
     @Published var micDevice = "—"
@@ -229,10 +231,7 @@ final class RecorderModel: ObservableObject {
     /// The phase the panel and the menu-bar icon show: `state`, except that a
     /// Start waiting for a mic change already reads as Starting.
     var displayState: RecorderState {
-        switch state {
-        case .stopped, .failed: return startDeferred ? .starting : state
-        case .starting, .running, .stopping: return state
-        }
+        !state.showsRecorder && startDeferred ? .starting : state
     }
 
     var isOwnedSession: Bool {
