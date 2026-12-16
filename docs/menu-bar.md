@@ -57,19 +57,21 @@ Selecting a microphone changes the macOS system default input. The native
 capturer binds the system default at Start, so a Start made before macOS reports
 the picked microphone as the default waits (up to 3 seconds, showing
 "Starting…" in the panel and the menu-bar icon). That includes a change macOS
-accepted but has not applied yet: the picker then shows the microphone macOS
-still reports, and every Start waits until the change shows up. If you pick
-another microphone during the wait, the Start waits for that one instead. If
-macOS rejects the change (or switches to a different microphone first), the
-recording starts on the microphone macOS reports and the panel says the change
-failed; if the change is not confirmed in time, the recording starts anyway and
-the panel says it may use the previous microphone. The waiting Start records in
-the data directory that was configured when you clicked it, and if a recorder
-started there in the meantime (for example from the CLI) it shows that one
-instead of starting a second. Quit cancels a waiting Start, and Start stays
-unavailable while Quit waits for a Stop or Flush to finish. Settings displays
-both the default input and output so the next recording does not silently use
-the wrong device.
+accepted but has not applied yet, and a picked microphone that was unplugged
+again: the picker then shows the microphone macOS reports. If you pick another
+microphone during the wait, the Start waits for that one instead. If macOS
+rejects the change, the recording starts on the microphone macOS reports and
+the panel says the change failed; if the change is not confirmed in time, the
+recording starts anyway and the panel says it may use the previous microphone.
+Only the first recording after a pick waits for it and carries that note, even
+when the change had already failed before you clicked Start; later recordings
+start at once. The waiting Start records in the data directory that was
+configured when you clicked it, and if a recorder is running there, or the menu
+is already showing one, it shows that one instead of starting a second. Quit
+cancels a waiting Start, and Start stays unavailable while Quit waits for a
+Stop or Flush to finish. Settings displays both the default input and output so
+the next recording does not silently use the wrong device, and the picker always
+lists the microphone it shows as selected.
 
 If macOS microphone access is off for Onoats, the panel and Settings say so:
 the capturer then exits with `mic-denied` before recording either channel, so

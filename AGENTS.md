@@ -397,38 +397,57 @@ which would hand the abandoned task more turns — and the process hard-exits.
   `AudioDevices.coreAudioCallCount` lets the harness prove the lifecycle poll
   (the 1 s timer's `refreshInBackground()` and the inline `refresh()`) makes no
   CoreAudio call at all, not only none through the injected reader.
-  Reads and sets share one serial `.userInitiated` queue: the pin depends on a
-  set running after every earlier read has published, so do not split them.
+  Reads and sets share one serial `.userInitiated` queue (an injected runner
+  must be serial too): the pin depends on a set running after every earlier
+  read has published, so do not split them.
   `start()` waits (up to `micChangeWait`, 3 s) for the latest mic pick to be
   resolved, because the capturer binds the default input at launch. The
-  monitor owns the one record of that (`micChange`: the latest pick epoch and
-  its `MicChangeOutcome`, nil while unresolved). A set returning resolves
-  nothing (the HAL may apply it asynchronously); only reads after the latest
-  set do: `.failed` if that set returned an error, `.confirmed` once a read
-  reports the picked default. An accepted pick a read does not show yet stays
-  unresolved (a later Start still waits) until a read shows it (the
-  default-input listener's) or shows a third device (the default moved
-  elsewhere: `.failed`); an unreadable default proves nothing. An earlier
-  pick's set never resolves a later pick. `whenMicChangeResolves` only wakes
-  the caller (no timer in the monitor). A Start clicked while the pick is
-  unresolved becomes one `PendingStart` that carries the click's directory and
-  Seminar choice; its deadline is a `SystemOps.schedule(after:)` one-shot. On a
-  wake or at the deadline, `decidePendingStart` reads `micChange` on the main
-  actor (the latest pick, so a newer pick made during the wait is waited for
-  and its outcome, not an older one's, is reported): unresolved and before the
-  deadline it waits again; otherwise it records anyway, noting `.failed` (uses
-  the previous microphone) or `.timedOut` (may use it). Before spawning it runs
-  an inline `refresh` of the directory it launches in (not the configured one,
-  which may have changed) and yields if a recorder runs there. `canStart` is
+  monitor keeps the latest pick as facts (`PickRecord`: epoch, target, its own
+  set's result, the default the latest readable read after that set reported)
+  and derives `micChange` (epoch plus `MicChangeOutcome`, nil while
+  unresolved) from them each time it is asked: `.confirmed` while the latest
+  read shows the picked device, `.failed` once its set returned an error and
+  no read shows it, otherwise nil. So a read after a confirmation can take it
+  back (the device unplugged), another device is not proof the pick failed
+  (an earlier pick of ours may land first), an unreadable default proves
+  nothing, and only the pick's own set (`record.epoch == epoch`) records a
+  result or drops the pin. Do not store a decided outcome in the monitor: a
+  stored one is what kept missing later reads. `whenMicChangeResolves` only
+  prompts the caller (no timer in the monitor). A Start reads the CURRENT
+  record when it acts, never a value captured at a wake: `micDecision`
+  (shared by `start()` and the waiting Start) records at once when the
+  latest pick is resolved or already noted, else the click becomes one
+  `PendingStart` (the click's directory and Seminar choice; its deadline a
+  `SystemOps.schedule(after:)` one-shot) that `decidePendingStart` re-decides
+  on every wake and at the deadline (`.timedOut` is the model's own
+  `MicNote`, never a monitor outcome). The first recording after a pick
+  notes it (`.failed`: uses the previous microphone; `.timedOut`: may use
+  it), whether the pick resolved before or after the click, and sets
+  `reportedPickEpoch`: a pick is waited for by at most one recording, so a
+  pick macOS never applies costs one Start its 3 s, not every later one.
+  Before spawning, the waiting Start re-reads liveness (`recorderRuns`): the
+  recorder the menu tracks, if any, then exactly the directory it launches in
+  (the same value it spawns with), and yields if either runs. `canStart` is
   false while a Start waits and while Quit waits for its helpers
-  (`quitRequestedAt`): Quit retires a waiting Start, and the decision re-checks
-  the same gate, so no Start spawns a recorder Quit never asked to stop.
-  `displayState` folds a waiting Start into `.starting`; the panel and the
-  menu-bar icon read it, not `state`. Pinned by
-  `testStartWaitsForAPendingMicChange`, `testMicChangeResolutionStateSpace`,
-  `testDeferredStartStateSpace` (pick result x newer pick x when Start is
-  clicked), `testDeferredStartLifecycleStateSpace` (recorder x Quit x data
-  directory) and
+  (`quitRequestedAt`): Quit retires a waiting Start (deadline and wake
+  cancelled), and the decision re-checks the same gate, so no Start spawns a
+  recorder Quit never asked to stop. Snapshots, wakes and background poll
+  results reach the main actor through `SystemOps.mainActorHop` (the main
+  queue in production), and the monitor takes an injectable serial runner,
+  so the harness steps both by hand. `displayState` folds a waiting Start
+  into `.starting`; the panel and the menu-bar icon read it, not `state`. The
+  picker's options always contain its selection (`setPickerOptions`), since a
+  read can list devices without the one just picked. Pinned by
+  `testMicPickAndStartInterleavings` (every interleaving to depth 6 of picks,
+  set results, reads, refreshes, Start, the deadline, Quit, main-queue
+  deliveries and the recorder exiting, checked against the contract after
+  every step), `testStartWaitsForAPendingMicChange`,
+  `testMicChangeResolutionStateSpace` (with
+  `testOvertakenPickKeepsItsOwnRecord`), `testDeferredStartStateSpace` (pick
+  result x newer pick x when Start is clicked),
+  `testDeferredStartLifecycleStateSpace` (recorder, including one adopted in a
+  newly configured directory, x Quit x data directory),
+  `testPickerOptionsAlwaysContainTheSelection` and
   `testStartIsImmediateWithNoPendingMicChange`. Opening Settings requests a
   refresh and shows "reading devices…" until the first snapshot
   (`audioDevicesLoaded`). The single-value `defaultInput*` helpers were

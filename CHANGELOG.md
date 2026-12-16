@@ -26,19 +26,23 @@ Annotated tags exist from `v0.9.0` forward.
   notifications plus a 30 s fallback, and the 1 s lifecycle poll never touches
   CoreAudio. Changing the mic from the picker also sets the default off the main
   thread; the picker moves at once and is not flipped back (to the old ID or
-  name) by a slow read that was already running. Start waits up to 3 s until
-  macOS reports the picked mic as the default, so a recording does not bind the
-  previous device while Settings shows the new one (the panel and the menu-bar
-  icon read "Starting…" meanwhile). A change macOS accepted but has not applied
-  yet keeps every Start waiting until it shows up. If macOS rejects the change,
-  or it is not confirmed in time, the recording starts anyway and the panel
-  says it uses, or may use, the previous microphone. A mic picked during that
-  wait is waited for too, and its result (not the earlier pick's) is the one
-  reported. The waiting Start records in the data directory configured at the
-  click and first re-reads whether a recorder is running there. Quit cancels a
-  waiting Start, and Start stays unavailable while Quit waits for a helper.
-  Opening Settings refreshes the device list, and the picker reads "reading
-  devices…" until the first read returns. A failed mic change is logged. The
+  name) by a slow read that was already running, and it always lists the mic
+  it shows as selected. Start waits up to 3 s until macOS reports the picked mic
+  as the default, so a recording does not bind the previous device while
+  Settings shows the new one (the panel and the menu-bar icon read "Starting…"
+  meanwhile). The wait decides on what macOS reports at that moment (a mic
+  unplugged after it showed, or an earlier pick landing late, does not count as
+  the new mic), and a mic picked during the wait is waited for instead. If
+  macOS rejects the change, or it is not confirmed in time, the recording
+  starts anyway and the panel says it uses, or may use, the previous
+  microphone. Only the first recording after a pick waits for it and carries
+  that note, including when the change failed before the click. The waiting
+  Start records in the data directory configured at the click, and first
+  re-reads whether a recorder is running there or where the menu already shows
+  one. Quit cancels a waiting Start, and Start stays unavailable while Quit
+  waits for a helper. Opening Settings refreshes the device list, and the
+  picker reads "reading devices…" until the first read returns. A failed mic
+  change is logged. The
   panel and Settings warn when macOS microphone access is off for Onoats
   (checked with `AVCaptureDevice.authorizationStatus`, read with the device
   snapshot): recording then fails to start with `mic-denied`. A restricted

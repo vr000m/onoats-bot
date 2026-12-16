@@ -115,6 +115,17 @@ final class RecorderModel: ObservableObject {
     private var statusPoll: PollHandle?
     private var audioMonitor: AudioDeviceMonitor?
     private var latestPickEpoch = 0
+    /// The latest mic pick a started recording has accounted for (waited for
+    /// and noted). A pick is waited for by at most one recording, so a pick
+    /// macOS never applies costs one Start its wait, not every later one.
+    private var reportedPickEpoch = 0
+    /// What a Start notes about the latest pick. `timedOut` is the Start's own
+    /// deadline, never a monitor outcome.
+    private enum MicNote { case none, failed, timedOut }
+    private struct MicDecision {
+        let epoch: Int
+        let note: MicNote
+    }
     /// A Start waiting for the latest mic pick to resolve. Everything it launches
     /// with is fixed at the click; the outcome is read from the monitor when it
     /// decides.
@@ -395,14 +406,28 @@ final class RecorderModel: ObservableObject {
         if !audioDevicesLoaded { audioDevicesLoaded = true }
         if micAccess != snapshot.micAccess { micAccess = snapshot.micAccess }
         if outputDevice != snapshot.outputDevice { outputDevice = snapshot.outputDevice }
-        if inputDevices != snapshot.inputDevices { inputDevices = snapshot.inputDevices }
         // A snapshot decided before the user's latest pick (already queued on the
         // main queue when the pick landed) still reports the old default.
-        guard snapshot.pickEpoch >= latestPickEpoch else { return }
-        if micDevice != snapshot.micDevice { micDevice = snapshot.micDevice }
-        if defaultInputID != snapshot.defaultInputID {
-            defaultInputID = snapshot.defaultInputID
+        if snapshot.pickEpoch >= latestPickEpoch {
+            if micDevice != snapshot.micDevice { micDevice = snapshot.micDevice }
+            if defaultInputID != snapshot.defaultInputID {
+                defaultInputID = snapshot.defaultInputID
+            }
         }
+        setPickerOptions(snapshot.inputDevices)
+    }
+
+    /// The picker's options always contain its selection: a read can list the
+    /// devices without the one just picked (pinned) or without the default it
+    /// reports, and a picker whose selection has no option shows nothing.
+    private func setPickerOptions(_ devices: [AudioInputDevice]) {
+        var options = devices
+        if defaultInputID != kAudioObjectUnknown,
+           !options.contains(where: { $0.id == defaultInputID }) {
+            options.append(AudioInputDevice(id: defaultInputID, name: micDevice))
+            options.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        }
+        if inputDevices != options { inputDevices = options }
     }
 
     /// Everything the lifecycle poll reads from disk and the process table.
@@ -495,14 +520,13 @@ final class RecorderModel: ObservableObject {
         }
     }
 
-    func refresh() { refresh(launchDirectory: nil) }
+    func refresh() { refresh(gatheringIn: activeDataDir) }
 
-    /// `launchDirectory`: with no active directory, check this one instead of
-    /// the configured one, so a Start decides on the directory it launches in.
-    private func refresh(launchDirectory: URL?) {
+    /// Reads `directory` if given, else the configured one.
+    private func refresh(gatheringIn directory: URL?) {
         invalidateBackgroundRefresh()
         applyRefresh(Self.gatherRefresh(
-            resolveDataDir: dataDirResolver, activeDataDir: activeDataDir ?? launchDirectory,
+            resolveDataDir: dataDirResolver, activeDataDir: directory,
             prior: identityVerdict, reader: MainActorRefreshReader(ops: ops)))
     }
 
@@ -652,11 +676,11 @@ final class RecorderModel: ObservableObject {
         invalidateHeartbeatRecovery(resetBudget: true)
         let directory = dataDirResolver()
         let seminar = seminarMode
-        // The capturer binds the system default input at launch, so a mic change
-        // still queued behind a slow CoreAudio read must land first, or the
-        // session records the old device while the picker shows the new one.
-        guard let monitor = audioMonitor, monitor.micChange.outcome == nil else {
-            beginStart(directory: directory, seminar: seminar, automatic: false)
+        // The capturer binds the system default input at launch, so a pick macOS
+        // does not report yet must land first, or the session records the old
+        // device while the picker shows the new one.
+        if let decision = micDecision(deadlinePassed: false) {
+            launch(directory: directory, seminar: seminar, decision)
             return
         }
         pendingStartToken &+= 1
@@ -669,6 +693,24 @@ final class RecorderModel: ObservableObject {
         armPendingStartWake(token: token)
     }
 
+    /// What a Start records with, from the monitor's record as it is NOW (a wake
+    /// is only a prompt: a newer pick or read can land between it and this).
+    /// nil: keep waiting.
+    private func micDecision(deadlinePassed: Bool) -> MicDecision? {
+        guard let monitor = audioMonitor else {
+            return MicDecision(epoch: reportedPickEpoch, note: .none)
+        }
+        let change = monitor.micChange
+        guard change.epoch > reportedPickEpoch else {
+            return MicDecision(epoch: reportedPickEpoch, note: .none)
+        }
+        switch change.outcome {
+        case .confirmed?: return MicDecision(epoch: change.epoch, note: .none)
+        case .failed?: return MicDecision(epoch: change.epoch, note: .failed)
+        case nil: return deadlinePassed ? MicDecision(epoch: change.epoch, note: .timedOut) : nil
+        }
+    }
+
     private func armPendingStartWake(token: UInt64) {
         guard let monitor = audioMonitor else { return }
         let hop = hop
@@ -679,32 +721,40 @@ final class RecorderModel: ObservableObject {
     }
 
     /// The one decision point for a waiting Start, on a wake from the monitor or
-    /// at its deadline. The outcome is the monitor's resolution of the latest
-    /// pick read now, not what woke it: a wake can be overtaken by a newer pick.
+    /// at its deadline.
     private func decidePendingStart(token: UInt64, deadlinePassed: Bool) {
-        guard let pending = pendingStart, pending.token == token,
-              let monitor = audioMonitor else { return }
-        let outcome: MicChangeOutcome
-        if let resolved = monitor.micChange.outcome {
-            outcome = resolved
-        } else if deadlinePassed {
-            outcome = .timedOut
-        } else {
+        guard let pending = pendingStart, pending.token == token else { return }
+        guard let decision = micDecision(deadlinePassed: deadlinePassed) else {
             armPendingStartWake(token: token)
             return
         }
         retirePendingStart()
-        guard userStartAllowed else { return }
-        // The last poll may be up to a second old: decide on fresh liveness, in
-        // the directory this Start launches in, whether a recorder started
-        // elsewhere (the CLI) during the wait owns the session now.
-        refresh(launchDirectory: pending.directory)
-        if case .running = state { return }
-        beginStart(directory: pending.directory, seminar: pending.seminar, automatic: false)
+        guard userStartAllowed, !recorderRuns(launchingIn: pending.directory) else { return }
+        launch(directory: pending.directory, seminar: pending.seminar, decision)
+    }
+
+    /// Fresh liveness for a Start that waited (the last poll may be a second
+    /// old): the recorder the menu tracks, if any, then the directory this Start
+    /// launches in, read with that same value.
+    private func recorderRuns(launchingIn directory: URL) -> Bool {
+        if activeDataDir != nil {
+            refresh()
+            if case .running = state { return true }
+        }
+        // Not running, so `applyRefresh` cleared the tracked directory: this
+        // read adopts a recorder found in `directory` exactly as a poll would.
+        refresh(gatheringIn: directory)
+        if case .running = state { return true }
+        return false
+    }
+
+    private func launch(directory: URL, seminar: Bool, _ decision: MicDecision) {
+        beginStart(directory: directory, seminar: seminar, automatic: false)
         guard proc != nil else { return }
+        reportedPickEpoch = decision.epoch
         // Set after `beginStart`, which clears the note.
-        switch outcome {
-        case .confirmed:
+        switch decision.note {
+        case .none:
             break
         case .failed:
             flushNote = "The microphone change failed; this recording uses the previous microphone"
@@ -1311,6 +1361,7 @@ final class RecorderModel: ObservableObject {
         // reverts the picker).
         defaultInputID = device.id
         micDevice = device.name
+        setPickerOptions(inputDevices)
         if let epoch = audioMonitor?.setDefaultInput(device) { latestPickEpoch = epoch }
     }
 }

@@ -170,20 +170,17 @@ enum AudioDevices {
     }
 }
 
-/// How the latest mic pick ended, as a Start waiting for it reports it.
+/// How the latest mic pick stands, from what the monitor has seen so far.
 enum MicChangeOutcome: Equatable, Sendable {
-    /// A read after the latest set reports the picked device as the default
-    /// (or no pick was waiting to be confirmed).
+    /// The latest read after the pick's set returned reports the picked device
+    /// as the default (or no pick was made).
     case confirmed
-    /// The latest set returned an error, or the default moved to a third device
-    /// before the pick showed: the pick did not take.
+    /// The set returned an error and no read since shows the picked device.
     case failed
-    /// The Start's deadline passed first (the model's, never the monitor's).
-    case timedOut
 }
 
-/// The latest pick and whether it is resolved: `outcome` is nil while the pick
-/// may still change the default (`.confirmed` or `.failed` otherwise).
+/// The latest pick and its outcome: nil while a later read may still show the
+/// pick (`.confirmed` or `.failed` otherwise).
 struct MicChangeStatus: Equatable, Sendable {
     let epoch: Int
     let outcome: MicChangeOutcome?
@@ -194,15 +191,18 @@ struct MicChangeStatus: Equatable, Sendable {
 /// every second, so one slow coreaudiod answer froze the menu (and the polling
 /// itself added load while the capturer was starting).
 ///
-/// Reads and sets share one serial queue (the pick pin relies on a set running
-/// after every earlier read has published) and are coalesced: any number of
-/// `requestRefresh()` calls while a read is in flight produce exactly one more
-/// read. A refresh is requested at start, when CoreAudio reports a change to
-/// the device list or the default input/output, after a default-input change
-/// made here, and on a slow fallback timer in case a notification is missed.
+/// Reads and sets run in order on one serial runner (the pick pin relies on a
+/// set running after every earlier read has published) and reads are
+/// coalesced: any number of `requestRefresh()` calls while a read is queued
+/// produce exactly one read. A refresh is requested at start, when CoreAudio
+/// reports a change to the device list or the default input/output, after a
+/// default-input change made here, and on a slow fallback timer in case a
+/// notification is missed.
 final class AudioDeviceMonitor: @unchecked Sendable {
     typealias Reader = @Sendable () -> AudioDeviceSnapshot
     typealias Setter = @Sendable (AudioObjectID) -> Bool
+    /// Runs blocks one at a time in submission order, off the caller's thread.
+    typealias SerialRunner = @Sendable (@escaping @Sendable () -> Void) -> Void
 
     static let fallbackInterval: TimeInterval = 30
 
@@ -214,8 +214,7 @@ final class AudioDeviceMonitor: @unchecked Sendable {
         kAudioHardwarePropertyServiceRestarted,
     ]
 
-    private let readQueue = DispatchQueue(
-        label: "net.varunsingh.onoats.audio-read", qos: .userInitiated)
+    private let runSerially: SerialRunner
     private let eventQueue = DispatchQueue(
         label: "net.varunsingh.onoats.audio-events", qos: .utility)
     private let read: Reader
@@ -226,41 +225,49 @@ final class AudioDeviceMonitor: @unchecked Sendable {
     private let lock = NSLock()
     private var pending = false
     // The input the user just picked, until the set has completed and a fresh read
-    // has been requested. Reads in between (a stuck one ahead of the set on
-    // readQueue) still describe the old default and would flip the picker back.
+    // has been requested. Reads in between (a stuck one ahead of the set on the
+    // runner) still describe the old default and would flip the picker back.
     // The name is kept with the ID: such a read may not list the picked device.
     private var pinned: AudioInputDevice?
-    private var pickEpoch = 0
     private var started = false
     private var stopped = false
-    /// The one record of whether the latest pick (`pickEpoch`) is resolved.
-    /// A set returning is not the change being applied (the HAL may apply it
-    /// asynchronously), so only reads after the latest set move it on.
-    private enum Resolution {
-        /// The latest pick's set is queued or running.
-        case setting
-        /// The latest set has returned; no read has run since.
-        case awaitingRead(target: AudioObjectID, accepted: Bool)
-        /// Accepted, but a read after the set still reported `from`. Stays
-        /// unresolved until a read reports `target` (applied late, as the
-        /// default-input listener reports it) or a third device (the default
-        /// moved elsewhere, so the pick did not take).
-        case awaitingVisibility(target: AudioObjectID, from: AudioObjectID)
-        case resolved(MicChangeOutcome)
+    /// The latest pick, kept as facts. Its outcome is derived from them each
+    /// time it is asked for, so a read that lands after the pick resolved (the
+    /// picked device unplugged) still counts.
+    private struct PickRecord {
+        var epoch = 0
+        var target = AudioObjectID(kAudioObjectUnknown)
+        /// nil until this pick's own set returns. A set returning is not the
+        /// change being applied (the HAL may apply it asynchronously).
+        var accepted: Bool? = true
+        /// The default reported by the latest readable read after the set
+        /// returned. Reads before it describe the old default.
+        var lastSeen: AudioObjectID?
+
+        var outcome: MicChangeOutcome? {
+            if epoch == 0 { return .confirmed }
+            guard let accepted else { return nil }
+            if lastSeen == target { return .confirmed }
+            return accepted ? nil : .failed
+        }
     }
-    private var resolution = Resolution.resolved(.confirmed)
+    private var record = PickRecord()
     private var resolveWaiters: [UUID: @Sendable () -> Void] = [:]
     private var listeners: [(address: AudioObjectPropertyAddress, block: AudioObjectPropertyListenerBlock)] = []
     private var fallbackTimer: DispatchSourceTimer?
 
     /// `observeSystem: false` skips the CoreAudio listeners and the fallback
     /// timer (tests drive `requestRefresh()` directly with a fake `read`).
+    /// `runSerially` defaults to one `.userInitiated` serial queue.
     init(
         read: @escaping Reader = { AudioDevices.snapshot() },
         observeSystem: Bool = true,
         setDefault: @escaping Setter = { AudioDevices.setDefaultInput($0) },
+        runSerially: SerialRunner? = nil,
         publish: @escaping @Sendable (AudioDeviceSnapshot) -> Void
     ) {
+        let queue = DispatchQueue(label: "net.varunsingh.onoats.audio-read", qos: .userInitiated)
+        self.runSerially = runSerially ?? { queue.async(execute: $0) }
         self.read = read
         self.observeSystem = observeSystem
         self.setDefault = setDefault
@@ -306,10 +313,10 @@ final class AudioDeviceMonitor: @unchecked Sendable {
         }
         pending = true
         lock.unlock()
-        readQueue.async { [weak self] in
+        runSerially { [weak self] in
             guard let self else { return }
-            // Clear BEFORE reading so an event that lands mid-read schedules
-            // exactly one more read instead of being swallowed.
+            // Cleared BEFORE reading, so an event that lands mid-read schedules
+            // exactly one more read.
             self.lock.lock()
             self.pending = false
             let done = self.stopped
@@ -319,10 +326,10 @@ final class AudioDeviceMonitor: @unchecked Sendable {
             // Read the pin AFTER the read: a read already running when the user
             // picks (the stuck one) must still publish the pick, not the old
             // default it started with. The set block runs on this same serial
-            // queue, so it clears the pin only after every earlier read published.
+            // runner, so it clears the pin only after every earlier read published.
             self.lock.lock()
             let pinned = self.pinned
-            snapshot.pickEpoch = self.pickEpoch
+            snapshot.pickEpoch = self.record.epoch
             self.lock.unlock()
             let reportedDefault = snapshot.defaultInputID
             if let pinned {
@@ -330,42 +337,26 @@ final class AudioDeviceMonitor: @unchecked Sendable {
                 snapshot.micDevice = pinned.name
             }
             self.publish(snapshot)
-            for waiter in self.advance(reportedDefault: reportedDefault) { waiter() }
+            for waiter in self.observe(reportedDefault: reportedDefault) { waiter() }
         }
     }
 
-    /// Moves the latest pick on by a read that just published. Reads and sets
-    /// share this serial queue, and a pick enters `.setting` before its set is
-    /// queued, so a read that ran before the latest set leaves it untouched.
-    /// Returns the waiters to wake if the pick is now resolved.
-    private func advance(reportedDefault: AudioObjectID) -> [@Sendable () -> Void] {
+    /// Records what a read that just published reports. Reads and sets share
+    /// the serial runner and a pick resets `accepted` before its set is queued,
+    /// so a read that ran before the latest set returned changes nothing.
+    private func observe(reportedDefault: AudioObjectID) -> [@Sendable () -> Void] {
         lock.lock()
         defer { lock.unlock() }
-        // A failed default read proves nothing about the pick.
-        guard reportedDefault != kAudioObjectUnknown else { return [] }
-        switch resolution {
-        case .setting, .resolved:
-            return []
-        case .awaitingRead(let target, let accepted):
-            if !accepted {
-                resolution = .resolved(.failed)
-            } else if reportedDefault == target {
-                resolution = .resolved(.confirmed)
-            } else {
-                // The picker now shows the real default; a waiting Start keeps
-                // waiting for the default-input listener's read.
-                resolution = .awaitingVisibility(target: target, from: reportedDefault)
-                return []
-            }
-        case .awaitingVisibility(let target, let from):
-            if reportedDefault == target {
-                resolution = .resolved(.confirmed)
-            } else if reportedDefault != from {
-                resolution = .resolved(.failed)
-            } else {
-                return []
-            }
+        // An unreadable default proves nothing about the pick.
+        if reportedDefault != kAudioObjectUnknown, record.accepted != nil {
+            record.lastSeen = reportedDefault
         }
+        return takeWaitersIfResolved()
+    }
+
+    /// Caller holds `lock`.
+    private func takeWaitersIfResolved() -> [@Sendable () -> Void] {
+        guard record.outcome != nil, !resolveWaiters.isEmpty else { return [] }
         let waiters = Array(resolveWaiters.values)
         resolveWaiters = [:]
         return waiters
@@ -378,59 +369,58 @@ final class AudioDeviceMonitor: @unchecked Sendable {
     func setDefaultInput(_ device: AudioInputDevice) -> Int {
         lock.lock()
         if stopped {
-            let epoch = pickEpoch
+            let epoch = record.epoch
             lock.unlock()
             return epoch
         }
-        pickEpoch += 1
-        let epoch = pickEpoch
+        let epoch = record.epoch + 1
+        record = PickRecord(epoch: epoch, target: device.id, accepted: nil, lastSeen: nil)
         pinned = device
-        resolution = .setting
         lock.unlock()
         let id = device.id
-        readQueue.async { [weak self] in
+        runSerially { [weak self] in
             guard let self else { return }
             let accepted = self.setDefault(id)
             if !accepted {
                 NSLog("onoats: setting the default input device to %u failed; the picker will revert",
                       UInt32(id))
             }
-            // Reads run in order on this queue, so every read that could still
-            // describe the old default has already published (pinned) by now.
-            // Only the latest pick unpins and records its result: an earlier pick
-            // (A, B, A) must not drop the pin or resolve while later sets are
-            // still queued.
+            // Every read that could still describe the old default has already
+            // published (pinned) by now. Only the record's own pick takes its set
+            // result and drops the pin: an earlier pick's set (A, B, A) must not
+            // while a later set is still queued.
             self.lock.lock()
-            if self.pickEpoch == epoch {
+            var waiters: [@Sendable () -> Void] = []
+            if self.record.epoch == epoch {
                 self.pinned = nil
-                self.resolution = .awaitingRead(target: id, accepted: accepted)
+                self.record.accepted = accepted
+                waiters = self.takeWaitersIfResolved()
             }
             self.lock.unlock()
+            for waiter in waiters { waiter() }
             // Always queued behind this block, so it observes the set's effect.
             self.requestRefresh()
         }
         return epoch
     }
 
-    /// The latest pick and its resolution. Never blocks on CoreAudio.
+    /// The latest pick and its outcome as of now. Never blocks on CoreAudio.
     var micChange: MicChangeStatus {
         lock.lock()
         defer { lock.unlock() }
-        if case .resolved(let outcome) = resolution {
-            return MicChangeStatus(epoch: pickEpoch, outcome: outcome)
-        }
-        return MicChangeStatus(epoch: pickEpoch, outcome: nil)
+        return MicChangeStatus(epoch: record.epoch, outcome: record.outcome)
     }
 
     /// Calls `wake` (on an arbitrary thread) once the latest pick, whichever it
-    /// is by then, is resolved: at once if it already is, returning nil. The
-    /// caller re-reads `micChange` to learn which pick and how; there is no
+    /// is by then, has an outcome: at once if it already has, returning nil. A
+    /// wake is only a prompt; the outcome can change again before the caller
+    /// runs, so the caller re-reads `micChange` when it acts. There is no
     /// timeout here (the caller owns its deadline). Returns a key for
     /// `cancelWake`.
     @discardableResult
     func whenMicChangeResolves(_ wake: @escaping @Sendable () -> Void) -> UUID? {
         lock.lock()
-        if case .resolved = resolution {
+        if record.outcome != nil {
             lock.unlock()
             wake()
             return nil
@@ -445,6 +435,14 @@ final class AudioDeviceMonitor: @unchecked Sendable {
         lock.lock()
         resolveWaiters[key] = nil
         lock.unlock()
+    }
+
+    /// Wakes still registered; the harness proves a decided or cancelled Start
+    /// leaves none behind.
+    var registeredWakeCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return resolveWaiters.count
     }
 
     private func installObservers() {
