@@ -404,7 +404,10 @@ final class AudioDeviceMonitor: @unchecked Sendable {
 
     /// Set the system default input off the caller's thread, then refresh.
     /// Returns this pick's epoch; snapshots stamped with a lower one were decided
-    /// before the pick (they may already be queued on the main queue).
+    /// before the pick (they may already be queued on the main queue). One
+    /// caller at a time (the model, on the main actor): the epoch is taken under
+    /// the lock but the set is submitted after it, so concurrent callers could
+    /// queue an older pick's set last.
     @discardableResult
     func setDefaultInput(_ device: AudioInputDevice) -> Int {
         lock.lock()
