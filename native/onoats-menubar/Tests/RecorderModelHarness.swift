@@ -3364,9 +3364,10 @@ private func testWaitingStartYieldsToAnAdoptedRecorder(_ root: URL) throws {
     }
 }
 
-/// A fired deadline whose callback was already queued when its Start decided
-/// reaches the next waiting Start and must change nothing: the callback's
-/// token stops it, not cancellation.
+/// A fired deadline or a wake whose callback was already queued when its
+/// Start decided reaches the next waiting Start and must change nothing: the
+/// callback's token stops it, not cancellation, so each Start decides only on
+/// its own prompts.
 @MainActor
 private func testStaleTimerCallbacksCannotDecideALaterStart(_ root: URL) throws {
     let world = try scriptedWorld(root, InterleavingWorld.seeds[3].steps + [
@@ -3378,6 +3379,20 @@ private func testStaleTimerCallbacksCannotDecideALaterStart(_ root: URL) throws 
     try require(world.model.startDeferred && world.ops.requests.count == 2
                     && world.model.flushNote == nil,
                 "a stale deadline callback decided the second Start")
+
+    // The first Start decides on its deadline, so its wake stays queued
+    // behind it; the second Start's pick is confirmed before that wake runs.
+    let usb = InterleavingWorld.usb, headset = InterleavingWorld.headset
+    let wake = try scriptedWorld(root, [
+        .pick(usb), .start, .fireDeadline, .setReturns(accepted: true), .read(usb, overlapped: false),
+        .deliver, .helperExits, .exit, .pick(headset), .start, .setReturns(accepted: true),
+        .read(headset, overlapped: false), .deliver,
+    ])
+    try require(wake.main.tags.first == .wake(start: 1) && wake.model.startDeferred,
+                "setup: the first Start's wake is not queued ahead of the second Start's")
+    try wake.perform(.deliver)  // the first Start's wake
+    try require(wake.model.startDeferred && wake.ops.requests.count == 2,
+                "a stale wake decided the second Start")
 }
 
 /// A device change during a read (the default read before it, the device list
