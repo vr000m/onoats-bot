@@ -568,7 +568,9 @@ class OnoatsConfig:
     # The recorder does NOT read this property: ``runtime.resolve_heartbeat_sec``
     # owns every layer (``ONOATS_AUDIO_HEARTBEAT_SEC`` > ``AUDIO_HEARTBEAT_SEC`` >
     # ``[tuning].audio_heartbeat_sec`` > 120 s). ``0`` (what ``onoats init`` writes)
-    # means "use the default" and never disables the heartbeat.
+    # means "use the default" and never disables the heartbeat. Keep it anyway:
+    # ``app_view.derive_allowlist`` scans only this module, so this read is what
+    # puts ``ONOATS_AUDIO_HEARTBEAT_SEC`` on the menu bar's launchctl allowlist.
     @property
     def audio_heartbeat_sec(self) -> float:
         return self._tuning_float("audio_heartbeat_sec", "ONOATS_AUDIO_HEARTBEAT_SEC")

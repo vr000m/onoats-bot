@@ -1069,3 +1069,26 @@ def test_rerun_never_bakes_the_heartbeat_env_into_the_config(_isolate_env, monke
     monkeypatch.delenv("ONOATS_AUDIO_HEARTBEAT_SEC")
     assert init_mod.main(["--no-preflight"]) == 0
     assert _load_toml(config_toml_path())["tuning"]["audio_heartbeat_sec"] == 45.0
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (None, 0.0),
+        (True, 0.0),
+        (45, 45.0),
+        (30.5, 30.5),
+        ("12", 12.0),
+        ("soon", 0.0),
+        ([1], 0.0),
+        (10**400, 0.0),  # a valid TOML integer float() cannot represent
+        (-(10**400), 0.0),
+    ],
+    ids=lambda v: repr(v)[:12],
+)
+def test_file_heartbeat_sec_never_raises(value, expected):
+    from onoats.config import OnoatsConfig
+
+    tuning = {} if value is None else {"audio_heartbeat_sec": value}
+    existing = OnoatsConfig(raw={"tuning": tuning})
+    assert init_mod._file_heartbeat_sec(existing) == expected

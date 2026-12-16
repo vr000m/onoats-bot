@@ -499,17 +499,14 @@ def _carry_forward_warning(
     exactly as :func:`write_prestart_waiting` documents — the successor
     overwrites it, as before.
 
-    Returns the merged ``warning`` and its ``warning_at`` map. A branch this
-    call sets is stamped now unless it equals (after sanitizing) the branch
-    already on the record, whose time is kept; a branch only carried keeps its
-    time, if it had one.
+    Returns the merged ``warning`` and its ``warning_at`` map, stamped by
+    :func:`_restamp` (the rule :func:`set_warning_branch` also uses).
     """
     if warning is not None and not _is_well_formed_warning(warning):
         # Already logged by the caller. A value the grammar cannot parse
         # cannot be merged *into* the grammar either — re-rendering would
         # silently drop it, turning a visible misuse into an invisible one.
         return warning, {}
-    now = time.time()
     incoming = _parse_warning_branches(warning)
     current = read_status(data_dir)
     carried: dict[str, str] = {}
@@ -517,21 +514,17 @@ def _carry_forward_warning(
     if current is not None and current.running and current.pid in (os.getpid(), pid):
         carried = _parse_warning_branches(current.warning)
         carried_at = current.warning_at
-    stamps = {b: carried_at[b] for b in carried if b in carried_at}
-    for branch, message in incoming.items():
-        if branch in carried and _same_message(branch, carried[branch], message):
-            continue
-        stamps[branch] = now
+    branches = {**carried, **incoming}
+    stamps = _restamp(carried, carried_at, branches, time.time())
     if not carried:
         return warning, stamps
-    carried.update(incoming)
     merged = (
         WARNING_ENTRY_DELIMITER.join(
-            format_warning_branch(b, carried[b]) for b in sorted(carried)
+            format_warning_branch(b, branches[b]) for b in sorted(branches)
         )
         or None
     )
-    return merged, {b: s for b, s in stamps.items() if b in carried}
+    return merged, stamps
 
 
 def mark_rotation(data_dir: Path, *, when: float | None = None) -> Path | None:
@@ -552,6 +545,30 @@ def mark_rotation(data_dir: Path, *, when: float | None = None) -> Path | None:
 def _same_message(branch: str, old: str, new: str) -> bool:
     """Whether two messages for ``branch`` render identically once sanitized."""
     return format_warning_branch(branch, old) == format_warning_branch(branch, new)
+
+
+def _restamp(
+    old: dict[str, str],
+    old_at: dict[str, float],
+    new: dict[str, str],
+    now: float,
+) -> dict[str, float]:
+    """The ``warning_at`` stamp rule, shared by both ``warning`` writers.
+
+    ``old``/``old_at`` are the record's branches and stamps before the write,
+    ``new`` the branches after it. A branch that is new, or whose message
+    changed (compared after sanitizing, as it will read back), is stamped
+    ``now``; an unchanged branch keeps its stamp, or stays unstamped if it had
+    none; a branch absent from ``new`` (cleared) loses its stamp.
+    """
+    stamps: dict[str, float] = {}
+    for branch, message in new.items():
+        if branch in old and _same_message(branch, old[branch], message):
+            if branch in old_at:
+                stamps[branch] = old_at[branch]
+        else:
+            stamps[branch] = now
+    return stamps
 
 
 def _write_warning_field(
@@ -828,19 +845,13 @@ def set_warning_branch(data_dir: Path, branch: str, message: str | None) -> Path
     # sole choke point — see its docstring — but its output isn't parsed back
     # through this dict, so the key here must be pre-sanitized identically.)
     branch = sanitize_warning_branch(branch)
-    branches = _parse_warning_branches(current.warning)
-    warning_at = dict(current.warning_at)
+    old = _parse_warning_branches(current.warning)
+    branches = dict(old)
     if message is None:
         branches.pop(branch, None)
     else:
-        # An unchanged re-set keeps its original time; a new or changed message
-        # is stamped now. Compared after sanitizing, as it will read back.
-        if branch not in branches or not _same_message(
-            branch, branches[branch], message
-        ):
-            warning_at[branch] = time.time()
         branches[branch] = message
-    warning_at = {b: s for b, s in warning_at.items() if b in branches}
+    warning_at = _restamp(old, current.warning_at, branches, time.time())
     merged = (
         WARNING_ENTRY_DELIMITER.join(
             format_warning_branch(b, branches[b]) for b in sorted(branches)

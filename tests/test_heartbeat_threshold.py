@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import tomllib
 
 import pytest
 from loguru import logger
@@ -84,6 +85,52 @@ def test_non_numeric_config_values_warn_and_use_the_default(warnings_seen):
     assert runtime.resolve_heartbeat_sec(_cfg(True)) == 120.0
     assert runtime.resolve_heartbeat_sec(_cfg("soon")) == 120.0
     assert len(warnings_seen) == 2
+
+
+_HUGE_INT = 10**400  # a valid TOML integer that float() cannot represent
+_QUIET = ("", "  ", "0", "-3")  # unusable but not a warning
+_NOT_FINITE = ("abc", "nan", "inf", "-inf", "1e999", str(_HUGE_INT))
+_CONFIG_ONLY = (_HUGE_INT, -_HUGE_INT, True, [1])  # TOML types env cannot carry
+_CASES = [(v, False) for v in _QUIET] + [(v, True) for v in _NOT_FINITE]
+
+
+def _resolve_with_bad_layer(monkeypatch, layer: str, raw: object) -> float:
+    """Put ``raw`` on ``layer`` and a valid 45 s on the layer below it."""
+    if layer == "ONOATS_AUDIO_HEARTBEAT_SEC":
+        monkeypatch.setenv(layer, raw)
+        monkeypatch.setenv("AUDIO_HEARTBEAT_SEC", "45")
+        return runtime.resolve_heartbeat_sec(_cfg())
+    if layer == "AUDIO_HEARTBEAT_SEC":
+        monkeypatch.setenv(layer, raw)
+        return runtime.resolve_heartbeat_sec(_cfg(45))
+    return runtime.resolve_heartbeat_sec(_cfg(raw))
+
+
+@pytest.mark.parametrize(
+    ("layer", "raw", "warns"),
+    [(env, raw, warns) for env in _ENV for raw, warns in _CASES]
+    + [("[tuning]", raw, warns) for raw, warns in _CASES]
+    + [("[tuning]", raw, True) for raw in _CONFIG_ONLY],
+    ids=lambda v: repr(v)[:12],
+)
+def test_every_layer_skips_an_unusable_value(
+    monkeypatch, warnings_seen, layer, raw, warns
+):
+    # Whole space: each layer x each unusable kind falls through to the layer
+    # below (the 120 s default below [tuning]); only a non-finite value warns.
+    expected = 120.0 if layer == "[tuning]" else 45.0
+    assert _resolve_with_bad_layer(monkeypatch, layer, raw) == expected
+    assert len(warnings_seen) == (1 if warns else 0)
+    if warns:
+        assert layer in warnings_seen[0]
+
+
+def test_a_huge_toml_integer_in_the_config_file_warns_instead_of_raising(
+    warnings_seen,
+):
+    raw = tomllib.loads(f"[tuning]\naudio_heartbeat_sec = {_HUGE_INT}\n")
+    assert runtime.resolve_heartbeat_sec(OnoatsConfig(raw=raw)) == 120.0
+    assert len(warnings_seen) == 1
 
 
 def test_a_malformed_tuning_table_uses_the_default():

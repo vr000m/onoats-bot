@@ -2397,3 +2397,91 @@ def test_write_stopped_restamps_a_previous_runs_record(tmp_path, clock):
     clock[0] = 1800.0
     write_stopped(tmp_path)
     assert read_status(tmp_path).stopped_at == 1800.0
+
+
+# The ``warning_at`` stamp rule over its whole space, for one branch ("mic")
+# beside an untouched stamped neighbour ("stt"). Old state: absent, absent with
+# a stray stamp, present unstamped, present stamped. New state: cleared, set
+# to the same message, set to a message equal only after sanitizing, changed.
+_OLD_STATES = {
+    "absent": ({}, {}),
+    "absent-stray-stamp": ({}, {"mic": 10.0}),
+    "present-unstamped": ({"mic": "a, b"}, {}),
+    "present-stamped": ({"mic": "a, b"}, {"mic": 10.0}),
+}
+_NEW_STATES = {
+    "cleared": None,
+    "same": "a, b",
+    "sanitized-same": "a; b",
+    "changed": "c",
+}
+
+
+def _expected_mic_stamp(old_state: str, new_state: str) -> float | None:
+    if new_state == "cleared":
+        return None
+    if old_state.startswith("absent") or new_state == "changed":
+        return 99.0
+    return 10.0 if old_state == "present-stamped" else None
+
+
+_RESTAMP_CELLS = [(o, n) for o in _OLD_STATES for n in _NEW_STATES]
+
+
+@pytest.mark.parametrize(("old_state", "new_state"), _RESTAMP_CELLS)
+def test_restamp_whole_space(old_state, new_state):
+    from onoats.status import _restamp
+
+    old, old_at = _OLD_STATES[old_state]
+    old = {**old, "stt": "up"}
+    old_at = {**old_at, "stt": 5.0}
+    new = {b: m for b, m in old.items() if b != "mic"}
+    if _NEW_STATES[new_state] is not None:
+        new["mic"] = _NEW_STATES[new_state]
+    expected = {"stt": 5.0}
+    stamp = _expected_mic_stamp(old_state, new_state)
+    if stamp is not None:
+        expected["mic"] = stamp
+    assert _restamp(old, old_at, new, 99.0) == expected
+
+
+def _plant_warnings(tmp_path, old_state: str) -> None:
+    from dataclasses import replace
+
+    from onoats.status import format_warning_branch
+
+    old, old_at = _OLD_STATES[old_state]
+    branches = {**old, "stt": "up"}
+    _running(tmp_path)
+    rec = read_status(tmp_path)
+    warning = "; ".join(format_warning_branch(b, branches[b]) for b in sorted(branches))
+    write_status(
+        tmp_path, replace(rec, warning=warning, warning_at={**old_at, "stt": 5.0})
+    )
+
+
+@pytest.mark.parametrize(("old_state", "new_state"), _RESTAMP_CELLS)
+def test_both_warning_writers_follow_the_one_stamp_rule(
+    tmp_path, clock, old_state, new_state
+):
+    # set_warning_branch covers every cell; write_running cannot clear a branch,
+    # so it covers the set cells. Both must match the rule table above.
+    from onoats.status import format_warning_branch
+
+    stamp = _expected_mic_stamp(old_state, new_state)
+    expected = {"stt": 5.0} if stamp is None else {"stt": 5.0, "mic": stamp}
+    message = _NEW_STATES[new_state]
+
+    clock[0] = 1.0
+    _plant_warnings(tmp_path, old_state)
+    clock[0] = 99.0
+    set_warning_branch(tmp_path, "mic", message)
+    assert read_status(tmp_path).warning_at == expected
+
+    if message is None:
+        return
+    clock[0] = 1.0
+    _plant_warnings(tmp_path, old_state)
+    clock[0] = 99.0
+    _running(tmp_path, warning=format_warning_branch("mic", message))
+    assert read_status(tmp_path).warning_at == expected

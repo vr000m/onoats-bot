@@ -88,9 +88,10 @@ def resolve_heartbeat_sec(config: OnoatsConfig) -> float:
     ``AUDIO_HEARTBEAT_SEC``, ``[tuning].audio_heartbeat_sec``, then 120 s. A
     layer counts only when its value is a finite number ``> 0``; otherwise
     resolution falls through to the next layer. ``0`` therefore never disables
-    the heartbeat: ``onoats init`` writes ``0.0`` into every config, and it has
-    always meant "use the default". A non-numeric value (``nan`` and ``inf``
-    included) logs one WARNING naming its layer; ``<= 0`` falls through quietly.
+    the heartbeat: ``onoats init`` writes ``0.0`` into new configs, and it has
+    always meant "use the default". A value that is not a finite number (text,
+    a boolean, ``nan``, ``inf``, or an integer too large for a float) logs one
+    WARNING naming its layer; ``<= 0`` falls through quietly.
     """
     tuning = config.raw.get("tuning", {})
     layers: tuple[tuple[str, object], ...] = (
@@ -110,7 +111,7 @@ def resolve_heartbeat_sec(config: OnoatsConfig) -> float:
             value = float(raw)  # type: ignore[arg-type]
             if value != value or value in (float("inf"), float("-inf")):
                 raise ValueError("not finite")
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             logger.warning(
                 f"{name}={raw!r} is not a finite number; ignoring it "
                 "and using the next heartbeat setting"

@@ -458,9 +458,10 @@ which would hand the abandoned task more turns — and the process hard-exits.
   (branch -> epoch of the last set or change) and `stopped_at` ride the existing
   schema 2: no bump, `read_status` parses both tolerantly (a malformed value reads
   as empty/`None`, never rejects the record), and the Swift mirror carries them in
-  Python's field order. `set_warning_branch` and `write_running` stamp a branch
-  only when its **sanitized** message is new or changed and drop the time when the
-  branch clears; `write_stopped` and `write_prestart_failure` stamp `stopped_at`;
+  Python's field order, each wrapped in `Lenient` so a wrongly typed stamp decodes
+  as `nil` there too. `set_warning_branch` and `write_running` stamp through one
+  helper, `status._restamp`: a branch is stamped only when its **sanitized**
+  message is new or changed, and loses its time when it clears; `write_stopped` and `write_prestart_failure` stamp `stopped_at`;
   `stamp_supervisor_failure` keeps an existing one. `warning` survives a stop, so
   consumers compare the two times. Pinned by `tests/test_status_file.py`.
 - **The heartbeat threshold has one resolver.** `runtime.resolve_heartbeat_sec`
@@ -468,8 +469,9 @@ which would hand the abandoned task more turns — and the process hard-exits.
   `dual.run_onoats_dual` hands to `DualSilenceDetector`; the detector never reads
   the environment. Layers: `ONOATS_AUDIO_HEARTBEAT_SEC` > `AUDIO_HEARTBEAT_SEC` >
   `[tuning].audio_heartbeat_sec` > 120 s, each used only when finite and `> 0`.
-  **`0` means "default", never "off"**: `onoats init` writes `0.0` into every
-  config. `OnoatsConfig.audio_heartbeat_sec` is not the recorder's source; do not
+  **`0` means "default", never "off"**: `onoats init` writes `0.0` into new
+  configs and keeps a value already in the file on rerun (never the
+  environment's). `OnoatsConfig.audio_heartbeat_sec` is not the recorder's source; do not
   route a reader through it. Pinned by `tests/test_heartbeat_threshold.py`.
 
 - **One immutable recorder configuration per Start.** Both entrypoints capture

@@ -601,6 +601,12 @@ def test_real_allowlist_excludes_secrets_and_keeps_reviewed_names() -> None:
         assert name in allow
 
 
+def test_heartbeat_env_stays_on_the_allowlist() -> None:
+    # The recorder resolves the heartbeat in runtime.py, which the scan does not
+    # read; OnoatsConfig.audio_heartbeat_sec is the read that keeps it listed.
+    assert "ONOATS_AUDIO_HEARTBEAT_SEC" in derive_allowlist()
+
+
 @pytest.mark.parametrize(
     "name",
     [
