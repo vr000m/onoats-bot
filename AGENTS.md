@@ -404,7 +404,8 @@ which would hand the abandoned task more turns — and the process hard-exits.
   (`BackgroundRunner.serial(label:)`; an injected runner must be serial too):
   the pin depends on a set running after every earlier read has published, so
   do not split them. A set still queued when `stop()` runs does nothing: no
-  default change, no wake (`testSetQueuedBeforeStopDoesNotRun`). Every
+  default change, no wake; nor does a set or a read already running then
+  record a result or wake a waiter (`testSetQueuedBeforeStopDoesNotRun`). Every
   CoreAudio device notification goes through `noteDeviceChange()`, which
   counts it, withdraws what earlier reads saw of the pick (`seen =
   .withdrawn`) and queues a read (one already queued serves). A confirmation
@@ -444,36 +445,54 @@ which would hand the abandoned task more turns — and the process hard-exits.
   wake (hopped to the main actor) and at the deadline (a
   `SystemOps.schedule(after:)` one-shot armed on the first wait), each
   carrying the Start's token, because a cancelled one-shot's callback may
-  already be queued. It does only non-blocking main-actor work: if
-  `userStartAllowed` no longer holds (Quit waiting for its helpers, or the
-  model showing a recorder: `state` other than `.stopped`/`.failed`, e.g. one
-  the poll adopted meanwhile) it retires the Start with no spawn and no note,
-  since the panel already shows that recorder; if `micDecision` is nil it
-  (re)arms the wake and keeps waiting; otherwise it retires the record and
-  launches from it in the same step, with no `SystemOps` call between the mic
-  read and the spawn but the run-log reservation that always preceded a
-  spawn. The app does not prove liveness at launch: like every Start before
-  this waiting path existed, it trusts the model (kept at most a poll, 1 s,
-  stale), and the CLI's directory lock refuses a second recorder in the same
-  data directory, so one that appeared since the last poll ends in the
-  normal failed-launch state. Do not add a blocking read to the Start path to
-  prove more. Accepted bounds of deciding once, from the model, at the click,
-  wake or deadline (each needs new state or a wait to close, and the capturer,
-  which binds the default input when it starts, is the authority on which mic
-  records): (1) a device notification that lands after `micDecision` read the
-  record (while the run log is reserved, or any time before the capturer
-  binds) does not hold the Start back, so the recording can use a fallback mic
-  without a note; (2) a launch the CLI's directory lock refuses (a recorder
-  appeared since the last poll, at most 1 s ago) still sets
-  `reportedPickEpoch`, so the next Start neither waits for that pick nor
-  notes it; (3) automatic
-  heartbeat recovery calls `beginStart` directly and never consults
-  `micChange`, so a pick made while recovery classifies (its set possibly
-  queued behind a read) may not have landed when the replacement capturer
-  binds; recovery leaves `reportedPickEpoch` alone, so the next manual Start
-  still waits for and notes that pick. The first recording after a pick notes
-  it (`.failed`: uses the previous microphone; `.timedOut`: may use it),
-  whether the pick resolved before or after the click, and sets
+  already be queued. A Start waits only while the model shows no recorder:
+  `state`'s `didSet` retires it (no spawn, no note, `reportedPickEpoch`
+  untouched) the moment `state.showsRecorder` holds, so a recorder the poll
+  adopts spends the click, and that recorder exiting before the pick resolves
+  (stopped from the panel or on its own) cannot revive it; only a new click
+  records. The external adoption in `applyRefresh` is the only `state` writer
+  that can show a recorder while a Start waits (the others need `proc` or
+  automatic recovery, which `userStartAllowed` excludes at the click), and
+  Quit retires the Start itself. `advancePendingStart` does only non-blocking
+  main-actor work: if `userStartAllowed` no longer holds (Quit waiting for
+  its helpers, or the CLI gone) it retires the Start with no spawn and no
+  note; if `micDecision` is nil it (re)arms the wake and keeps waiting;
+  otherwise it retires the record and launches from it in the same step,
+  with no `SystemOps` call between the mic read and the spawn but the
+  run-log reservation that always preceded a spawn. The app does not prove
+  liveness at launch: like every Start before this waiting path existed, it
+  trusts the model (kept at most a poll, 1 s, stale), and the CLI's directory
+  lock refuses a second recorder in the same data directory, so one that
+  appeared since the last poll ends in the normal failed-launch state. Do not
+  add a blocking read to the Start path to prove more. Accepted bounds of
+  deciding once, from the model, at the click, wake or deadline (each needs
+  new state or a wait to close, and the capturer, which binds the default
+  input when it starts, is the authority on which mic records): (1) a device
+  notification that lands after `micDecision` read the record (while the run
+  log is reserved, or any time before the capturer binds) does not hold the
+  Start back, so the recording can use a fallback mic without a note; (2) a
+  launch the CLI's directory lock refuses (a recorder appeared since the last
+  poll, at most 1 s ago) still sets `reportedPickEpoch`, so the next Start
+  neither waits for that pick nor notes it; (3) automatic heartbeat recovery
+  calls `beginStart` directly and never consults `micChange`, so a pick made
+  while recovery classifies (its set possibly queued behind a read) may not
+  have landed when the replacement capturer binds; recovery leaves
+  `reportedPickEpoch` alone, so the next manual Start still waits for and
+  notes that pick; (4) Quit leaves the monitor running until the app exits,
+  because a timed-out Quit keeps the app up and its picker must still apply
+  picks, so a pick made before Quit whose set is still queued behind a slow
+  read can change the system default while Quit waits for a Stop or Flush
+  helper (at most the 15 s Quit timeout); that is the device the user picked,
+  and a set still queued when the app exits is dropped; (5) the launch step's
+  `canSpawnRecorder` re-check (in `beginStart`, after `micDecision`) stats the
+  CLI path with `FileManager.isExecutableFile` on the main actor, as
+  `canStart` already does on every panel render, so a CLI volume that stops
+  answering can stall it, as it would stall the spawn of that same path; the
+  harness's `FakeSystemOps.isExecutable` deliberately does not count as
+  blocking, so I7 bounds the disk and process-table reads that could make the
+  mic outcome stale, not this pre-existing stat. The first recording after a
+  pick notes it (`.failed`: uses the previous microphone; `.timedOut`: may use
+  it), whether the pick resolved before or after the click, and sets
   `reportedPickEpoch`: a pick is waited for by at most one recording, so a
   pick macOS never applies costs one Start its 3 s, not every later one.
   `canStart` is `userStartAllowed` with no Start waiting, and Quit retires a
@@ -490,27 +509,28 @@ which would hand the abandoned task more turns — and the process hard-exits.
   interleaving of up to 5 steps after each of five seeds (fresh; a Start
   waiting on a queued set; a Start whose wake is queued over a confirmed
   pick; a decided Start whose fired deadline's callback is still queued; a
-  Start waiting while the poll shows a recorder) over mic picks (at most two
+  waiting Start an adopted recorder retired) over mic picks (at most two
   in all), set results, reads (the old default, either pick, unreadable), a
   device change during a read that shows either pick, a device change at any
   other time (with or without a read queued), Start clicks (at most two), the
   deadline firing (its callback queued, so a cancelled one can still arrive),
-  Quit, main-queue deliveries, the poll adopting a CLI recorder and that
-  recorder exiting, our recorder exiting and a Flush helper exiting: 314,919
-  sequences in about three minutes (`ONOATS_INTERLEAVING_DEPTH` runs it
-  deeper). After every step it checks
+  Quit, main-queue deliveries, the poll adopting a CLI recorder, Stop
+  Recording on it and that recorder exiting, our recorder exiting and a Flush
+  helper exiting: 311,702 sequences in about three minutes
+  (`ONOATS_INTERLEAVING_DEPTH` runs it deeper). After every step it checks
   the monitor's record against an outcome derived from the trace alone (not
   from `PickRecord`'s rule) and the Start against the contract's own account
   of it: a spawn only from a click that need not wait or the waiting Start's
   own wake or deadline, never while the model shows a recorder, and with no
   blocking main-actor `SystemOps` call in that step before the spawn but the
-  run-log reservation; a yield, with no note, when the poll shows a recorder
-  at the decision; no spawn over an unresolved, unnoted pick before the
-  Start's own deadline; the note rule; stale callbacks change nothing; no
-  deadline or wake left behind; nothing after Quit; the picker's options
-  contain its selection. Scripted through the same world:
+  run-log reservation; a retire, with no note, the moment the poll shows a
+  recorder; no spawn from a click made before the poll last showed a
+  recorder (I9, from the trace alone); no spawn over an unresolved, unnoted
+  pick before the Start's own deadline; the note rule; stale callbacks
+  change nothing; no deadline or wake left behind; nothing after Quit; the
+  picker's options contain its selection. Scripted through the same world:
   `testWaitingStartRereadsTheMicAtLaunch`,
-  `testWaitingStartYieldsToAnAdoptedRecorder`,
+  `testStoppingAnAdoptedRecorderCannotReviveARetiredStart`,
   `testStaleTimerCallbacksCannotDecideALaterStart` and
   `testWaitingStartLaunchesWithTheClickedSeminarChoice`. On real queues:
   `testStartWaitsForAPendingMicChange`, `testMicChangeResolutionStateSpace`
@@ -535,7 +555,12 @@ which would hand the abandoned task more turns — and the process hard-exits.
   is reported as usual). Denied points at the System Settings switch;
   restricted (a policy holds it, the user cannot change it) asks whoever
   manages the Mac instead. System-audio access has no public preflight, so it is
-  not checked.
+  not checked. Accepted bound: `micAccess` is read at the end of the device
+  snapshot, so it is only as fresh as the last read that completed; while
+  `coreaudiod` stalls a read (3-8 s observed), a reopened panel queues its
+  read behind the stalled one and a grant changed meanwhile shows when that
+  read returns. Publishing it sooner needs a second publish path or a
+  main-actor seam; the capturer's own check at launch is the authority.
   The 1 s lifecycle poll is `refreshInBackground()`: the config, status and PID
   reads and the `ps` identity probe (`gatherRefresh`) run on
   `SystemOps.backgroundRunner` (a concurrent queue in production) through
@@ -559,9 +584,16 @@ which would hand the abandoned task more turns — and the process hard-exits.
   recorder's read nor one after an in-app directory change, since both bump
   the generation and the next tick reads afresh on another worker, and the
   stuck read's result is dropped when it returns
-  (`testStalledPollDoesNotHoldBackANewGeneration`). A `config.toml` edited
-  outside the app bumps nothing, so while the old directory's read is stuck the
-  menu notices the new directory only when that read returns. For the same
+  (`testStalledPollDoesNotHoldBackANewGeneration`). Accepted bound: a stuck
+  read keeps its slot until it returns, even after a spawn or directory
+  change made its generation obsolete, so four reads hung at once (on dead
+  volumes) skip every tick until one of them returns; meanwhile the menu
+  stays as last applied (a recorder we just started stays at Starting,
+  without Stop or Flush), Quit still stops our recorder, and the CLI, whose
+  directory lock and `--expected-pid` checks do not depend on the poll,
+  stays the authority. A `config.toml` edited outside the app bumps nothing,
+  so while the old directory's read is stuck the menu notices the new
+  directory only when that read returns. For the same
   reason a poll that found a live recorder in the old directory and applies
   after such an edit adopts it and pins `activeDataDir` there: the menu
   follows that (real) recorder until it exits, then the configured directory;

@@ -54,8 +54,8 @@ The gear opens:
 - diagnostics, the current run log, and the logs folder.
 
 Selecting a microphone changes the macOS system default input. The native
-capturer binds the system default at Start, so a Start made before macOS reports
-the picked microphone as the default waits (up to 3 seconds, showing
+capturer binds the system default at Start, so a Start made before macOS
+reports the picked microphone as the default waits (up to 3 seconds, showing
 "Starting…" in the panel and the menu-bar icon). That includes a change macOS
 accepted but has not applied yet, and a picked microphone that was unplugged
 again: the picker then shows the microphone macOS reports. If you pick another
@@ -72,25 +72,29 @@ Start decides: a microphone unplugged after that, or a pick made while
 automatic capture recovery starts its replacement recording, is not waited for
 (the capturer records whatever macOS reports as the default when it binds), and
 recovery leaves the pick for your next Start to wait for. The waiting Start
-records in the data directory that was configured when you clicked it, with
-the Seminar choice you had then. If the menu starts showing a recorder while it
-waits (one started from the CLI), the Start stands down and the panel shows
-that recorder. Like any Start, it goes by what the menu shows, which is at most
-a second old: a recorder started from the CLI in that second makes the CLI
-refuse the new one (its data-directory lock), and the panel shows the failed
-start. That refused Start still counts as the first recording after a pick, so
-the next Start neither waits for it nor carries its note. Quit cancels a
-waiting Start, and Start stays unavailable while Quit waits for a Stop or Flush
-to finish. Settings displays both the default input and output so the next
-recording does not silently use the wrong device, and the picker always lists
-the microphone it shows as selected.
+records in the data directory that was configured when you clicked it, with the
+Seminar choice you had then. If the menu starts showing a recorder while it
+waits (one started from the CLI), the Start stands down at once and the panel
+shows that recorder; if that recorder stops (from the panel or on its own),
+click Start again to record. Like any Start, it goes by what the menu shows,
+which is at most a second old: a recorder started from the CLI in that second
+makes the CLI refuse the new one (its data-directory lock), and the panel shows
+the failed start. That refused Start still counts as the first recording after
+a pick, so the next Start neither waits for it nor carries its note. Quit
+cancels a waiting Start, and Start stays unavailable while Quit waits for a
+Stop or Flush to finish; a microphone you picked just before Quit can still be
+applied while it waits. Settings displays both the default input and output so
+the next recording does not silently use the wrong device, and the picker
+always lists the microphone it shows as selected.
 
 If macOS microphone access is off for Onoats, the panel and Settings say so:
 the capturer then exits with `mic-denied` before recording either channel, so
-Start fails until access is turned on. If access is restricted (a management
-profile or Screen Time controls it, so the switch cannot be changed), the
-warning says so and asks whoever manages the Mac to allow it. System-audio
-access cannot be checked ahead of time; see the permission prompts above.
+Start fails until access is turned on. The warning is checked with each device
+read, so while macOS is slow to answer about devices, turning access on can
+take that long to clear it. If access is restricted (a management profile or
+Screen Time controls it, so the switch cannot be changed), the warning says so
+and asks whoever manages the Mac to allow it. System-audio access cannot be
+checked ahead of time; see the permission prompts above.
 
 The app edits the same `~/.config/onoats/config.toml` as the CLI, except for
 the UI-only transcript-preview preference. A running session keeps its captured
