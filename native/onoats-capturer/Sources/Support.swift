@@ -1,4 +1,5 @@
 // onoats-capturer — shared helpers: logging, errors, exit codes, monotonic clock.
+// Depends on no other Sources file: a test compiles it standalone with swiftc.
 //
 // Production capturer for AUDIO_SOURCE=socket (wire contract v1,
 // docs/audio-socket-contract.md). Built from the recipe proven by the

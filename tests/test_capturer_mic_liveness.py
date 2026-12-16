@@ -146,6 +146,24 @@ def test_retry_tick_decides_from_one_bind_state_snapshot():
     assert "no device-change listener" in retry
 
 
+def test_retry_is_registered_in_flight_before_its_block_is_queued():
+    """Registered only once its async block runs, a retry still queued at the
+    next tick is invisible to it, and that tick starts a second retry; both can
+    pass bind()'s entry check and reach AudioDeviceStart."""
+    retry = _body(MIC, "    private func retryStalledBind(attempt: Int) {")
+    lock = retry.index("bindLock.lock()")
+    unlock = retry.index("bindLock.unlock()", lock)
+    assert "registerBindLocked()" in retry[lock:unlock]
+    assert retry.count("registerBindLocked()") == 1
+    queued = retry[retry.index("DispatchQueue.global().async") :]
+    assert "runTrackedBind(token: retryToken)" in queued
+    # The registered token is the one removed: no fresh registration for it,
+    # and removal on every exit.
+    tracked = _body(MIC, "    private func runTrackedBind<T>(")
+    assert "if let registered" in tracked
+    assert "inFlightBinds[token] = nil" in tracked[tracked.index("defer {") :]
+
+
 def test_retry_bind_is_held_while_a_young_bind_is_still_running():
     """A slow-but-alive bind must not be duplicated (a second bind only queues on
     the same coreaudiod lock); a stuck one still gets its retry."""
@@ -184,6 +202,15 @@ def test_late_announcements_and_torn_down_binds_are_dropped():
     assert recheck != -1
     assert recheck < bind.index("emitEvent(", identity)
     assert recheck < bind.index("logLine(", identity)
+    # stop() closes the bind before its final unbind bumps the generation, so
+    # both checks must also drop a closed capturer's announcement.
+    checks = [
+        line
+        for line in bind.splitlines()
+        if "bindGeneration == announceGeneration" in line
+    ]
+    assert len(checks) == 2, checks
+    assert all("!self.bindClosed" in line for line in checks), checks
     unbind = _body(MIC, "    private func unbind() {")
     assert "bindGeneration &+= 1" in unbind
 
@@ -229,7 +256,8 @@ def test_every_stderr_line_goes_through_the_one_line_scrub():
 def test_stderr_lines_replace_control_characters(tmp_path: Path):
     """Behavioural check of the scrub through the real ``logLine``/``emitEvent``:
     control characters become spaces, ordinary text is untouched, and each call
-    writes exactly one 0x0A-terminated line."""
+    writes exactly one 0x0A-terminated line. Support.swift is compiled
+    standalone, so it must depend on no other Sources file."""
     if sys.platform != "darwin" or not shutil.which("swiftc"):
         pytest.skip("Swift harness requires macOS swiftc")
     harness = tmp_path / "main.swift"

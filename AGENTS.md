@@ -203,17 +203,21 @@ registry dep, not a git pin).
   stalls. The first CoreAudio call (the device-change listener install, which
   pays for HAL client initialisation) runs on the first-bind thread and
   `start()` waits for it, logging every 5 s and failing the Start loudly at
-  60 s, BEFORE the 5 s bind bound starts. The system tap is only created after
-  `start()` returns: after that call returned (up to 60 s), and then after the
-  first bind commits or its 5 s bound expires, so a slow HAL init cannot put the
-  tap ahead of the mic's `AudioDeviceStart` (2026-09-26 bisect). A bind still
+  60 s, BEFORE the 5 s bind bound starts. The system tap is created only after
+  `start()` returns; `start()` waits up to 60 s for the first CoreAudio call,
+  then up to 5 s for the first bind to commit or time out, so a slow HAL init
+  cannot put the tap ahead of the mic's `AudioDeviceStart` (2026-09-26 bisect). A bind still
   short of `AudioDeviceStart` at the 5 s bound lets `start()` continue on paced
   silence, as before.
   A retry bind is held while the youngest bind is under `stuckBindSec` (12 s):
   a slow bind is left to finish, a stuck one (40-60 s) is still retried. Since
   that exceeds the 10 s retry interval, retries land at about 15, 35 and 55 s
   after the first bind starts (once the first CoreAudio call returned, not from
-  Start), and the "still not bound" ERROR at about 75 s after it. A bind
+  Start), and the "still not bound" ERROR at about 75 s after it. That schedule
+  holds while each retry is still running at the next tick; if retries fail fast
+  and the first bind stays stuck, they land at about 15, 25 and 35 s and the
+  ERROR at about 45 s. A retry counts as in flight from the tick
+  that queues it, so a retry not yet running still holds the next tick. A bind
   launched while another has already committed returns before any HAL call.
   A first bind discarded as stale
   with no listener installed starts that retry loop at once (nothing else would
