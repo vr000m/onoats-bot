@@ -347,10 +347,11 @@ Native status and PID polling are display consumers of recorder authority, so
 both use the same bounded, no-follow, owner-only regular-file reader with a
 pathname/inode recheck. Never reintroduce an unbounded `Data(contentsOf:)` read
 in the menu bar. The 1 s lifecycle poll makes these reads (and the `ps` identity
-probe) off the main actor: `refreshInBackground()` runs `gatherRefresh` on a
-serial queue through `SystemOps.backgroundReader`; only the inline `refresh()`
-used by action paths still reads on the main actor (see the CoreAudio bullet
-under "Per-run configuration and native/release identity").
+probe) off the main actor: `refreshInBackground()` runs `gatherRefresh` on
+`SystemOps.backgroundRunner` (a concurrent queue in production) through
+`SystemOps.backgroundReader`; only the inline `refresh()` used by action paths
+still reads on the main actor (see the CoreAudio bullet under "Per-run
+configuration and native/release identity").
 
 Direct-recorder shutdown has two separate bounds. `wait_or_force` propagates a
 normally completed task's exception, but after a force event it cancels and
@@ -402,13 +403,18 @@ which would hand the abandoned task more turns — and the process hard-exits.
   Reads and sets share one serial `.userInitiated` queue (an injected runner
   must be serial too): the pin depends on a set running after every earlier
   read has published, so do not split them. Every CoreAudio device
-  notification goes through `noteDeviceChange()`, which counts it before
-  queuing a read. A read records what it saw about the pick only if no
-  notification arrived while it ran: `snapshot()` reads the default first and
-  the slow device list after, so a mic unplugged mid-read could otherwise
-  confirm the pick. Such a read still publishes for display, and the read the
-  notification queued decides
-  (`testDeviceChangeDuringASnapshotCannotConfirmThePick`).
+  notification goes through `noteDeviceChange()`, which counts it, clears what
+  earlier reads saw of the pick (`lastSeen`) and queues a read (one already
+  queued serves). A confirmation exists only if a settled read after both the
+  pick's set and the latest device change shows the target: the notification
+  itself takes an earlier confirmation back (the picked mic may be gone;
+  `testDeviceChangeInvalidatesAnEarlierConfirmation`), and a read records what
+  it saw only if no notification arrived while it ran, since `snapshot()`
+  reads the default first and the slow device list after
+  (`testDeviceChangeDuringASnapshotCannotConfirmThePick`). Such a read still
+  publishes for display. A pick a recording already noted
+  (`reportedPickEpoch`) is never waited for again, so a notification cannot
+  hold back a later Start.
   `start()` waits (up to `micChangeWait`, 3 s) for the latest mic pick to be
   resolved, because the capturer binds the default input at launch. The
   monitor keeps the latest pick as facts (`PickRecord`: epoch, target, its own
@@ -424,77 +430,74 @@ which would hand the abandoned task more turns — and the process hard-exits.
   stored one is what kept missing later reads. `whenMicChangeResolves` only
   prompts the caller (no timer in the monitor).
   A Start reads the CURRENT record when it acts, never a value captured
-  earlier. `micDecision` (shared by `start()` and the waiting Start) is ready
-  when the latest pick is resolved or already noted, or (`.timedOut`, the
-  model's own `MicNote`, never a monitor outcome) once the Start's deadline
-  passed. A click records at once when it is ready and the last applied
-  lifecycle read was conclusive; otherwise it becomes one `PendingStart` (the
-  click's directory and Seminar choice; its deadline a
-  `SystemOps.schedule(after:)` one-shot) in two phases. Mic phase: on the
-  click, each wake and the deadline it re-reads `micDecision`; once ready it
-  opens a liveness check. Liveness phase: the recorder the menu tracks, if
-  any, then the directory the Start launches in, read with the poll's
-  `RefreshReader` on `SystemOps.backgroundRunner`; the answer comes back
-  through the main-actor hop as `running`, `notRunning` or `unknown` (a live
-  PID whose `ps` probe stalled, with no earlier proof for that generation).
-  `running`: the Start yields and the menu shows that recorder as a poll
-  would. `unknown`, or no answer within `livenessWait` (2 s, a second
-  one-shot): no spawn; at that bound the Start gives up with the panel note
-  `livenessUnknownNote` and a log line, rather than spawning into the CLI's
-  directory-lock refusal (it does not ask again at once: a probe that fails
-  fast would spin). `notRunning`: in that same main-actor step
-  (`livenessAnswered`) it re-reads `micDecision` and, if ready, spawns with
-  nothing blocking in between (no disk read, `ps` or CoreAudio); if the pick
-  became unresolved meanwhile it returns to the mic phase and reads liveness
-  again once the pick or its deadline decides. A click after a poll whose read
-  was inconclusive (`livenessInconclusive`) takes the same path, so an
-  inconclusive answer never causes a spawn. Every timer callback, wake and
-  answer carries the Start's token, and bounds and answers the check's id: a
-  cancelled one-shot's callback may already be queued, so the token check,
-  not the cancellation, keeps it from a later Start. The first recording
-  after a pick notes it (`.failed`: uses the previous microphone; `.timedOut`:
-  may use it), whether the pick resolved before or after the click, and sets
-  `reportedPickEpoch`: a pick is waited for by at most one recording, so a
-  pick macOS never applies costs one Start its 3 s, not every later one.
-  `canStart` is false while a Start waits and while Quit waits for its helpers
-  (`quitRequestedAt`): Quit retires a waiting Start (deadline, wake and bound
-  cancelled), and the launch re-checks the same gate, so no Start spawns a
-  recorder Quit never asked to stop. Snapshots, wakes, background poll results
-  and liveness answers reach the main actor through `SystemOps.mainActorHop`
-  (the main queue in production), and the monitor takes an injectable serial
-  runner, so the harness steps all three by hand. `displayState` folds a
-  waiting Start into `.starting`; the panel and the menu-bar icon read it, not
-  `state`. The picker's options always contain its selection
-  (`setPickerOptions`), since a read can list devices without the one just
-  picked. Pinned by `testMicPickAndStartInterleavings`: every interleaving of
-  up to 5 steps after each of four seeds (fresh; a Start waiting on a queued
-  set; a liveness check open over a confirmed pick; a decided Start whose
-  fired deadline and bound callbacks are still queued) over mic picks (at
-  most two in all), set results, reads (the old default, either pick,
-  unreadable), a device change during a read that shows either pick, a device
-  change between reads, Start clicks (at most two), the deadline and the
-  liveness bound firing (the callback queued, so a cancelled one can still
-  arrive), Quit, main-queue deliveries, the liveness read answering running,
-  not running or unknown, the recorder exiting and a Flush helper exiting:
-  178,199 sequences in about two minutes (`ONOATS_INTERLEAVING_DEPTH` runs it
-  deeper). After every step it checks the monitor's record against an outcome
-  derived from the trace alone (not from `PickRecord`'s rule) and the Start
-  against the contract's own account of it: a spawn only from a click that
-  need not wait or a not-running answer to the open check, with no blocking
-  main-actor `SystemOps` call in that step before the spawn; no spawn over an
-  unresolved, unnoted pick before the Start's own deadline; the note rule;
-  stale callbacks and answers change nothing; no deadline, bound or wake left
-  behind; nothing after Quit; the picker's options contain its selection.
-  Scripted through the same world: `testWaitingStartRereadsTheMicAtLaunch`,
-  `testInconclusiveLivenessNeverSpawns`,
+  earlier. `micDecision` is ready when the latest pick is resolved or already
+  noted, or (`.timedOut`, the model's own `MicNote`, never a monitor outcome)
+  once the Start's deadline passed. A click becomes one `PendingStart` (its
+  token, the click's directory and Seminar choice, a deadline, a wake) and
+  `advancePendingStart()` is its only decision point: on the click, on each
+  wake (hopped to the main actor) and at the deadline (a
+  `SystemOps.schedule(after:)` one-shot armed on the first wait), each
+  carrying the Start's token, because a cancelled one-shot's callback may
+  already be queued. It does only non-blocking main-actor work: if
+  `userStartAllowed` no longer holds (Quit waiting for its helpers, or the
+  model showing a recorder: `state` other than `.stopped`/`.failed`, e.g. one
+  the poll adopted meanwhile) it retires the Start with no spawn and no note,
+  since the panel already shows that recorder; if `micDecision` is nil it
+  (re)arms the wake and keeps waiting; otherwise it retires the record and
+  launches from it in the same step, with no `SystemOps` call between the mic
+  read and the spawn but the run-log reservation that always preceded a
+  spawn. The app does not prove liveness at launch: like every Start before
+  this waiting path existed, it trusts the model (kept at most a poll, 1 s,
+  stale), and the CLI's directory lock refuses a second recorder in the same
+  data directory, so one that appeared since the last poll ends in the
+  normal failed-launch state. Do not add a blocking read to the Start path to
+  prove more. The first recording after a pick notes it (`.failed`: uses the
+  previous microphone; `.timedOut`: may use it), whether the pick resolved
+  before or after the click, and sets `reportedPickEpoch`: a pick is waited
+  for by at most one recording, so a pick macOS never applies costs one Start
+  its 3 s, not every later one. `canStart` is `userStartAllowed` with no Start
+  waiting, and Quit retires a waiting Start (deadline and wake cancelled), so
+  no Start spawns a recorder Quit never asked to stop. Snapshots, wakes and
+  background poll results reach the main actor through
+  `SystemOps.mainActorHop` (the main queue in production), and the monitor
+  takes an injectable serial runner, so the harness steps them by hand.
+  `displayState` folds a waiting Start into `.starting`; the panel and the
+  menu-bar icon read it, not `state`. The picker's options always contain its
+  selection (`setPickerOptions`), since a read can list devices without the
+  one just picked. Pinned by `testMicPickAndStartInterleavings`: every
+  interleaving of up to 5 steps after each of five seeds (fresh; a Start
+  waiting on a queued set; a Start whose wake is queued over a confirmed
+  pick; a decided Start whose fired deadline's callback is still queued; a
+  Start waiting while the poll shows a recorder) over mic picks (at most two
+  in all), set results, reads (the old default, either pick, unreadable), a
+  device change during a read that shows either pick, a device change at any
+  other time (with or without a read queued), Start clicks (at most two), the
+  deadline firing (its callback queued, so a cancelled one can still arrive),
+  Quit, main-queue deliveries, the poll adopting a CLI recorder and that
+  recorder exiting, our recorder exiting and a Flush helper exiting: 314,919
+  sequences in about three minutes (`ONOATS_INTERLEAVING_DEPTH` runs it
+  deeper). After every step it checks
+  the monitor's record against an outcome derived from the trace alone (not
+  from `PickRecord`'s rule) and the Start against the contract's own account
+  of it: a spawn only from a click that need not wait or the waiting Start's
+  own wake or deadline, never while the model shows a recorder, and with no
+  blocking main-actor `SystemOps` call in that step before the spawn but the
+  run-log reservation; a yield, with no note, when the poll shows a recorder
+  at the decision; no spawn over an unresolved, unnoted pick before the
+  Start's own deadline; the note rule; stale callbacks change nothing; no
+  deadline or wake left behind; nothing after Quit; the picker's options
+  contain its selection. Scripted through the same world:
+  `testWaitingStartRereadsTheMicAtLaunch`,
+  `testWaitingStartYieldsToAnAdoptedRecorder`,
   `testStaleTimerCallbacksCannotDecideALaterStart` and
   `testWaitingStartLaunchesWithTheClickedSeminarChoice`. On real queues:
   `testStartWaitsForAPendingMicChange`, `testMicChangeResolutionStateSpace`
   (with `testOvertakenPickKeepsItsOwnRecord`), `testDeferredStartStateSpace`
   (pick result x newer pick x when Start is clicked),
-  `testDeferredStartLifecycleStateSpace` (recorder, including one adopted in a
-  newly configured directory, x Quit x data directory),
-  `testPickerOptionsAlwaysContainTheSelection` and
+  `testDeferredStartLifecycleStateSpace` (recorder: none, ours, one appearing
+  in the launch directory with or without a poll after it, one adopted in a
+  newly configured directory that keeps running or exits, x Quit x data
+  directory), `testPickerOptionsAlwaysContainTheSelection` and
   `testStartIsImmediateWithNoPendingMicChange`. Opening Settings requests a
   refresh and shows "reading devices…" until the first snapshot
   (`audioDevicesLoaded`). The single-value `defaultInput*` helpers were
@@ -537,9 +540,10 @@ which would hand the abandoned task more turns — and the process hard-exits.
   (`testStalledPollDoesNotHoldBackANewGeneration`). A `config.toml` edited
   outside the app bumps nothing, so while the old directory's read is stuck the
   menu notices the new directory only when that read returns. `refresh()`
-  itself stays synchronous for action paths and tests; fakes offer no
-  `backgroundReader` unless a test sets one, so they poll inline (and a
-  waiting Start's liveness check reads inline too). Anything the gather calls
+  itself stays synchronous for action paths and tests. The poll always goes
+  through the runner: the harness's `FakeSystemOps` reads its own storage on
+  an inline runner by default (the result still hops), and a test that blocks
+  a read sets `.concurrent` or steps the runner by hand. Anything the gather calls
   must be `nonisolated` and `@Sendable` (the data-dir resolver included): a
   main-actor closure called from the queue traps under
   `-Xfrontend -enable-actor-data-race-checks`. Pinned by

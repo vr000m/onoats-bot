@@ -65,16 +65,16 @@ the panel says the change failed; if the change is not confirmed in time, the
 recording starts anyway and the panel says it may use the previous microphone.
 Only the first recording after a pick waits for it and carries that note, even
 when the change had already failed before you clicked Start; later recordings
-start at once. The waiting Start records in the data directory that was
-configured when you clicked it, with the Seminar choice you had then. Before it
-starts it checks, without blocking the menu, whether a recorder is running
-there or where the menu already shows one; if so, it shows that one instead of
-starting a second. If it cannot tell within 2 seconds (the process check
-stalls, or the data directory's volume does not answer), it does not start and
-the panel says so; click Start again. A Start clicked while the menu could not
-tell whether a recorder is running makes the same check first. Quit
-cancels a waiting Start, and Start stays unavailable while Quit waits for a
-Stop or Flush to finish. Settings displays both the default input and output so
+start at once. A device change (a microphone plugged in or unplugged) makes a
+not-yet-used pick count as unconfirmed again until macOS reports it once more.
+The waiting Start records in the data directory that was configured when you
+clicked it, with the Seminar choice you had then. If the menu starts showing a
+recorder while it waits (one started from the CLI), the Start stands down and
+the panel shows that recorder. Like any Start, it goes by what the menu shows,
+which is at most a second old: a recorder started from the CLI in that second
+makes the CLI refuse the new one (its data-directory lock), and the panel shows
+the failed start. Quit cancels a waiting Start, and Start stays unavailable
+while Quit waits for a Stop or Flush to finish. Settings displays both the default input and output so
 the next recording does not silently use the wrong device, and the picker always
 lists the microphone it shows as selected.
 
