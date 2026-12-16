@@ -24,8 +24,6 @@ struct AudioInputDevice: Identifiable, Equatable, Sendable {
 /// microphone is checked here.
 enum MicAccess: Equatable, Sendable {
     case granted, denied, restricted, notDetermined
-
-    var blocksRecording: Bool { self == .denied || self == .restricted }
 }
 
 /// Everything the menu shows about audio devices, read in one pass.

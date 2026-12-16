@@ -2363,10 +2363,6 @@ private func testMonitorStartIsIdempotentAndStopSilencesSets() throws {
 
 @MainActor
 private func testMicAccessReachesTheModelAndBlocksOnlyWhenOff(_ root: URL) throws {
-    try require(MicAccess.denied.blocksRecording && MicAccess.restricted.blocksRecording,
-                "denied/restricted must be reported as blocking")
-    try require(!MicAccess.granted.blocksRecording && !MicAccess.notDetermined.blocksRecording,
-                "granted/not-determined must not warn (the prompt appears at Start)")
     let defaults = UserDefaults(suiteName: "onoats.harness.audio-devices")!
     defaults.removePersistentDomain(forName: "onoats.harness.audio-devices")
     defaults.set("/fake/onoats", forKey: "cliPath")
@@ -2390,6 +2386,19 @@ private func testMicAccessReachesTheModelAndBlocksOnlyWhenOff(_ root: URL) throw
                     && RecorderModel.micAccessWarningText.contains("fail to start"),
                 "denied mic access did not produce the fail-to-start warning: "
                     + "\(model.micAccessWarning ?? "nil")")
+    // Restricted: a policy holds the setting, so the warning must not send the
+    // user to a switch they cannot change.
+    model.applyAudioDevices(AudioDeviceSnapshot(micAccess: .restricted))
+    let restricted = model.micAccessWarning ?? ""
+    try require(restricted == RecorderModel.micAccessRestrictedWarningText
+                    && restricted.contains("fail to start") && restricted.contains("restricted")
+                    && !restricted.contains("Turn it on"),
+                "restricted mic access got the wrong warning: \(restricted)")
+    // Granted and not-determined never warn (the prompt appears at Start).
+    for access in [MicAccess.granted, .notDetermined] {
+        model.applyAudioDevices(AudioDeviceSnapshot(micAccess: access))
+        try require(model.micAccessWarning == nil, "\(access) mic access warned")
+    }
 }
 
 /// A real `NativeSystemOps` over a temp directory whose `ps` is a stub that logs

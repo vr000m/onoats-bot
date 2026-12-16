@@ -127,9 +127,19 @@ final class RecorderModel: ObservableObject {
     static let micAccessWarningText =
         "Microphone access is off for Onoats, so recording will fail to start (mic-denied). "
         + "Turn it on in System Settings › Privacy & Security › Microphone."
+    /// `.restricted`: a policy (a device-management profile or Screen Time) holds
+    /// the setting, so the user cannot turn it on from System Settings.
+    static let micAccessRestrictedWarningText =
+        "Microphone access for Onoats is restricted on this Mac, so recording will fail to "
+        + "start (mic-denied). Ask whoever manages this Mac to allow it."
     /// What the panel and Settings show about microphone access, or nil.
     var micAccessWarning: String? {
-        audioDevicesLoaded && micAccess.blocksRecording ? Self.micAccessWarningText : nil
+        guard audioDevicesLoaded else { return nil }
+        switch micAccess {
+        case .denied: return Self.micAccessWarningText
+        case .restricted: return Self.micAccessRestrictedWarningText
+        case .granted, .notDetermined: return nil
+        }
     }
     private var telemetryPoll: PollHandle?
     private var stopRequestedForPid: Int32?

@@ -38,7 +38,9 @@ Annotated tags exist from `v0.9.0` forward.
   mic change is logged. The panel and Settings warn when macOS microphone access
   is off for Onoats (checked with `AVCaptureDevice.authorizationStatus`, read
   with the device snapshot): recording then fails to start with `mic-denied`.
-  System-audio access has no public check, so it is not covered.
+  A restricted grant (set by a management profile or Screen Time) gets its own
+  warning, since the user cannot turn it on. System-audio access has no public
+  check, so it is not covered.
   The 1 s lifecycle poll no longer reads `config.toml`, the status and PID files
   or runs the `ps` identity probe on the main thread (a slow disk or a stalled
   `ps` could freeze the menu for up to a second per tick); a result that is

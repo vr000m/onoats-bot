@@ -426,7 +426,9 @@ which would hand the abandoned task more turns — and the process hard-exits.
   Settings show `RecorderModel.micAccessWarning`: the capturer checks the same
   grant before opening either audio socket and exits `mic-denied`, so the
   warning says recording will fail to start (Start stays enabled; the failure
-  is reported as usual). System-audio access has no public preflight, so it is
+  is reported as usual). Denied points at the System Settings switch;
+  restricted (a policy holds it, the user cannot change it) asks whoever
+  manages the Mac instead. System-audio access has no public preflight, so it is
   not checked.
   The 1 s lifecycle poll is `refreshInBackground()`: the config, status and PID
   reads and the `ps` identity probe (`gatherRefresh`) run on a serial queue

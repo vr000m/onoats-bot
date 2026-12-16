@@ -64,8 +64,10 @@ the wrong device.
 
 If macOS microphone access is off for Onoats, the panel and Settings say so:
 the capturer then exits with `mic-denied` before recording either channel, so
-Start fails until access is turned on. System-audio access cannot be checked
-ahead of time; see the permission prompts above.
+Start fails until access is turned on. If access is restricted (a management
+profile or Screen Time controls it, so the switch cannot be changed), the
+warning says so and asks whoever manages the Mac to allow it. System-audio
+access cannot be checked ahead of time; see the permission prompts above.
 
 The app edits the same `~/.config/onoats/config.toml` as the CLI, except for
 the UI-only transcript-preview preference. A running session keeps its captured
