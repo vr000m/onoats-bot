@@ -172,9 +172,9 @@ enum AudioDevices {
 
 /// How the latest mic pick stands, from what the monitor has seen so far.
 enum MicChangeOutcome: Equatable, Sendable {
-    /// The latest settled read (no device change overlapped it) after the
-    /// pick's set returned reports the picked device as the default (or no
-    /// pick was made).
+    /// The latest settled read (no device change overlapped it) after both the
+    /// pick's set returned and the latest device change reports the picked
+    /// device as the default (or no pick was made).
     case confirmed
     /// The set returned an error and no read since shows the picked device.
     case failed
@@ -239,7 +239,8 @@ final class AudioDeviceMonitor: @unchecked Sendable {
         /// change being applied (the HAL may apply it asynchronously).
         var accepted: Bool? = true
         /// The default reported by the latest readable, settled read after the
-        /// set returned. Reads before it describe the old default.
+        /// set returned and after the latest device change. Reads before
+        /// either describe a default that may be gone.
         var lastSeen: AudioObjectID?
 
         var outcome: MicChangeOutcome? {
@@ -352,10 +353,15 @@ final class AudioDeviceMonitor: @unchecked Sendable {
     }
 
     /// A CoreAudio device or default-device notification (the listeners; tests
-    /// with `observeSystem: false` call it directly). Never blocks.
+    /// with `observeSystem: false` call it directly). Never blocks. What any
+    /// earlier read showed may be gone now (the picked mic unplugged), so the
+    /// pick is unresolved again until a read this notification did not
+    /// overlap settles; a pick a recording already noted is not waited for
+    /// again, so this never holds back a later Start.
     func noteDeviceChange() {
         lock.lock()
         deviceChanges &+= 1
+        record.lastSeen = nil
         lock.unlock()
         requestRefresh()
     }

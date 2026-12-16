@@ -125,45 +125,25 @@ final class RecorderModel: ObservableObject {
         let epoch: Int
         let note: MicNote
     }
-    /// A Start that could not record at once. It waits for the latest mic pick
-    /// to resolve (or its deadline), then for fresh liveness of where it would
-    /// record, read off the main actor; it launches in the same main-actor step
-    /// that reads the mic outcome again. Everything it launches with is fixed
-    /// at the click.
+    /// A clicked Start, until `advancePendingStart` launches or retires it.
+    /// Everything it launches with is fixed at the click.
     private struct PendingStart {
         let token: UInt64
         let directory: URL
         let seminar: Bool
-        /// `micChangeWait` after the click. A one-shot's callback can already be
-        /// queued when it is cancelled, so every callback carries `token`.
-        let deadline: PollHandle
+        /// `micChangeWait` after the first wait. A one-shot's callback can
+        /// already be queued when it is cancelled, so every callback carries
+        /// `token`.
+        var deadline: PollHandle?
         var deadlinePassed = false
         var wake: UUID?
-        /// Open from the moment the mic decision is ready until an answer
-        /// decides or `bound` passes.
-        var check: LivenessCheck?
-    }
-    private struct LivenessCheck {
-        let id: UInt64
-        /// `livenessWait` after the check opened.
-        let bound: PollHandle
     }
     @Published private var pendingStart: PendingStart?
     private var pendingStartToken: UInt64 = 0
-    private var livenessCheckSerial: UInt64 = 0
-    /// True while a Start waits for a mic change or for liveness.
+    /// True while a Start waits for a mic change.
     var startDeferred: Bool { pendingStart != nil }
     /// How long `start()` waits for a pending mic change before recording anyway.
     var micChangeWait: TimeInterval = 3
-    /// How long a waiting Start waits for a conclusive liveness answer before it
-    /// gives up without recording.
-    var livenessWait: TimeInterval = 2
-    static let livenessUnknownNote =
-        "Did not start: could not tell whether a recorder is already running in this "
-        + "data directory. Try Start again."
-    /// The last applied lifecycle read could not prove whether its recorder
-    /// runs, so a Start must not trust it and asks again first.
-    private var livenessInconclusive = false
     /// False until the first background CoreAudio snapshot has been applied.
     @Published private(set) var audioDevicesLoaded = false
     /// Microphone privacy state as of the last background read.
@@ -354,23 +334,19 @@ final class RecorderModel: ObservableObject {
             pid, storedCmdline: storedCmdline, startEpoch: startEpoch,
             prior: identityVerdict, reader: MainActorRefreshReader(ops: ops))
         identityVerdict = result.verdict
-        return result.liveness == .running
+        return result.alive
     }
-
-    /// What one lifecycle read proves about a recorder. `unknown`: a live PID
-    /// whose identity probe stalled with no earlier proof for that generation.
-    fileprivate enum Liveness { case running, notRunning, unknown }
 
     /// Whether the recorded PID is still the recorder, and the verdict to keep.
     /// Pure of model state so the lifecycle poll can run it off the main actor.
     nonisolated fileprivate static func probeAlive(
         _ pid: Int32, storedCmdline: String, startEpoch: Double,
         prior: IdentityVerdict?, reader: some RefreshReading
-    ) -> (liveness: Liveness, verdict: IdentityVerdict?) {
+    ) -> (alive: Bool, verdict: IdentityVerdict?) {
         guard !storedCmdline.isEmpty, startEpoch.isFinite, startEpoch > 0 else {
-            return (.notRunning, prior)
+            return (false, prior)
         }
-        guard reader.isAlive(pid) else { return (.notRunning, nil) }
+        guard reader.isAlive(pid) else { return (false, nil) }
         // A PID may be recycled while a cached fingerprint is still fresh.
         // Revalidate the live command on every lifecycle refresh; the PID file's
         // positive epoch still keys downstream status and telemetry authority.
@@ -379,19 +355,19 @@ final class RecorderModel: ObservableObject {
         switch reader.command(of: pid) {
         case .command(let live):
             let matches = live == storedCmdline
-            return (matches ? .running : .notRunning, IdentityVerdict(
+            return (matches, IdentityVerdict(
                 pid: pid, cmdline: storedCmdline, startEpoch: startEpoch, alive: matches))
         case .absent:
-            return (.notRunning, nil)
+            return (false, nil)
         case .unknown:
             // A stalled probe proves nothing: keep the last proven verdict for
             // this exact generation (so a slow `ps` cannot flip a live recorder
             // to Stopped and invite a second Start). With no prior proof the
-            // display fails closed and a Start does not trust it.
+            // refresh fails closed.
             if let prior, prior.sameGeneration(as: generation) {
-                return (prior.alive ? .running : .notRunning, prior)
+                return (prior.alive, prior)
             }
-            return (.unknown, prior)
+            return (false, prior)
         }
     }
 
@@ -466,9 +442,8 @@ final class RecorderModel: ObservableObject {
         let directory: URL
         let status: StatusRecordRead
         let pid: RecorderPidRecord?
-        var liveness: Liveness
+        var alive: Bool
         var verdict: IdentityVerdict?
-        var alive: Bool { liveness == .running }
     }
 
     /// The blocking half of a refresh: config, status and PID file reads and the
@@ -486,17 +461,15 @@ final class RecorderModel: ObservableObject {
             under: directory, expectedSchema: statusSchemaVersion, read: read)
         let pid = RecorderRecordReader.pid(under: directory, read: read)
         var verdict = prior
-        var liveness = Liveness.notRunning
+        var alive = false
         if let pid {
-            let result = probeAlive(
+            (alive, verdict) = probeAlive(
                 pid.pid, storedCmdline: pid.cmdline, startEpoch: pid.startEpoch,
                 prior: prior, reader: reader)
-            liveness = result.liveness
-            verdict = result.verdict
         }
         return RefreshFacts(
             sttService: stt, configured: configured, directory: directory,
-            status: status, pid: pid, liveness: liveness, verdict: verdict)
+            status: status, pid: pid, alive: alive, verdict: verdict)
     }
 
     /// A background result gathered before a bump is dropped instead of applied
@@ -514,18 +487,14 @@ final class RecorderModel: ObservableObject {
 
     private func invalidateBackgroundRefresh() { refreshGeneration &+= 1 }
 
-    /// The 1 s lifecycle poll. With a background reader the blocking reads run off
-    /// the main actor and are applied on it; without one (test fakes) it is the
-    /// inline `refresh()`.
+    /// The 1 s lifecycle poll: the blocking reads run off the main actor and are
+    /// applied on it.
     func refreshInBackground() {
-        guard let reader = ops.backgroundReader else {
-            refresh()
-            return
-        }
         let generation = refreshGeneration
         guard !pollGathers.contains(generation), pollGathers.count < Self.maxPollGathers
         else { return }
         pollGathers.insert(generation)
+        let reader = ops.backgroundReader
         let resolve = dataDirResolver
         let activeDir = activeDataDir
         let prior = identityVerdict
@@ -553,7 +522,7 @@ final class RecorderModel: ObservableObject {
         // --expected-start-epoch, which the CLI re-verifies against the live
         // command line.
         if facts.alive, let pid = facts.pid, !ops.processIsAlive(pid.pid) {
-            facts.liveness = .notRunning
+            facts.alive = false
             facts.verdict = nil
         }
         applyRefresh(facts)
@@ -573,7 +542,6 @@ final class RecorderModel: ObservableObject {
         refreshDirectoryDisplays(configured: configured)
         let status = adoptStatus(facts.status)
         identityVerdict = facts.verdict
-        livenessInconclusive = facts.liveness == .unknown
         let pid = facts.pid
         let alive = facts.alive
         if proc == nil, alive, activeDataDir == nil {
@@ -702,33 +670,25 @@ final class RecorderModel: ObservableObject {
         proc == nil && mostRecentRunLogSink == nil && cliAvailable
     }
     /// A user Start may spawn: also refused while Quit waits for its helpers,
-    /// which never asked a new recorder to stop.
+    /// which never asked a new recorder to stop, and while the menu shows a
+    /// recorder (the panel offers Start only when it shows none).
     private var userStartAllowed: Bool {
-        canSpawnRecorder && !automaticRecoveryActive && quitRequestedAt == nil
+        guard canSpawnRecorder, !automaticRecoveryActive, quitRequestedAt == nil else {
+            return false
+        }
+        switch state {
+        case .stopped, .failed: return true
+        case .starting, .running, .stopping: return false
+        }
     }
     var canStart: Bool { userStartAllowed && pendingStart == nil }
 
     func start() {
         guard canStart else { return }
         invalidateHeartbeatRecovery(resetBudget: true)
-        let directory = dataDirResolver()
-        let seminar = seminarMode
-        // The capturer binds the system default input at launch, so a pick macOS
-        // does not report yet must land first, or the session records the old
-        // device while the picker shows the new one. A Start that records at
-        // once trusts the last poll (at most a second old; the CLI's directory
-        // lock refuses a second recorder) unless that poll proved nothing.
-        if !livenessInconclusive, let decision = micDecision(deadlinePassed: false) {
-            launch(directory: directory, seminar: seminar, decision)
-            return
-        }
         pendingStartToken &+= 1
-        let token = pendingStartToken
-        let deadline = ops.schedule(after: micChangeWait) { [weak self] in
-            self?.pendingStartDeadlinePassed(token: token)
-        }
         pendingStart = PendingStart(
-            token: token, directory: directory, seminar: seminar, deadline: deadline)
+            token: pendingStartToken, directory: dataDirResolver(), seminar: seminarMode)
         advancePendingStart()
     }
 
@@ -771,128 +731,32 @@ final class RecorderModel: ObservableObject {
         advancePendingStart()
     }
 
-    /// The waiting Start's mic phase, on the click, a wake and the deadline:
-    /// once the mic decision is ready it asks for liveness. Nothing here
-    /// launches; a liveness answer does.
+    /// The one decision point for a Start: on the click, a wake and the
+    /// deadline. It reads no recorder record or process, so it decides from
+    /// what the model shows (kept by the 1 s poll): a
+    /// recorder the poll adopted meanwhile wins (the panel already shows it);
+    /// one that appeared since the last poll is refused by the CLI's directory
+    /// lock. The capturer binds the system default input at launch, so a pick
+    /// macOS does not report yet must land first, or the session records the
+    /// old device while the picker shows the new one.
     private func advancePendingStart() {
-        guard let pending = pendingStart, pending.check == nil else { return }
-        guard micDecision(deadlinePassed: pending.deadlinePassed) != nil else {
+        guard let pending = pendingStart else { return }
+        guard userStartAllowed else {
+            retirePendingStart()
+            return
+        }
+        guard let decision = micDecision(deadlinePassed: pending.deadlinePassed) else {
+            if pending.deadline == nil {
+                let token = pending.token
+                pendingStart?.deadline = ops.schedule(after: micChangeWait) { [weak self] in
+                    self?.pendingStartDeadlinePassed(token: token)
+                }
+            }
             armPendingStartWake(token: pending.token)
             return
         }
-        if let key = pending.wake { audioMonitor?.cancelWake(key) }
-        pendingStart?.wake = nil
-        livenessCheckSerial &+= 1
-        let id = livenessCheckSerial
-        let token = pending.token
-        let bound = ops.schedule(after: livenessWait) { [weak self] in
-            self?.livenessCheckTimedOut(token: token, check: id)
-        }
-        pendingStart?.check = LivenessCheck(id: id, bound: bound)
-        askLiveness(token: token, check: id)
-    }
-
-    /// Whether a recorder runs where the menu tracks one and where this Start
-    /// would record, read with the poll's reader off the main actor (inline
-    /// only for test fakes without one).
-    private func askLiveness(token: UInt64, check: UInt64) {
-        guard let pending = pendingStart else { return }
-        let tracked = activeDataDir
-        var directories = [pending.directory]
-        if let tracked, tracked.standardizedFileURL != pending.directory.standardizedFileURL {
-            directories.insert(tracked, at: 0)
-        }
-        let resolve = dataDirResolver
-        let prior = identityVerdict
-        guard let reader = ops.backgroundReader else {
-            livenessAnswered(token: token, check: check, tracked: tracked, Self.gatherLiveness(
-                in: directories, resolveDataDir: resolve, prior: prior,
-                reader: MainActorRefreshReader(ops: ops)))
-            return
-        }
-        let hop = hop
-        ops.backgroundRunner.submit { [weak self, directories] in
-            let answer = Self.gatherLiveness(
-                in: directories, resolveDataDir: resolve, prior: prior, reader: reader)
-            hop.submit { [weak self] in
-                self?.livenessAnswered(token: token, check: check, tracked: tracked, answer)
-            }
-        }
-    }
-
-    fileprivate struct LivenessAnswer {
-        let liveness: Liveness
-        /// Every directory read, in order, up to the one a recorder runs in.
-        let facts: [RefreshFacts]
-    }
-
-    nonisolated fileprivate static func gatherLiveness(
-        in directories: [URL], resolveDataDir: @Sendable () -> URL, prior: IdentityVerdict?,
-        reader: some RefreshReading
-    ) -> LivenessAnswer {
-        var read: [RefreshFacts] = []
-        var inconclusive = false
-        for directory in directories {
-            let facts = gatherRefresh(
-                resolveDataDir: resolveDataDir, activeDataDir: directory, prior: prior,
-                reader: reader)
-            read.append(facts)
-            switch facts.liveness {
-            case .running: return LivenessAnswer(liveness: .running, facts: read)
-            case .unknown: inconclusive = true
-            case .notRunning: break
-            }
-        }
-        return LivenessAnswer(liveness: inconclusive ? .unknown : .notRunning, facts: read)
-    }
-
-    /// The one launch point for a waiting Start. From the mic read below to the
-    /// spawn nothing blocks, so the decision it launches with is current.
-    private func livenessAnswered(
-        token: UInt64, check: UInt64, tracked: URL?, _ answer: LivenessAnswer
-    ) {
-        guard let pending = pendingStart, pending.token == token,
-              pending.check?.id == check else { return }
-        // The menu started or stopped tracking a recorder meanwhile.
-        guard activeDataDir == tracked else {
-            askLiveness(token: token, check: check)
-            return
-        }
-        switch answer.liveness {
-        case .running:
-            // Show it the way a poll would; the tracked directory's read first,
-            // so a recorder found where this Start launches is adopted.
-            retirePendingStart()
-            for facts in answer.facts { applyGathered(facts) }
-        case .unknown:
-            // Proves nothing either way: no spawn, and no immediate re-ask (a
-            // probe that fails fast would spin). The check's bound decides.
-            break
-        case .notRunning:
-            guard userStartAllowed else {
-                retirePendingStart()
-                return
-            }
-            guard let decision = micDecision(deadlinePassed: pending.deadlinePassed) else {
-                // The pick became unresolved while liveness was read: wait for
-                // it again, then read liveness afresh.
-                pending.check?.bound.cancel()
-                pendingStart?.check = nil
-                advancePendingStart()
-                return
-            }
-            retirePendingStart()
-            launch(directory: pending.directory, seminar: pending.seminar, decision)
-        }
-    }
-
-    private func livenessCheckTimedOut(token: UInt64, check: UInt64) {
-        guard let pending = pendingStart, pending.token == token,
-              pending.check?.id == check else { return }
         retirePendingStart()
-        NSLog("onoats: could not tell within %.1f s whether a recorder runs in %@; not starting",
-              livenessWait, pending.directory.path)
-        flushNote = Self.livenessUnknownNote
+        launch(directory: pending.directory, seminar: pending.seminar, decision)
     }
 
     private func launch(directory: URL, seminar: Bool, _ decision: MicDecision) {
@@ -915,8 +779,7 @@ final class RecorderModel: ObservableObject {
 
     private func retirePendingStart() {
         guard let pending = pendingStart else { return }
-        pending.deadline.cancel()
-        pending.check?.bound.cancel()
+        pending.deadline?.cancel()
         if let key = pending.wake { audioMonitor?.cancelWake(key) }
         pendingStart = nil
     }

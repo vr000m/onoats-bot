@@ -125,13 +125,12 @@ struct BackgroundRunner: Sendable {
 /// used by the model.
 @MainActor
 protocol SystemOps: AnyObject {
-    /// Off-main-actor versions of `readData`/`processIsAlive`/`commandLine`, or nil
-    /// (the model then polls inline on the main actor).
-    var backgroundReader: RefreshReader? { get }
+    /// Off-main-actor versions of `readData`/`processIsAlive`/`commandLine`.
+    var backgroundReader: RefreshReader { get }
     /// Where `backgroundReader` reads run.
     var backgroundRunner: BackgroundRunner { get }
-    /// How device snapshots, mic-change wakes, background reads and the
-    /// waiting Start's liveness answers reach the main actor.
+    /// How device snapshots, mic-change wakes and the poll's results reach the
+    /// main actor.
     var mainActorHop: MainActorHop { get }
     func spawn(
         _ request: ProcessRequest,
@@ -161,7 +160,6 @@ protocol SystemOps: AnyObject {
 }
 
 extension SystemOps {
-    var backgroundReader: RefreshReader? { nil }
     var backgroundRunner: BackgroundRunner { .concurrent }
     var mainActorHop: MainActorHop { .mainQueue }
     func terminateApplication() { NSApp.terminate(nil) }
@@ -327,7 +325,7 @@ final class NativeSystemOps: SystemOps {
 
     /// Built per poll from copies of the probe seams, so the refresh queue never
     /// reads this main-actor object's mutable state.
-    var backgroundReader: RefreshReader? {
+    var backgroundReader: RefreshReader {
         let executable = commandLineExecutable
         let timeout = commandLineTimeout
         return RefreshReader(
