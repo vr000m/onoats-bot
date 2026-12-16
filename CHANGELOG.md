@@ -26,40 +26,44 @@ Annotated tags exist from `v0.9.0` forward.
   notifications plus a 30 s fallback, and the 1 s lifecycle poll never touches
   CoreAudio. Changing the mic from the picker also sets the default off the main
   thread; the picker moves at once and is not flipped back (to the old ID or
-  name) by a slow read that was already running, and it always lists the mic
-  it shows as selected. Start waits up to 3 s until macOS reports the picked mic
-  as the default, so a recording does not bind the previous device while
-  Settings shows the new one (the panel and the menu-bar icon read "Starting…"
+  name) by a slow read that was already running, and it always lists the mic it
+  shows as selected. Start waits up to 3 s until macOS reports the picked mic as
+  the default, so a recording does not bind the previous device while Settings
+  shows the new one (the panel and the menu-bar icon read "Starting…"
   meanwhile). The wait decides on what macOS reports at that moment (a mic
-  unplugged after it showed, a device change since it showed, a change while
-  the device list was being read, or an earlier pick landing late, does not
-  count as the new mic), the outcome is read again in the step that launches
-  the recorder, and a mic picked during the wait is waited for instead. If
-  macOS rejects the change, or it is not confirmed in time, the recording
-  starts anyway and the panel says it uses, or may use, the previous
-  microphone. Only the first recording after a pick waits for it and carries
-  that note, including when the change failed before the click. The waiting
-  Start records in the data directory and with the Seminar choice of the
-  click, and stands down without a note if the menu starts showing a recorder
-  meanwhile; like any Start it otherwise relies on the menu's state (at most
-  one poll old) and on the CLI's data-directory lock, which refuses a second
-  recorder. Quit cancels a waiting Start, and Start stays unavailable while
-  Quit waits for a helper. Opening Settings refreshes the device list, and the
-  picker reads "reading devices…" until the first read returns. A failed mic
-  change is logged. The panel and Settings warn when macOS microphone access is
-  off for Onoats (checked with `AVCaptureDevice.authorizationStatus`, read with
-  the device snapshot): recording then fails to start with `mic-denied`. A
-  restricted grant (set by a management profile or Screen Time) gets its own
-  warning, since the user cannot turn it on. System-audio access has no public
-  check, so it is not covered. The 1 s lifecycle poll no longer reads
-  `config.toml`, the status and PID files or runs the `ps` identity probe on the
-  main thread (a slow disk or a stalled `ps` could freeze the menu for up to a
-  second per tick), and a read stuck on an unresponsive volume no longer holds
-  back the poll for a newly started recorder or a newly chosen data directory.
-  A result that is overtaken by a spawn, an exit, a directory change or a newer
-  identity probe is discarded, and a recorder that exited after the probe is
-  usually not shown running (at most for one poll; Stop and Flush still carry
-  the recorder's identity for the CLI to re-verify).
+  unplugged after it showed, a device change since it showed, a change while the
+  device list was being read, or an earlier pick landing late, does not count as
+  the new mic, and after a device change even a rejected change waits for the
+  next read), the outcome is read again in the step that launches the recorder,
+  and a mic picked during the wait is waited for instead. A mic change still
+  queued when the app quits is dropped. If macOS rejects the change, or it is
+  not confirmed in time, the recording starts anyway and the panel says it uses,
+  or may use, the previous microphone. Only the first recording after a pick
+  waits for it and carries that note, including when the change failed before
+  the click. The waiting Start records in the data directory and with the
+  Seminar choice of the click, and stands down without a note if the menu starts
+  showing a recorder meanwhile; like any Start it otherwise relies on the menu's
+  state (at most one poll old) and on the CLI's data-directory lock, which
+  refuses a second recorder; a Start that lock refuses still uses up the pick's
+  one wait. A device change after the Start decided, or a pick made while
+  automatic recovery restarts capture, is not waited for. Quit cancels a waiting
+  Start, and Start stays unavailable while Quit waits for a helper. Opening
+  Settings refreshes the device list, and the picker reads "reading devices…"
+  until the first read returns. A failed mic change is logged. The panel and
+  Settings warn when macOS microphone access is off for Onoats (checked with
+  `AVCaptureDevice.authorizationStatus`, read with the device snapshot):
+  recording then fails to start with `mic-denied`. A restricted grant (set by a
+  management profile or Screen Time) gets its own warning, since the user cannot
+  turn it on. System-audio access has no public check, so it is not covered. The
+  1 s lifecycle poll no longer reads `config.toml`, the status and PID files or
+  runs the `ps` identity probe on the main thread (a slow disk or a stalled `ps`
+  could freeze the menu for up to a second per tick), and a read stuck on an
+  unresponsive volume no longer holds back the poll for a newly started recorder
+  or a newly chosen data directory. A result that is overtaken by a spawn, an
+  exit, a directory change or a newer identity probe is discarded, and a
+  recorder that exited after the probe is usually not shown running (at most for
+  one poll; Stop and Flush still carry the recorder's identity for the CLI to
+  re-verify).
 
 ## [1.7.2] - 2026-12-14
 

@@ -400,15 +400,19 @@ which would hand the abandoned task more turns — and the process hard-exits.
   `AudioDevices.coreAudioCallCount` lets the harness prove the lifecycle poll
   (the 1 s timer's `refreshInBackground()` and the inline `refresh()`) makes no
   CoreAudio call at all, not only none through the injected reader.
-  Reads and sets share one serial `.userInitiated` queue (an injected runner
-  must be serial too): the pin depends on a set running after every earlier
-  read has published, so do not split them. Every CoreAudio device
-  notification goes through `noteDeviceChange()`, which counts it, clears what
-  earlier reads saw of the pick (`lastSeen`) and queues a read (one already
-  queued serves). A confirmation exists only if a settled read after both the
-  pick's set and the latest device change shows the target: the notification
-  itself takes an earlier confirmation back (the picked mic may be gone;
-  `testDeviceChangeInvalidatesAnEarlierConfirmation`), and a read records what
+  Reads and sets share one serial `.userInitiated` queue
+  (`BackgroundRunner.serial(label:)`; an injected runner must be serial too):
+  the pin depends on a set running after every earlier read has published, so
+  do not split them. A set still queued when `stop()` runs does nothing: no
+  default change, no wake (`testSetQueuedBeforeStopDoesNotRun`). Every
+  CoreAudio device notification goes through `noteDeviceChange()`, which
+  counts it, withdraws what earlier reads saw of the pick (`seen =
+  .withdrawn`) and queues a read (one already queued serves). A confirmation
+  exists only if a settled read after both the pick's set and the latest
+  device change shows the target: the notification itself takes an earlier
+  confirmation back (the picked mic may be gone), and until a settled read
+  follows it even a rejected set is unresolved rather than `.failed`
+  (`testDeviceChangeInvalidatesAnEarlierConfirmation`); a read records what
   it saw only if no notification arrived while it ran, since `snapshot()`
   reads the default first and the slow device list after
   (`testDeviceChangeDuringASnapshotCannotConfirmThePick`). Such a read still
@@ -418,17 +422,19 @@ which would hand the abandoned task more turns — and the process hard-exits.
   `start()` waits (up to `micChangeWait`, 3 s) for the latest mic pick to be
   resolved, because the capturer binds the default input at launch. The
   monitor keeps the latest pick as facts (`PickRecord`: epoch, target, its own
-  set's result, the default the latest readable, settled read after that set
-  reported) and derives `micChange` (epoch plus `MicChangeOutcome`, nil while
+  set's result, `seen`: nothing, withdrawn, or the default the latest
+  readable, settled read after that set and the latest device change reported)
+  and derives `micChange` (epoch plus `MicChangeOutcome`, nil while
   unresolved) from them each time it is asked: `.confirmed` while the latest
   such read shows the picked device, `.failed` once its set returned an error
-  and no read shows it, otherwise nil. So a read after a confirmation can take
-  it back (the device unplugged), another device is not proof the pick failed
-  (an earlier pick of ours may land first), an unreadable default proves
-  nothing, and only the pick's own set (`record.epoch == epoch`) records a
-  result or drops the pin. Do not store a decided outcome in the monitor: a
-  stored one is what kept missing later reads. `whenMicChangeResolves` only
-  prompts the caller (no timer in the monitor).
+  and no such read shows it and none is awaited after a device change,
+  otherwise nil. So a read after a confirmation can take it back (the device
+  unplugged), another device is not proof the pick failed (an earlier pick of
+  ours may land first), an unreadable default proves nothing, and only the
+  pick's own set (`record.epoch == epoch`) records a result or drops the pin.
+  Do not store a decided outcome in the monitor: a stored one is what kept
+  missing later reads. `whenMicChangeResolves` only prompts the caller (no
+  timer in the monitor).
   A Start reads the CURRENT record when it acts, never a value captured
   earlier. `micDecision` is ready when the latest pick is resolved or already
   noted, or (`.timedOut`, the model's own `MicNote`, never a monitor outcome)
@@ -451,16 +457,32 @@ which would hand the abandoned task more turns — and the process hard-exits.
   stale), and the CLI's directory lock refuses a second recorder in the same
   data directory, so one that appeared since the last poll ends in the
   normal failed-launch state. Do not add a blocking read to the Start path to
-  prove more. The first recording after a pick notes it (`.failed`: uses the
-  previous microphone; `.timedOut`: may use it), whether the pick resolved
-  before or after the click, and sets `reportedPickEpoch`: a pick is waited
-  for by at most one recording, so a pick macOS never applies costs one Start
-  its 3 s, not every later one. `canStart` is `userStartAllowed` with no Start
-  waiting, and Quit retires a waiting Start (deadline and wake cancelled), so
-  no Start spawns a recorder Quit never asked to stop. Snapshots, wakes and
+  prove more. Accepted bounds of deciding once, from the model, at the click,
+  wake or deadline (each needs new state or a wait to close, and the capturer,
+  which binds the default input when it starts, is the authority on which mic
+  records): (1) a device notification that lands after `micDecision` read the
+  record (while the run log is reserved, or any time before the capturer
+  binds) does not hold the Start back, so the recording can use a fallback mic
+  without a note; (2) a launch the CLI's directory lock refuses (a recorder
+  appeared since the last poll, at most 1 s ago) still sets
+  `reportedPickEpoch`, so the next Start neither waits for that pick nor
+  notes it; (3) automatic
+  heartbeat recovery calls `beginStart` directly and never consults
+  `micChange`, so a pick made while recovery classifies (its set possibly
+  queued behind a read) may not have landed when the replacement capturer
+  binds; recovery leaves `reportedPickEpoch` alone, so the next manual Start
+  still waits for and notes that pick. The first recording after a pick notes
+  it (`.failed`: uses the previous microphone; `.timedOut`: may use it),
+  whether the pick resolved before or after the click, and sets
+  `reportedPickEpoch`: a pick is waited for by at most one recording, so a
+  pick macOS never applies costs one Start its 3 s, not every later one.
+  `canStart` is `userStartAllowed` with no Start waiting, and Quit retires a
+  waiting Start (deadline and wake cancelled), so no Start spawns a recorder
+  Quit never asked to stop. Snapshots, wakes and
   background poll results reach the main actor through
   `SystemOps.mainActorHop` (the main queue in production), and the monitor
-  takes an injectable serial runner, so the harness steps them by hand.
+  takes an injectable serial `BackgroundRunner`, so the harness steps them by
+  hand.
   `displayState` folds a waiting Start into `.starting`; the panel and the
   menu-bar icon read it, not `state`. The picker's options always contain its
   selection (`setPickerOptions`), since a read can list devices without the
@@ -539,11 +561,18 @@ which would hand the abandoned task more turns — and the process hard-exits.
   stuck read's result is dropped when it returns
   (`testStalledPollDoesNotHoldBackANewGeneration`). A `config.toml` edited
   outside the app bumps nothing, so while the old directory's read is stuck the
-  menu notices the new directory only when that read returns. `refresh()`
+  menu notices the new directory only when that read returns. For the same
+  reason a poll that found a live recorder in the old directory and applies
+  after such an edit adopts it and pins `activeDataDir` there: the menu
+  follows that (real) recorder until it exits, then the configured directory;
+  the window is one gather, and closing it would need a blocking config read
+  on the main actor. `refresh()`
   itself stays synchronous for action paths and tests. The poll always goes
   through the runner: the harness's `FakeSystemOps` reads its own storage on
   an inline runner by default (the result still hops), and a test that blocks
-  a read sets `.concurrent` or steps the runner by hand. Anything the gather calls
+  a read calls `readOffMain(_:on:)` with a thread-safe reader and `.concurrent`
+  or a hand-stepped runner (the storage reader traps off the main actor).
+  Anything the gather calls
   must be `nonisolated` and `@Sendable` (the data-dir resolver included): a
   main-actor closure called from the queue traps under
   `-Xfrontend -enable-actor-data-race-checks`. Pinned by

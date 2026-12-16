@@ -66,17 +66,24 @@ recording starts anyway and the panel says it may use the previous microphone.
 Only the first recording after a pick waits for it and carries that note, even
 when the change had already failed before you clicked Start; later recordings
 start at once. A device change (a microphone plugged in or unplugged) makes a
-not-yet-used pick count as unconfirmed again until macOS reports it once more.
-The waiting Start records in the data directory that was configured when you
-clicked it, with the Seminar choice you had then. If the menu starts showing a
-recorder while it waits (one started from the CLI), the Start stands down and
-the panel shows that recorder. Like any Start, it goes by what the menu shows,
-which is at most a second old: a recorder started from the CLI in that second
-makes the CLI refuse the new one (its data-directory lock), and the panel shows
-the failed start. Quit cancels a waiting Start, and Start stays unavailable
-while Quit waits for a Stop or Flush to finish. Settings displays both the default input and output so
-the next recording does not silently use the wrong device, and the picker always
-lists the microphone it shows as selected.
+not-yet-used pick count as unconfirmed again until macOS reports the default
+once more, even after macOS rejected the change. The check happens when the
+Start decides: a microphone unplugged after that, or a pick made while
+automatic capture recovery starts its replacement recording, is not waited for
+(the capturer records whatever macOS reports as the default when it binds), and
+recovery leaves the pick for your next Start to wait for. The waiting Start
+records in the data directory that was configured when you clicked it, with
+the Seminar choice you had then. If the menu starts showing a recorder while it
+waits (one started from the CLI), the Start stands down and the panel shows
+that recorder. Like any Start, it goes by what the menu shows, which is at most
+a second old: a recorder started from the CLI in that second makes the CLI
+refuse the new one (its data-directory lock), and the panel shows the failed
+start. That refused Start still counts as the first recording after a pick, so
+the next Start neither waits for it nor carries its note. Quit cancels a
+waiting Start, and Start stays unavailable while Quit waits for a Stop or Flush
+to finish. Settings displays both the default input and output so the next
+recording does not silently use the wrong device, and the picker always lists
+the microphone it shows as selected.
 
 If macOS microphone access is off for Onoats, the panel and Settings say so:
 the capturer then exits with `mic-denied` before recording either channel, so
