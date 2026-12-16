@@ -28,11 +28,11 @@ whatever ``onoats status`` reads at any instant.
 from __future__ import annotations
 
 import json
+import math
 import os
 import stat
 import tempfile
 import time
-import math
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
@@ -299,6 +299,22 @@ def _read_status_bytes(path: Path) -> bytes | None:
         os.close(fd)
 
 
+def _finite_epoch(value: object) -> float | None:
+    """``value`` as a finite float, or ``None`` for anything else.
+
+    A JSON integer too large for a float (``10**400``) makes ``float()`` and
+    ``math.isfinite`` raise ``OverflowError``; that reads as "not a finite
+    number" here instead of rejecting the whole record.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        out = float(value)
+    except OverflowError:
+        return None
+    return out if math.isfinite(out) else None
+
+
 def _parse_warning_at(value: object) -> dict[str, float]:
     """Read ``warning_at`` tolerantly: display metadata never rejects a record.
 
@@ -309,17 +325,14 @@ def _parse_warning_at(value: object) -> dict[str, float]:
         return {}
     out: dict[str, float] = {}
     for key, stamp in value.items():
-        if isinstance(stamp, bool) or not isinstance(stamp, (int, float)):
-            continue
-        if isinstance(key, str) and math.isfinite(stamp):
-            out[key] = float(stamp)
+        epoch = _finite_epoch(stamp)
+        if isinstance(key, str) and epoch is not None:
+            out[key] = epoch
     return out
 
 
 def _parse_stopped_at(value: object) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    return float(value) if math.isfinite(value) else None
+    return _finite_epoch(value)
 
 
 def read_status(data_dir: Path) -> StatusRecord | None:
@@ -893,7 +906,17 @@ def write_stopped(
             exit_reason=exit_reason,
             last_error=last_error,
             supervisor_rc=supervisor_rc,
-            stopped_at=time.time(),
+            # Keep this run's earlier stop stamp (a supervisor verdict can land
+            # first when a slow recorder writes its own stop late). Only the same
+            # process's record counts: a leftover record from a previous run
+            # belongs to another pid and is stamped afresh.
+            stopped_at=(
+                current.stopped_at
+                if current.stopped_at is not None
+                and not current.running
+                and current.pid == os.getpid()
+                else time.time()
+            ),
         )
     else:
         record = StatusRecord(

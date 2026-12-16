@@ -1044,3 +1044,28 @@ def test_rerun_drops_an_invalid_idle_remint_sec_with_note(
 
     assert "diarization_idle_remint_sec" not in _load_toml(config_toml_path())["stt"]
     assert "[stt].diarization_idle_remint_sec" in capsys.readouterr().out
+
+
+def test_rerun_never_bakes_the_heartbeat_env_into_the_config(_isolate_env, monkeypatch):
+    # The recorder now reads [tuning].audio_heartbeat_sec, so an init-time
+    # ONOATS_AUDIO_HEARTBEAT_SEC must not become every later Start's threshold.
+    from onoats.config import config_toml_path
+
+    assert init_mod.main(["--categories", "work", "--no-preflight"]) == 0
+    assert _load_toml(config_toml_path())["tuning"]["audio_heartbeat_sec"] == 0.0
+
+    monkeypatch.setenv("ONOATS_AUDIO_HEARTBEAT_SEC", "5")
+    _force_tty(monkeypatch, value=False)
+    assert init_mod.main(["--no-preflight"]) == 0
+    assert _load_toml(config_toml_path())["tuning"]["audio_heartbeat_sec"] == 0.0
+
+    # A value written in the FILE is still carried across a rerun.
+    path = config_toml_path()
+    path.write_text(
+        path.read_text().replace(
+            "audio_heartbeat_sec = 0.0", "audio_heartbeat_sec = 45.0"
+        )
+    )
+    monkeypatch.delenv("ONOATS_AUDIO_HEARTBEAT_SEC")
+    assert init_mod.main(["--no-preflight"]) == 0
+    assert _load_toml(config_toml_path())["tuning"]["audio_heartbeat_sec"] == 45.0

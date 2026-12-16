@@ -1128,7 +1128,7 @@ its scope; this list is a pointer, not the contract itself.
   shared by `runtime` (`_ws_env` layers, `_resolve_stt_ws_target` selects) and
   the status report: `effective.resolve_effective` runs
   `layer_ws_env` + `select_endpoint`, and `status_json` uses only
-  `endpoint_kind` and the `ORIGIN_*` constants. No `onoats`
+  `endpoint_kind`, the `ORIGIN_*` constants and `DEFAULT_LEGACY_SOCKET`. No `onoats`
   imports; the legacy socket path and default host/port are parameters, and
   `stt_server` is imported lazily inside `select_endpoint`.
 - `src/onoats/_redact.py` — `safe_exc_text()`/`redact_uri()`, stripping

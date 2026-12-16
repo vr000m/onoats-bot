@@ -119,7 +119,10 @@ status file's `STATUS_SCHEMA_VERSION` (`src/onoats/status.py`) and starts at `1`
   status file records no such time: a record written before the stamps existed, a
   branch with no stamp, or a run that has not stopped. A `warning` survives a stop,
   so a consumer can tell a live warning from one a stopped run left behind by
-  comparing the two times.
+  comparing the two times. A branch event that lands in the short drain window after the stop
+  (trailing capturer diagnostics) is stamped when it arrives, so its `warning_at` can
+  be a moment later than `stopped_at`. `stopped_at` is `null` while the recorder is
+  alive, even if the file still holds the previous run's stopped record.
 - **`newest_session_file`** scans `sessions/{pending,claimed,done,failed}` (not
   `.active/`) with a bounded entry count; `truncated: true` means the bound cut the
   scan. An empty queue or a scan failure is `value: null` with a `reason`.

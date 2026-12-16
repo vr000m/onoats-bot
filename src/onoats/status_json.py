@@ -632,7 +632,7 @@ def build_status(
             "pid": pid,
             "stopped_at": (
                 timestamp(record.stopped_at)
-                if record is not None and record.stopped_at is not None
+                if record is not None and not running and record.stopped_at is not None
                 else None
             ),
         },

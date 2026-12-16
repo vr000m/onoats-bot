@@ -1750,3 +1750,10 @@ def test_read_app_cli_path_uses_injected_runner_and_never_spawns(tmp_path):
     assert res.value == "/Users/x/bin/onoats"
     assert res.source == "defaults:net.varunsingh.onoats[cliPath]"
     assert note is None
+
+
+def test_stopped_at_is_not_reported_while_the_recorder_is_alive(home):
+    # pid alive but the file is still the previous run's stopped record.
+    leftover = _record(running=False, stopped_at=1_700_000_100.0)
+    live = status.Liveness(alive=True, pid=7, status=leftover)
+    assert _build(home, liveness=lambda d: live)["recorder"]["stopped_at"] is None

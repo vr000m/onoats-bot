@@ -432,6 +432,17 @@ Version history:
   - `mic_device`, `system_device` — `"<name> (uid=<uid>)"` for the devices the
     capturer actually bound. Defined in v2, populated from release-plan
     Phase 5 onward (`null` until then).
+- **v2, additive (no bump)**: two more optional fields that a reader without
+  them ignores and a record without them reads as empty/`null`:
+  - `warning_at` — an object mapping each `warning` branch to the epoch seconds
+    at which that branch's message was set or last changed (an unchanged re-set
+    keeps its time; a cleared branch drops it). A branch with no entry has no
+    known time. A malformed value reads as empty, never as a rejected record.
+  - `stopped_at` — epoch seconds of the first terminal stamp of the run
+    (`write_stopped`, `write_prestart_failure`, or the supervisor's verdict when
+    nothing stamped first). `warning` survives a stop, so a consumer compares the
+    two times to tell a live warning from one a stopped run left behind.
+  `onoats status --json` reports both (`docs/status-json-contract.md`).
 
 ## Fail-loud observable (acceptance shape)
 

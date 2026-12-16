@@ -2354,3 +2354,46 @@ def test_a_good_entry_survives_next_to_a_bad_one(tmp_path):
     obj["warning_at"] = {"mic": 5, "system": "no", "stt": False}
     path.write_text(json.dumps(obj))
     assert read_status(tmp_path).warning_at == {"mic": 5.0}
+
+
+def test_an_integer_too_large_for_a_float_is_dropped_not_fatal(tmp_path):
+    """``float(10**400)`` raises ``OverflowError``; that must not reject the record."""
+    _running(tmp_path)
+    path = status_path(tmp_path)
+    obj = json.loads(path.read_text())
+    obj["warning_at"] = {"mic": 5, "system": 10**400}
+    obj["stopped_at"] = 10**400
+    path.write_text(json.dumps(obj))
+    rec = read_status(tmp_path)
+    assert rec is not None
+    assert rec.warning_at == {"mic": 5.0}
+    assert rec.stopped_at is None
+
+
+def test_write_stopped_keeps_the_same_runs_earlier_stop_stamp(tmp_path, clock):
+    _running(tmp_path)
+    clock[0] = 1700.0
+    stamp_supervisor_failure(
+        tmp_path, exit_reason="recorder-drain-timeout", supervisor_rc=1
+    )
+    clock[0] = 1800.0  # a slow recorder writes its own stop afterwards
+    write_stopped(tmp_path)
+    assert read_status(tmp_path).stopped_at == 1700.0
+
+
+def test_write_stopped_restamps_a_previous_runs_record(tmp_path, clock):
+    write_status(
+        tmp_path,
+        StatusRecord(
+            schema=STATUS_SCHEMA_VERSION,
+            pid=os.getpid() + 1,  # another process's leftover stopped record
+            start_time=1.0,
+            audio_source="socket",
+            stt_label="x",
+            running=False,
+            stopped_at=50.0,
+        ),
+    )
+    clock[0] = 1800.0
+    write_stopped(tmp_path)
+    assert read_status(tmp_path).stopped_at == 1800.0
