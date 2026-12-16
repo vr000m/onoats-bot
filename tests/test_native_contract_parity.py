@@ -613,16 +613,25 @@ def test_seminars_toggle_passes_a_category_the_cli_accepts():
     assert category, "RecorderModel.seminarCategory literal not found"
     assert category.group(1) == SEMINAR_CATEGORY
     # `start()` snapshots the directory and the Seminar selection at the click,
-    # then hands them to `beginStart` (immediately, or after a pending mic
-    # change lands), so a toggle made during that wait cannot leak in.
+    # then hands them to `beginStart` (immediately, or from the waiting Start's
+    # record), so a toggle made during that wait cannot leak in. The harness
+    # flips the toggle while a Start waits and checks the spawned argv
+    # (`testWaitingStartLaunchesWithTheClickedSeminarChoice`).
     assert re.search(
         r"let directory = dataDirResolver\(\)\s+let seminar = seminarMode\b",
         swift,
     ), "manual start no longer snapshots the Seminar selection"
     assert re.search(
+        r"launch\(directory: directory, seminar: seminar, decision\)", swift
+    ), "a Start that records at once no longer passes the snapshotted choice"
+    assert re.search(
+        r"launch\(directory: pending\.directory, seminar: pending\.seminar, decision\)",
+        swift,
+    ), "the waiting Start no longer launches with the choice recorded at the click"
+    assert re.search(
         r"beginStart\(directory: directory, seminar: seminar, automatic: false\)",
         swift,
-    ), "manual start no longer passes the snapshotted Seminar selection"
+    ), "the launch no longer passes its Seminar argument to beginStart"
     assert re.search(
         r'if seminar \{ p\.arguments\? \+= \["--category", Self\.seminarCategory\] \}',
         swift,

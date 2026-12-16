@@ -66,8 +66,13 @@ recording starts anyway and the panel says it may use the previous microphone.
 Only the first recording after a pick waits for it and carries that note, even
 when the change had already failed before you clicked Start; later recordings
 start at once. The waiting Start records in the data directory that was
-configured when you clicked it, and if a recorder is running there, or the menu
-is already showing one, it shows that one instead of starting a second. Quit
+configured when you clicked it, with the Seminar choice you had then. Before it
+starts it checks, without blocking the menu, whether a recorder is running
+there or where the menu already shows one; if so, it shows that one instead of
+starting a second. If it cannot tell within 2 seconds (the process check
+stalls, or the data directory's volume does not answer), it does not start and
+the panel says so; click Start again. A Start clicked while the menu could not
+tell whether a recorder is running makes the same check first. Quit
 cancels a waiting Start, and Start stays unavailable while Quit waits for a
 Stop or Flush to finish. Settings displays both the default input and output so
 the next recording does not silently use the wrong device, and the picker always
