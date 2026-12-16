@@ -204,6 +204,18 @@ _SOCKET_WAIT_POLL_SEC = 0.05
 # that the hold fits inside this wait.
 _PERMISSION_WAIT_EXTRA_SEC = 120.0
 
+# Pre-start status note shown while that extension runs. A freeform sentence,
+# NOT branch grammar: it must contain neither ": " nor "; "
+# (status.WARNING_FIELD_DELIMITER / WARNING_ENTRY_DELIMITER). With a ": " in it
+# `_parse_warning_branches` reads it as a branch entry and `write_running`'s
+# carry-forward copies it into the running session's `warning`, where nothing
+# ever clears it (a pinned test checks the note drops at the start write).
+_PERMISSION_WAIT_NOTE = (
+    "capturer still starting — waiting for the system-audio permission prompt "
+    "(answer the Screen & System Audio Recording dialog if one is showing, "
+    "otherwise macOS audio is slow to respond)"
+)
+
 # Map the capturer's exit-code contract (native/onoats-capturer/Sources/
 # Support.swift ``ExitCode``) to the ``exit_reason`` vocabulary documented in
 # status.py, so a TCC denial shows as itself in `onoats status` / the menu bar
@@ -694,8 +706,8 @@ async def _supervise_socket_session_inner(rest: list[str], *, config=None) -> in
     stderr_task: asyncio.Task[None] | None = None
     # Latest device description per branch ("mic"/"system"), written by the
     # stderr reader and applied to this session's status record by the
-    # deferred task in _run_recorder_with_capturer (the events outrun the
-    # recorder's start write — see _apply_device_fields_when_recorded).
+    # deferred task in _run_recorder_with_capturer (the events usually outrun
+    # the recorder's start write — see _apply_device_fields_when_recorded).
     device_state: dict[str, str] = {}
     # Set by the stderr reader when the capturer announces its tap preflight
     # (`ONOATS-EVENT waiting-for-permission`) — lets _wait_for_sockets extend
@@ -852,13 +864,15 @@ async def _supervise_socket_session_inner(rest: list[str], *, config=None) -> in
                 exit_reason = "capturer-start-timeout"
                 last_error = "capturer did not create its sockets in time"
                 if permission_event.is_set():
-                    # The wait was already extended once for the pending TCC
-                    # prompt — name it, so a never-answered prompt is
-                    # diagnosable from the status file.
+                    # The wait was already extended once (the event is emitted on
+                    # every start): name both causes, a never-answered TCC prompt
+                    # and a coreaudiod too slow to finish the mic start, so
+                    # either is diagnosable from the status file.
                     last_error += (
                         " (the system-audio permission prompt may still be "
                         "unanswered — see System Settings ▸ Privacy & Security "
-                        "▸ Screen & System Audio Recording)"
+                        "▸ Screen & System Audio Recording — or macOS audio is "
+                        "slow to respond)"
                     )
             status_file.write_prestart_failure(
                 data_dir,
@@ -1088,12 +1102,7 @@ async def _wait_for_sockets(
                         status_file.write_prestart_waiting(
                             data_dir,
                             audio_source="socket",
-                            note=(
-                                "capturer still starting — waiting for the "
-                                "system-audio permission prompt: answer the Screen & "
-                                "System Audio Recording dialog if one is showing "
-                                "(otherwise macOS audio is slow to respond)"
-                            ),
+                            note=_PERMISSION_WAIT_NOTE,
                         )
                     except OSError as exc:
                         logger.warning(

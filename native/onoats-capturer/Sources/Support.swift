@@ -26,8 +26,9 @@ func logLine(_ s: String) {
     writeStderrLine("onoats-capturer: " + clockStamp() + " " + s)
 }
 
-/// Startup stage marks: elapsed seconds since the first mark (taken at the top
-/// of main.swift), so one log shows where the Start-to-streaming time goes.
+/// Startup stage marks: elapsed seconds since the first mark (the "launched"
+/// mark in main.swift, right after SIGPIPE is ignored; process start-up before
+/// it is not counted), so one log shows where the Start-to-streaming time goes.
 enum StartupClock {
     private static let launchNs = MonotonicClock.nowNanos()
 

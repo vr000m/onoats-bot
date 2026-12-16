@@ -682,15 +682,16 @@ def set_devices(
 
     Called by the socket supervisor when the capturer reports the device it
     bound (``ONOATS-EVENT device``) — at session start (via the deferred-apply
-    task, since the events outrun the recorder's start write) and again on a
-    mid-session mic rebind. ``None`` arguments leave that field untouched, so
-    one branch's update never clears the other's.
+    task, since the events usually outrun the recorder's start write) and
+    again on a mid-session mic rebind or a mic event that lands after it.
+    ``None`` arguments leave that field untouched, so one branch's update
+    never clears the other's.
 
     Unlike :func:`set_warning_branch` this is a no-op on a NON-running
-    record too: device events can fire before the recorder's start write, when the record on
-    disk (if any) still belongs to the *previous* session — annotating that
-    stopped record would mislabel history. Same last-writer-wins concurrency
-    contract as :func:`stamp_supervisor_failure`.
+    record too: device events can fire before the recorder's start write,
+    when the record on disk (if any) still belongs to the *previous* session —
+    annotating that stopped record would mislabel history. Same
+    last-writer-wins concurrency contract as :func:`stamp_supervisor_failure`.
     """
     current = read_status(data_dir)
     if current is None or not current.running:
@@ -799,9 +800,10 @@ def write_prestart_waiting(data_dir: Path, *, audio_source: str, note: str) -> P
     pre-recorder sentinel), so there is nothing for :func:`set_warning_branch`
     to merge against and no concurrent-branch clobbering to protect; `note`
     is a plain, full sentence for the human reading ``onoats status``/the
-    menu bar (e.g. "waiting for the system-audio permission prompt — answer
-    the Screen & System Audio Recording dialog to start the session"),
-    exactly as it appears in ``cli.py``'s single caller. Routing it through
+    menu bar (``cli._PERMISSION_WAIT_NOTE``, its single caller's text), and it
+    must contain neither ``": "`` nor ``"; "``: with one, the parser would read
+    it as a branch entry and ``write_running``'s carry-forward would keep it in
+    the running session's ``warning`` for good. Routing it through
     :func:`format_warning_branch` would fabricate a branch key for a
     message that has none, changing what ships to the Swift menu bar for no
     behavioral gain. If a branch write lands on this record before its

@@ -42,7 +42,11 @@ Annotated tags exist from `v0.9.0` forward.
   log lines now carry a local timestamp, bind steps slower than 50 ms (was 1 s)
   are logged, and startup stages are logged with their offset from launch.
   Every capturer stderr line (log or event) replaces control characters with
-  spaces, so a newline in a device name can no longer forge an event line.
+  spaces, so a newline in a device name can no longer forge an event line, and
+  is written with `write(2)`, so a closed stderr pipe drops the line instead of
+  aborting the capturer. While the supervisor's socket wait is extended, the
+  status note and the timeout error now name a slow `coreaudiod` as well as the
+  system-audio permission prompt.
 
 ## [1.7.2] - 2026-12-14
 
