@@ -369,8 +369,10 @@ ONOATS-EVENT <type> k=v …
 - The line **starts with** `ONOATS-EVENT ` (no `onoats-capturer:` prologue).
 - Field values are single space-delimited tokens, **except `hint=`**, which is
   by contract the trailing field and consumes the rest of the line (free text).
-- One line per event; never multi-line. Unknown event types / extra fields are
-  ignored by the supervisor (forward-compatible).
+- One line per event; never multi-line (the capturer replaces every control
+  character in the event text, e.g. one in a device name, with a space).
+  Unknown event types / extra fields are ignored by the supervisor
+  (forward-compatible).
 
 Defined events:
 

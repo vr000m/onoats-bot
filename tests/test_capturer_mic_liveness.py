@@ -16,6 +16,7 @@ SYSTEM = (SOURCES / "SystemCapture.swift").read_text()
 MAIN = (SOURCES / "main.swift").read_text()
 WRITER = (SOURCES / "FrameWriter.swift").read_text()
 WATCHDOG = (SOURCES / "ProcessSuspensionWatchdog.swift").read_text()
+SUPPORT = (SOURCES / "Support.swift").read_text()
 
 
 def _body(src: str, header: str) -> str:
@@ -53,6 +54,12 @@ def test_start_holds_for_the_first_coreaudio_call_before_the_bind_bound():
     # does not promise a hold it then abandons.
     cap = start.index("waited >= Self.halInitCapSec")
     assert cap < start.index("holding the system-audio")
+    # On the bind thread: install, THEN release the hold, THEN the tracked bind.
+    assert (
+        start.index("installDeviceListener()")
+        < start.index("halReady.signal()")
+        < start.index("runTrackedBind")
+    )
     # The retry loop only starts after the first call returned, so a "first call
     # pending" retry guard would be dead code; it must not come back unnoticed.
     assert "halInitPending" not in MIC and "halInitIsPending" not in MIC
@@ -91,9 +98,8 @@ def test_default_change_counter_is_read_before_the_device_lookup():
     assert bind.index("let changeAtLookup = defaultChangeCount") < bind.index(
         "let device = defaultInputDeviceID()"
     )
-    assert "defaultChangeCount != changeAtLookup" in bind
     # No listener (not installed / install failed) means nothing reports a change.
-    assert "|| !listening" in bind
+    assert "!listening && defaultInputDeviceID() != device" in bind
     listener = MIC[MIC.index("private lazy var deviceListener") :].split("init(emit:")[
         0
     ]
@@ -101,11 +107,44 @@ def test_default_change_counter_is_read_before_the_device_lookup():
     assert listener.index("defaultChangeCount &+= 1") < listener.index("rebind(")
 
 
+def test_default_change_counter_is_compared_under_the_commit_lock():
+    """A notification counted between an early compare and the commit queues a
+    rebind that may already have unbound; its bind then finds this commit's
+    ioProcID and discards itself, leaving capture on the old device. The compare
+    must sit in the same bindLock section that decides ``stale``."""
+    bind = _body(MIC, "    private func bind() throws -> Bool {")
+    stale = bind.index("let stale =")
+    section = bind[
+        bind.rfind("bindLock.lock()", 0, stale) : bind.index("bindLock.unlock()", stale)
+    ]
+    assert "defaultChangeCount != changeAtLookup" in section
+    assert "ioProcID = proc" in section
+    # No compare of the counter outside that section.
+    assert bind.count("defaultChangeCount != changeAtLookup") == 1
+
+
+def test_retry_tick_decides_from_one_bind_state_snapshot():
+    """Settled state and the youngest in-flight bind are read in ONE bindLock
+    section: read apart, a young bind can commit and drop its token in between,
+    and the tick starts a redundant bind (a second IOProc until it discards)."""
+    retry = _body(MIC, "    private func retryStalledBind(attempt: Int) {")
+    lock = retry.index("bindLock.lock()")
+    unlock = retry.index("bindLock.unlock()")
+    snapshot = retry[lock:unlock]
+    assert "ioProcID != nil || bindClosed" in snapshot
+    assert "inFlightBinds.values.max()" in snapshot
+    assert retry.count("bindLock.lock()") == 1
+    assert "youngestInFlightBindAgeSec" not in MIC
+    # The final ERROR must not promise a rebind when no listener exists.
+    assert "listenerInstalled" in snapshot
+    assert "no device-change listener" in retry
+
+
 def test_retry_bind_is_held_while_a_young_bind_is_still_running():
     """A slow-but-alive bind must not be duplicated (a second bind only queues on
     the same coreaudiod lock); a stuck one still gets its retry."""
     retry = _body(MIC, "    private func retryStalledBind(attempt: Int) {")
-    assert "youngestInFlightBindAgeSec()" in retry
+    assert "youngestBindStart" in retry
     assert "stuckBindSec" in retry
     assert "scheduleStallRetry(attempt: attempt)" in retry  # held: same attempt
     assert "scheduleStallRetry(attempt: attempt + 1)" in retry  # retried: next
@@ -115,7 +154,7 @@ def test_retry_bind_is_held_while_a_young_bind_is_still_running():
     # The hold is judged BEFORE the exhaustion guard: after the last retry the
     # next tick finds that bind young, and must wait for it instead of logging
     # "still not bound" (ERROR at ~75 s, not ~65 s) while it may still commit.
-    assert retry.index("youngestInFlightBindAgeSec()") < retry.index(
+    assert retry.index("Self.stuckBindSec") < retry.index(
         "guard attempt <= Self.maxStallRetries"
     )
 
@@ -131,15 +170,32 @@ def test_late_announcements_and_torn_down_binds_are_dropped():
     assert commit < bind.index("announceGeneration = bindGeneration")
     announce = bind.index("announceQueue.async")
     assert announce < bind.index("bindGeneration == announceGeneration")
-    assert bind.index("bindGeneration == announceGeneration") < bind.index(
-        "deviceIdentity(device)"
-    )
+    identity = bind.index("deviceIdentity(device)")
+    assert bind.index("bindGeneration == announceGeneration") < identity
+    # Checked again after the (blocking) identity reads, before anything is
+    # logged or emitted: a rebind or stop() can land while they block.
+    recheck = bind.find("bindGeneration == announceGeneration", identity)
+    assert recheck != -1
+    assert recheck < bind.index("emitEvent(", identity)
+    assert recheck < bind.index("logLine(", identity)
     unbind = _body(MIC, "    private func unbind() {")
     assert "bindGeneration &+= 1" in unbind
     # stop() already ran: return before any HAL call.
     assert bind.index("if closed { return false }") < bind.index(
         "let device = defaultInputDeviceID()"
     )
+
+
+def test_event_lines_cannot_be_split_by_field_text():
+    """Device name/UID reach ``emitEvent`` from coreaudiod unsanitized; a newline
+    in one would start a forged ``ONOATS-EVENT`` line the supervisor parses. The
+    sink replaces every C0/DEL/C1 control character before the single newline."""
+    emit = SUPPORT[SUPPORT.index("func emitEvent(") :].split("\n}\n")[0]
+    clean = SUPPORT[SUPPORT.index("func singleLine(") :].split("\n}\n")[0]
+    assert "singleLine(type)" in emit and "singleLine(fields)" in emit
+    assert emit.count('"\\n"') == 1
+    assert "scalar.value < 0x20" in clean
+    assert "(0x7F...0x9F).contains(scalar.value)" in clean
 
 
 def test_bind_commit_is_guarded_against_double_iproc():

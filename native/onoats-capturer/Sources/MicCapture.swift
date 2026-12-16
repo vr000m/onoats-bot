@@ -214,18 +214,23 @@ final class MicCapture {
     private let bindLock = NSLock()
     private var bindClosed = false
     // Bumped on every commit and every unbind (bindLock). The off-path device
-    // announcement carries the generation of its commit and is dropped if the
-    // bind was superseded or torn down while it sat on announceQueue, so a
-    // late announcement can neither report an older device after a newer bind's
-    // nor read the identity of a device that is already gone.
+    // announcement carries the generation of its commit and checks it before
+    // and after the identity read; announcements run serially, so one can never
+    // report an older device after a newer bind's. The first check skips the
+    // reads for a bind already superseded or unbound; an unbind landing during
+    // the reads can still let them hit a removed device ("?"), but the second
+    // check then drops that announcement.
     private var bindGeneration: UInt64 = 0
     // Default-input change notifications seen (bindLock). A bind compares the
-    // count at its device lookup with the count at commit, so the common case
-    // needs no second round trip to coreaudiod; only a changed count pays for
-    // the old synchronous "is the default still this device" lookup.
+    // count at its device lookup with the count at commit (under the commit
+    // lock) and yields to the rebind a changed count implies, so no bind needs
+    // a second round trip to coreaudiod while a listener is installed.
     private var defaultChangeCount: UInt64 = 0
     // Binds currently running, token -> start time (bindLock). retryStalledBind
-    // uses it so a merely slow first bind is not duplicated.
+    // uses it so a merely slow first bind is not duplicated. rebind() calls
+    // bind() untracked: that is safe only because rebind and the retry tick
+    // share the serial rebindQueue, so a tick never runs while a rebind's bind
+    // is in flight.
     private var inFlightBinds: [UInt64: UInt64] = [:]
     private var nextBindToken: UInt64 = 0
     private var loggedRetryHold = false  // rebindQueue only
@@ -400,8 +405,12 @@ final class MicCapture {
     /// discard themselves (see bind()). A device-change rebind cancels this loop
     /// (it clears retryTimer) and takes over.
     private func retryStalledBind(attempt: Int) {
+        // One snapshot: read apart, a young bind could commit and drop its
+        // in-flight entry in between, and this tick would start a redundant bind.
         bindLock.lock()
         let settled = ioProcID != nil || bindClosed
+        let youngestBindStart = inFlightBinds.values.max()
+        let listening = listenerInstalled
         bindLock.unlock()
         if settled || !running { return }
         // A bind that is slow but not stuck is left to finish: duplicating it
@@ -412,7 +421,9 @@ final class MicCapture {
         // This runs BEFORE the exhaustion check below, so the last retry gets the
         // same window as the others: the ERROR lands at about 75 s, not 65 s while
         // that retry is only 10 s old and may still commit.
-        if youngestInFlightBindAgeSec().map({ $0 < Self.stuckBindSec }) ?? false {
+        if let youngestBindStart,
+            Double(MonotonicClock.nowNanos() &- youngestBindStart) / 1e9 < Self.stuckBindSec
+        {
             if !loggedRetryHold {
                 loggedRetryHold = true
                 logLine(
@@ -423,9 +434,15 @@ final class MicCapture {
             return
         }
         guard attempt <= Self.maxStallRetries else {
+            // Without a listener nothing rebinds later (the stale-data rebind
+            // needs a committed bind), so the silence lasts the session.
+            let until =
+                listening
+                ? "until the default input changes"
+                : "for the rest of the session (no device-change listener)"
             logLine(
                 "ERROR mic: still not bound after \(Self.maxStallRetries) retries; "
-                    + "the branch stays on paced silence until the default input changes")
+                    + "the branch stays on paced silence \(until)")
             return
         }
         logLine("WARNING mic: not bound yet; retry \(attempt)/\(Self.maxStallRetries)")
@@ -458,13 +475,6 @@ final class MicCapture {
             bindLock.unlock()
         }
         return try body()
-    }
-
-    private func youngestInFlightBindAgeSec() -> Double? {
-        bindLock.lock()
-        defer { bindLock.unlock() }
-        guard let youngest = inFlightBinds.values.max() else { return nil }
-        return Double(MonotonicClock.nowNanos() &- youngest) / 1e9
     }
 
     private func installDeviceListener() {
@@ -573,17 +583,19 @@ final class MicCapture {
         // Commit only if nothing else has bound (or stop() ran) meanwhile and the
         // default input is still the device we bound; otherwise this is a late
         // straggler and must tear its own IOProc down.
-        bindLock.lock()
-        var defaultMoved = listening && defaultChangeCount != changeAtLookup
-        bindLock.unlock()
         // Without a listener (not installed yet, or the install failed) nothing
-        // reports a change, so ask coreaudiod. With one, a notification that
-        // arrives right after this commit still triggers a rebind.
-        if defaultMoved || !listening {
-            defaultMoved = defaultInputDeviceID() != device
-        }
+        // reports a change, so ask coreaudiod.
+        let defaultMoved = !listening && defaultInputDeviceID() != device
         bindLock.lock()
-        let stale = bindClosed || ioProcID != nil || defaultMoved
+        // The counter is compared under the commit lock, not before it: every
+        // notification counted since the lookup has queued a rebind, which may
+        // already have unbound; its bind would then find this commit's ioProcID
+        // and discard itself, leaving capture on the old device. Yielding here
+        // lets it bind the new default. The count only moves while a listener is
+        // installed, so this also covers one installed after the snapshot above.
+        let stale =
+            bindClosed || ioProcID != nil || defaultMoved
+            || defaultChangeCount != changeAtLookup
         var announceGeneration: UInt64 = 0
         if !stale {
             deviceID = device
@@ -600,12 +612,13 @@ final class MicCapture {
         }
         // The identity read (name + UID, a coreaudiod round trip each) runs on
         // announceQueue, NOT here: this bind is already committed and capturing,
-        // and start() waits on bind() before it lets the system tap start, so a
-        // slow coreaudiod must not hold either. Submission happens outside
-        // bindLock, so two commits' announcements can reach the queue out of
-        // commit order; the generation check drops any announcement whose bind
-        // was superseded or unbound by the time it runs (the later bind
-        // announces itself), which also skips the identity round trips for it.
+        // and start() waits (up to startTimeoutSec) on bind() before it lets the
+        // system tap start, so a slow coreaudiod must not hold either. Submission
+        // happens outside bindLock, so two commits' announcements can reach the
+        // queue out of commit order; the generation checks drop any announcement
+        // whose bind was superseded or unbound by the time it runs or emits (the
+        // later bind announces itself), and the first also skips the identity
+        // round trips.
         let bindSec = watch.finish()
         let sampleRateHz = Int(format.sampleRate)
         let channels = format.channelCount
@@ -616,6 +629,11 @@ final class MicCapture {
             self.bindLock.unlock()
             guard current else { return }
             let identity = deviceIdentity(device)
+            // Again: a rebind or stop() can land while the reads block.
+            self.bindLock.lock()
+            let stillCurrent = self.bindGeneration == announceGeneration
+            self.bindLock.unlock()
+            guard stillCurrent else { return }
             logLine(
                 "mic: capturing from \(inputDeviceDescription(identity)) at "
                     + "\(sampleRateHz) Hz / \(channels) ch "

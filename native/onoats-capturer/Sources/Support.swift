@@ -44,8 +44,21 @@ enum StartupClock {
 /// prologue), values are single tokens except a trailing `hint=` field, which
 /// consumes the rest of the line. One line per event; never multi-line.
 func emitEvent(_ type: String, _ fields: String = "") {
+    let type = singleLine(type)
+    let fields = singleLine(fields)
     let line = "ONOATS-EVENT " + type + (fields.isEmpty ? "" : " " + fields) + "\n"
     FileHandle.standardError.write(line.data(using: .utf8)!)
+}
+
+/// Fields can carry coreaudiod strings (device name/UID) that may hold any
+/// character; a newline in one would start a second, forged event line.
+private func singleLine(_ text: String) -> String {
+    var body = String.UnicodeScalarView()
+    for scalar in text.unicodeScalars {
+        let control = scalar.value < 0x20 || (0x7F...0x9F).contains(scalar.value)
+        body.append(control ? " " : scalar)
+    }
+    return String(body)
 }
 
 struct CapturerError: Error, CustomStringConvertible {
