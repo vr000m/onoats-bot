@@ -575,7 +575,7 @@ def _write_warning_field(
     data_dir: Path,
     current: StatusRecord,
     warning: str | None,
-    warning_at: dict[str, float] | None = None,
+    warning_at: dict[str, float],
 ) -> Path:
     """Write the merged ``warning`` field onto an already-read record.
 
@@ -600,9 +600,10 @@ def _write_warning_field(
     branches" property structural rather than conventional for this update
     path: there is no longer a supported way to merge a branch change into
     an existing record's ``warning`` without going through the grammar.
+
+    ``warning_at`` is required, not defaulted to the old stamps: a caller that
+    changes ``warning`` must say which stamps go with it (see :func:`_restamp`).
     """
-    if warning_at is None:
-        warning_at = current.warning_at
     return write_status(
         data_dir, replace(current, warning=warning, warning_at=warning_at)
     )

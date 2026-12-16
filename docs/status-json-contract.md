@@ -116,8 +116,9 @@ status file's `STATUS_SCHEMA_VERSION` (`src/onoats/status.py`) and starts at `1`
 - **`recorder.stopped_at`** is when the run first stopped, and
   **`warnings.branches.*.warning_at`** is when that branch's message was set or last
   changed (an unchanged re-set keeps the original time). Each is `null` when the
-  status file records no such time: a record written before the stamps existed, a
-  branch with no stamp, or a run that has not stopped. A `warning` survives a stop,
+  status file records no such time: a record written before the stamps existed, or
+  a branch with no stamp (`warning_at`); a run that has not stopped (`stopped_at`).
+  A live warning carries its `warning_at`. A `warning` survives a stop,
   so a consumer can tell a live warning from one a stopped run left behind by
   comparing the two times. A branch event that lands in the short drain window after the stop
   (trailing capturer diagnostics) is stamped when it arrives, so its `warning_at` can

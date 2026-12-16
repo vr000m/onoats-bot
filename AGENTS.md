@@ -470,8 +470,8 @@ which would hand the abandoned task more turns — and the process hard-exits.
   the environment. Layers: `ONOATS_AUDIO_HEARTBEAT_SEC` > `AUDIO_HEARTBEAT_SEC` >
   `[tuning].audio_heartbeat_sec` > 120 s, each used only when finite and `> 0`.
   **`0` means "default", never "off"**: `onoats init` writes `0.0` into new
-  configs and keeps a value already in the file on rerun (never the
-  environment's). `OnoatsConfig.audio_heartbeat_sec` is not the recorder's source; do not
+  configs and keeps a numeric value already in the file on rerun (a
+  non-numeric one becomes `0.0`; never the environment's). `OnoatsConfig.audio_heartbeat_sec` is not the recorder's source; do not
   route a reader through it. Pinned by `tests/test_heartbeat_threshold.py`.
 
 - **One immutable recorder configuration per Start.** Both entrypoints capture

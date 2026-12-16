@@ -140,7 +140,10 @@ def test_write_warning_field_sets_and_clears(tmp_path: Path):
     current = read_status(tmp_path)
     assert current is not None
     _write_warning_field(
-        tmp_path, current, "mic: only zero samples for ~30 s — check hardware mute"
+        tmp_path,
+        current,
+        "mic: only zero samples for ~30 s — check hardware mute",
+        {},
     )
     got = read_status(tmp_path)
     assert got is not None
@@ -148,7 +151,7 @@ def test_write_warning_field_sets_and_clears(tmp_path: Path):
     # The annotate must not clobber the session detail.
     assert got.running is True and got.audio_source == "socket"
 
-    _write_warning_field(tmp_path, got, None)
+    _write_warning_field(tmp_path, got, None, {})
     got = read_status(tmp_path)
     assert got is not None and got.warning is None
 
@@ -416,7 +419,7 @@ def test_set_warning_branch_malformed_legacy_value_degrades_gracefully(
     seeded = read_status(tmp_path)
     assert seeded is not None
     _write_warning_field(
-        tmp_path, seeded, "legacy free-form warning with no branch prefix"
+        tmp_path, seeded, "legacy free-form warning with no branch prefix", {}
     )
 
     # Must not raise, and the new branch's message must still land.
