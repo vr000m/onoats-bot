@@ -60,6 +60,14 @@ private final class FakeSystemOps: SystemOps {
     /// When set, the 1 s poll gathers through this off the main actor.
     var background: RefreshReader?
     var backgroundReader: RefreshReader? { background }
+    /// Where `background` reads run; a test can step them by hand.
+    var runOffMain = BackgroundRunner.concurrent
+    var backgroundRunner: BackgroundRunner { runOffMain }
+    /// Main-actor calls that can block on the disk or the process table, and
+    /// how many had been made at each spawn: a Start's launch step must make
+    /// none between its final mic read and the spawn.
+    var blockingCalls = 0
+    var blockingCallsAtSpawn: [Int] = []
     /// The real main queue unless a test delivers main-actor work by hand.
     var hop = MainActorHop.mainQueue
     var mainActorHop: MainActorHop { hop }
@@ -70,6 +78,7 @@ private final class FakeSystemOps: SystemOps {
         onExit: @escaping @MainActor (ProcessHandle) -> Void
     ) throws -> ProcessHandle {
         if failSpawn { throw FakeSpawnError() }
+        blockingCallsAtSpawn.append(blockingCalls)
         requests.append(request)
         if let log = request.appendOutputTo, files[log.path] == nil {
             files[log.path] = Data()
@@ -89,14 +98,17 @@ private final class FakeSystemOps: SystemOps {
 
     func processIsAlive(_ pid: Int32) -> Bool {
         processAliveCount += 1
+        blockingCalls += 1
         return alive.contains(pid)
     }
     func commandLine(_ pid: Int32) -> CommandLineProbe {
         commandLineCount += 1
+        blockingCalls += 1
         if unknownCommands.contains(pid) { return .unknown }
         return commands[pid].map(CommandLineProbe.command) ?? .absent
     }
     func readData(at url: URL, maxBytes: Int) -> Data? {
+        blockingCalls += 1
         boundedReadLimits.append(maxBytes)
         if url.lastPathComponent == UiTelemetryContract.fileName { telemetryReadCount += 1 }
         if url.lastPathComponent == "onoats.pid" { pidReadCount += 1 }
@@ -120,17 +132,23 @@ private final class FakeSystemOps: SystemOps {
         files[url.path] = Data()
         return true
     }
-    func fileExists(at url: URL) -> Bool { files[url.path] != nil }
+    func fileExists(at url: URL) -> Bool {
+        blockingCalls += 1
+        return files[url.path] != nil
+    }
     func isRegularFile(at url: URL) -> Bool {
-        files[url.path] != nil && !nonRegularFiles.contains(url.path)
+        blockingCalls += 1
+        return files[url.path] != nil && !nonRegularFiles.contains(url.path)
     }
     func contentsOfDirectory(at url: URL) -> [URL] {
-        files.keys.compactMap { path in
+        blockingCalls += 1
+        return files.keys.compactMap { path in
             let candidate = URL(fileURLWithPath: path)
             return candidate.deletingLastPathComponent().path == url.path ? candidate : nil
         }
     }
     func readTail(at url: URL, maxBytes: Int) -> String? {
+        blockingCalls += 1
         tailReadLimits.append(maxBytes)
         guard let data = files[url.path] else { return nil }
         return String(decoding: data.suffix(maxBytes), as: UTF8.self)
@@ -2688,22 +2706,56 @@ private func lifecycleCell(
     }
 }
 
-/// A serial runner the test steps by hand: a monitor's reads and sets run
-/// exactly when, and in the order, a sequence says.
+/// A serial runner the test steps by hand: a monitor's reads and sets, or the
+/// model's off-main liveness reads, run exactly when, and in the order, a
+/// sequence says.
 private final class ManualSerialRunner: @unchecked Sendable {
     private var blocks: [@Sendable () -> Void] = []
     var count: Int { blocks.count }
     func enqueue(_ block: @escaping @Sendable () -> Void) { blocks.append(block) }
     func runNext() { blocks.removeFirst()() }
+    func run(at index: Int) { blocks.remove(at: index)() }
+    var background: BackgroundRunner { BackgroundRunner { [self] block in self.enqueue(block) } }
 }
 
-/// Main-actor work the model hands over (snapshots, wakes), delivered one item
-/// at a time in order, as the main queue would.
+private enum ExplorerLiveness: CaseIterable, CustomStringConvertible {
+    case running, notRunning, unknown
+    var description: String {
+        switch self {
+        case .running: return "running"
+        case .notRunning: return "not-running"
+        case .unknown: return "unknown"
+        }
+    }
+}
+
+/// What a queued main-actor item is, for the explorer's spec. Timer callbacks
+/// and liveness answers name the Start (and liveness check) they belong to; a
+/// fired timer's callback is queued as a task that cancelling the timer no
+/// longer stops.
+private enum MainItem: Equatable {
+    case snapshot, wake(start: Int), deadline(start: Int), bound(start: Int, check: Int)
+    case answer(start: Int, check: Int, ExplorerLiveness)
+    case untagged
+}
+
+/// Main-actor work the model hands over, delivered one item at a time in
+/// order, as the main queue would.
 private final class ManualMainHop: @unchecked Sendable {
-    private var items: [@Sendable @MainActor () -> Void] = []
+    private var items: [(tag: MainItem, work: @MainActor () -> Void)] = []
     var count: Int { items.count }
-    var hop: MainActorHop { MainActorHop { [self] work in self.items.append(work) } }
-    @MainActor func deliverNext() { items.removeFirst()() }
+    var tags: [MainItem] { items.map(\.tag) }
+    var hop: MainActorHop { MainActorHop { [self] work in self.items.append((.untagged, work)) } }
+    func enqueue(_ tag: MainItem, _ work: @escaping @MainActor () -> Void) { items.append((tag, work)) }
+    /// Names the items queued from `index` on (`tag` gets each one's offset).
+    func tag(from index: Int, _ tag: (Int) -> MainItem) {
+        for i in index..<items.count { items[i].tag = tag(i - index) }
+    }
+    @MainActor @discardableResult func deliverNext() -> MainItem {
+        let item = items.removeFirst()
+        item.work()
+        return item.tag
+    }
 }
 
 /// The system default input with every answer chosen by the sequence.
@@ -2715,9 +2767,13 @@ private final class ChosenSystem: @unchecked Sendable {
     static let all = [old, usb, headset, display]
     var nextSetAccepted = true
     var nextRead = old.id
+    /// Runs inside the read, after the default was read and before the device
+    /// list is: a device change the read overlaps.
+    var duringRead: (() -> Void)?
     private var reads = 0
     func read() -> AudioDeviceSnapshot {
         reads += 1
+        duringRead?()
         // Every other read lists only a device nothing picks or reports, so the
         // picker must keep its own selection among its options.
         let listed = reads % 2 == 0 ? Self.all : [Self.display]
@@ -2728,71 +2784,151 @@ private final class ChosenSystem: @unchecked Sendable {
     func set(_ id: AudioObjectID) -> Bool { nextSetAccepted }
 }
 
+/// The off-main liveness read's answer, chosen by the sequence: a recorder
+/// runs, none does, or a live PID's `ps` probe stalls. Each read sees a fresh
+/// PID, so no earlier proof answers for it.
+private final class LivenessScript: @unchecked Sendable {
+    var answer = ExplorerLiveness.notRunning
+    var pid: Int32 = 100
+    var reader: RefreshReader {
+        RefreshReader(
+            readData: { [self] url, _ in
+                guard url.lastPathComponent == "onoats.pid", answer != .notRunning else { return nil }
+                return Data("\(pid)\nonoats-bot\nonoats bot\n50\n".utf8)
+            },
+            processIsAlive: { [self] _ in answer != .notRunning },
+            commandLine: { [self] _ in answer == .running ? .command("onoats bot") : .unknown })
+    }
+}
+
+private enum OneShot: Equatable { case deadline, bound }
+
 private enum InterleavingStep: Equatable, CustomStringConvertible {
-    case pick(AudioObjectID), setReturns(accepted: Bool), read(AudioObjectID)
-    case refresh, start, deadline, quit, deliver, exit, helperExits
+    case pick(AudioObjectID), setReturns(accepted: Bool), read(AudioObjectID, overlapped: Bool)
+    case deviceChange, start, fire(OneShot), quit, deliver, gather(ExplorerLiveness), exit, helperExits
     var description: String {
         switch self {
         case .pick(let id): return "pick(\(id))"
         case .setReturns(let ok): return ok ? "set-ok" : "set-rejected"
-        case .read(let id): return "read(\(id))"
-        case .refresh: return "refresh"
+        case .read(let id, let overlapped): return overlapped ? "read(\(id))+change" : "read(\(id))"
+        case .deviceChange: return "device-change"
         case .start: return "start"
-        case .deadline: return "deadline"
+        case .fire(let timer): return timer == .deadline ? "deadline-fires" : "bound-fires"
         case .quit: return "quit"
         case .deliver: return "deliver"
+        case .gather(let answer): return "gather(\(answer))"
         case .exit: return "exit"
         case .helperExits: return "helper-exits"
         }
     }
 }
 
-/// One model + monitor driven step by step, with the contract's own account of
-/// the latest pick (the spec) kept alongside to check the code against.
+/// One model + monitor driven step by step, with the contract's own account
+/// kept alongside to check the code against: the mic outcome derived from the
+/// trace (`oracle`) and the Start state machine (`waiting`, `check`).
 @MainActor
 private final class InterleavingWorld {
-    static let reads: [AudioObjectID] = [
-        ChosenSystem.old.id, ChosenSystem.usb.id, ChosenSystem.headset.id,
-        ChosenSystem.display.id, AudioObjectID(kAudioObjectUnknown),
+    static let usb = ChosenSystem.usb.id
+    static let headset = ChosenSystem.headset.id
+    static let plainReads: [AudioObjectID] = [
+        ChosenSystem.old.id, usb, headset, AudioObjectID(kAudioObjectUnknown),
     ]
+    /// A device change overlapping a read matters when the read shows a pick.
+    static let overlappedReads: [AudioObjectID] = [usb, headset]
+    /// Exploration starts from each of these, so short suffixes reach a Start
+    /// waiting on a set, an open liveness check, and a decided Start whose
+    /// fired timers' callbacks are still queued.
+    static let seeds: [(name: String, steps: [InterleavingStep])] = {
+        let confirmedCheck: [InterleavingStep] = [
+            .pick(usb), .start, .setReturns(accepted: true), .read(usb, overlapped: false),
+            .deliver, .deliver,
+        ]
+        return [
+            ("fresh", []),
+            ("a Start waits on a queued set", [.pick(usb), .start]),
+            ("a liveness check is open over a confirmed pick", confirmedCheck),
+            ("a decided Start's fired timers are still queued",
+             confirmedCheck + [
+                .gather(.notRunning), .fire(.deadline), .fire(.bound), .deliver, .helperExits, .exit,
+             ]),
+        ]
+    }()
+
     let ops = FakeSystemOps()
     let runner = ManualSerialRunner()
+    let background = ManualSerialRunner()
     let main = ManualMainHop()
     let system = ChosenSystem()
+    let script = LivenessScript()
     let model: RecorderModel
     let monitor: AudioDeviceMonitor
-    private enum Block: Equatable { case read, set(epoch: Int) }
+    let maxPicks: Int
+    let maxStarts: Int
+    private enum Block: Equatable { case read, set }
     private var blocks: [Block] = [.read]
-    // The spec: the latest pick as facts, and the latest pick a recording noted.
-    private var epoch = 0
-    private var target = AudioObjectID(kAudioObjectUnknown)
-    private var accepted: Bool? = true
-    private var lastSeen: AudioObjectID?
-    private var reported = 0
     private var picks = 0, starts = 0, quit = false
+    // The spec. `reported`: the latest pick a recording noted. `waiting`: the
+    // Start waiting (its serial; 0 for none), `deadlinePassed` its deadline's
+    // callback delivered, `check` its open liveness check (0 for none).
+    private var reported = 0
+    private var waiting = 0
+    private var deadlinePassed = false
+    private var check = 0
+    private var startSerial = 0, checkSerial = 0
+    /// Each timer's owner; holding the handle keeps its identifier unique.
+    private var owners: [ObjectIdentifier: (handle: PollHandle, start: Int, check: Int)] = [:]
+    private var backgroundOwners: [(start: Int, check: Int)] = []
     private var recorder: FakeProcess?
-    private var exited = false
     private var helper: FakeProcess?
     /// Quit finished: the app is gone and the sequence ends.
     var terminated: Bool { ops.applicationTerminations > 0 }
     private(set) var trace: [InterleavingStep] = []
 
-    var specOutcome: MicChangeOutcome? {
-        if epoch == 0 { return .confirmed }
-        guard let accepted else { return nil }
-        if lastSeen == target { return .confirmed }
-        return accepted ? nil : .failed
+    /// The latest pick's outcome from the trace alone, not from the monitor's
+    /// record or its update rule: sets run in pick order, so the k-th set to
+    /// return is the k-th pick's; after the latest pick's own set returned,
+    /// the last read that neither failed nor overlapped a device change names
+    /// the default.
+    var oracle: MicChangeStatus {
+        var epoch = 0, target = AudioObjectID(kAudioObjectUnknown)
+        for case .pick(let id) in trace {
+            epoch += 1
+            target = id
+        }
+        if epoch == 0 { return MicChangeStatus(epoch: 0, outcome: .confirmed) }
+        var setsSeen = 0
+        guard let ownSet = trace.firstIndex(where: { step in
+            guard case .setReturns = step else { return false }
+            setsSeen += 1
+            return setsSeen == epoch
+        }), case .setReturns(let accepted) = trace[ownSet] else {
+            return MicChangeStatus(epoch: epoch, outcome: nil)
+        }
+        let shown = trace[ownSet...].reversed().lazy.compactMap { step -> AudioObjectID? in
+            guard case .read(let id, false) = step, id != kAudioObjectUnknown else { return nil }
+            return id
+        }.first
+        if shown == target { return MicChangeStatus(epoch: epoch, outcome: .confirmed) }
+        return MicChangeStatus(epoch: epoch, outcome: accepted ? nil : .failed)
+    }
+    /// A Start may record now as far as the mic goes.
+    private var micReady: Bool {
+        let latest = oracle
+        return latest.epoch <= reported || latest.outcome != nil || deadlinePassed
     }
     private var recorderSpawns: Int { ops.requests.filter { $0.arguments.first == "bot" }.count }
-    private var liveDeadlines: Int { ops.oneShotActions.filter { !$0.1.cancelled }.count }
 
-    init(directory: URL, defaults: UserDefaults) throws {
+    init(directory: URL, defaults: UserDefaults, maxPicks: Int = 2, maxStarts: Int = 2) throws {
+        self.maxPicks = maxPicks
+        self.maxStarts = maxStarts
         ops.hop = main.hop
+        ops.background = script.reader
+        ops.runOffMain = background.background
         let box = MonitorBox()
         let (runner, system) = (runner, system)
         model = RecorderModel(
             systemOps: ops, userDefaults: defaults, resolveDataDir: { directory },
-            startPolling: true,
+            startPolling: false,
             makeAudioMonitor: { publish in
                 let monitor = AudioDeviceMonitor(
                     read: { system.read() }, observeSystem: false,
@@ -2818,185 +2954,345 @@ private final class InterleavingWorld {
                     "interleaving setup failed")
     }
 
-    var enabled: [InterleavingStep] {
-        var out: [InterleavingStep] = []
-        if picks < 3 { out += [.pick(ChosenSystem.usb.id), .pick(ChosenSystem.headset.id)] }
-        switch blocks.first {
-        case .set?: out += [.setReturns(accepted: true), .setReturns(accepted: false)]
-        case .read?: out += Self.reads.map(InterleavingStep.read)
-        case nil: break
-        }
-        if !blocks.contains(.read) { out.append(.refresh) }
-        if starts < 2 { out.append(.start) }
-        if liveDeadlines > 0 { out.append(.deadline) }
-        if !quit { out.append(.quit) }
-        if main.count > 0 { out.append(.deliver) }
-        if recorder != nil && !exited { out.append(.exit) }
-        if helper?.isRunning == true { out.append(.helperExits) }
-        return terminated ? [] : out
+    private func liveIndex(_ timer: OneShot) -> Int? {
+        let interval = timer == .deadline ? model.micChangeWait : model.livenessWait
+        return ops.oneShotActions.firstIndex { $0.0 == interval && !$0.1.cancelled }
+    }
+    private func liveCount(_ timer: OneShot) -> Int {
+        let interval = timer == .deadline ? model.micChangeWait : model.livenessWait
+        return ops.oneShotActions.filter { $0.0 == interval && !$0.1.cancelled }.count
     }
 
-    private func fail(_ message: String) -> HarnessFailure {
+    var enabled: [InterleavingStep] {
+        guard !terminated else { return [] }
+        var out: [InterleavingStep] = []
+        if picks < maxPicks { out += [.pick(Self.usb), .pick(Self.headset)] }
+        switch blocks.first {
+        case .set?: out += [.setReturns(accepted: true), .setReturns(accepted: false)]
+        case .read?:
+            out += Self.plainReads.map { .read($0, overlapped: false) }
+            out += Self.overlappedReads.map { .read($0, overlapped: true) }
+        case nil: break
+        }
+        if !blocks.contains(.read) { out.append(.deviceChange) }
+        if starts < maxStarts { out.append(.start) }
+        if liveIndex(.deadline) != nil { out.append(.fire(.deadline)) }
+        if liveIndex(.bound) != nil { out.append(.fire(.bound)) }
+        if !quit { out.append(.quit) }
+        if main.count > 0 { out.append(.deliver) }
+        if background.count > 0 { out += ExplorerLiveness.allCases.map(InterleavingStep.gather) }
+        if recorder?.isRunning == true { out.append(.exit) }
+        if helper?.isRunning == true { out.append(.helperExits) }
+        return out
+    }
+
+    func fail(_ message: String) -> HarnessFailure {
         HarnessFailure(description: "\(message) after \(trace)")
+    }
+
+    private struct Before {
+        let spawns: Int, deferred: Bool, canStart: Bool, micReady: Bool, blocking: Int
+        let background: Int, wakes: Int, note: String?
     }
 
     func perform(_ step: InterleavingStep) throws {
         trace.append(step)
-        let spawnsBefore = recorderSpawns
-        let deferredBefore = model.startDeferred
-        let canStartBefore = model.canStart
-        let unreportedUnresolved = epoch > reported && specOutcome == nil
+        let before = Before(
+            spawns: recorderSpawns, deferred: model.startDeferred, canStart: model.canStart,
+            micReady: micReady, blocking: ops.blockingCalls, background: background.count,
+            wakes: monitor.registeredWakeCount, note: model.flushNote)
+        let queued = main.count
+        var delivered: MainItem?
         switch step {
         case .pick(let id):
             picks += 1
             model.setMicDevice(ChosenSystem.all.first { $0.id == id }!)
-            epoch += 1
-            (target, accepted, lastSeen) = (id, nil, nil)
-            blocks.append(.set(epoch: epoch))
+            blocks.append(.set)
             guard model.defaultInputID == id else { throw fail("a pick did not show at once") }
         case .setReturns(let ok):
-            guard case .set(let setEpoch)? = blocks.first else { throw fail("no set queued") }
+            guard blocks.first == .set else { throw fail("no set queued") }
             blocks.removeFirst()
             system.nextSetAccepted = ok
             runner.runNext()
-            if setEpoch == epoch { accepted = ok }
             if !blocks.contains(.read) { blocks.append(.read) }
-        case .read(let id):
+            main.tag(from: queued) { _ in .wake(start: waiting) }
+        case .read(let id, let overlapped):
             guard blocks.first == .read else { throw fail("no read queued") }
             blocks.removeFirst()
             system.nextRead = id
+            let monitor = monitor
+            system.duringRead = overlapped ? { monitor.noteDeviceChange() } : nil
             runner.runNext()
-            if id != kAudioObjectUnknown, accepted != nil { lastSeen = id }
-        case .refresh:
-            monitor.requestRefresh()
-            if !blocks.contains(.read) { blocks.append(.read) }
+            system.duringRead = nil
+            // The notification queued the read that decides instead.
+            if overlapped { blocks.append(.read) }
+            main.tag(from: queued) { $0 == 0 ? .snapshot : .wake(start: waiting) }
+        case .deviceChange:
+            monitor.noteDeviceChange()
+            blocks.append(.read)
         case .start:
             starts += 1
             model.start()
-        case .deadline:
-            ops.oneShotActions.removeAll { $0.1.cancelled }
-            try ops.fireNextOneShot()
+        case .fire(let timer):
+            guard let index = liveIndex(timer) else { throw fail("no \(timer) armed") }
+            let (_, poll, action) = ops.oneShotActions.remove(at: index)
+            let owner = owners[ObjectIdentifier(poll)].map { (start: $0.start, check: $0.check) }
+                ?? (start: 0, check: 0)
+            main.enqueue(timer == .deadline
+                         ? .deadline(start: owner.start)
+                         : .bound(start: owner.start, check: owner.check), action)
         case .quit:
             quit = true
             model.quitApp()
         case .deliver:
-            main.deliverNext()
+            delivered = main.deliverNext()
+        case .gather(let answer):
+            script.answer = answer
+            script.pid += 1
+            if answer == .running { ops.alive.insert(script.pid) }
+            let owner = backgroundOwners.removeFirst()
+            background.runNext()
+            main.tag(from: queued) { _ in .answer(start: owner.start, check: owner.check, answer) }
         case .exit:
-            exited = true
             ops.finish(recorder!, status: 0)
         case .helperExits:
             ops.finish(helper!, status: 0)
         }
-        try check(step, spawnsBefore, deferredBefore, canStartBefore, unreportedUnresolved)
+        if main.tags.contains(.untagged) { throw fail("\(step) queued unexpected main-actor work") }
+        try check(step, before, delivered)
     }
 
-    private func check(
-        _ step: InterleavingStep, _ spawnsBefore: Int, _ deferredBefore: Bool,
-        _ canStartBefore: Bool, _ unreportedUnresolved: Bool
-    ) throws {
+    private enum Expect { case nothing, spawn, opensCheck, closesCheck, retires(noted: Bool), stays }
+
+    private func check(_ step: InterleavingStep, _ before: Before, _ delivered: MainItem?) throws {
         guard runner.count == blocks.count else { throw fail("the serial runner holds unexpected blocks") }
-        // The monitor's record is exactly the spec's.
-        guard monitor.micChange == MicChangeStatus(epoch: epoch, outcome: specOutcome) else {
-            throw fail("record \(monitor.micChange), spec \(epoch)/\(String(describing: specOutcome))")
+        // The monitor's record agrees with the outcome derived from the trace.
+        guard monitor.micChange == oracle else {
+            throw fail("record \(monitor.micChange), oracle \(oracle)")
         }
         // I5: the picker's selection is always one of its options.
         let selected = model.defaultInputID
         guard selected == kAudioObjectUnknown || model.inputDevices.contains(where: { $0.id == selected })
         else { throw fail("the picker selects \(selected), which is not among \(model.inputDevices)") }
-        // I3: one waiting Start at most, holding exactly one deadline and at most
-        // one wake; nothing is left behind once it decides or Quit retires it.
-        let deferred = model.startDeferred
-        guard liveDeadlines == (deferred ? 1 : 0),
-              monitor.registeredWakeCount <= (deferred ? 1 : 0),
-              !(deferred && model.canStart)
-        else {
-            throw fail("leak: deferred=\(deferred) deadlines=\(liveDeadlines) "
-                       + "wakes=\(monitor.registeredWakeCount)")
+
+        // What the spec says this step does to the Start.
+        var expect = Expect.stays
+        switch (step, delivered) {
+        case (.start, _):
+            if !before.canStart {
+                expect = .nothing
+            } else if before.micReady {
+                expect = .spawn
+            } else {
+                startSerial += 1
+                (waiting, deadlinePassed, check) = (startSerial, false, 0)
+            }
+        case (.quit, _):
+            if waiting != 0 { expect = .retires(noted: false) }
+        case (.deliver, .wake(let s)?) where s == waiting && s != 0 && check == 0:
+            if micReady { expect = .opensCheck }
+        case (.deliver, .deadline(let s)?) where s == waiting && s != 0:
+            deadlinePassed = true
+            if check == 0 { expect = .opensCheck }
+        case (.deliver, .bound(let s, let c)?) where s == waiting && s != 0 && c == check:
+            expect = .retires(noted: true)
+        case (.deliver, .answer(let s, let c, let answer)?) where s == waiting && s != 0 && c == check:
+            switch answer {
+            case .running: expect = .retires(noted: false)
+            case .unknown: expect = .nothing
+            case .notRunning: expect = micReady ? .spawn : .closesCheck
+            }
+        case (.deliver, .snapshot?):
+            break
+        case (.deliver, _):
+            // A stale wake, timer callback or answer: nothing may change.
+            expect = .nothing
+        default:
+            break
         }
-        if quit, deferred || (model.canStart && !terminated) {
-            throw fail("a Start is waiting or offered after Quit")
-        }
-        let spawned = recorderSpawns - spawnsBefore
+
+        let spawned = recorderSpawns - before.spawns
         guard spawned == 0 || spawned == 1, recorderSpawns <= starts else {
             throw fail("\(recorderSpawns) recorders for \(starts) Start clicks")
+        }
+        if case .spawn = expect {
+            guard spawned == 1 else { throw fail("\(step) did not record") }
+        } else if spawned == 1 {
+            // I6: only a click that need not wait, or a not-running answer for
+            // the waiting Start's open check, records.
+            throw fail("\(step) recorded")
         }
         if spawned == 1 {
             recorder = ops.processes.last
             if quit { throw fail("a recorder spawned after Quit") }
+            // I7: nothing blocking ran on the main actor in the launching step
+            // before the spawn, so the mic outcome it read is the current one.
+            guard ops.blockingCallsAtSpawn.last == before.blocking else {
+                throw fail("a blocking main-actor call ran before the spawn in the launching step")
+            }
+            // I1/I2: the note is the latest pick's outcome as of the spawn; only
+            // the Start's own passed deadline records over an unresolved pick.
+            let latest = oracle
             let note: ExpectedMicNote
-            if epoch <= reported {
-                note = .none  // this pick was already noted by an earlier recording
+            if latest.epoch <= reported {
+                note = .none
             } else {
-                switch specOutcome {
+                switch latest.outcome {
                 case .confirmed?: note = .none
                 case .failed?: note = .failed
                 case nil:
-                    // I1: only a passed deadline records over an unresolved pick.
-                    guard step == .deadline else { throw fail("recorded over an unresolved pick") }
+                    guard deadlinePassed else { throw fail("recorded over an unresolved pick") }
                     note = .timedOut
                 }
             }
-            // I2: the note is the latest pick's outcome as of this step.
             try requireMicNote(model.flushNote, note, trace.description)
-            reported = epoch
+            reported = latest.epoch
+            (waiting, deadlinePassed, check) = (0, false, 0)
         }
-        switch step {
-        case .start where canStartBefore:
-            // I1/I4: an unresolved, unnoted pick makes the Start wait; anything
-            // else records at once.
-            if unreportedUnresolved {
-                guard spawned == 0, deferred else { throw fail("Start did not wait for the pick") }
-            } else {
-                guard spawned == 1, !deferred else { throw fail("Start did not record at once") }
+        let newBounds = ops.oneShotActions.filter {
+            $0.0 == model.livenessWait && owners[ObjectIdentifier($0.1)] == nil
+        }.count
+        let newGathers = background.count - before.background + (step == .gather(.running)
+            || step == .gather(.notRunning) || step == .gather(.unknown) ? 1 : 0)
+        switch expect {
+        case .opensCheck:
+            guard newBounds == 1, newGathers == 1, model.startDeferred else {
+                throw fail("the Start did not ask for liveness (bounds \(newBounds), reads \(newGathers))")
             }
-        case .start:
-            guard spawned == 0, deferred == deferredBefore else { throw fail("a refused Start acted") }
-        case .deadline:
-            guard deferredBefore, !deferred, spawned == 1 else { throw fail("the deadline did not decide") }
-        case .deliver where !deferredBefore:
-            guard spawned == 0 else { throw fail("a stale wake recorded") }
-        case .pick, .setReturns, .read, .refresh, .quit, .exit, .helperExits:
-            guard spawned == 0 else { throw fail("\(step) recorded") }
-        default:
-            break
+            checkSerial += 1
+            check = checkSerial
+        case .closesCheck:
+            guard model.startDeferred, newGathers == 0 else {
+                throw fail("a not-running answer over an unresolved pick did not return to waiting")
+            }
+            check = 0
+        case .retires(let noted):
+            guard !model.startDeferred else { throw fail("the Start did not give up") }
+            if noted {
+                guard model.flushNote == RecorderModel.livenessUnknownNote else {
+                    throw fail("a Start gave up on liveness without saying so: \(model.flushNote ?? "nil")")
+                }
+            } else if delivered != nil {
+                // A running recorder is shown instead.
+                guard model.state == .running(ours: false) else {
+                    throw fail("the Start yielded but shows \(model.state)")
+                }
+            }
+            (waiting, deadlinePassed, check) = (0, false, 0)
+        case .nothing:
+            guard model.startDeferred == before.deferred, newGathers == 0, newBounds == 0,
+                  model.flushNote == before.note,
+                  monitor.registeredWakeCount == before.wakes
+            else { throw fail("\(step) (\(String(describing: delivered))) changed the Start") }
+        case .spawn, .stays:
+            if newBounds != 0 || newGathers > 0 { throw fail("\(step) asked for liveness") }
+        }
+        // Timers and reads scheduled in this step belong to the Start waiting now.
+        for entry in ops.oneShotActions where owners[ObjectIdentifier(entry.1)] == nil {
+            owners[ObjectIdentifier(entry.1)] = (entry.1, waiting, entry.0 == model.livenessWait ? check : 0)
+        }
+        while backgroundOwners.count < background.count { backgroundOwners.append((waiting, check)) }
+
+        // The model agrees with the spec on whether a Start waits.
+        let deferred = model.startDeferred
+        guard deferred == (waiting != 0) else {
+            throw fail("model waiting=\(deferred), spec waiting=\(waiting)")
+        }
+        // I3: a waiting Start holds at most one deadline, a bound only while
+        // its check is open, and a wake (registered or queued) only while it
+        // waits on the mic; nothing is left behind once it decides or Quit
+        // retires it.
+        let wakes = monitor.registeredWakeCount
+        let wakeQueued = main.tags.contains(.wake(start: waiting))
+        guard liveCount(.deadline) <= (deferred ? 1 : 0),
+              liveCount(.bound) <= (deferred && check != 0 ? 1 : 0),
+              wakes <= (deferred && check == 0 ? 1 : 0),
+              !(deferred && check == 0 && wakes == 0 && !wakeQueued),
+              !(deferred && model.canStart)
+        else {
+            throw fail("leak: deferred=\(deferred) check=\(check) deadlines=\(liveCount(.deadline)) "
+                       + "bounds=\(liveCount(.bound)) wakes=\(wakes)")
+        }
+        if quit, deferred || (model.canStart && !terminated) {
+            throw fail("a Start is waiting or offered after Quit")
+        }
+        // I4: a click that may record does so at once; one that must wait for
+        // the mic waits.
+        if case .start = step, before.canStart, !before.micReady {
+            guard spawned == 0, deferred else { throw fail("Start did not wait for the pick") }
         }
     }
 
-    /// I4 at every end state: queued main-actor work is delivered (a wake that
-    /// a later read has overtaken must not record), a waiting Start decides by
-    /// its deadline, and a Start clicked now records (at once, or by its
-    /// deadline) with the note rule.
+    /// Lets queued work run until no Start waits: deliveries first, then
+    /// liveness reads (answering not-running), then the waiting Start's timers.
+    private func settle() throws {
+        for _ in 0..<40 {
+            if main.count > 0 {
+                try perform(.deliver)
+            } else if background.count > 0 {
+                try perform(.gather(.notRunning))
+            } else if model.startDeferred, liveIndex(.deadline) != nil {
+                try perform(.fire(.deadline))
+            } else if model.startDeferred, liveIndex(.bound) != nil {
+                try perform(.fire(.bound))
+            } else {
+                return
+            }
+        }
+        throw fail("the world did not settle")
+    }
+
+    /// I4 at every end state: queued work runs (a wake or answer that later
+    /// events overtook must not record), a waiting Start decides by its timers,
+    /// and a Start clicked now records (at once, or once it is answered) with
+    /// the note rule.
     func finish() throws {
         guard !terminated else { return }
-        while main.count > 0 { try perform(.deliver) }
-        if model.startDeferred { try perform(.deadline) }
+        try settle()
         guard !quit, model.canStart else { return }
         let before = recorderSpawns
         try perform(.start)
-        if model.startDeferred { try perform(.deadline) }
-        guard recorderSpawns == before + 1, monitor.registeredWakeCount == 0, liveDeadlines == 0 else {
+        try settle()
+        guard recorderSpawns == before + 1, monitor.registeredWakeCount == 0,
+              liveIndex(.deadline) == nil, liveIndex(.bound) == nil else {
             throw fail("a final Start did not record cleanly")
         }
     }
 }
 
-/// Every interleaving, up to `depth` steps, of mic picks (up to three), set
-/// results, what reads report (the old default, either picked device, a third
-/// device, unreadable), device-change refreshes, Start clicks (up to two),
-/// the Start deadline, Quit, main-queue deliveries (snapshots and wakes, in
-/// order), the recorder exiting and a Flush helper exiting (until it does, Quit
-/// waits and the run log stays held). No real time and no CoreAudio: the monitor
-/// runs on a hand-stepped runner and the model's main-actor hop is delivered
-/// by hand. `InterleavingWorld.check` holds the invariants after every step.
+private let interleavingSuite = "onoats.harness.audio-devices"
+
+@MainActor
+private func makeInterleavingWorld(
+    _ root: URL, defaults: UserDefaults? = nil, maxPicks: Int = 2
+) throws -> InterleavingWorld {
+    let defaults = defaults ?? UserDefaults(suiteName: interleavingSuite)!
+    defaults.set("/fake/onoats", forKey: "cliPath")
+    return try InterleavingWorld(
+        directory: root.appendingPathComponent("mic-interleavings"), defaults: defaults,
+        maxPicks: maxPicks)
+}
+
+/// Every interleaving, up to `depth` steps after each seed, of mic picks (up
+/// to two), set results, what reads report (the old default, either picked
+/// device, unreadable), a device change during a read that shows a picked
+/// device, a device change between reads, Start clicks (up to two), the
+/// deadline and liveness-bound timers firing (their callbacks queued, so a
+/// cancelled one can still arrive), Quit, main-queue deliveries (snapshots,
+/// wakes, timer callbacks and liveness answers, in order), the off-main
+/// liveness read answering running, not running or unknown, the recorder
+/// exiting and a Flush helper exiting (until it does, Quit waits and the run
+/// log stays held). No real time and no CoreAudio: the monitor and the
+/// liveness reads run on hand-stepped runners and the model's main-actor hop
+/// is delivered by hand. `InterleavingWorld.check` holds the invariants after
+/// every step.
 @MainActor
 private func testMicPickAndStartInterleavings(_ root: URL, depth: Int) throws -> Int {
-    let suite = "onoats.harness.audio-devices"
-    let defaults = UserDefaults(suiteName: suite)!
-    defaults.removePersistentDomain(forName: suite)
+    let defaults = UserDefaults(suiteName: interleavingSuite)!
+    defaults.removePersistentDomain(forName: interleavingSuite)
     defaults.set("/fake/onoats", forKey: "cliPath")
-    let directory = root.appendingPathComponent("mic-interleavings")
-    // The model logs every rejected set and timed-out Start; keep the harness
-    // output readable across this many sequences.
+    // The model logs every rejected set, timed-out Start and inconclusive
+    // liveness check; keep the harness output readable across this many sequences.
     let savedStderr = dup(STDERR_FILENO)
     let devNull = open("/dev/null", O_WRONLY)
     dup2(devNull, STDERR_FILENO)
@@ -3006,19 +3302,215 @@ private func testMicPickAndStartInterleavings(_ root: URL, depth: Int) throws ->
         close(devNull)
     }
     var sequences = 0
-    func explore(_ prefix: [InterleavingStep]) throws {
-        let world = try InterleavingWorld(directory: directory, defaults: defaults)
-        for step in prefix { try world.perform(step) }
+    func explore(_ seed: [InterleavingStep], _ suffix: [InterleavingStep]) throws {
+        let world = try makeInterleavingWorld(root, defaults: defaults)
+        for step in seed + suffix { try world.perform(step) }
         let next = world.enabled
-        if prefix.count == depth || next.isEmpty {
+        if suffix.count == depth || next.isEmpty {
             try world.finish()
             sequences += 1
             return
         }
-        for step in next { try explore(prefix + [step]) }
+        for step in next { try explore(seed, suffix + [step]) }
     }
-    try explore([])
+    for seed in InterleavingWorld.seeds { try explore(seed.steps, []) }
     return sequences
+}
+
+/// Runs `steps` through a fresh world (every step checked against the
+/// contract) and returns it for a test's own assertions.
+@MainActor
+private func scriptedWorld(_ root: URL, _ steps: [InterleavingStep]) throws -> InterleavingWorld {
+    let world = try makeInterleavingWorld(root, maxPicks: 3)
+    for step in steps { try world.perform(step) }
+    return world
+}
+
+/// The waiting Start reads the mic outcome again when its liveness answer
+/// arrives: a pick that a read took back while liveness was being read makes
+/// it wait again (to its deadline, then it records with the timed-out note),
+/// not launch on the confirmation it had before the read.
+@MainActor
+private func testWaitingStartRereadsTheMicAtLaunch(_ root: URL) throws {
+    let world = try scriptedWorld(root, InterleavingWorld.seeds[2].steps + [
+        .deviceChange, .read(ChosenSystem.old.id, overlapped: false), .gather(.notRunning),
+        .deliver, .deliver,
+    ])
+    try require(world.model.startDeferred && world.ops.requests.count == 1,
+                "the Start launched on a mic decision a later read had taken back")
+    for step: InterleavingStep in [.fire(.deadline), .deliver, .gather(.notRunning), .deliver] {
+        try world.perform(step)
+    }
+    try require(!world.model.startDeferred && world.ops.requests.count == 2,
+                "the Start did not record once its deadline passed")
+    try requireMicNote(world.model.flushNote, .timedOut, "re-read at launch")
+}
+
+/// An inconclusive liveness answer never starts a recorder: a waiting Start
+/// keeps waiting and gives up at its liveness bound with a panel note, and a
+/// click after a poll that proved nothing asks again before recording.
+@MainActor
+private func testInconclusiveLivenessNeverSpawns(_ root: URL) throws {
+    let world = try scriptedWorld(root, InterleavingWorld.seeds[2].steps + [
+        .gather(.unknown), .deliver,
+    ])
+    try require(world.model.startDeferred && world.ops.requests.count == 1,
+                "an unknown liveness answer started a recorder")
+    for step: InterleavingStep in [.fire(.bound), .deliver] { try world.perform(step) }
+    try require(!world.model.startDeferred && world.ops.requests.count == 1
+                    && world.model.flushNote == RecorderModel.livenessUnknownNote,
+                "the Start did not give up with a note at its liveness bound")
+
+    let directory = root.appendingPathComponent("liveness-unknown")
+    let ops = FakeSystemOps()
+    let model = makeModel(ops, suite: "onoats.harness.unknown-probe", directory: DirectoryChoice(directory))
+    putPid(ops, directory: directory, pid: 90, epoch: 40)
+    ops.unknownCommands = [90]
+    model.refresh()  // a poll whose probe stalled, with no earlier proof
+    try require(model.state == .stopped && model.canStart, "the stalled poll did not fail closed")
+    model.start()
+    try require(ops.requests.isEmpty && model.startDeferred && model.displayState == .starting,
+                "a click after an inconclusive poll recorded without asking again")
+    try require(ops.oneShotActions.map(\.0) == [model.micChangeWait, model.livenessWait],
+                "the asking Start did not arm its deadline and liveness bound")
+    ops.oneShotActions.removeFirst()
+    try ops.fireNextOneShot()  // the liveness bound
+    try require(ops.requests.isEmpty && !model.startDeferred
+                    && model.flushNote == RecorderModel.livenessUnknownNote,
+                "an inconclusive check did not end without recording")
+    removePid(ops, directory: directory, pid: 90)
+    model.refresh()  // conclusive: nothing runs
+    model.start()
+    try require(ops.requests.count == 1 && !model.startDeferred,
+                "a click after a conclusive poll did not record at once")
+}
+
+/// Fired timers whose callbacks were already queued when their Start decided
+/// (the deadline and the liveness bound) reach the next waiting Start and must
+/// change nothing: the callbacks' tokens stop them, not cancellation.
+@MainActor
+private func testStaleTimerCallbacksCannotDecideALaterStart(_ root: URL) throws {
+    let world = try scriptedWorld(root, InterleavingWorld.seeds[3].steps + [
+        .pick(InterleavingWorld.headset), .start,
+    ])
+    try require(world.model.startDeferred && world.main.tags.count == 2,
+                "setup: the second Start is not waiting behind the first one's queued callbacks")
+    try world.perform(.deliver)  // the first Start's deadline
+    try world.perform(.deliver)  // the first Start's liveness bound
+    try require(world.model.startDeferred && world.background.count == 0
+                    && world.ops.requests.count == 2 && world.model.flushNote == nil,
+                "a stale timer callback decided the second Start")
+}
+
+/// A device change during a read (the default read before it, the device list
+/// after) keeps that read from confirming or taking back the pick; the read
+/// the notification queued decides.
+private func testDeviceChangeDuringASnapshotCannotConfirmThePick() throws {
+    let runner = ManualSerialRunner()
+    let system = ChosenSystem()
+    let monitor = AudioDeviceMonitor(
+        read: { system.read() }, observeSystem: false, setDefault: { system.set($0) },
+        runSerially: { runner.enqueue($0) }) { _ in }
+    monitor.start()
+    runner.runNext()
+    let epoch = monitor.setDefaultInput(ChosenSystem.usb)
+    runner.runNext()  // the set returns, accepted; a read is queued
+    system.nextRead = ChosenSystem.usb.id
+    system.duringRead = { monitor.noteDeviceChange() }  // the mic unplugs mid-read
+    runner.runNext()
+    system.duringRead = nil
+    try require(monitor.micChange == MicChangeStatus(epoch: epoch, outcome: nil) && runner.count == 1,
+                "a read a device change overlapped confirmed the pick: \(monitor.micChange)")
+    system.nextRead = ChosenSystem.old.id  // the fallback input
+    runner.runNext()
+    try require(monitor.micChange.outcome == nil, "the follow-up read resolved an unplugged pick")
+    monitor.noteDeviceChange()  // plugged back in
+    system.nextRead = ChosenSystem.usb.id
+    runner.runNext()
+    try require(monitor.micChange == MicChangeStatus(epoch: epoch, outcome: .confirmed),
+                "a settled read of the pick did not confirm it")
+    // A confirmed pick is not taken back by an overlapped read either.
+    system.nextRead = ChosenSystem.old.id
+    system.duringRead = { monitor.noteDeviceChange() }
+    monitor.requestRefresh()
+    runner.runNext()
+    system.duringRead = nil
+    try require(monitor.micChange.outcome == .confirmed, "an overlapped read took the pick back")
+    monitor.stop()
+}
+
+/// The Seminar choice a Start launches with is the one at the click, even when
+/// the toggle moves while it waits.
+@MainActor
+private func testWaitingStartLaunchesWithTheClickedSeminarChoice(_ root: URL) throws {
+    for atClick in [true, false] {
+        let world = try makeInterleavingWorld(root)
+        world.model.seminarMode = atClick
+        for step: InterleavingStep in [.pick(InterleavingWorld.usb), .start] { try world.perform(step) }
+        world.model.seminarMode = !atClick
+        for step: InterleavingStep in [
+            .setReturns(accepted: true), .read(InterleavingWorld.usb, overlapped: false),
+            .deliver, .deliver, .gather(.notRunning), .deliver,
+        ] { try world.perform(step) }
+        let argv = world.ops.requests.last?.arguments ?? []
+        try require(world.ops.requests.count == 2 && argv.first == "bot"
+                        && argv.contains("--category") == atClick,
+                    "the waiting Start launched with the toggle's later value (at click \(atClick)): \(argv)")
+    }
+}
+
+/// A poll read stuck on an unresponsive volume holds back only later ticks of
+/// its own generation: once a Start spawns (or the directory changes) the next
+/// tick reads afresh and its result applies; the stuck read's late result is
+/// dropped; the reads in flight are capped. The production runner is
+/// concurrent, so the fresh read does not queue behind the stuck one.
+@MainActor
+private func testStalledPollDoesNotHoldBackANewGeneration(_ root: URL) throws {
+    let directory = root.appendingPathComponent("bg-stall")
+    final class Published: @unchecked Sendable { var pid = false }
+    let published = Published()
+    let ops = FakeSystemOps()
+    let background = ManualSerialRunner()
+    let main = ManualMainHop()
+    ops.hop = main.hop
+    ops.runOffMain = background.background
+    ops.background = RefreshReader(
+        readData: { url, _ in
+            url.lastPathComponent == "onoats.pid" && published.pid
+                ? Data("900\nonoats-bot\nonoats bot\n1700000000\n".utf8) : nil
+        },
+        processIsAlive: { _ in true }, commandLine: { _ in .command("onoats bot") })
+    ops.alive.insert(900)
+    let model = makeModel(ops, suite: "onoats.harness.background-poll", directory: DirectoryChoice(directory))
+    model.refreshInBackground()
+    model.refreshInBackground()
+    try require(background.count == 1, "ticks during a read of the same generation were not skipped")
+    model.start()  // spawns PID 900: a new generation
+    try require(model.state == .starting, "setup: the Start did not spawn")
+    published.pid = true
+    model.refreshInBackground()
+    try require(background.count == 2, "a stuck read held back the read for the new recorder")
+    background.run(at: 1)
+    main.deliverNext()
+    try require(model.state == .running(ours: true), "the new recorder's read did not apply")
+    published.pid = false  // what the stuck read saw, from before the spawn
+    background.runNext()
+    main.deliverNext()
+    try require(model.state == .running(ours: true), "the stuck read's late result applied")
+    for _ in 0..<(RecorderModel.maxPollGathers + 2) {
+        model.refresh()  // an inline refresh bumps the generation
+        model.refreshInBackground()
+    }
+    try require(background.count == RecorderModel.maxPollGathers,
+                "\(background.count) poll reads in flight, cap \(RecorderModel.maxPollGathers)")
+
+    let release = DispatchSemaphore(value: 0)
+    let second = DispatchSemaphore(value: 0)
+    BackgroundRunner.concurrent.submit { _ = release.wait(timeout: .now() + 5) }
+    BackgroundRunner.concurrent.submit { second.signal() }
+    let overtook = second.wait(timeout: .now() + 2) == .success
+    release.signal()
+    try require(overtook, "the production runner ran a read behind a stuck one")
 }
 
 /// The picker's options always contain its selection, whether a read's device
@@ -3362,7 +3854,7 @@ func testAppVersionLabel() throws {
 
 @main
 struct RecorderModelHarness {
-    static let interleavingDepth = Int(ProcessInfo.processInfo.environment["ONOATS_INTERLEAVING_DEPTH"] ?? "") ?? 6
+    static let interleavingDepth = Int(ProcessInfo.processInfo.environment["ONOATS_INTERLEAVING_DEPTH"] ?? "") ?? 5
 
     @MainActor
     static func main() throws {
@@ -3421,6 +3913,12 @@ struct RecorderModelHarness {
         let sequences = try testMicPickAndStartInterleavings(root, depth: interleavingDepth)
         print("RecorderModelHarness: \(sequences) mic-pick/Start interleavings to depth "
               + "\(interleavingDepth) in \(Int(Date().timeIntervalSince(began))) s")
+        try testWaitingStartRereadsTheMicAtLaunch(root)
+        try testInconclusiveLivenessNeverSpawns(root)
+        try testStaleTimerCallbacksCannotDecideALaterStart(root)
+        try testDeviceChangeDuringASnapshotCannotConfirmThePick()
+        try testWaitingStartLaunchesWithTheClickedSeminarChoice(root)
+        try testStalledPollDoesNotHoldBackANewGeneration(root)
         try testStartIsImmediateWithNoPendingMicChange(root)
         try testMonitorStartIsIdempotentAndStopSilencesSets()
         try testMicAccessReachesTheModelAndBlocksOnlyWhenOff(root)

@@ -106,6 +106,21 @@ struct MainActorHop: Sendable {
     }
 }
 
+/// Where the lifecycle reads run off the main actor. Supplied by
+/// `SystemOps.backgroundRunner`.
+struct BackgroundRunner: Sendable {
+    let submit: @Sendable (@escaping @Sendable () -> Void) -> Void
+
+    /// Concurrent, so a read stuck on an unresponsive volume does not hold up a
+    /// read of another directory or of a newly spawned recorder.
+    static let concurrent: BackgroundRunner = {
+        let queue = DispatchQueue(
+            label: "net.varunsingh.onoats.refresh", qos: .userInitiated,
+            attributes: .concurrent)
+        return BackgroundRunner { queue.async(execute: $0) }
+    }()
+}
+
 /// All process, signal, file, clock, polling and main-actor delivery effects
 /// used by the model.
 @MainActor
@@ -113,8 +128,10 @@ protocol SystemOps: AnyObject {
     /// Off-main-actor versions of `readData`/`processIsAlive`/`commandLine`, or nil
     /// (the model then polls inline on the main actor).
     var backgroundReader: RefreshReader? { get }
-    /// How device snapshots, mic-change wakes and background poll results reach
-    /// the main actor.
+    /// Where `backgroundReader` reads run.
+    var backgroundRunner: BackgroundRunner { get }
+    /// How device snapshots, mic-change wakes, background reads and the
+    /// waiting Start's liveness answers reach the main actor.
     var mainActorHop: MainActorHop { get }
     func spawn(
         _ request: ProcessRequest,
@@ -145,6 +162,7 @@ protocol SystemOps: AnyObject {
 
 extension SystemOps {
     var backgroundReader: RefreshReader? { nil }
+    var backgroundRunner: BackgroundRunner { .concurrent }
     var mainActorHop: MainActorHop { .mainQueue }
     func terminateApplication() { NSApp.terminate(nil) }
     func contentsOfDirectory(at url: URL) -> [URL] {

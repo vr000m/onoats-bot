@@ -172,8 +172,9 @@ enum AudioDevices {
 
 /// How the latest mic pick stands, from what the monitor has seen so far.
 enum MicChangeOutcome: Equatable, Sendable {
-    /// The latest read after the pick's set returned reports the picked device
-    /// as the default (or no pick was made).
+    /// The latest settled read (no device change overlapped it) after the
+    /// pick's set returned reports the picked device as the default (or no
+    /// pick was made).
     case confirmed
     /// The set returned an error and no read since shows the picked device.
     case failed
@@ -224,11 +225,6 @@ final class AudioDeviceMonitor: @unchecked Sendable {
 
     private let lock = NSLock()
     private var pending = false
-    // The input the user just picked, until the set has completed and a fresh read
-    // has been requested. Reads in between (a stuck one ahead of the set on the
-    // runner) still describe the old default and would flip the picker back.
-    // The name is kept with the ID: such a read may not list the picked device.
-    private var pinned: AudioInputDevice?
     private var started = false
     private var stopped = false
     /// The latest pick, kept as facts. Its outcome is derived from them each
@@ -237,11 +233,13 @@ final class AudioDeviceMonitor: @unchecked Sendable {
     private struct PickRecord {
         var epoch = 0
         var target = AudioObjectID(kAudioObjectUnknown)
+        /// Kept with the ID: a read may not list the picked device.
+        var name = ""
         /// nil until this pick's own set returns. A set returning is not the
         /// change being applied (the HAL may apply it asynchronously).
         var accepted: Bool? = true
-        /// The default reported by the latest readable read after the set
-        /// returned. Reads before it describe the old default.
+        /// The default reported by the latest readable, settled read after the
+        /// set returned. Reads before it describe the old default.
         var lastSeen: AudioObjectID?
 
         var outcome: MicChangeOutcome? {
@@ -250,8 +248,18 @@ final class AudioDeviceMonitor: @unchecked Sendable {
             if lastSeen == target { return .confirmed }
             return accepted ? nil : .failed
         }
+        /// Until its own set returns, reads (a stuck one ahead of the set on
+        /// the runner) still describe the old default and would flip the
+        /// picker back, so they publish the pick instead.
+        var pin: AudioInputDevice? {
+            accepted == nil ? AudioInputDevice(id: target, name: name) : nil
+        }
     }
     private var record = PickRecord()
+    /// Bumped by every CoreAudio device notification. A read one overlapped
+    /// may report the default from before the change, so it records nothing
+    /// about the pick; the read that notification queued decides instead.
+    private var deviceChanges = 0
     private var resolveWaiters: [UUID: @Sendable () -> Void] = [:]
     private var listeners: [(address: AudioObjectPropertyAddress, block: AudioObjectPropertyListenerBlock)] = []
     private var fallbackTimer: DispatchSourceTimer?
@@ -320,35 +328,51 @@ final class AudioDeviceMonitor: @unchecked Sendable {
             self.lock.lock()
             self.pending = false
             let done = self.stopped
+            let changesBefore = self.deviceChanges
             self.lock.unlock()
             if done { return }
             var snapshot = self.read()
             // Read the pin AFTER the read: a read already running when the user
             // picks (the stuck one) must still publish the pick, not the old
             // default it started with. The set block runs on this same serial
-            // runner, so it clears the pin only after every earlier read published.
+            // runner, so it drops the pin only after every earlier read published.
             self.lock.lock()
-            let pinned = self.pinned
+            let pin = self.record.pin
             snapshot.pickEpoch = self.record.epoch
             self.lock.unlock()
             let reportedDefault = snapshot.defaultInputID
-            if let pinned {
-                snapshot.defaultInputID = pinned.id
-                snapshot.micDevice = pinned.name
+            if let pin {
+                snapshot.defaultInputID = pin.id
+                snapshot.micDevice = pin.name
             }
             self.publish(snapshot)
-            for waiter in self.observe(reportedDefault: reportedDefault) { waiter() }
+            let waiters = self.observe(reportedDefault: reportedDefault, changesBefore: changesBefore)
+            for waiter in waiters { waiter() }
         }
+    }
+
+    /// A CoreAudio device or default-device notification (the listeners; tests
+    /// with `observeSystem: false` call it directly). Never blocks.
+    func noteDeviceChange() {
+        lock.lock()
+        deviceChanges &+= 1
+        lock.unlock()
+        requestRefresh()
     }
 
     /// Records what a read that just published reports. Reads and sets share
     /// the serial runner and a pick resets `accepted` before its set is queued,
     /// so a read that ran before the latest set returned changes nothing.
-    private func observe(reportedDefault: AudioObjectID) -> [@Sendable () -> Void] {
+    private func observe(
+        reportedDefault: AudioObjectID, changesBefore: Int
+    ) -> [@Sendable () -> Void] {
         lock.lock()
         defer { lock.unlock() }
-        // An unreadable default proves nothing about the pick.
-        if reportedDefault != kAudioObjectUnknown, record.accepted != nil {
+        // An unreadable default proves nothing about the pick, and neither does
+        // a read a device change overlapped: it read the default first and the
+        // slow device list after, so the default may already be gone.
+        if reportedDefault != kAudioObjectUnknown, record.accepted != nil,
+           deviceChanges == changesBefore {
             record.lastSeen = reportedDefault
         }
         return takeWaitersIfResolved()
@@ -374,8 +398,8 @@ final class AudioDeviceMonitor: @unchecked Sendable {
             return epoch
         }
         let epoch = record.epoch + 1
-        record = PickRecord(epoch: epoch, target: device.id, accepted: nil, lastSeen: nil)
-        pinned = device
+        record = PickRecord(
+            epoch: epoch, target: device.id, name: device.name, accepted: nil, lastSeen: nil)
         lock.unlock()
         let id = device.id
         runSerially { [weak self] in
@@ -387,12 +411,11 @@ final class AudioDeviceMonitor: @unchecked Sendable {
             }
             // Every read that could still describe the old default has already
             // published (pinned) by now. Only the record's own pick takes its set
-            // result and drops the pin: an earlier pick's set (A, B, A) must not
-            // while a later set is still queued.
+            // result, which drops the pin: an earlier pick's set (A, B, A) must
+            // not while a later set is still queued.
             self.lock.lock()
             var waiters: [@Sendable () -> Void] = []
             if self.record.epoch == epoch {
-                self.pinned = nil
                 self.record.accepted = accepted
                 waiters = self.takeWaitersIfResolved()
             }
@@ -453,7 +476,7 @@ final class AudioDeviceMonitor: @unchecked Sendable {
                 mScope: kAudioObjectPropertyScopeGlobal,
                 mElement: kAudioObjectPropertyElementMain)
             let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-                self?.requestRefresh()
+                self?.noteDeviceChange()
             }
             guard AudioObjectAddPropertyListenerBlock(system, &address, eventQueue, block) == noErr
             else { continue }
