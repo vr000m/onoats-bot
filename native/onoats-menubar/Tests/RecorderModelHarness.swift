@@ -60,6 +60,9 @@ private final class FakeSystemOps: SystemOps {
     /// When set, the 1 s poll gathers through this off the main actor.
     var background: RefreshReader?
     var backgroundReader: RefreshReader? { background }
+    /// The real main queue unless a test delivers main-actor work by hand.
+    var hop = MainActorHop.mainQueue
+    var mainActorHop: MainActorHop { hop }
     func terminateApplication() { applicationTerminations += 1 }
 
     func spawn(

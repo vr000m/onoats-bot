@@ -100,6 +100,7 @@ final class RecorderModel: ObservableObject {
     }
 
     private let ops: SystemOps
+    private let hop: MainActorHop
     private let defaults: UserDefaults
     private let dataDirResolver: @Sendable () -> URL
     private var proc: ProcessHandle? {
@@ -240,6 +241,7 @@ final class RecorderModel: ObservableObject {
         makeAudioMonitor: AudioMonitorFactory? = nil
     ) {
         ops = systemOps ?? NativeSystemOps()
+        hop = ops.mainActorHop
         defaults = userDefaults
         dataDirResolver = resolveDataDir ?? { Self.resolveDataDir() }
         nextDataDir = dataDirResolver()
@@ -247,11 +249,10 @@ final class RecorderModel: ObservableObject {
         if startPolling {
             // CoreAudio is read off the main actor: a slow coreaudiod answer
             // must never freeze the menu (see AudioDeviceMonitor).
+            let hop = hop
             let publish: @Sendable (AudioDeviceSnapshot) -> Void = { [weak self] snapshot in
-                // Main-queue FIFO, so snapshots apply in the order they were read.
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated { self?.applyAudioDevices(snapshot) }
-                }
+                // In order, so snapshots apply in the order they were read.
+                hop.submit { [weak self] in self?.applyAudioDevices(snapshot) }
             }
             let monitor = (makeAudioMonitor ?? { AudioDeviceMonitor(publish: $0) })(publish)
             audioMonitor = monitor
@@ -469,28 +470,27 @@ final class RecorderModel: ObservableObject {
         let resolve = dataDirResolver
         let activeDir = activeDataDir
         let prior = identityVerdict
+        let hop = hop
         refreshQueue.async { [weak self] in
             let facts = Self.gatherRefresh(
                 resolveDataDir: resolve, activeDataDir: activeDir, prior: prior, reader: reader)
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.backgroundRefreshInFlight = false
-                    guard generation == self.refreshGeneration else { return }
-                    var facts = facts
-                    // An external recorder that exited after the probe leaves no
-                    // bump behind; a non-blocking signal-0 re-check catches the
-                    // common case. It is not an identity proof (a recycled PID
-                    // passes), and need not be: any published liveness is up to
-                    // one poll old anyway, the next poll's `ps` probe corrects it,
-                    // and Stop/Flush send --expected-pid/--expected-start-epoch,
-                    // which the CLI re-verifies against the live command line.
-                    if facts.alive, let pid = facts.pid, !self.ops.processIsAlive(pid.pid) {
-                        facts.alive = false
-                        facts.verdict = nil
-                    }
-                    self.applyRefresh(facts)
+            hop.submit { [weak self] in
+                guard let self else { return }
+                self.backgroundRefreshInFlight = false
+                guard generation == self.refreshGeneration else { return }
+                var facts = facts
+                // An external recorder that exited after the probe leaves no
+                // bump behind; a non-blocking signal-0 re-check catches the
+                // common case. It is not an identity proof (a recycled PID
+                // passes), and need not be: any published liveness is up to
+                // one poll old anyway, the next poll's `ps` probe corrects it,
+                // and Stop/Flush send --expected-pid/--expected-start-epoch,
+                // which the CLI re-verifies against the live command line.
+                if facts.alive, let pid = facts.pid, !self.ops.processIsAlive(pid.pid) {
+                    facts.alive = false
+                    facts.verdict = nil
                 }
+                self.applyRefresh(facts)
             }
         }
     }
@@ -671,12 +671,9 @@ final class RecorderModel: ObservableObject {
 
     private func armPendingStartWake(token: UInt64) {
         guard let monitor = audioMonitor else { return }
+        let hop = hop
         let key = monitor.whenMicChangeResolves { [weak self] in
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    self?.decidePendingStart(token: token, deadlinePassed: false)
-                }
-            }
+            hop.submit { [weak self] in self?.decidePendingStart(token: token, deadlinePassed: false) }
         }
         if pendingStart?.token == token { pendingStart?.wake = key }
     }

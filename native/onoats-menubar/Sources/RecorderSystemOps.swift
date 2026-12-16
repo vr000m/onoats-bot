@@ -96,12 +96,26 @@ struct RefreshReader: RefreshReading, Sendable {
     func command(of pid: Int32) -> CommandLineProbe { commandLine(pid) }
 }
 
-/// All process, signal, file, clock and polling effects used by the model.
+/// Hands work to the main actor from any thread, delivered in the order it was
+/// handed over. Supplied by `SystemOps.mainActorHop`.
+struct MainActorHop: Sendable {
+    let submit: @Sendable (@escaping @Sendable @MainActor () -> Void) -> Void
+
+    static let mainQueue = MainActorHop { work in
+        DispatchQueue.main.async { MainActor.assumeIsolated { work() } }
+    }
+}
+
+/// All process, signal, file, clock, polling and main-actor delivery effects
+/// used by the model.
 @MainActor
 protocol SystemOps: AnyObject {
     /// Off-main-actor versions of `readData`/`processIsAlive`/`commandLine`, or nil
     /// (the model then polls inline on the main actor).
     var backgroundReader: RefreshReader? { get }
+    /// How device snapshots, mic-change wakes and background poll results reach
+    /// the main actor.
+    var mainActorHop: MainActorHop { get }
     func spawn(
         _ request: ProcessRequest,
         onExit: @escaping @MainActor (ProcessHandle) -> Void
@@ -131,6 +145,7 @@ protocol SystemOps: AnyObject {
 
 extension SystemOps {
     var backgroundReader: RefreshReader? { nil }
+    var mainActorHop: MainActorHop { .mainQueue }
     func terminateApplication() { NSApp.terminate(nil) }
     func contentsOfDirectory(at url: URL) -> [URL] {
         (try? FileManager.default.contentsOfDirectory(
