@@ -231,7 +231,8 @@ final class MicCapture {
     // retryStalledBind uses it so a merely slow bind is not duplicated. rebind() calls
     // bind() untracked: that is safe only because rebind and the retry tick
     // share the serial rebindQueue, so a tick never runs while a rebind's bind
-    // is in flight.
+    // is in flight. Moving either off rebindQueue requires rebind() to register
+    // a token.
     private var inFlightBinds: [UInt64: UInt64] = [:]
     private var nextBindToken: UInt64 = 0
     private var loggedRetryHold = false  // rebindQueue only
@@ -410,14 +411,14 @@ final class MicCapture {
     /// a FRESH thread (the stuck one keeps its own) every stallRetryIntervalSec,
     /// up to maxStallRetries. Whichever bind commits first wins; the others
     /// discard themselves (see bind()). A device-change rebind cancels this loop
-    /// (it clears retryTimer) and takes over.
+    /// (it clears retryTimer) and takes over; a tick that reschedules replaces a
+    /// pending rebind retry the same way (setRetryTimer), so one timer is live.
     private func retryStalledBind(attempt: Int) {
         // One snapshot, one decision: read apart, a young bind could commit and
         // drop its in-flight entry in between, and this tick would start a
-        // redundant bind. A retry is registered only by the .retry decision, in
-        // the same section, before its block is queued:
-        // registered only once the block runs, a retry still queued at the next
-        // tick would be invisible to it, and that tick would start another.
+        // redundant bind. A retry is registered in the same locked section that
+        // decides it, before its block is queued, so the next tick sees it in
+        // flight even while that block is still waiting to run.
         enum Tick { case settled, held, exhausted(listening: Bool), retry(token: UInt64) }
         bindLock.lock()
         let tick: Tick
@@ -479,6 +480,14 @@ final class MicCapture {
         timer.schedule(deadline: .now() + Self.stallRetryIntervalSec)
         timer.setEventHandler { [weak self] in self?.retryStalledBind(attempt: attempt) }
         timer.resume()
+        setRetryTimer(timer)
+    }
+
+    /// Runs on rebindQueue only, like every retryTimer access. The only writer of
+    /// retryTimer: a timer overwritten without cancel still fires, and neither
+    /// stop() nor rebind() can cancel it any more.
+    private func setRetryTimer(_ timer: DispatchSourceTimer?) {
+        retryTimer?.cancel()
         retryTimer = timer
     }
 
@@ -666,8 +675,8 @@ final class MicCapture {
                 "mic: capturing from \(inputDeviceDescription(identity)) at "
                     + "\(sampleRateHz) Hz / \(channels) ch "
                     + "(bind \(String(format: "%.2f", bindSec))s)")
-            // Re-emitted on every successful bind (initial + rebind) so a mid-session
-            // default-input change updates the status file's mic_device.
+            // Emitted for every bind still current here (initial + rebind) so a
+            // mid-session default-input change updates the status file's mic_device.
             emitEvent("device", "branch=mic hint=\(inputDeviceFieldDescription(identity))")
         }
         return true
@@ -692,8 +701,7 @@ final class MicCapture {
     /// pacer keeps the branch alive meanwhile.
     private func rebind(reason: String) {
         guard running else { return }
-        retryTimer?.cancel()
-        retryTimer = nil
+        setRetryTimer(nil)
         unbind()
         do {
             if try bind() { logLine("mic: rebound after \(reason)") }
@@ -703,7 +711,7 @@ final class MicCapture {
             timer.schedule(deadline: .now() + 2)
             timer.setEventHandler { [weak self] in self?.rebind(reason: "retry") }
             timer.resume()
-            retryTimer = timer
+            setRetryTimer(timer)
         }
     }
 
@@ -773,8 +781,7 @@ final class MicCapture {
         bindLock.unlock()
         rebindQueue.sync {
             running = false
-            retryTimer?.cancel()
-            retryTimer = nil
+            setRetryTimer(nil)
         }
         if hadListener {
             var addr = AudioObjectPropertyAddress(

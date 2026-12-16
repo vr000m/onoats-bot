@@ -197,6 +197,47 @@ def test_retry_bind_is_held_while_a_young_bind_is_still_running():
     assert retry.index("tick = .held") < retry.index("attempt > Self.maxStallRetries")
 
 
+def test_every_retry_timer_assignment_cancels_the_previous_timer():
+    """Overwritten without cancel, a pending timer (a rebind's 2 s retry replaced
+    by start()'s first stall tick) still fires, and neither stop() nor rebind()
+    can cancel it any more. setRetryTimer is the only writer and cancels first."""
+    assert len(re.findall(r"\bretryTimer\s*=(?!=)", MIC)) == 1
+    setter = _body(MIC, "    private func setRetryTimer(")
+    assert setter.index("retryTimer?.cancel()") < setter.index("retryTimer = timer")
+    assert "setRetryTimer(timer)" in _body(MIC, "    private func scheduleStallRetry(")
+    rebind = _body(MIC, "    private func rebind(reason: String) {")
+    assert rebind.index("setRetryTimer(nil)") < rebind.index("unbind()")
+    assert "setRetryTimer(timer)" in rebind
+    assert "setRetryTimer(nil)" in _body(MIC, "    func stop() {")
+
+
+def test_retry_ticks_rebinds_and_retry_timer_run_only_on_rebind_queue():
+    """rebind() calls bind() without an in-flight token: safe only while every
+    rebind() and every retry tick runs on the serial rebindQueue, so a tick never
+    sees a rebind's bind mid-flight. The same queue serialises retryTimer."""
+    queue_only = ("rebind", "retryStalledBind", "scheduleStallRetry", "setRetryTimer")
+    owners = list(re.finditer(r"\n    (?:private )?(?:lazy var|func) (\w+)", MIC))
+    stop_sync = MIC.index("rebindQueue.sync {", MIC.index("    func stop() {"))
+    stop_sync_end = MIC.index("\n        }", stop_sync)
+    calls = 0
+    for m in re.finditer(r"(?<!func )\b(" + "|".join(queue_only) + r")\(", MIC):
+        line_start = MIC.rfind("\n", 0, m.start())
+        if "//" in MIC[line_start : m.start()]:
+            continue  # a mention in a comment, not a call
+        calls += 1
+        line = MIC[line_start : MIC.find("\n", m.start())]
+        owner = [o for o in owners if o.start() < m.start()][-1]
+        owner_body = _body(MIC, owner.group(0).lstrip("\n"))
+        if "setEventHandler" in line:
+            assert "makeTimerSource(queue: rebindQueue)" in owner_body, line
+        elif "rebindQueue.async" in line or owner.group(1) in queue_only:
+            pass
+        else:
+            assert owner.group(1) == "stop", line
+            assert stop_sync < m.start() < stop_sync_end, line
+    assert calls >= 10, calls
+
+
 def test_late_announcements_and_torn_down_binds_are_dropped():
     """announceQueue submission happens outside bindLock, so announcements can
     reach the queue out of commit order; a generation stamped under bindLock at
