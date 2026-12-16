@@ -240,13 +240,23 @@ final class AudioDeviceMonitor: @unchecked Sendable {
         /// The default reported by the latest readable, settled read after the
         /// set returned and after the latest device change. Reads before
         /// either describe a default that may be gone.
-        var lastSeen: AudioObjectID?
+        var seen = Seen.nothing
+        enum Seen: Equatable {
+            case nothing
+            /// A device change since the pick took back what reads showed, so
+            /// even a rejected set stays unresolved until a settled read.
+            case withdrawn
+            case shown(AudioObjectID)
+        }
 
         var outcome: MicChangeOutcome? {
             if epoch == 0 { return .confirmed }
             guard let accepted else { return nil }
-            if lastSeen == target { return .confirmed }
-            return accepted ? nil : .failed
+            switch seen {
+            case .shown(target): return .confirmed
+            case .withdrawn: return nil
+            case .nothing, .shown: return accepted ? nil : .failed
+            }
         }
         /// Until its own set returns, reads (a stuck one ahead of the set on
         /// the runner) still describe the old default and would flip the
@@ -359,7 +369,7 @@ final class AudioDeviceMonitor: @unchecked Sendable {
     func noteDeviceChange() {
         lock.lock()
         deviceChanges &+= 1
-        record.lastSeen = nil
+        record.seen = .withdrawn
         lock.unlock()
         requestRefresh()
     }
@@ -377,7 +387,7 @@ final class AudioDeviceMonitor: @unchecked Sendable {
         // slow device list after, so the default may already be gone.
         if reportedDefault != kAudioObjectUnknown, record.accepted != nil,
            deviceChanges == changesBefore {
-            record.lastSeen = reportedDefault
+            record.seen = .shown(reportedDefault)
         }
         return takeWaitersIfResolved()
     }
@@ -403,11 +413,16 @@ final class AudioDeviceMonitor: @unchecked Sendable {
         }
         let epoch = record.epoch + 1
         record = PickRecord(
-            epoch: epoch, target: device.id, name: device.name, accepted: nil, lastSeen: nil)
+            epoch: epoch, target: device.id, name: device.name, accepted: nil, seen: .nothing)
         lock.unlock()
         let id = device.id
         runSerially.submit { [weak self] in
             guard let self else { return }
+            // A set queued before `stop()` must not change the default after it.
+            self.lock.lock()
+            let done = self.stopped
+            self.lock.unlock()
+            if done { return }
             let accepted = self.setDefault(id)
             if !accepted {
                 NSLog("onoats: setting the default input device to %u failed; the picker will revert",
@@ -419,7 +434,7 @@ final class AudioDeviceMonitor: @unchecked Sendable {
             // not while a later set is still queued.
             self.lock.lock()
             var waiters: [@Sendable () -> Void] = []
-            if self.record.epoch == epoch {
+            if self.record.epoch == epoch, !self.stopped {
                 self.record.accepted = accepted
                 waiters = self.takeWaitersIfResolved()
             }

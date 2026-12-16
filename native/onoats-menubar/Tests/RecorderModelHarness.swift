@@ -2904,12 +2904,13 @@ private final class InterleavingWorld {
     /// return is the k-th pick's; after the latest pick's own set returned and
     /// after the latest device change (a notification, or one a read
     /// overlapped), the last read that neither failed nor overlapped a change
-    /// names the default.
+    /// names the default. A device change since the pick leaves even a
+    /// rejected set unresolved until such a read.
     var oracle: MicChangeStatus {
-        var epoch = 0, target = AudioObjectID(kAudioObjectUnknown)
-        for case .pick(let id) in trace {
-            epoch += 1
-            target = id
+        var epoch = 0, target = AudioObjectID(kAudioObjectUnknown), picked = -1
+        for (index, step) in trace.enumerated() {
+            guard case .pick(let id) = step else { continue }
+            (epoch, target, picked) = (epoch + 1, id, index)
         }
         if epoch == 0 { return MicChangeStatus(epoch: 0, outcome: .confirmed) }
         var setsSeen = 0
@@ -2931,7 +2932,10 @@ private final class InterleavingWorld {
             return id
         }.first
         if shown == target { return MicChangeStatus(epoch: epoch, outcome: .confirmed) }
-        return MicChangeStatus(epoch: epoch, outcome: accepted ? nil : .failed)
+        if accepted || (shown == nil && (lastChange ?? -1) > picked) {
+            return MicChangeStatus(epoch: epoch, outcome: nil)
+        }
+        return MicChangeStatus(epoch: epoch, outcome: .failed)
     }
     /// A Start may record now as far as the mic goes.
     private var micReady: Bool {
@@ -3434,31 +3438,44 @@ private func testDeviceChangeDuringASnapshotCannotConfirmThePick() throws {
 /// A device notification takes back an earlier confirmation at once: until a
 /// read it did not overlap settles, the pick is unresolved (the picked mic may
 /// be gone), whether that read is queued by the notification or was already
-/// queued; a read that shows the pick again confirms it again.
+/// queued, and even if the pick's own set was rejected; the settled read then
+/// decides (the pick again: confirmed; another device after a rejected set:
+/// failed).
 private func testDeviceChangeInvalidatesAnEarlierConfirmation() throws {
     for readAlreadyQueued in [false, true] {
-        let runner = ManualSerialRunner()
-        let system = ChosenSystem()
-        let monitor = AudioDeviceMonitor(
-            read: { system.read() }, observeSystem: false, setDefault: { system.set($0) },
-            runSerially: runner.background) { _ in }
-        monitor.start()
-        runner.runNext()
-        let epoch = monitor.setDefaultInput(ChosenSystem.usb)
-        runner.runNext()  // the set returns, accepted; a read is queued
-        system.nextRead = ChosenSystem.usb.id
-        runner.runNext()
-        try require(monitor.micChange == MicChangeStatus(epoch: epoch, outcome: .confirmed),
-                    "setup: the pick was not confirmed")
-        if readAlreadyQueued { monitor.requestRefresh() }
-        monitor.noteDeviceChange()
-        try require(monitor.micChange == MicChangeStatus(epoch: epoch, outcome: nil) && runner.count == 1,
-                    "a device change left the earlier confirmation standing "
-                        + "(read queued: \(readAlreadyQueued)): \(monitor.micChange)")
-        runner.runNext()
-        try require(monitor.micChange.outcome == .confirmed,
-                    "a settled read of the pick did not confirm it again (read queued: \(readAlreadyQueued))")
-        monitor.stop()
+        for setAccepted in [true, false] {
+            let cell = "read queued: \(readAlreadyQueued), set accepted: \(setAccepted)"
+            let runner = ManualSerialRunner()
+            let system = ChosenSystem()
+            let monitor = AudioDeviceMonitor(
+                read: { system.read() }, observeSystem: false, setDefault: { system.set($0) },
+                runSerially: runner.background) { _ in }
+            monitor.start()
+            runner.runNext()
+            let epoch = monitor.setDefaultInput(ChosenSystem.usb)
+            system.nextSetAccepted = setAccepted
+            runner.runNext()  // the set returns; a read is queued
+            system.nextRead = ChosenSystem.usb.id
+            runner.runNext()
+            try require(monitor.micChange == MicChangeStatus(epoch: epoch, outcome: .confirmed),
+                        "setup: the pick was not confirmed (\(cell))")
+            if readAlreadyQueued { monitor.requestRefresh() }
+            monitor.noteDeviceChange()
+            try require(monitor.micChange == MicChangeStatus(epoch: epoch, outcome: nil) && runner.count == 1,
+                        "a device change did not take the confirmation back (\(cell)): \(monitor.micChange)")
+            if !setAccepted {
+                system.nextRead = ChosenSystem.old.id
+                runner.runNext()
+                try require(monitor.micChange.outcome == .failed,
+                            "a settled read of another device did not fail a rejected pick (\(cell))")
+                monitor.noteDeviceChange()
+                system.nextRead = ChosenSystem.usb.id
+            }
+            runner.runNext()
+            try require(monitor.micChange.outcome == .confirmed,
+                        "a settled read of the pick did not confirm it again (\(cell))")
+            monitor.stop()
+        }
     }
 }
 
@@ -3630,6 +3647,39 @@ private func testMonitorStartIsIdempotentAndStopSilencesSets() throws {
     _ = waitUntil(0.2) { false }
     try require(fake.setCalls.isEmpty && monitor.micChange.outcome == .confirmed,
                 "a stopped monitor still changed the default input")
+    try testSetQueuedBeforeStopDoesNotRun()
+}
+
+/// A set already queued when the monitor stops neither changes the default
+/// nor wakes a waiter when it runs, and one running when it stops wakes none.
+private func testSetQueuedBeforeStopDoesNotRun() throws {
+    for stopDuringSet in [false, true] {
+        let runner = ManualSerialRunner()
+        final class Box: @unchecked Sendable { var sets = 0; var monitor: AudioDeviceMonitor? }
+        let box = Box()
+        let monitor = AudioDeviceMonitor(
+            read: { AudioDeviceSnapshot(micDevice: "Built-in", outputDevice: "out", inputDevices: [],
+                                        defaultInputID: 1) },
+            observeSystem: false,
+            setDefault: { _ in
+                box.sets += 1
+                if stopDuringSet { box.monitor?.stop() }
+                return false  // a rejected set resolves the pick at once
+            },
+            runSerially: runner.background) { _ in }
+        box.monitor = monitor
+        defer { box.monitor = nil }
+        monitor.start()
+        runner.runNext()
+        monitor.setDefaultInput(AudioInputDevice(id: 9, name: "New"))
+        let woken = WakeCount()
+        try require(monitor.whenMicChangeResolves { woken.add() } != nil, "setup: the pick resolved at once")
+        if !stopDuringSet { monitor.stop() }
+        runner.runNext()
+        try require(box.sets == (stopDuringSet ? 1 : 0) && woken.count == 0 && runner.count == 0,
+                    "a set ran or woke a waiter after stop() (stop during set: \(stopDuringSet)): "
+                        + "\(box.sets) sets, \(woken.count) wakes")
+    }
 }
 
 @MainActor
