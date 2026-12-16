@@ -612,25 +612,9 @@ def test_seminars_toggle_passes_a_category_the_cli_accepts():
     category = re.search(r'seminarCategory\s*=\s*"([^"]+)"', swift)
     assert category, "RecorderModel.seminarCategory literal not found"
     assert category.group(1) == SEMINAR_CATEGORY
-    # `start()` snapshots the directory and the Seminar selection at the click
-    # into the Start's record, and the one decision point launches from that
-    # record (at once, or after a wait), so a toggle made during the wait
-    # cannot leak in. The harness flips the toggle while a Start waits and
-    # checks the spawned argv
-    # (`testWaitingStartLaunchesWithTheClickedSeminarChoice`).
-    assert re.search(
-        r"PendingStart\(\s*token: pendingStartToken, directory: dataDirResolver\(\), "
-        r"seminar: seminarMode\)",
-        swift,
-    ), "manual start no longer snapshots the Seminar selection"
-    launches = re.findall(r"(?<!func )\blaunch\(directory: [^)]*\)", swift)
-    assert launches == [
-        "launch(directory: pending.directory, seminar: pending.seminar, decision)"
-    ], f"a Start no longer launches only from its record at the click: {launches}"
-    assert re.search(
-        r"beginStart\(directory: directory, seminar: seminar, automatic: false\)",
-        swift,
-    ), "the launch no longer passes its Seminar argument to beginStart"
+    # Which Seminar choice a Start launches with (the one at the click) is
+    # Swift-internal behaviour, pinned by the harness's
+    # `testWaitingStartLaunchesWithTheClickedSeminarChoice` on the spawned argv.
     assert re.search(
         r'if seminar \{ p\.arguments\? \+= \["--category", Self\.seminarCategory\] \}',
         swift,
