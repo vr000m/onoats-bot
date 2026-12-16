@@ -24,21 +24,24 @@ Annotated tags exist from `v0.9.0` forward.
   first CoreAudio call and the slow HAL client initialisation, on the bind thread
   and logs a WARNING every 5 s while it is pending (the Start fails loudly at
   60 s), instead of blocking the main thread silently; the system-audio start
-  still waits for that call to return (up to 60 s), and after it the first bind
-  keeps its 5 s bound as before; (b) does not start the background retry bind
-  while the youngest bind is under 12 s old, only when a bind looks stuck; (c)
-  skips the post-start "is the default input still this device" round trip while
-  a device-change listener is installed: a notification counted since the
-  device lookup (compared when the bind commits) makes the bind yield to the
-  rebind that notification queued, and the lookup still runs when no listener
-  is installed; (d) reads the
-  device name and UID once instead of six times for the `capturing from` line
-  and status event, after the bind commits, so a slow `coreaudiod` no longer
-  holds the tap start; and (e) retries at once when the first bind is discarded
-  as stale and no device-change listener is installed, which previously left the
-  mic on silence for the session. Capturer log lines now carry a local
-  timestamp, bind steps slower than 50 ms (was 1 s) are logged, and startup
-  stages are logged with their offset from launch.
+  still waits for that call to return (up to 60 s) and then for the first bind
+  to commit or reach its 5 s bound, as before; (b) does not start the background
+  retry bind while the youngest bind is under 12 s old, only when a bind looks
+  stuck, and a retry launched after another bind committed returns before any
+  CoreAudio call; (c) skips the post-start "is the default input still this
+  device" round trip while a device-change listener is installed: a
+  notification counted since the device lookup (compared when the bind commits)
+  makes the bind yield to the rebind that notification queued, and the lookup
+  still runs when no listener is installed; (d) reads the device name and UID
+  once per bind instead of repeating the reads and two default-device lookups
+  for the `capturing from` line and status event, after the bind commits, so a
+  slow `coreaudiod` no longer holds the tap start; and (e) retries at once when
+  the first bind is discarded as stale and no device-change listener is
+  installed, which previously left the mic on silence for the session. Capturer
+  log lines now carry a local timestamp, bind steps slower than 50 ms (was 1 s)
+  are logged, and startup stages are logged with their offset from launch.
+  Every capturer stderr line (log or event) replaces control characters with
+  spaces, so a newline in a device name can no longer forge an event line.
 
 ## [1.7.2] - 2026-12-14
 

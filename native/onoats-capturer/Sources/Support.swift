@@ -22,8 +22,7 @@ func clockStamp() -> String {
 }
 
 func logLine(_ s: String) {
-    FileHandle.standardError.write(
-        ("onoats-capturer: " + clockStamp() + " " + s + "\n").data(using: .utf8)!)
+    writeStderrLine("onoats-capturer: " + clockStamp() + " " + s)
 }
 
 /// Startup stage marks: elapsed seconds since the first mark (taken at the top
@@ -44,14 +43,20 @@ enum StartupClock {
 /// prologue), values are single tokens except a trailing `hint=` field, which
 /// consumes the rest of the line. One line per event; never multi-line.
 func emitEvent(_ type: String, _ fields: String = "") {
-    let type = singleLine(type)
-    let fields = singleLine(fields)
-    let line = "ONOATS-EVENT " + type + (fields.isEmpty ? "" : " " + fields) + "\n"
-    FileHandle.standardError.write(line.data(using: .utf8)!)
+    let line = "ONOATS-EVENT " + type + (fields.isEmpty ? "" : " " + fields)
+    writeStderrLine(line)
 }
 
-/// Fields can carry coreaudiod strings (device name/UID) that may hold any
-/// character; a newline in one would start a second, forged event line.
+/// The only stderr writer. The supervisor splits stderr on newlines and parses
+/// any line that starts with the event prefix, and both log and event text can
+/// carry coreaudiod strings (device name/UID) holding any character, so the
+/// one-line guarantee is enforced here, not per caller.
+private func writeStderrLine(_ text: String) {
+    FileHandle.standardError.write((singleLine(text) + "\n").data(using: .utf8)!)
+}
+
+/// Replaces every C0/DEL/C1 control character (newline, CR, ESC, NEL, …) with
+/// a space, so the text cannot start a second, forged line.
 private func singleLine(_ text: String) -> String {
     var body = String.UnicodeScalarView()
     for scalar in text.unicodeScalars {

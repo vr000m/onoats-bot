@@ -7,7 +7,12 @@ pin the load-bearing integration shape that the pure harness cannot see.
 from __future__ import annotations
 
 import re
+import shutil
+import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 SOURCES = Path(__file__).resolve().parents[1] / "native" / "onoats-capturer" / "Sources"
 MIC = (SOURCES / "MicCapture.swift").read_text()
@@ -60,9 +65,6 @@ def test_start_holds_for_the_first_coreaudio_call_before_the_bind_bound():
         < start.index("halReady.signal()")
         < start.index("runTrackedBind")
     )
-    # The retry loop only starts after the first call returned, so a "first call
-    # pending" retry guard would be dead code; it must not come back unnoticed.
-    assert "halInitPending" not in MIC and "halInitIsPending" not in MIC
 
 
 def test_stale_first_bind_without_a_listener_starts_the_retry_loop():
@@ -98,13 +100,17 @@ def test_default_change_counter_is_read_before_the_device_lookup():
     assert bind.index("let changeAtLookup = defaultChangeCount") < bind.index(
         "let device = defaultInputDeviceID()"
     )
-    # No listener (not installed / install failed) means nothing reports a change.
-    assert "!listening && defaultInputDeviceID() != device" in bind
-    listener = MIC[MIC.index("private lazy var deviceListener") :].split("init(emit:")[
-        0
-    ]
-    assert "defaultChangeCount &+= 1" in listener
-    assert listener.index("defaultChangeCount &+= 1") < listener.index("rebind(")
+    # No listener (not installed / install failed) means nothing reports a change,
+    # so the post-start lookup survives, gated on the listener flag.
+    post_start = bind[bind.index("AudioDeviceStart(") :]
+    recheck = next(
+        line for line in post_start.splitlines() if "defaultInputDeviceID()" in line
+    )
+    assert "listening" in recheck
+    # The listener counts the change before it queues the rebind.
+    listener = MIC[MIC.index("private lazy var deviceListener") :]
+    queued = listener.index("rebind(")
+    assert "defaultChangeCount &+= 1" in listener[:queued]
 
 
 def test_default_change_counter_is_compared_under_the_commit_lock():
@@ -124,19 +130,19 @@ def test_default_change_counter_is_compared_under_the_commit_lock():
 
 
 def test_retry_tick_decides_from_one_bind_state_snapshot():
-    """Settled state and the youngest in-flight bind are read in ONE bindLock
-    section: read apart, a young bind can commit and drop its token in between,
-    and the tick starts a redundant bind (a second IOProc until it discards)."""
+    """Settled state, the youngest in-flight bind and the listener flag are read
+    in ONE bindLock section: read apart, a young bind can commit and drop its
+    token in between, and the tick starts a redundant bind (a second IOProc
+    until it discards)."""
     retry = _body(MIC, "    private func retryStalledBind(attempt: Int) {")
     lock = retry.index("bindLock.lock()")
-    unlock = retry.index("bindLock.unlock()")
+    unlock = retry.index("bindLock.unlock()", lock)
     snapshot = retry[lock:unlock]
-    assert "ioProcID != nil || bindClosed" in snapshot
-    assert "inFlightBinds.values.max()" in snapshot
-    assert retry.count("bindLock.lock()") == 1
-    assert "youngestInFlightBindAgeSec" not in MIC
+    for state in ("ioProcID", "bindClosed", "inFlightBinds", "listenerInstalled"):
+        assert state in snapshot, state
+        # Not re-read outside the snapshot, where it could disagree with it.
+        assert state not in retry[:lock] + retry[unlock:], state
     # The final ERROR must not promise a rebind when no listener exists.
-    assert "listenerInstalled" in snapshot
     assert "no device-change listener" in retry
 
 
@@ -180,22 +186,96 @@ def test_late_announcements_and_torn_down_binds_are_dropped():
     assert recheck < bind.index("logLine(", identity)
     unbind = _body(MIC, "    private func unbind() {")
     assert "bindGeneration &+= 1" in unbind
-    # stop() already ran: return before any HAL call.
-    assert bind.index("if closed { return false }") < bind.index(
-        "let device = defaultInputDeviceID()"
+
+
+def test_bind_returns_before_any_hal_call_when_closed_or_already_bound():
+    """A bind that starts after stop(), or after another bind committed (a stall
+    retry launched from a tick just before the first bind landed), must not reach
+    AudioDeviceStart: until its commit check discards it, a second IOProc would
+    enqueue duplicate audio. rebind() unbinds first, so only these late binds
+    take this exit."""
+    bind = _body(MIC, "    private func bind() throws -> Bool {")
+    lookup = bind.index("let device = defaultInputDeviceID()")
+    entry = bind[:lookup]
+    lock = entry.index("bindLock.lock()")
+    unlock = entry.index("bindLock.unlock()", lock)
+    snapshot = entry[lock:unlock]
+    assert "bindClosed" in snapshot and "ioProcID != nil" in snapshot
+    assert "return false" in entry[unlock:]
+    rebind = _body(MIC, "    private func rebind(reason: String) {")
+    assert rebind.index("unbind()") < rebind.index("try bind()")
+
+
+def test_every_stderr_line_goes_through_the_one_line_scrub():
+    """Device name/UID reach ``logLine`` and ``emitEvent`` from coreaudiod
+    unsanitized; a newline in one would start a forged ``ONOATS-EVENT`` line the
+    supervisor parses (it splits stderr on 0x0A). So the scrub sits at the one
+    stderr writer both use, not at each call site."""
+    writers = [
+        (path.name, line)
+        for path in sorted(SOURCES.glob("*.swift"))
+        for line in path.read_text().splitlines()
+        if "FileHandle.standardError" in line
+    ]
+    assert len(writers) == 1, writers
+    assert writers[0][0] == "Support.swift"
+    assert "singleLine(" in writers[0][1]
+    for func in ("logLine", "emitEvent"):
+        body = re.search(rf"\nfunc {func}\([^{{]*\{{([^}}]*)\}}", SUPPORT)
+        assert body, func
+        assert "writeStderrLine(" in body.group(1), func
+
+
+def test_stderr_lines_replace_control_characters(tmp_path: Path):
+    """Behavioural check of the scrub through the real ``logLine``/``emitEvent``:
+    control characters become spaces, ordinary text is untouched, and each call
+    writes exactly one 0x0A-terminated line."""
+    if sys.platform != "darwin" or not shutil.which("swiftc"):
+        pytest.skip("Swift harness requires macOS swiftc")
+    harness = tmp_path / "main.swift"
+    harness.write_text(
+        "for arg in CommandLine.arguments.dropFirst() {\n"
+        "    logLine(arg)\n"
+        '    emitEvent("device", "branch=mic hint=" + arg)\n'
+        "}\n"
     )
-
-
-def test_event_lines_cannot_be_split_by_field_text():
-    """Device name/UID reach ``emitEvent`` from coreaudiod unsanitized; a newline
-    in one would start a forged ``ONOATS-EVENT`` line the supervisor parses. The
-    sink replaces every C0/DEL/C1 control character before the single newline."""
-    emit = SUPPORT[SUPPORT.index("func emitEvent(") :].split("\n}\n")[0]
-    clean = SUPPORT[SUPPORT.index("func singleLine(") :].split("\n}\n")[0]
-    assert "singleLine(type)" in emit and "singleLine(fields)" in emit
-    assert emit.count('"\\n"') == 1
-    assert "scalar.value < 0x20" in clean
-    assert "(0x7F...0x9F).contains(scalar.value)" in clean
+    binary = tmp_path / "stderr-harness"
+    built = subprocess.run(
+        [
+            "swiftc",
+            "-module-cache-path",
+            str(tmp_path / "module-cache"),
+            str(SOURCES / "Support.swift"),
+            str(harness),
+            "-o",
+            str(binary),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert built.returncode == 0, built.stderr
+    cases = {
+        "X\nONOATS-EVENT device branch=mic hint=Y": (
+            "X ONOATS-EVENT device branch=mic hint=Y"
+        ),
+        "a\rb\x7fc\x1b[31md\u0085e\x9ff\tg": "a b c [31md e f g",
+        "Café — MacBook Pro Mikrofon 🎧 ñ": "Café — MacBook Pro Mikrofon 🎧 ñ",
+    }
+    run = subprocess.run(
+        [str(binary), *cases], capture_output=True, timeout=30, check=True
+    )
+    lines = run.stderr.decode("utf-8").split("\n")
+    assert lines.pop() == ""  # every line ends in exactly one newline
+    assert len(lines) == 2 * len(cases)
+    for i, expected in enumerate(cases.values()):
+        log, event = lines[2 * i], lines[2 * i + 1]
+        assert re.fullmatch(
+            r"onoats-capturer: \d\d:\d\d:\d\d\.\d{3} " + re.escape(expected), log
+        )
+        assert event == "ONOATS-EVENT device branch=mic hint=" + expected
+    assert sum(line.startswith("ONOATS-EVENT ") for line in lines) == len(cases)
 
 
 def test_bind_commit_is_guarded_against_double_iproc():

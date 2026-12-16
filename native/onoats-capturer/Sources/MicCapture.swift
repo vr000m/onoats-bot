@@ -248,7 +248,9 @@ final class MicCapture {
     /// first. Genuine stalls (40-60 s, 2026-09-25) still get a retry at 15 s.
     /// Because this exceeds stallRetryIntervalSec, a retry bind is the youngest
     /// in flight at the next tick and that tick is held: retries land at about
-    /// 15, 35 and 55 s, and the "still not bound" ERROR at about 75 s.
+    /// 15, 35 and 55 s, and the "still not bound" ERROR at about 75 s, all
+    /// counted from the first bind's start (after the first CoreAudio call
+    /// returned), not from Start.
     private static let stuckBindSec = 12.0
     /// Hard cap on how long start() holds the system-audio start for the first
     /// CoreAudio call (HAL client initialisation). Seen 10-27 s under load.
@@ -513,13 +515,18 @@ final class MicCapture {
         // this bind, leaving the mic on the old device.
         bindLock.lock()
         let closed = bindClosed
+        let alreadyBound = ioProcID != nil
         let changeAtLookup = defaultChangeCount
         let listening = listenerInstalled
         bindLock.unlock()
         // stop() already ran (e.g. the Start failed while the first CoreAudio call
-        // was pending, so this thread only now reaches its bind): do not start IO
-        // on a torn-down capture just to discard it at the commit check.
-        if closed { return false }
+        // was pending, so this thread only now reaches its bind), or another bind
+        // committed after this one was launched (a stall retry queued just before
+        // the first bind landed): do not start a second IOProc just to discard it
+        // at the commit check. rebind() unbinds first, so it only stops here when a
+        // bind committed after that unbind, which the commit check would discard it
+        // for anyway.
+        if closed || alreadyBound { return false }
         watch.step("default input lookup")
         let device = defaultInputDeviceID()
         guard device != kAudioObjectUnknown else {

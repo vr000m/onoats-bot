@@ -203,15 +203,19 @@ registry dep, not a git pin).
   stalls. The first CoreAudio call (the device-change listener install, which
   pays for HAL client initialisation) runs on the first-bind thread and
   `start()` waits for it, logging every 5 s and failing the Start loudly at
-  60 s, BEFORE the 5 s bind bound starts; the system tap is only created after
-  that call returns, so a slow HAL init cannot put the tap ahead of the mic's
-  `AudioDeviceStart` (2026-09-26 bisect). After it the bind keeps its 5 s bound:
-  a bind still short of `AudioDeviceStart` then lets `start()` continue on paced
+  60 s, BEFORE the 5 s bind bound starts. The system tap is only created after
+  `start()` returns: after that call returned (up to 60 s), and then after the
+  first bind commits or its 5 s bound expires, so a slow HAL init cannot put the
+  tap ahead of the mic's `AudioDeviceStart` (2026-09-26 bisect). A bind still
+  short of `AudioDeviceStart` at the 5 s bound lets `start()` continue on paced
   silence, as before.
   A retry bind is held while the youngest bind is under `stuckBindSec` (12 s):
   a slow bind is left to finish, a stuck one (40-60 s) is still retried. Since
   that exceeds the 10 s retry interval, retries land at about 15, 35 and 55 s
-  and the "still not bound" ERROR at about 75 s. A first bind discarded as stale
+  after the first bind starts (once the first CoreAudio call returned, not from
+  Start), and the "still not bound" ERROR at about 75 s after it. A bind
+  launched while another has already committed returns before any HAL call.
+  A first bind discarded as stale
   with no listener installed starts that retry loop at once (nothing else would
   rebind). The post-start "default input unchanged" check is a notification
   counter (`defaultChangeCount`, read BEFORE the device lookup and compared
