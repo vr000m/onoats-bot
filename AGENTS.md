@@ -440,8 +440,9 @@ which would hand the abandoned task more turns — and the process hard-exits.
   read can list devices without the one just picked. Pinned by
   `testMicPickAndStartInterleavings` (every interleaving to depth 6 of picks,
   set results, reads, refreshes, Start, the deadline, Quit, main-queue
-  deliveries and the recorder exiting, checked against the contract after
-  every step), `testStartWaitsForAPendingMicChange`,
+  deliveries, the recorder exiting and a Flush helper exiting, checked
+  against the contract after every step; `ONOATS_INTERLEAVING_DEPTH` runs it
+  deeper), `testStartWaitsForAPendingMicChange`,
   `testMicChangeResolutionStateSpace` (with
   `testOvertakenPickKeepsItsOwnRecord`), `testDeferredStartStateSpace` (pick
   result x newer pick x when Start is clicked),

@@ -2730,7 +2730,7 @@ private final class ChosenSystem: @unchecked Sendable {
 
 private enum InterleavingStep: Equatable, CustomStringConvertible {
     case pick(AudioObjectID), setReturns(accepted: Bool), read(AudioObjectID)
-    case refresh, start, deadline, quit, deliver, exit
+    case refresh, start, deadline, quit, deliver, exit, helperExits
     var description: String {
         switch self {
         case .pick(let id): return "pick(\(id))"
@@ -2742,6 +2742,7 @@ private enum InterleavingStep: Equatable, CustomStringConvertible {
         case .quit: return "quit"
         case .deliver: return "deliver"
         case .exit: return "exit"
+        case .helperExits: return "helper-exits"
         }
     }
 }
@@ -2771,6 +2772,9 @@ private final class InterleavingWorld {
     private var picks = 0, starts = 0, quit = false
     private var recorder: FakeProcess?
     private var exited = false
+    private var helper: FakeProcess?
+    /// Quit finished: the app is gone and the sequence ends.
+    var terminated: Bool { ops.applicationTerminations > 0 }
     private(set) var trace: [InterleavingStep] = []
 
     var specOutcome: MicChangeOutcome? {
@@ -2802,11 +2806,12 @@ private final class InterleavingWorld {
         runner.runNext()  // the first read: the old default
         blocks = []
         main.deliverNext()
-        // A Flush helper that never finishes, so Quit waits (the app stays up and
-        // must refuse every Start) instead of terminating.
+        // A Flush helper still running, so Quit waits (the app stays up and must
+        // refuse every Start) until the helper exits.
         putPid(ops, directory: directory, pid: 88, epoch: 40)
         model.refresh()
         model.flush()
+        helper = ops.processes.last
         removePid(ops, directory: directory, pid: 88)
         model.refresh()
         try require(model.audioDevicesLoaded && model.canStart && ops.processes.count == 1,
@@ -2827,7 +2832,8 @@ private final class InterleavingWorld {
         if !quit { out.append(.quit) }
         if main.count > 0 { out.append(.deliver) }
         if recorder != nil && !exited { out.append(.exit) }
-        return out
+        if helper?.isRunning == true { out.append(.helperExits) }
+        return terminated ? [] : out
     }
 
     private func fail(_ message: String) -> HarnessFailure {
@@ -2878,6 +2884,8 @@ private final class InterleavingWorld {
         case .exit:
             exited = true
             ops.finish(recorder!, status: 0)
+        case .helperExits:
+            ops.finish(helper!, status: 0)
         }
         try check(step, spawnsBefore, deferredBefore, canStartBefore, unreportedUnresolved)
     }
@@ -2905,7 +2913,9 @@ private final class InterleavingWorld {
             throw fail("leak: deferred=\(deferred) deadlines=\(liveDeadlines) "
                        + "wakes=\(monitor.registeredWakeCount)")
         }
-        if quit, deferred || model.canStart { throw fail("a Start is waiting or offered after Quit") }
+        if quit, deferred || (model.canStart && !terminated) {
+            throw fail("a Start is waiting or offered after Quit")
+        }
         let spawned = recorderSpawns - spawnsBefore
         guard spawned == 0 || spawned == 1, recorderSpawns <= starts else {
             throw fail("\(recorderSpawns) recorders for \(starts) Start clicks")
@@ -2945,7 +2955,7 @@ private final class InterleavingWorld {
             guard deferredBefore, !deferred, spawned == 1 else { throw fail("the deadline did not decide") }
         case .deliver where !deferredBefore:
             guard spawned == 0 else { throw fail("a stale wake recorded") }
-        case .pick, .setReturns, .read, .refresh, .quit, .exit:
+        case .pick, .setReturns, .read, .refresh, .quit, .exit, .helperExits:
             guard spawned == 0 else { throw fail("\(step) recorded") }
         default:
             break
@@ -2957,6 +2967,7 @@ private final class InterleavingWorld {
     /// its deadline, and a Start clicked now records (at once, or by its
     /// deadline) with the note rule.
     func finish() throws {
+        guard !terminated else { return }
         while main.count > 0 { try perform(.deliver) }
         if model.startDeferred { try perform(.deadline) }
         guard !quit, model.canStart else { return }
@@ -2973,7 +2984,8 @@ private final class InterleavingWorld {
 /// results, what reads report (the old default, either picked device, a third
 /// device, unreadable), device-change refreshes, Start clicks (up to two),
 /// the Start deadline, Quit, main-queue deliveries (snapshots and wakes, in
-/// order) and the recorder exiting. No real time and no CoreAudio: the monitor
+/// order), the recorder exiting and a Flush helper exiting (until it does, Quit
+/// waits and the run log stays held). No real time and no CoreAudio: the monitor
 /// runs on a hand-stepped runner and the model's main-actor hop is delivered
 /// by hand. `InterleavingWorld.check` holds the invariants after every step.
 @MainActor
