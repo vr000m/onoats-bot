@@ -6,6 +6,7 @@ pin the load-bearing integration shape that the pure harness cannot see.
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -297,11 +298,11 @@ def test_every_stderr_line_goes_through_the_one_line_scrub():
         (path.name, line)
         for path in sorted(SOURCES.glob("*.swift"))
         for line in path.read_text().splitlines()
-        if "FileHandle.standardError" in line
+        if "STDERR_FILENO" in line
     ]
     assert len(writers) == 1, writers
     assert writers[0][0] == "Support.swift"
-    assert "singleLine(" in writers[0][1]
+    assert "FileHandle.standardError" not in SUPPORT, "FileHandle aborts on EPIPE"
     for func in ("logLine", "emitEvent"):
         body = re.search(rf"\nfunc {func}\([^{{]*\{{([^}}]*)\}}", SUPPORT)
         assert body, func
@@ -317,9 +318,14 @@ def test_stderr_lines_replace_control_characters(tmp_path: Path):
         pytest.skip("Swift harness requires macOS swiftc")
     harness = tmp_path / "main.swift"
     harness.write_text(
+        "import Foundation\n"
         "for arg in CommandLine.arguments.dropFirst() {\n"
         "    logLine(arg)\n"
         '    emitEvent("device", "branch=mic hint=" + arg)\n'
+        "}\n"
+        'if ProcessInfo.processInfo.environment["HARNESS_IGNORE_SIGPIPE"] != nil {\n'
+        "    signal(SIGPIPE, SIG_IGN)\n"
+        '    logLine("into a closed pipe")\n'
         "}\n"
     )
     binary = tmp_path / "stderr-harness"
@@ -359,6 +365,22 @@ def test_stderr_lines_replace_control_characters(tmp_path: Path):
         )
         assert event == "ONOATS-EVENT device branch=mic hint=" + expected
     assert sum(line.startswith("ONOATS-EVENT ") for line in lines) == len(cases)
+
+    # A closed stderr pipe must drop the line, not abort (FileHandle raised an
+    # Objective-C exception on EPIPE once SIGPIPE was ignored).
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    try:
+        closed = subprocess.run(
+            [str(binary)],
+            stderr=write_fd,
+            env={**os.environ, "HARNESS_IGNORE_SIGPIPE": "1"},
+            timeout=30,
+            check=False,
+        )
+    finally:
+        os.close(write_fd)
+    assert closed.returncode == 0, closed.returncode
 
 
 def test_bind_commit_is_guarded_against_double_iproc():

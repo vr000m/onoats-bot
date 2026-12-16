@@ -1178,9 +1178,12 @@ def test_capturer_start_hold_fits_inside_the_supervisor_socket_wait():
     assert hal_cap + bind_bound < _SOCKET_WAIT_TIMEOUT_SEC + _PERMISSION_WAIT_EXTRA_SEC
 
     main_swift = (sources / "main.swift").read_text(encoding="utf-8")
-    emit_pos = main_swift.find('"waiting-for-permission"')
-    start_pos = main_swift.find("try micCapture.start()")
-    assert emit_pos != -1 and start_pos != -1
+    # Column-0 statements only: a helper defined above but called later would
+    # not count as the top-level emit.
+    emit = re.search(r'^emitEvent\(\s*"waiting-for-permission"', main_swift, re.M)
+    start = re.search(r"^\s*try micCapture\.start\(\)", main_swift, re.M)
+    assert emit and start
+    emit_pos, start_pos = emit.start(), start.start()
     assert emit_pos < start_pos, (
         "waiting-for-permission must be announced before micCapture.start(), "
         "which can hold up to halInitCapSec + startTimeoutSec"
@@ -1193,9 +1196,14 @@ def test_sigpipe_is_ignored_before_the_first_stderr_write():
     main_swift = (
         REPO / "native" / "onoats-capturer" / "Sources" / "main.swift"
     ).read_text(encoding="utf-8")
-    ignore_pos = main_swift.find("signal(SIGPIPE, SIG_IGN)")
-    assert ignore_pos != -1
-    # The first top-level stderr write is the "launched" startup mark; log and
-    # event calls inside helper bodies defined earlier do not run at load time.
-    first_mark = main_swift.find("StartupClock.mark(")
-    assert first_mark != -1 and ignore_pos < first_mark
+    ignore = re.search(r"^signal\(SIGPIPE, SIG_IGN\)", main_swift, re.M)
+    assert ignore
+    # No top-level stderr write (log, event or startup mark) may precede it.
+    # Calls inside helper bodies are indented, so column 0 selects load-time code.
+    early = re.search(
+        r"^(?:logLine|emitEvent|StartupClock\.mark|fail)\(",
+        main_swift[: ignore.start()],
+        re.M,
+    )
+    assert early is None, "a top-level stderr write precedes signal(SIGPIPE, SIG_IGN)"
+    assert re.search(r"^StartupClock\.mark\(", main_swift, re.M)

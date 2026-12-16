@@ -484,8 +484,9 @@ final class MicCapture {
     }
 
     /// Runs on rebindQueue only, like every retryTimer access. The only writer of
-    /// retryTimer: a timer overwritten without cancel still fires, and neither
-    /// stop() nor rebind() can cancel it any more.
+    /// retryTimer: it cancels the previous timer before replacing it, and
+    /// stop() and rebind() cancel through it too, because a timer overwritten
+    /// without cancel would still fire and nothing could cancel it any more.
     private func setRetryTimer(_ timer: DispatchSourceTimer?) {
         retryTimer?.cancel()
         retryTimer = timer

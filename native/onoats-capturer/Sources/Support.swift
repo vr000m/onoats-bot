@@ -52,8 +52,23 @@ func emitEvent(_ type: String, _ fields: String = "") {
 /// any line that starts with the event prefix, and both log and event text can
 /// carry coreaudiod strings (device name/UID) holding any character, so the
 /// one-line guarantee is enforced here, not per caller.
+///
+/// A raw write(2), not FileHandle: with SIGPIPE ignored, a closed stderr pipe
+/// makes FileHandle raise an Objective-C exception that aborts the process,
+/// where write(2) just returns EPIPE and the line is dropped.
 private func writeStderrLine(_ text: String) {
-    FileHandle.standardError.write((singleLine(text) + "\n").data(using: .utf8)!)
+    let bytes = Array((singleLine(text) + "\n").utf8)
+    var offset = 0
+    while offset < bytes.count {
+        let n = bytes[offset...].withUnsafeBytes { write(STDERR_FILENO, $0.baseAddress, $0.count) }
+        if n > 0 {
+            offset += n
+        } else if n < 0 && errno == EINTR {
+            continue
+        } else {
+            return
+        }
+    }
 }
 
 /// Replaces every C0/DEL/C1 control character (newline, CR, ESC, NEL, …) with

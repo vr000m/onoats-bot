@@ -181,10 +181,12 @@ def _cmd_bot(rest: list[str]) -> int:
 
 # How long to wait for BOTH branch sockets to be created by the capturer before
 # declaring the launch failed. Intentionally shorter than the capturer's
-# --accept-timeout-s default (30 s): the socket FILES appear almost immediately
-# once the capturer is listening, whereas the 30 s accept window covers the
-# slower step of the recorder actually connecting. The asymmetry is deliberate,
-# not a conflict.
+# --accept-timeout-s default (30 s): once the capturer reaches its listening
+# step the socket FILES appear almost immediately, whereas the 30 s accept
+# window covers the slower step of the recorder actually connecting. The
+# capturer reaches that step only after its mic start (up to 65 s on a slow
+# coreaudiod); that case relies on the waiting-for-permission extension below.
+# The asymmetry is deliberate, not a conflict.
 _SOCKET_WAIT_TIMEOUT_SEC = 10.0
 _SOCKET_WAIT_POLL_SEC = 0.05
 
@@ -196,7 +198,10 @@ _SOCKET_WAIT_POLL_SEC = 0.05
 # (there is no TCC preflight API, so the capturer cannot know whether the call
 # will block), but the extension only applies if the base wait actually
 # expires — the granted/fast path never pays it. Generous on purpose: a human
-# reading a first-run permission prompt is the thing being waited on.
+# reading a first-run permission prompt is the thing being waited on. It also
+# covers the capturer's mic-start hold (up to halInitCapSec + startTimeoutSec,
+# 65 s, before the sockets exist) on a slow coreaudiod; a parity test pins
+# that the hold fits inside this wait.
 _PERMISSION_WAIT_EXTRA_SEC = 120.0
 
 # Map the capturer's exit-code contract (native/onoats-capturer/Sources/
@@ -378,7 +383,7 @@ async def _drain_capturer_stderr(
        branch's message and clears the field when none remain. A ``device``
        event records the branch's bound device into ``device_state`` (the
        dict shared with _apply_device_fields_when_recorded — device events
-       fire before the recorder's start write, so the live set_devices below
+       can fire before the recorder's start write, so the live set_devices below
        is a no-op then and the deferred task applies them) and best-effort
        updates the running record (covers mid-session mic rebinds). A
        ``waiting-for-permission`` event (Phase 7's tap preflight, emitted
@@ -492,9 +497,10 @@ async def _apply_device_fields_when_recorded(
     """Deferred apply: stamp the capturer's device fields once THIS session's
     record exists.
 
-    The capturer emits its ``device`` events within its first second — before
-    the recorder (STT preflight, model load) gets to ``write_running``, which
-    builds a FRESH record. So the live apply in the stderr reader either finds
+    The capturer's ``device`` events usually land before the recorder (STT
+    preflight, model load) gets to ``write_running``, which builds a FRESH
+    record; the mic event can land either side because its identity read runs
+    off the bind path. So the live apply in the stderr reader either finds
     no record / the previous session's record (no-op by design, see
     status.set_devices) or gets clobbered by the start write. This task polls
     until a running record stamped at/after ``session_floor`` appears, applies
@@ -1083,9 +1089,10 @@ async def _wait_for_sockets(
                             data_dir,
                             audio_source="socket",
                             note=(
-                                "waiting for the system-audio permission prompt — "
-                                "answer the Screen & System Audio Recording dialog "
-                                "to start the session"
+                                "capturer still starting — waiting for the "
+                                "system-audio permission prompt: answer the Screen & "
+                                "System Audio Recording dialog if one is showing "
+                                "(otherwise macOS audio is slow to respond)"
                             ),
                         )
                     except OSError as exc:
