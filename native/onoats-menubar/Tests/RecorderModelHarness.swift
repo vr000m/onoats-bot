@@ -57,8 +57,9 @@ private final class FakeSystemOps: SystemOps {
     var applicationTerminations = 0
     var pollActions: [@MainActor () -> Void] = []
     var oneShotActions: [(TimeInterval, FakePoll, @MainActor () -> Void)] = []
-    /// A thread-safe reader for the 1 s poll in place of `storageReader`.
-    var background: RefreshReader?
+    /// A thread-safe reader for the 1 s poll in place of `storageReader`, set
+    /// only together with its runner (`readOffMain`).
+    private(set) var background: RefreshReader?
     var backgroundReader: RefreshReader { background ?? storageReader }
     /// The poll's reads of this fake's own storage. Uncounted (they stand for
     /// off-main reads) and main-actor bound, so only an inline runner may run them.
@@ -81,8 +82,14 @@ private final class FakeSystemOps: SystemOps {
     }
     /// Where the poll's reads run: inline by default (its result still hops),
     /// `.concurrent` for a reader that blocks, or stepped by hand.
-    var runOffMain = BackgroundRunner.inline
+    private(set) var runOffMain = BackgroundRunner.inline
     var backgroundRunner: BackgroundRunner { runOffMain }
+    /// `storageReader` traps off the main actor, so another runner always
+    /// comes with a thread-safe reader.
+    func readOffMain(_ reader: RefreshReader, on runner: BackgroundRunner) {
+        (background, runOffMain) = (reader, runner)
+    }
+    func readInline() { (background, runOffMain) = (nil, .inline) }
     /// Main-actor calls that can block on the disk or the process table, and
     /// how many had been made at each spawn: a Start's launch step makes none
     /// between its final mic read and the spawn but the run-log reservation.
@@ -1941,13 +1948,12 @@ private func testModelReadsAudioDevicesOffTheMainActor(_ root: URL) throws {
         func note() { lock.lock(); count += 1; lock.unlock() }
     }
     let gathers = Gathers()
-    ops.background = RefreshReader(
+    ops.readOffMain(RefreshReader(
         readData: { url, _ in
             if url.lastPathComponent == "onoats.pid" { gathers.note() }  // once per gather
             return nil
         },
-        processIsAlive: { _ in false }, commandLine: { _ in .absent })
-    ops.runOffMain = .concurrent
+        processIsAlive: { _ in false }, commandLine: { _ in .absent }), on: .concurrent)
     try require(ops.scheduledIntervals.first == 1.0, "the lifecycle poll is not the first timer")
     let before = probe.calls
     let direct = AudioDevices.coreAudioCallCount
@@ -2950,7 +2956,7 @@ private final class InterleavingWorld {
             makeAudioMonitor: { publish in
                 let monitor = AudioDeviceMonitor(
                     read: { system.read() }, observeSystem: false,
-                    setDefault: { system.set($0) }, runSerially: { runner.enqueue($0) },
+                    setDefault: { system.set($0) }, runSerially: runner.background,
                     publish: publish)
                 box.monitor = monitor
                 return monitor
@@ -3403,7 +3409,7 @@ private func testDeviceChangeDuringASnapshotCannotConfirmThePick() throws {
     let system = ChosenSystem()
     let monitor = AudioDeviceMonitor(
         read: { system.read() }, observeSystem: false, setDefault: { system.set($0) },
-        runSerially: { runner.enqueue($0) }) { _ in }
+        runSerially: runner.background) { _ in }
     monitor.start()
     runner.runNext()
     let epoch = monitor.setDefaultInput(ChosenSystem.usb)
@@ -3435,7 +3441,7 @@ private func testDeviceChangeInvalidatesAnEarlierConfirmation() throws {
         let system = ChosenSystem()
         let monitor = AudioDeviceMonitor(
             read: { system.read() }, observeSystem: false, setDefault: { system.set($0) },
-            runSerially: { runner.enqueue($0) }) { _ in }
+            runSerially: runner.background) { _ in }
         monitor.start()
         runner.runNext()
         let epoch = monitor.setDefaultInput(ChosenSystem.usb)
@@ -3490,13 +3496,13 @@ private func testStalledPollDoesNotHoldBackANewGeneration(_ root: URL) throws {
     let background = ManualSerialRunner()
     let main = ManualMainHop()
     ops.hop = main.hop
-    ops.runOffMain = background.background
-    ops.background = RefreshReader(
+    ops.readOffMain(RefreshReader(
         readData: { url, _ in
             url.lastPathComponent == "onoats.pid" && published.pid
                 ? Data("900\nonoats-bot\nonoats bot\n1700000000\n".utf8) : nil
         },
-        processIsAlive: { _ in true }, commandLine: { _ in .command("onoats bot") })
+        processIsAlive: { _ in true }, commandLine: { _ in .command("onoats bot") }),
+        on: background.background)
     ops.alive.insert(900)
     let model = makeModel(ops, suite: "onoats.harness.background-poll", directory: DirectoryChoice(directory))
     model.refreshInBackground()
@@ -3582,8 +3588,7 @@ private func testRecycledPidPublicationIsBoundedByIdentityCheckedControls(_ root
     let model = makeModel(ops, suite: "onoats.harness.background-poll", directory: DirectoryChoice(directory))
     putPid(ops, directory: directory, pid: 88, epoch: 40)
     let gated = GatedRefreshReader(pidText: "88\nonoats-bot\nonoats bot\n40\n")
-    ops.background = gated.reader
-    ops.runOffMain = .concurrent
+    ops.readOffMain(gated.reader, on: .concurrent)
     model.refreshInBackground()
     try require(waitUntil(5) { gated.entered }, "the background gather never started")
     // The recorder crashes (its PID file stays) and an unrelated process takes PID 88.
@@ -3596,8 +3601,7 @@ private func testRecycledPidPublicationIsBoundedByIdentityCheckedControls(_ root
     try require(stop.starts(with: ["stop", "--data-dir", directory.path])
                     && stop.suffix(4) == ["--expected-pid", "88", "--expected-start-epoch", "40.0"],
                 "Stop did not carry the published generation for the CLI to re-verify: \(stop)")
-    ops.background = nil
-    ops.runOffMain = .inline
+    ops.readInline()
     model.refreshInBackground()
     try require(waitUntil(5) { model.state == .stopped },
                 "the next poll's identity probe kept the recycled PID running")
@@ -3735,11 +3739,10 @@ private func testLifecycleTimerPollsOffTheMainActor(_ root: URL) throws {
     }
     let off = OffMain()
     let ops = FakeSystemOps()
-    ops.background = RefreshReader(
+    ops.readOffMain(RefreshReader(
         readData: { _, _ in off.note(); return nil },
         processIsAlive: { _ in off.note(); return false },
-        commandLine: { _ in off.note(); return .absent })
-    ops.runOffMain = .concurrent
+        commandLine: { _ in off.note(); return .absent }), on: .concurrent)
     let defaults = UserDefaults(suiteName: "onoats.harness.background-poll")!
     defaults.removePersistentDomain(forName: "onoats.harness.background-poll")
     let directory = root.appendingPathComponent("bg-timer")
@@ -3843,8 +3846,7 @@ private func testBackgroundResultInvalidationStateSpace(_ root: URL) throws {
         // "probe": the stale result has no PID record; applied, it would demote
         // the running owned recorder to Starting.
         let gated = GatedRefreshReader(pidText: cell == "probe" ? nil : stale)
-        ops.background = gated.reader
-        ops.runOffMain = .concurrent
+        ops.readOffMain(gated.reader, on: .concurrent)
         model.refreshInBackground()
         try require(waitUntil(5) { gated.entered }, "the background gather never started (\(cell))")
         switch cell {

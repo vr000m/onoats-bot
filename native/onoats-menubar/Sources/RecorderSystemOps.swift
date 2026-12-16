@@ -106,8 +106,8 @@ struct MainActorHop: Sendable {
     }
 }
 
-/// Where the lifecycle reads run off the main actor. Supplied by
-/// `SystemOps.backgroundRunner`.
+/// Where work runs off the main actor: the lifecycle reads
+/// (`SystemOps.backgroundRunner`) and the audio-device monitor's reads and sets.
 struct BackgroundRunner: Sendable {
     let submit: @Sendable (@escaping @Sendable () -> Void) -> Void
 
@@ -119,6 +119,12 @@ struct BackgroundRunner: Sendable {
             attributes: .concurrent)
         return BackgroundRunner { queue.async(execute: $0) }
     }()
+
+    /// One `.userInitiated` serial queue: blocks run one at a time, in order.
+    static func serial(label: String) -> BackgroundRunner {
+        let queue = DispatchQueue(label: label, qos: .userInitiated)
+        return BackgroundRunner { queue.async(execute: $0) }
+    }
 }
 
 /// All process, signal, file, clock, polling and main-actor delivery effects

@@ -202,8 +202,6 @@ struct MicChangeStatus: Equatable, Sendable {
 final class AudioDeviceMonitor: @unchecked Sendable {
     typealias Reader = @Sendable () -> AudioDeviceSnapshot
     typealias Setter = @Sendable (AudioObjectID) -> Bool
-    /// Runs blocks one at a time in submission order, off the caller's thread.
-    typealias SerialRunner = @Sendable (@escaping @Sendable () -> Void) -> Void
 
     static let fallbackInterval: TimeInterval = 30
 
@@ -215,7 +213,8 @@ final class AudioDeviceMonitor: @unchecked Sendable {
         kAudioHardwarePropertyServiceRestarted,
     ]
 
-    private let runSerially: SerialRunner
+    /// Must run blocks one at a time in submission order.
+    private let runSerially: BackgroundRunner
     private let eventQueue = DispatchQueue(
         label: "net.varunsingh.onoats.audio-events", qos: .utility)
     private let read: Reader
@@ -272,11 +271,10 @@ final class AudioDeviceMonitor: @unchecked Sendable {
         read: @escaping Reader = { AudioDevices.snapshot() },
         observeSystem: Bool = true,
         setDefault: @escaping Setter = { AudioDevices.setDefaultInput($0) },
-        runSerially: SerialRunner? = nil,
+        runSerially: BackgroundRunner? = nil,
         publish: @escaping @Sendable (AudioDeviceSnapshot) -> Void
     ) {
-        let queue = DispatchQueue(label: "net.varunsingh.onoats.audio-read", qos: .userInitiated)
-        self.runSerially = runSerially ?? { queue.async(execute: $0) }
+        self.runSerially = runSerially ?? .serial(label: "net.varunsingh.onoats.audio-read")
         self.read = read
         self.observeSystem = observeSystem
         self.setDefault = setDefault
@@ -322,7 +320,7 @@ final class AudioDeviceMonitor: @unchecked Sendable {
         }
         pending = true
         lock.unlock()
-        runSerially { [weak self] in
+        runSerially.submit { [weak self] in
             guard let self else { return }
             // Cleared BEFORE reading, so an event that lands mid-read schedules
             // exactly one more read.
@@ -408,7 +406,7 @@ final class AudioDeviceMonitor: @unchecked Sendable {
             epoch: epoch, target: device.id, name: device.name, accepted: nil, lastSeen: nil)
         lock.unlock()
         let id = device.id
-        runSerially { [weak self] in
+        runSerially.submit { [weak self] in
             guard let self else { return }
             let accepted = self.setDefault(id)
             if !accepted {
