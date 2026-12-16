@@ -3122,9 +3122,10 @@ private final class InterleavingWorld {
         guard selected == kAudioObjectUnknown || model.inputDevices.contains(where: { $0.id == selected })
         else { throw fail("the picker selects \(selected), which is not among \(model.inputDevices)") }
 
-        // What the spec says this step does to the Start. A waiting Start
-        // decides only on its own wake or deadline: it yields if the poll shows
-        // a recorder by then, records if the mic is ready, and waits otherwise.
+        // What the spec says this step does to the Start. A waiting Start is
+        // retired, with no note, as soon as the poll shows a recorder or Quit
+        // begins; otherwise it decides only on its own wake or deadline: it
+        // records if the mic is ready or the deadline passed, and waits otherwise.
         var expect = Expect.stays
         switch (step, delivered) {
         case (.start, _):
@@ -3219,7 +3220,7 @@ private final class InterleavingWorld {
                 throw fail("\(step) did not retire the Start without a note")
             }
             if external, model.state != .running(ours: false) {
-                throw fail("the Start yielded but shows \(model.state)")
+                throw fail("the adopted recorder retired the Start but the model shows \(model.state)")
             }
             (waiting, deadlinePassed) = (0, false)
         case .nothing:
