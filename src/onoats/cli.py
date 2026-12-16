@@ -239,9 +239,10 @@ _CAPTURER_TERM_GRACE_SEC = 5.0
 _CAPTURER_KILL_REAP_GRACE_SEC = 2.0
 
 # Poll cadence for the deferred device-field apply (see
-# _apply_device_fields_when_recorded): the capturer's `device` events fire
-# within its first second, before the recorder's write_running, so the
-# supervisor re-applies them once this session's record exists.
+# _apply_device_fields_when_recorded): the capturer's `device` events can
+# fire before the recorder's write_running (the system event at start; the mic
+# event is read off the bind path and may land either side), so the supervisor
+# re-applies early ones once this session's record exists.
 _DEVICE_FLUSH_POLL_SEC = 0.25
 
 MIC_SOCKET_NAME = "mic.sock"

@@ -1153,3 +1153,49 @@ def test_system_ops_protocol_stays_main_actor_isolated():
     )
     assert re.search(r"^@MainActor\nprotocol SystemOps: AnyObject \{", source, re.M)
     assert not re.search(r"^@MainActor\n(?:///.*\n)*enum ", source, re.M)
+
+
+def test_capturer_start_hold_fits_inside_the_supervisor_socket_wait():
+    """MicCapture.start() can hold the capturer for up to halInitCapSec (first
+    CoreAudio call) plus startTimeoutSec (first bind) BEFORE the sockets exist.
+    The supervisor only outlasts that because `waiting-for-permission` extends
+    its 10 s socket wait by _PERMISSION_WAIT_EXTRA_SEC; if the event moved after
+    `micCapture.start()` or the extension shrank, the supervisor would kill the
+    capturer before its own loud 60 s failure."""
+    from onoats.cli import _PERMISSION_WAIT_EXTRA_SEC, _SOCKET_WAIT_TIMEOUT_SEC
+
+    sources = REPO / "native" / "onoats-capturer" / "Sources"
+    mic = (sources / "MicCapture.swift").read_text(encoding="utf-8")
+    hal_cap = float(
+        _extract(r"static let halInitCapSec = ([0-9.]+)", sources / "MicCapture.swift")
+    )
+    bind_bound = float(
+        _extract(
+            r"static let startTimeoutSec = ([0-9.]+)", sources / "MicCapture.swift"
+        )
+    )
+    assert mic  # _extract raised if either constant disappeared
+    assert hal_cap + bind_bound < _SOCKET_WAIT_TIMEOUT_SEC + _PERMISSION_WAIT_EXTRA_SEC
+
+    main_swift = (sources / "main.swift").read_text(encoding="utf-8")
+    emit_pos = main_swift.find('"waiting-for-permission"')
+    start_pos = main_swift.find("try micCapture.start()")
+    assert emit_pos != -1 and start_pos != -1
+    assert emit_pos < start_pos, (
+        "waiting-for-permission must be announced before micCapture.start(), "
+        "which can hold up to halInitCapSec + startTimeoutSec"
+    )
+
+
+def test_sigpipe_is_ignored_before_the_first_stderr_write():
+    """A closed stderr pipe must not kill the capturer: SIGPIPE is ignored
+    before the first log or startup mark writes to stderr."""
+    main_swift = (
+        REPO / "native" / "onoats-capturer" / "Sources" / "main.swift"
+    ).read_text(encoding="utf-8")
+    ignore_pos = main_swift.find("signal(SIGPIPE, SIG_IGN)")
+    assert ignore_pos != -1
+    # The first top-level stderr write is the "launched" startup mark; log and
+    # event calls inside helper bodies defined earlier do not run at load time.
+    first_mark = main_swift.find("StartupClock.mark(")
+    assert first_mark != -1 and ignore_pos < first_mark

@@ -687,7 +687,7 @@ def set_devices(
     one branch's update never clears the other's.
 
     Unlike :func:`set_warning_branch` this is a no-op on a NON-running
-    record too: device events fire within the capturer's first second, when the record on
+    record too: device events can fire before the recorder's start write, when the record on
     disk (if any) still belongs to the *previous* session — annotating that
     stopped record would mislabel history. Same last-writer-wins concurrency
     contract as :func:`stamp_supervisor_failure`.

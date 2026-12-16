@@ -180,11 +180,13 @@ let micSocketPath = argValue("--mic-socket") ?? environment["ONOATS_MIC_SOCKET"]
 let systemSocketPath = argValue("--system-socket") ?? environment["ONOATS_SYSTEM_SOCKET"]
 let nonce = argValue("--nonce") ?? environment["ONOATS_CAPTURER_NONCE"]
 let acceptTimeoutSeconds = Double(argValue("--accept-timeout-s") ?? "") ?? 30.0
-StartupClock.mark("launched")
 
 // SIGPIPE must never kill the process — a peer close surfaces as EPIPE from
-// write() and is handled as a normal terminal condition.
+// write() and is handled as a normal terminal condition. This stays ahead of
+// the first stderr write (the "launched" mark): a closed stderr pipe would
+// otherwise kill the process before it got here.
 signal(SIGPIPE, SIG_IGN)
+StartupClock.mark("launched")
 
 // App Nap defense (found the hard way): a windowless background process whose
 // main thread idles in dispatchMain() gets napped by macOS a few seconds in —
