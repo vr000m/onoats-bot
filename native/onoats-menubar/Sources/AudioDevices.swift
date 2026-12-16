@@ -172,6 +172,17 @@ enum AudioDevices {
     }
 }
 
+/// How a wait for the latest mic pick to reach the system ended.
+enum MicChangeOutcome: Equatable, Sendable {
+    /// A read after every set completed reports the picked device as the default
+    /// (or no pick was waiting to be confirmed).
+    case confirmed
+    /// The latest pick's set returned an error: the previous default stays.
+    case failed
+    /// Neither happened in time; the default may still be the previous device.
+    case timedOut
+}
+
 /// Keeps an `AudioDeviceSnapshot` current without ever touching CoreAudio on the
 /// caller's thread. The menu bar used to read the devices on the main actor
 /// every second, so one slow coreaudiod answer froze the menu (and the polling
@@ -211,13 +222,21 @@ final class AudioDeviceMonitor: @unchecked Sendable {
     // The input the user just picked, until the set has completed and a fresh read
     // has been requested. Reads in between (a stuck one ahead of the set on
     // readQueue) still describe the old default and would flip the picker back.
-    private var pinnedDefault: AudioObjectID?
+    // The name is kept with the ID: such a read may not list the picked device.
+    private var pinned: AudioInputDevice?
     private var pickEpoch = 0
     private var started = false
     private var stopped = false
-    // Sets queued or running. `whenSetsSettle` waiters fire when this reaches 0.
+    // Sets queued or running.
     private var pendingSets = 0
-    private var settleWaiters: [UUID: @Sendable (Bool) -> Void] = [:]
+    // The latest pick's set, once it has run: what it asked for and whether
+    // CoreAudio accepted it. A set returning is not the change being applied
+    // (the HAL may apply it asynchronously), so waiters are settled by the first
+    // read that runs after every set, not by the set itself.
+    private var lastSet: (target: AudioObjectID, accepted: Bool)?
+    // True from a pick until a read after every set has settled it.
+    private var unconfirmed = false
+    private var settleWaiters: [UUID: @Sendable (MicChangeOutcome) -> Void] = [:]
     private var listeners: [(address: AudioObjectPropertyAddress, block: AudioObjectPropertyListenerBlock)] = []
     private var fallbackTimer: DispatchSourceTimer?
 
@@ -289,24 +308,44 @@ final class AudioDeviceMonitor: @unchecked Sendable {
             // default it started with. The set block runs on this same serial
             // queue, so it clears the pin only after every earlier read published.
             self.lock.lock()
-            let pinned = self.pinnedDefault
+            let pinned = self.pinned
             snapshot.pickEpoch = self.pickEpoch
             self.lock.unlock()
+            let reportedDefault = snapshot.defaultInputID
             if let pinned {
-                snapshot.defaultInputID = pinned
-                if let picked = snapshot.inputDevices.first(where: { $0.id == pinned }) {
-                    snapshot.micDevice = picked.name
-                }
+                snapshot.defaultInputID = pinned.id
+                snapshot.micDevice = pinned.name
             }
             self.publish(snapshot)
+            let (ready, outcome) = self.settle(reportedDefault: reportedDefault)
+            for waiter in ready { waiter(outcome) }
         }
+    }
+
+    /// Settles the latest pick against a read that just published, if every set
+    /// had finished before that read started (`pendingSets` is raised at pick
+    /// time, so 0 here means no set is queued behind or ran during this read).
+    private func settle(
+        reportedDefault: AudioObjectID
+    ) -> ([@Sendable (MicChangeOutcome) -> Void], MicChangeOutcome) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard pendingSets == 0, let lastSet, unconfirmed || !settleWaiters.isEmpty
+        else { return ([], .confirmed) }
+        unconfirmed = false
+        if !lastSet.accepted { return (takeWaitersLocked(), .failed) }
+        if reportedDefault == lastSet.target { return (takeWaitersLocked(), .confirmed) }
+        // Accepted but not visible yet: the picker now shows the real default, and
+        // a waiting Start keeps waiting for the default-input listener's read (or
+        // its timeout) rather than recording a device the user did not pick.
+        return ([], .confirmed)
     }
 
     /// Set the system default input off the caller's thread, then refresh.
     /// Returns this pick's epoch; snapshots stamped with a lower one were decided
     /// before the pick (they may already be queued on the main queue).
     @discardableResult
-    func setDefaultInput(_ id: AudioObjectID) -> Int {
+    func setDefaultInput(_ device: AudioInputDevice) -> Int {
         lock.lock()
         if stopped {
             let epoch = pickEpoch
@@ -315,45 +354,54 @@ final class AudioDeviceMonitor: @unchecked Sendable {
         }
         pickEpoch += 1
         let epoch = pickEpoch
-        pinnedDefault = id
+        pinned = device
         pendingSets += 1
+        unconfirmed = true
         lock.unlock()
+        let id = device.id
         readQueue.async { [weak self] in
             guard let self else { return }
-            if !self.setDefault(id) {
+            let accepted = self.setDefault(id)
+            if !accepted {
                 NSLog("onoats: setting the default input device to %u failed; the picker will revert",
                       UInt32(id))
             }
             // Reads run in order on this queue, so every read that could still
             // describe the old default has already published (pinned) by now.
-            // Only the latest pick unpins: an earlier pick of the same device
-            // (A, B, A) must not drop the pin while later sets are still queued.
+            // Only the latest pick unpins and records its result: an earlier pick
+            // (A, B, A) must not drop the pin or settle a Start while later sets
+            // are still queued.
             self.lock.lock()
-            if self.pickEpoch == epoch { self.pinnedDefault = nil }
+            if self.pickEpoch == epoch {
+                self.pinned = nil
+                self.lastSet = (id, accepted)
+            }
             self.pendingSets -= 1
-            let ready = self.pendingSets == 0 ? self.takeWaitersLocked() : []
             self.lock.unlock()
-            for waiter in ready { waiter(true) }
+            // Always queued behind this block, so it observes the set's effect.
             self.requestRefresh()
         }
         return epoch
     }
 
-    /// True while a default-input set is queued or running.
-    var hasPendingSet: Bool {
+    /// True from a pick until a read after its set confirms or refutes it.
+    var hasUnconfirmedChange: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return pendingSets > 0
+        return pendingSets > 0 || unconfirmed
     }
 
-    /// Calls `completion(true)` once no default-input set is pending (at once if
-    /// none is), or `completion(false)` after `timeout` if one is still stuck.
+    /// Calls `completion` once the latest pick is settled by a read that ran after
+    /// every set (`.confirmed` at once if nothing is unconfirmed; `.failed` if
+    /// that set returned an error), or with `.timedOut` after `timeout`.
     /// Runs on an arbitrary thread; never blocks the caller.
-    func whenSetsSettle(timeout: TimeInterval, _ completion: @escaping @Sendable (Bool) -> Void) {
+    func whenSetsSettle(
+        timeout: TimeInterval, _ completion: @escaping @Sendable (MicChangeOutcome) -> Void
+    ) {
         lock.lock()
-        if pendingSets == 0 {
+        if pendingSets == 0 && !unconfirmed {
             lock.unlock()
-            completion(true)
+            completion(.confirmed)
             return
         }
         let key = UUID()
@@ -364,11 +412,11 @@ final class AudioDeviceMonitor: @unchecked Sendable {
             self.lock.lock()
             let waiter = self.settleWaiters.removeValue(forKey: key)
             self.lock.unlock()
-            waiter?(false)
+            waiter?(.timedOut)
         }
     }
 
-    private func takeWaitersLocked() -> [@Sendable (Bool) -> Void] {
+    private func takeWaitersLocked() -> [@Sendable (MicChangeOutcome) -> Void] {
         let waiters = Array(settleWaiters.values)
         settleWaiters = [:]
         return waiters

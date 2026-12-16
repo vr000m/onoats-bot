@@ -346,7 +346,11 @@ a later status record or make rich status a prerequisite for recording.
 Native status and PID polling are display consumers of recorder authority, so
 both use the same bounded, no-follow, owner-only regular-file reader with a
 pathname/inode recheck. Never reintroduce an unbounded `Data(contentsOf:)` read
-on the menu bar's main actor.
+in the menu bar. The 1 s lifecycle poll makes these reads (and the `ps` identity
+probe) off the main actor: `refreshInBackground()` runs `gatherRefresh` on a
+serial queue through `SystemOps.backgroundReader`; only the inline `refresh()`
+used by action paths still reads on the main actor (see the CoreAudio bullet
+under "Per-run configuration and native/release identity").
 
 Direct-recorder shutdown has two separate bounds. `wait_or_force` propagates a
 normally completed task's exception, but after a force event it cancels and
@@ -379,9 +383,13 @@ which would hand the abandoned task more turns — and the process hard-exits.
   call `AudioDevices.*` from `RecorderModel.refresh()` or any other main-actor
   path. Pinned by `testAudioDeviceMonitorNeverBlocksCallers` and
   `testModelReadsAudioDevicesOffTheMainActor` in `RecorderModelHarness.swift`.
-  A picked mic shows at once and is pinned in the monitor against reads that
-  were queued ahead of the set (pinned reads publish the pick; the first read
-  after the set is authoritative, so a failed set reverts the picker). Pinned by
+  The model takes the monitor from an injected factory (`makeAudioMonitor`);
+  production builds the real one, and tests build one with a fake read/set and
+  `observeSystem: false`, so shipped code holds no test setter.
+  A picked mic shows at once and is pinned in the monitor (ID and name) against
+  reads that were queued ahead of the set (pinned reads publish the pick, under
+  the picked name even if enumeration missed the device; the first read after
+  the set is authoritative, so a failed set reverts the picker). Pinned by
   `testPickedMicSurvivesStaleReads` and `testSetMicDeviceUpdatesThePickerAtOnce`;
   snapshots carry a pick epoch so one already queued on the main queue when the
   pick lands cannot flip the picker back
@@ -390,14 +398,23 @@ which would hand the abandoned task more turns — and the process hard-exits.
   CoreAudio call at all, not only none through the injected reader.
   Reads and sets share one serial `.userInitiated` queue: the pin depends on a
   set running after every earlier read has published, so do not split them.
-  `start()` waits (up to `micChangeWait`, 3 s, then starts anyway with an
-  `NSLog` warning and a panel note that the recording may use the previous
-  microphone) for a queued mic change to reach the system, because the
-  capturer binds the default input at launch; `canStart` is false meanwhile
-  (`startDeferred`), and the deferred Start yields if a recorder appeared
-  during the wait. Pinned by `testStartWaitsForAPendingMicChange`,
-  `testStartProceedsAfterTheMicChangeTimeout`,
-  `testDeferredStartYieldsToAnExternalRecorder` and
+  `start()` waits (up to `micChangeWait`, 3 s) for a mic change to be
+  confirmed, because the capturer binds the default input at launch. A set
+  returning is not the change being applied (the HAL may apply it
+  asynchronously), so the monitor settles a pick (`MicChangeOutcome`) only on a
+  read that ran after every set: `.confirmed` when that read (or a later,
+  listener-driven one) reports the picked default, `.failed` when the latest
+  set returned an error, `.timedOut` otherwise. The Start then records anyway;
+  `.failed` notes that it uses the previous microphone, `.timedOut` logs and
+  notes that it may. `canStart` is false meanwhile (`startDeferred`). A pick
+  made while the outcome is on its way to the main queue is waited for too,
+  within the same deadline. Before spawning, the deferred Start runs an inline
+  `refresh()` and yields if a recorder is running (fresh liveness, not the last
+  poll's), and Quit retires a pending deferred Start so it never spawns after
+  Quit. Pinned by `testStartWaitsForAPendingMicChange`,
+  `testMicChangeSettlesOnAReadAfterTheSet`, `testDeferredStartOutcomeStateSpace`,
+  `testDeferredStartWaitsForANewerPick`, `testQuitCancelsADeferredStart`,
+  `testDeferredStartDecidesOnFreshLiveness` and
   `testStartIsImmediateWithNoPendingMicChange`. Opening Settings requests a
   refresh and shows "reading devices…" until the first snapshot
   (`audioDevicesLoaded`). The single-value `defaultInput*` helpers were
@@ -405,21 +422,30 @@ which would hand the abandoned task more turns — and the process hard-exits.
   like every `AudioDevices.*` call, must only run off the main actor. With
   `startPolling: false` there is no monitor and a pick is display-only.
   The monitor snapshot also carries `micAccess` (`AVCaptureDevice.authorizationStatus`,
-  read off the main actor); the panel and Settings warn when it is denied or
-  restricted. System-audio access has no public preflight, so it is not checked.
+  read off the main actor); when it is denied or restricted the panel and
+  Settings show `RecorderModel.micAccessWarning`: the capturer checks the same
+  grant before opening either audio socket and exits `mic-denied`, so the
+  warning says recording will fail to start (Start stays enabled; the failure
+  is reported as usual). System-audio access has no public preflight, so it is
+  not checked.
   The 1 s lifecycle poll is `refreshInBackground()`: the config, status and PID
   reads and the `ps` identity probe (`gatherRefresh`) run on a serial queue
-  through `SystemOps.backgroundReader`, then `applyRefresh` runs on the main
-  actor. A result gathered before a spawn, exit, directory change or inline
-  `refresh()` (`refreshGeneration`) is dropped, and a tick is skipped while a read
-  is in flight. `refresh()` itself stays synchronous for action paths and tests;
-  fakes offer no `backgroundReader`, so they poll inline. Anything the gather
-  calls must be `nonisolated` and `@Sendable` (the data-dir resolver included): a
-  main-actor closure called from the queue traps under
-  `-Xfrontend -enable-actor-data-race-checks`. Pinned by
-  `testLifecyclePollRunsItsReadsOffTheMainActor` and
-  `testStaleBackgroundResultIsDropped`. `refreshTelemetry()` (4 Hz) still reads on
-  the main actor.
+  through `SystemOps.backgroundReader` (a `RefreshReader`; `NativeSystemOps`
+  builds it per poll from copies of its probe seams), then `applyRefresh` runs on
+  the main actor. A result gathered before any write to `proc`,
+  `activeDataDir` or `identityVerdict` (their `didSet`s bump
+  `refreshGeneration`) or before an inline `refresh()` is dropped; one that
+  still says alive is re-checked with a signal-0 probe, so an external recorder
+  that exited after the probe is not shown running. A tick is skipped while a
+  read is in flight. `refresh()` itself stays synchronous for action paths and
+  tests; fakes offer no `backgroundReader` unless a test sets one, so they poll
+  inline. Anything the gather calls must be `nonisolated` and `@Sendable` (the
+  data-dir resolver included): a main-actor closure called from the queue traps
+  under `-Xfrontend -enable-actor-data-race-checks`. Pinned by
+  `testLifecyclePollRunsItsReadsOffTheMainActor`,
+  `testLifecycleTimerPollsOffTheMainActor` and
+  `testBackgroundResultInvalidationStateSpace`. `refreshTelemetry()` (4 Hz)
+  still reads on the main actor.
 - **Native model helpers stay separated by responsibility.** `RecorderModel.swift`
   coordinates observable lifecycle/UI state; `RecorderSystemOps.swift` owns
   process, filesystem, clock, and polling effects; `RecorderRecords.swift` owns

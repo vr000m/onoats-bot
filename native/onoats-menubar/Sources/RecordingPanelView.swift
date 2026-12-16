@@ -307,15 +307,9 @@ struct RecordingPanelView: View {
         return false
     }
 
-    static let micAccessMessage =
-        "Microphone access is off for Onoats, so the Me channel may be silent. "
-        + "Turn it on in System Settings › Privacy & Security › Microphone."
-
     private var warningMessages: [String] {
         var values: [String] = []
-        if model.audioDevicesLoaded && model.micAccess.blocksRecording {
-            values.append(Self.micAccessMessage)
-        }
+        if let micWarning = model.micAccessWarning { values.append(micWarning) }
         if let warning = model.warning, !warning.isEmpty { values.append(warning) }
         if let detail = model.prestartDetail, !detail.isEmpty { values.append(detail) }
         if model.schemaDrift { values.append("Status file schema drift — update onoats / this app") }

@@ -25,20 +25,25 @@ Annotated tags exist from `v0.9.0` forward.
   queue, coalesces requests, refreshes on CoreAudio device/default-device
   notifications plus a 30 s fallback, and the 1 s lifecycle poll never touches
   CoreAudio. Changing the mic from the picker also sets the default off the main
-  thread; the picker moves at once and is not flipped back by a slow read that
-  was already running. Start waits up to 3 s for a mic change that has not
-  reached the system yet, so a recording does not bind the previous device
-  while Settings shows the new one (the panel and button read "Starting…"
-  meanwhile, and the panel says so if it had to start anyway). Opening Settings refreshes the device list,
+  thread; the picker moves at once and is not flipped back (to the old ID or
+  name) by a slow read that was already running. Start waits up to 3 s until
+  macOS reports the picked mic as the default, so a recording does not bind the
+  previous device while Settings shows the new one (the panel and button read
+  "Starting…" meanwhile). If macOS rejects the change, or it is not confirmed in
+  time, the recording starts anyway and the panel says it uses, or may use, the
+  previous microphone. A mic picked during that wait is waited for too, Quit
+  cancels a waiting Start, and the waiting Start re-reads whether a recorder is
+  running before it spawns one. Opening Settings refreshes the device list,
   and the picker reads "reading devices…" until the first read returns. A failed
   mic change is logged. The panel and Settings warn when macOS microphone access
   is off for Onoats (checked with `AVCaptureDevice.authorizationStatus`, read
-  with the device snapshot). System-audio access has no public check, so it
-  is not covered.
+  with the device snapshot): recording then fails to start with `mic-denied`.
+  System-audio access has no public check, so it is not covered.
   The 1 s lifecycle poll no longer reads `config.toml`, the status and PID files
   or runs the `ps` identity probe on the main thread (a slow disk or a stalled
   `ps` could freeze the menu for up to a second per tick); a result that is
-  overtaken by a spawn, an exit or a directory change is discarded.
+  overtaken by a spawn, an exit, a directory change or a newer identity probe is
+  discarded, and a recorder that exited after the probe is not shown running.
 
 ## [1.7.2] - 2026-12-14
 

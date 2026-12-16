@@ -56,8 +56,8 @@ struct SettingsPanelView: View {
                     }
                     Text("System output (Them): \(model.outputDevice)")
                         .font(.caption).foregroundStyle(.secondary)
-                    if model.audioDevicesLoaded && model.micAccess.blocksRecording {
-                        Text(micAccessMessage)
+                    if let micWarning = model.micAccessWarning {
+                        Text(micWarning)
                             .font(.caption).foregroundStyle(.orange)
                     }
                     Text("Microphone changes set the macOS system default input")
@@ -191,8 +191,6 @@ struct SettingsPanelView: View {
         if case .running(ours: true) = model.state { return "Stop & Quit Onoats" }
         return "Quit Onoats"
     }
-
-    private var micAccessMessage: String { RecordingPanelView.micAccessMessage }
 
     private var micSelection: Binding<AudioObjectID> {
         Binding(

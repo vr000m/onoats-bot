@@ -55,13 +55,16 @@ The gear opens:
 
 Selecting a microphone changes the macOS system default input. The native
 capturer binds the system default at Start, so a Start right after a pick waits
-(up to 3 seconds) for the change to reach macOS; if it does not arrive in time,
-the recording starts anyway and the panel says it may use the previous
-microphone. Settings displays both the default input and output so the next
-recording does not silently use the wrong device.
+(up to 3 seconds) until macOS reports the picked microphone as the default. If
+macOS rejects the change, the recording starts on the previous microphone and
+the panel says so; if the change is not confirmed in time, the recording starts
+anyway and the panel says it may use the previous microphone. Settings displays
+both the default input and output so the next recording does not silently use
+the wrong device.
 
-If macOS microphone access is off for Onoats, the panel and Settings say so, since
-the Me channel may then record silence. System-audio access cannot be checked
+If macOS microphone access is off for Onoats, the panel and Settings say so:
+the capturer then exits with `mic-denied` before recording either channel, so
+Start fails until access is turned on. System-audio access cannot be checked
 ahead of time; see the permission prompts above.
 
 The app edits the same `~/.config/onoats/config.toml` as the CLI, except for

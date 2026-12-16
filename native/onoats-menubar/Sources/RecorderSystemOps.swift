@@ -75,21 +75,22 @@ enum CommandLineProbe: Equatable {
     case unknown
 }
 
-/// All process, signal, file, clock and polling effects used by the model.
-/// The reads the 1 s lifecycle poll makes, runnable off the main actor so a slow
-/// disk or a stalled `ps` cannot freeze the menu. Closures are `@Sendable` and
-/// nonisolated; a conformer whose reads need the main actor offers none.
-struct BackgroundReader: Sendable {
+/// The reads a lifecycle refresh makes. `SystemOps.backgroundReader` supplies
+/// one whose closures run on any thread (the 1 s poll's queue), so a slow disk or
+/// a stalled `ps` cannot freeze the menu; the model also wraps its main-actor
+/// `ops` in one for the inline `refresh()`, whose closures run only there.
+struct RefreshReader: Sendable {
     let readData: @Sendable (URL, Int) -> Data?
     let processIsAlive: @Sendable (Int32) -> Bool
     let commandLine: @Sendable (Int32) -> CommandLineProbe
 }
 
+/// All process, signal, file, clock and polling effects used by the model.
 @MainActor
 protocol SystemOps: AnyObject {
     /// Off-main-actor versions of `readData`/`processIsAlive`/`commandLine`, or nil
-    /// (the model then polls inline on the main actor, as test fakes do).
-    var backgroundReader: BackgroundReader? { get }
+    /// (the model then polls inline on the main actor).
+    var backgroundReader: RefreshReader? { get }
     func spawn(
         _ request: ProcessRequest,
         onExit: @escaping @MainActor (ProcessHandle) -> Void
@@ -118,7 +119,7 @@ protocol SystemOps: AnyObject {
 }
 
 extension SystemOps {
-    var backgroundReader: BackgroundReader? { nil }
+    var backgroundReader: RefreshReader? { nil }
     func terminateApplication() { NSApp.terminate(nil) }
     func contentsOfDirectory(at url: URL) -> [URL] {
         (try? FileManager.default.contentsOfDirectory(
@@ -274,27 +275,43 @@ final class NativeSystemOps: SystemOps {
         return handle
     }
 
-    nonisolated func processIsAlive(_ pid: Int32) -> Bool { kill(pid, 0) == 0 || errno == EPERM }
+    func processIsAlive(_ pid: Int32) -> Bool { Self.signalProbe(pid) }
 
-    var backgroundReader: BackgroundReader? {
-        BackgroundReader(
-            readData: { [self] url, maxBytes in readData(at: url, maxBytes: maxBytes) },
-            processIsAlive: { [self] pid in processIsAlive(pid) },
-            commandLine: { [self] pid in commandLine(pid) })
+    private nonisolated static func signalProbe(_ pid: Int32) -> Bool {
+        kill(pid, 0) == 0 || errno == EPERM
     }
 
-    /// Upper bound on the main-actor wait for one `ps` identity probe. A stalled
-    /// `ps` is killed and yields `.unknown` (identity unproven: the model keeps
-    /// its last proven verdict for that generation) instead of freezing the
-    /// menu bar; the next lifecycle refresh probes again.
-    nonisolated(unsafe) var commandLineTimeout: TimeInterval = 1.0
+    /// Built per poll from copies of the probe seams, so the refresh queue never
+    /// reads this main-actor object's mutable state.
+    var backgroundReader: RefreshReader? {
+        let executable = commandLineExecutable
+        let timeout = commandLineTimeout
+        return RefreshReader(
+            readData: { url, maxBytes in Self.boundedRead(at: url, maxBytes: maxBytes) },
+            processIsAlive: { pid in Self.signalProbe(pid) },
+            commandLine: { pid in
+                Self.probeCommandLine(pid, executable: executable, timeout: timeout)
+            })
+    }
+
+    /// Upper bound on the wait for one `ps` identity probe. A stalled `ps` is
+    /// killed and yields `.unknown` (identity unproven: the model keeps its last
+    /// proven verdict for that generation) instead of freezing the menu bar; the
+    /// next lifecycle refresh probes again.
+    var commandLineTimeout: TimeInterval = 1.0
     /// Test seam: the identity probe executable (production: `/bin/ps`).
-    nonisolated(unsafe) var commandLineExecutable = URL(fileURLWithPath: "/bin/ps")
+    var commandLineExecutable = URL(fileURLWithPath: "/bin/ps")
     nonisolated static let commandLineMaxBytes = 64 * 1024
 
-    nonisolated func commandLine(_ pid: Int32) -> CommandLineProbe {
+    func commandLine(_ pid: Int32) -> CommandLineProbe {
+        Self.probeCommandLine(pid, executable: commandLineExecutable, timeout: commandLineTimeout)
+    }
+
+    private nonisolated static func probeCommandLine(
+        _ pid: Int32, executable: URL, timeout: TimeInterval
+    ) -> CommandLineProbe {
         let process = Process()
-        process.executableURL = commandLineExecutable
+        process.executableURL = executable
         process.arguments = ["-p", "\(pid)", "-o", "command="]
         let pipe = Pipe()
         process.standardOutput = pipe
@@ -306,7 +323,7 @@ final class NativeSystemOps: SystemOps {
         // neither the read nor the exit wait is unbounded on the main actor.
         let output = BoundedPipeDrain(
             pipe.fileHandleForReading, maxBytes: Self.commandLineMaxBytes)
-        let deadline = DispatchTime.now() + commandLineTimeout
+        let deadline = DispatchTime.now() + timeout
         let exitedInTime = exited.wait(timeout: deadline) == .success
         if !exitedInTime { stopStalledProbe(process, exited: exited) }
         guard exitedInTime, let data = output.wait(until: deadline) else {
@@ -326,14 +343,14 @@ final class NativeSystemOps: SystemOps {
 
     /// Terminate, then kill, then reap a probe that missed its deadline, each
     /// step bounded: a `ps` that ignores SIGTERM must not outlive the probe.
-    private nonisolated func stopStalledProbe(_ process: Process, exited: DispatchSemaphore) {
+    private nonisolated static func stopStalledProbe(_ process: Process, exited: DispatchSemaphore) {
         process.terminate()
         if exited.wait(timeout: .now() + 0.2) == .success { return }
         kill(process.processIdentifier, SIGKILL)
         _ = exited.wait(timeout: .now() + 0.5)
     }
 
-    private nonisolated func openRegularFile(at url: URL) -> FileHandle? {
+    private nonisolated static func openRegularFile(at url: URL) -> FileHandle? {
         let descriptor = Darwin.open(
             url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
         guard descriptor >= 0 else { return nil }
@@ -347,7 +364,11 @@ final class NativeSystemOps: SystemOps {
         }
         return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
     }
-    nonisolated func readData(at url: URL, maxBytes: Int) -> Data? {
+    func readData(at url: URL, maxBytes: Int) -> Data? {
+        Self.boundedRead(at: url, maxBytes: maxBytes)
+    }
+
+    private nonisolated static func boundedRead(at url: URL, maxBytes: Int) -> Data? {
         guard maxBytes > 0,
               let handle = openRegularFile(at: url) else { return nil }
         defer { try? handle.close() }
@@ -374,7 +395,7 @@ final class NativeSystemOps: SystemOps {
     }
     func readTail(at url: URL, maxBytes: Int) -> String? {
         guard maxBytes > 0,
-              let handle = openRegularFile(at: url) else { return nil }
+              let handle = Self.openRegularFile(at: url) else { return nil }
         defer { try? handle.close() }
         guard let size = try? handle.seekToEnd() else { return nil }
         let offset = size > UInt64(maxBytes) ? size - UInt64(maxBytes) : 0
@@ -416,7 +437,7 @@ final class NativeSystemOps: SystemOps {
     var beforeLogQuarantine: ((URL) -> Void)?
     var afterLogQuarantine: ((URL) -> Void)?
     func deleteRegularFile(at url: URL) throws {
-        guard let handle = openRegularFile(at: url) else { throw POSIXError(.EINVAL) }
+        guard let handle = Self.openRegularFile(at: url) else { throw POSIXError(.EINVAL) }
         defer { try? handle.close() }
         var opened = Darwin.stat()
         guard Darwin.fstat(handle.fileDescriptor, &opened) == 0 else {
