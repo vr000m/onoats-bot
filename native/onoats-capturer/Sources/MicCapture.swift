@@ -347,8 +347,14 @@ final class MicCapture {
         let done = DispatchSemaphore(value: 0)
         DispatchQueue.global().async { [self] in
             installDeviceListener()
+            // In flight BEFORE halReady: registered after it, a pause here lets the
+            // 5 s bound expire and the first retry tick see no bind, and start one
+            // alongside this bind.
+            bindLock.lock()
+            let firstToken = registerBindLocked()
+            bindLock.unlock()
             halReady.signal()
-            runTrackedBind {
+            runTrackedBind(token: firstToken) {
                 do {
                     let bound = try bind()
                     outcome.finish(error: nil, bound: bound)
@@ -406,61 +412,65 @@ final class MicCapture {
     /// discard themselves (see bind()). A device-change rebind cancels this loop
     /// (it clears retryTimer) and takes over.
     private func retryStalledBind(attempt: Int) {
-        // One snapshot: read apart, a young bind could commit and drop its
-        // in-flight entry in between, and this tick would start a redundant bind.
-        // A retry is registered in the same section, before its block is queued:
+        // One snapshot, one decision: read apart, a young bind could commit and
+        // drop its in-flight entry in between, and this tick would start a
+        // redundant bind. A retry is registered only by the .retry decision, in
+        // the same section, before its block is queued:
         // registered only once the block runs, a retry still queued at the next
         // tick would be invisible to it, and that tick would start another.
+        enum Tick { case settled, held, exhausted(listening: Bool), retry(token: UInt64) }
         bindLock.lock()
-        let settled = ioProcID != nil || bindClosed
-        let youngestBindStart = inFlightBinds.values.max()
-        let listening = listenerInstalled
-        let held =
-            youngestBindStart.map {
-                Double(MonotonicClock.nowNanos() &- $0) / 1e9 < Self.stuckBindSec
-            } ?? false
-        let retryToken =
-            !settled && running && !held && attempt <= Self.maxStallRetries
-            ? registerBindLocked() : nil
+        let tick: Tick
+        if ioProcID != nil || bindClosed || !running {
+            tick = .settled
+        } else if let youngest = inFlightBinds.values.max(),
+            Double(MonotonicClock.nowNanos() &- youngest) / 1e9 < Self.stuckBindSec
+        {
+            // A bind that is slow but not stuck is left to finish: duplicating it
+            // adds load to a coreaudiod that is already the bottleneck. Judged by
+            // the YOUNGEST in-flight bind, so a retry that has just been started is
+            // also left to finish instead of being piled on every tick. Decided
+            // BEFORE exhaustion, so the last retry gets the same window as the
+            // others: the ERROR lands at about 75 s, not 65 s while that retry is
+            // only 10 s old and may still commit.
+            tick = .held
+        } else if attempt > Self.maxStallRetries {
+            tick = .exhausted(listening: listenerInstalled)
+        } else {
+            tick = .retry(token: registerBindLocked())
+        }
         bindLock.unlock()
-        if settled || !running { return }
-        // A bind that is slow but not stuck is left to finish: duplicating it
-        // adds load to a coreaudiod that is already the bottleneck. The same
-        // attempt number is re-checked on the next tick.
-        // Judge by the YOUNGEST in-flight bind, so a retry that has just been
-        // started is also left to finish instead of being piled on every tick.
-        // This runs BEFORE the exhaustion check below, so the last retry gets the
-        // same window as the others: the ERROR lands at about 75 s, not 65 s while
-        // that retry is only 10 s old and may still commit.
-        if held {
+        switch tick {
+        case .settled:
+            return
+        case .held:
             if !loggedRetryHold {
                 loggedRetryHold = true
                 logLine(
                     "mic: retry bind held while a bind under "
                         + "\(Int(Self.stuckBindSec))s is still running")
             }
-            scheduleStallRetry(attempt: attempt)
-            return
-        }
-        guard attempt <= Self.maxStallRetries, let retryToken else {
-            // Without a listener nothing rebinds later (the stale-data rebind
-            // needs a committed bind), so the silence lasts the session.
-            let until =
+            scheduleStallRetry(attempt: attempt)  // same attempt, re-checked next tick
+        case .exhausted(let listening):
+            // A bind stuck past stuckBindSec may still commit late, so this is not
+            // final. Without a listener nothing else rebinds (the stale-data rebind
+            // needs a committed bind).
+            let unless =
                 listening
-                ? "until the default input changes"
-                : "for the rest of the session (no device-change listener)"
+                ? "a bind still in flight completes or the default input changes"
+                : "a bind still in flight completes (no device-change listener)"
             logLine(
                 "ERROR mic: still not bound after \(Self.maxStallRetries) retries; "
-                    + "the branch stays on paced silence \(until)")
-            return
-        }
-        logLine("WARNING mic: not bound yet; retry \(attempt)/\(Self.maxStallRetries)")
-        DispatchQueue.global().async { [weak self] in
-            do { _ = try self?.runTrackedBind(token: retryToken) { try self?.bind() } } catch {
-                logLine("mic: stall retry failed (\(error))")
+                    + "the branch stays on paced silence unless \(unless)")
+        case .retry(let retryToken):
+            logLine("WARNING mic: not bound yet; retry \(attempt)/\(Self.maxStallRetries)")
+            DispatchQueue.global().async { [weak self] in
+                do { _ = try self?.runTrackedBind(token: retryToken) { try self?.bind() } } catch {
+                    logLine("mic: stall retry failed (\(error))")
+                }
             }
+            scheduleStallRetry(attempt: attempt + 1)
         }
-        scheduleStallRetry(attempt: attempt + 1)
     }
 
     /// Runs on rebindQueue only.
@@ -479,19 +489,9 @@ final class MicCapture {
         return nextBindToken
     }
 
-    /// Runs body as an in-flight bind: under `token` if the caller already
-    /// registered one, else under a fresh one. The token is removed on every exit.
-    private func runTrackedBind<T>(
-        token registered: UInt64? = nil, _ body: () throws -> T
-    ) rethrows -> T {
-        let token: UInt64
-        if let registered {
-            token = registered
-        } else {
-            bindLock.lock()
-            token = registerBindLocked()
-            bindLock.unlock()
-        }
+    /// Runs body as the in-flight bind the caller registered under `token`
+    /// (registerBindLocked); the token is removed on every exit.
+    private func runTrackedBind<T>(token: UInt64, _ body: () throws -> T) rethrows -> T {
         defer {
             bindLock.lock()
             inFlightBinds[token] = nil

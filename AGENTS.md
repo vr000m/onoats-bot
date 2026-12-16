@@ -198,10 +198,12 @@ registry dep, not a git pin).
   to absorb by re-binding and continuing to stream; see
   `docs/audio-socket-contract.md`.
 - **The capturer adds no avoidable load to a slow `coreaudiod` at Start.** Start
-  time is dominated by `coreaudiod` (its global client lock; about 7 s when
-  quiet, 12-40 s when loaded), so `MicCapture` must not multiply requests or hide
-  stalls. The first CoreAudio call (the device-change listener install, which
-  pays for HAL client initialisation) runs on the first-bind thread and
+  time is dominated by `coreaudiod` (observed in live runs on the maintainer's
+  machine, 2026-12-14/15 capturer logs, not guaranteed: requests waiting on one
+  global client lock; about 7 s when quiet, 12-40 s when loaded), so
+  `MicCapture` must not multiply requests or hide stalls. The first CoreAudio
+  call (the device-change listener install, which pays for HAL client
+  initialisation) runs on the first-bind thread and
   `start()` waits for it, logging every 5 s and failing the Start loudly at
   60 s, BEFORE the 5 s bind bound starts. The system tap is created only after
   `start()` returns; `start()` waits up to 60 s for the first CoreAudio call,
@@ -216,8 +218,10 @@ registry dep, not a git pin).
   Start), and the "still not bound" ERROR at about 75 s after it. That schedule
   holds while each retry is still running at the next tick; if retries fail fast
   and the first bind stays stuck, they land at about 15, 25 and 35 s and the
-  ERROR at about 45 s. A retry counts as in flight from the tick
-  that queues it, so a retry not yet running still holds the next tick. A bind
+  ERROR at about 45 s. The ERROR is not final: a bind still stuck in flight may
+  commit later. A retry counts as in flight from the tick that queues it, and
+  the first bind from before `start()`'s 5 s bind bound begins, so no tick can
+  miss a bind that has not started running yet. A bind
   launched while another has already committed returns before any HAL call.
   A first bind discarded as stale
   with no listener installed starts that retry loop at once (nothing else would

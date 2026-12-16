@@ -18,9 +18,10 @@ Annotated tags exist from `v0.9.0` forward.
 ### Fixed
 
 - **The capturer no longer adds load to a slow `coreaudiod` while starting the
-  mic, and a stalled first CoreAudio call is now visible.** Start could take
-  9-11 s and occasionally 36-40 s, with `coreaudiod` itself waiting on one
-  internal lock. The capturer now (a) installs its device-change listener, its
+  mic, and a stalled first CoreAudio call is now visible.** In live runs on the
+  maintainer's machine (2026-12-14/15 capturer logs) Start took 9-11 s and
+  occasionally 36-40 s, with `coreaudiod` itself waiting on one internal lock.
+  The capturer now (a) installs its device-change listener, its
   first CoreAudio call and the slow HAL client initialisation, on the bind thread
   and logs a WARNING every 5 s while it is pending (the Start fails loudly at
   60 s), instead of blocking the main thread silently; the system-audio start

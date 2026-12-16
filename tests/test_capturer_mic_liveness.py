@@ -59,12 +59,17 @@ def test_start_holds_for_the_first_coreaudio_call_before_the_bind_bound():
     # does not promise a hold it then abandons.
     cap = start.index("waited >= Self.halInitCapSec")
     assert cap < start.index("holding the system-audio")
-    # On the bind thread: install, THEN release the hold, THEN the tracked bind.
+    # On the bind thread: install, THEN register the first bind in flight, THEN
+    # release the hold, THEN run the bind under that token. Registered after the
+    # release, a pause there lets the 5 s bound expire and the first retry tick
+    # find no bind in flight and start one alongside it.
     assert (
         start.index("installDeviceListener()")
+        < start.index("let firstToken = registerBindLocked()")
         < start.index("halReady.signal()")
-        < start.index("runTrackedBind")
+        < start.index("runTrackedBind(token: firstToken)")
     )
+    assert start.count("registerBindLocked()") == 1
 
 
 def test_stale_first_bind_without_a_listener_starts_the_retry_loop():
@@ -142,8 +147,19 @@ def test_retry_tick_decides_from_one_bind_state_snapshot():
         assert state in snapshot, state
         # Not re-read outside the snapshot, where it could disagree with it.
         assert state not in retry[:lock] + retry[unlock:], state
-    # The final ERROR must not promise a rebind when no listener exists.
-    assert "no device-change listener" in retry
+    # The final ERROR must not promise a rebind when no listener exists, nor
+    # permanent silence: a bind stuck past stuckBindSec can still commit late.
+    error = retry[retry.index("case .exhausted(") : retry.index("case .retry(")]
+    assert '"ERROR mic: still not bound' in error
+    assert "no device-change listener" in error
+    assert "rest of the session" not in error
+    assert error.count("a bind still in flight completes") == 2
+    # One decision: the token is registered only in the branch that retries,
+    # after the settled, held and exhausted outcomes are ruled out.
+    retry_branch = snapshot.rindex("} else {")
+    assert snapshot.index("registerBindLocked()") > retry_branch
+    for outcome in ("tick = .settled", "tick = .held", "tick = .exhausted("):
+        assert snapshot.index(outcome) < retry_branch, outcome
 
 
 def test_retry_is_registered_in_flight_before_its_block_is_queued():
@@ -157,10 +173,10 @@ def test_retry_is_registered_in_flight_before_its_block_is_queued():
     assert retry.count("registerBindLocked()") == 1
     queued = retry[retry.index("DispatchQueue.global().async") :]
     assert "runTrackedBind(token: retryToken)" in queued
-    # The registered token is the one removed: no fresh registration for it,
-    # and removal on every exit.
+    # The registered token is the one removed: runTrackedBind never registers
+    # its own, and removes the caller's on every exit.
     tracked = _body(MIC, "    private func runTrackedBind<T>(")
-    assert "if let registered" in tracked
+    assert "registerBindLocked" not in tracked
     assert "inFlightBinds[token] = nil" in tracked[tracked.index("defer {") :]
 
 
@@ -168,7 +184,7 @@ def test_retry_bind_is_held_while_a_young_bind_is_still_running():
     """A slow-but-alive bind must not be duplicated (a second bind only queues on
     the same coreaudiod lock); a stuck one still gets its retry."""
     retry = _body(MIC, "    private func retryStalledBind(attempt: Int) {")
-    assert "youngestBindStart" in retry
+    assert "inFlightBinds.values.max()" in retry
     assert "stuckBindSec" in retry
     assert "scheduleStallRetry(attempt: attempt)" in retry  # held: same attempt
     assert "scheduleStallRetry(attempt: attempt + 1)" in retry  # retried: next
@@ -178,9 +194,7 @@ def test_retry_bind_is_held_while_a_young_bind_is_still_running():
     # The hold is judged BEFORE the exhaustion guard: after the last retry the
     # next tick finds that bind young, and must wait for it instead of logging
     # "still not bound" (ERROR at ~75 s, not ~65 s) while it may still commit.
-    assert retry.index("Self.stuckBindSec") < retry.index(
-        "guard attempt <= Self.maxStallRetries"
-    )
+    assert retry.index("tick = .held") < retry.index("attempt > Self.maxStallRetries")
 
 
 def test_late_announcements_and_torn_down_binds_are_dropped():
