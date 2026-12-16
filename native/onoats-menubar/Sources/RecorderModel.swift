@@ -695,8 +695,10 @@ final class RecorderModel: ObservableObject {
         guard canStart else { return }
         invalidateHeartbeatRecovery(resetBudget: true)
         pendingStartToken &+= 1
+        let directory = dataDirResolver()
+        refreshDirectoryDisplays(configured: directory)
         pendingStart = PendingStart(
-            token: pendingStartToken, directory: dataDirResolver(), seminar: seminarMode)
+            token: pendingStartToken, directory: directory, seminar: seminarMode)
         advancePendingStart()
     }
 
@@ -807,7 +809,8 @@ final class RecorderModel: ObservableObject {
         setControlAuthority(nil)
         seminarMode = seminar
         activeDataDir = pinned
-        refreshDirectoryDisplays(configured: pinned)
+        // `pinned` may predate a poll that read a newer configured directory.
+        refreshDirectoryDisplays(configured: nextDataDir)
         let attempt = ops.now()
         spawnedAt = attempt
         runLogReservationAttempted = true

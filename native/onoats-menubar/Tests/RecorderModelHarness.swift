@@ -2148,7 +2148,7 @@ private final class GatedSetFake: @unchecked Sendable {
 @MainActor
 private func makeAudioModel(
     _ root: URL, _ name: String, _ ops: FakeSystemOps, _ fake: GatedSetFake,
-    keep: MonitorBox? = nil
+    keep: MonitorBox? = nil, choice: DirectoryChoice? = nil
 ) -> RecorderModel {
     let defaults = UserDefaults(suiteName: "onoats.harness.audio-devices")!
     defaults.removePersistentDomain(forName: "onoats.harness.audio-devices")
@@ -2156,7 +2156,7 @@ private func makeAudioModel(
     let directory = root.appendingPathComponent(name)
     return RecorderModel(
         systemOps: ops, userDefaults: defaults,
-        resolveDataDir: { directory }, startPolling: true,
+        resolveDataDir: { choice?.url ?? directory }, startPolling: true,
         makeAudioMonitor: fakeMonitor(read: { fake.read() }, set: { fake.set($0) }, keep: keep))
 }
 
@@ -2182,6 +2182,37 @@ private func testStartWaitsForAPendingMicChange(_ root: URL) throws {
     _ = waitUntil(0.2) { false }
     try require(ops.requests.count == 1, "a double click spawned \(ops.requests.count) recorders")
     try require(model.flushNote == nil, "a confirmed mic change left a note: \(model.flushNote ?? "")")
+}
+
+/// A Start that waited records in the directory configured at its click, but
+/// leaves the next-recording directory a later poll read in place.
+@MainActor
+private func testWaitingStartKeepsTheNextDirectory(_ root: URL) throws {
+    let clicked = root.appendingPathComponent("audio-next-clicked")
+    let changed = root.appendingPathComponent("audio-next-changed")
+    let choice = DirectoryChoice(clicked)
+    let ops = FakeSystemOps()
+    let fake = GatedSetFake()
+    defer { fake.setGate.signal() }
+    let model = makeAudioModel(root, "audio-next", ops, fake, choice: choice)
+    try require(waitUntil(5) { model.audioDevicesLoaded }, "first snapshot never applied")
+
+    model.setMicDevice(AudioInputDevice(id: 9, name: "New"))
+    try require(waitUntil(5) { fake.setCalls == [9] }, "the set never started")
+    model.start()
+    try require(model.startDeferred && model.nextDataDir == clicked,
+                "the click did not wait, or did not show its directory as next")
+    choice.url = changed
+    model.refresh()
+    try require(model.startDeferred && model.nextDataDir == changed,
+                "the poll did not show the changed directory as next")
+    fake.setGate.signal()
+    try require(waitUntil(5) { ops.requests.count == 1 }, "the waiting Start never recorded")
+    try require(ops.requests[0].environment?[RecorderModel.dataDirEnvironment] == clicked.path
+                    && model.activeDataDir == clicked,
+                "the Start did not record in the directory of its click")
+    try require(model.nextDataDir == changed,
+                "the Start pinned the next directory back to \(model.nextDataDir.path)")
 }
 
 /// Waits WITHOUT running the main run loop, so main-queue work (a monitor's
@@ -4036,6 +4067,7 @@ struct RecorderModelHarness {
         try testSetMicDeviceUpdatesThePickerAtOnce(root)
         try testPickSurvivesAnAlreadyQueuedSnapshot(root)
         try testStartWaitsForAPendingMicChange(root)
+        try testWaitingStartKeepsTheNextDirectory(root)
         try testMicChangeResolutionStateSpace()
         try testDeferredStartStateSpace(root)
         try testDeferredStartLifecycleStateSpace(root)
