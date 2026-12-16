@@ -182,8 +182,11 @@ let nonce = argValue("--nonce") ?? environment["ONOATS_CAPTURER_NONCE"]
 let acceptTimeoutSeconds = Double(argValue("--accept-timeout-s") ?? "") ?? 30.0
 
 // SIGPIPE must never kill the process — a peer close surfaces as EPIPE from
-// write() and is handled as a normal terminal condition.
+// write() and is handled as a normal terminal condition. This stays ahead of
+// the first stderr write (the "launched" mark): a closed stderr pipe would
+// otherwise kill the process before it got here.
 signal(SIGPIPE, SIG_IGN)
+StartupClock.mark("launched")
 
 // App Nap defense (found the hard way): a windowless background process whose
 // main thread idles in dispatchMain() gets napped by macOS a few seconds in —
@@ -357,12 +360,15 @@ guard let micSocketPath, let systemSocketPath else {
 
 // MARK: - 1. mic grant (system-audio TCC surfaces at tap creation, step 2)
 
+StartupClock.mark("mic grant check begins")
 if !requestMicGrantBlocking() {
     logLine(
         "ERROR: microphone permission denied — the 'me' branch cannot capture. "
             + "Grant it in System Settings ▸ Privacy & Security ▸ Microphone.")
     exit(ExitCode.micDenied)
 }
+
+StartupClock.mark("mic grant check done")
 
 // MARK: - 2. system tap preflight (TCC-prompting call BEFORE any socket exists)
 
@@ -405,11 +411,13 @@ let micCapture = MicCapture { pcm, ns in
     micWriterBox.enqueue(pcm: pcm, capturedMonotonicNs: ns)
 }
 Teardown.shared.registerMic(micCapture)
+StartupClock.mark("mic start begins")
 do {
     try micCapture.start()
 } catch {
     fail(ExitCode.captureFailed, "mic capture: \(error)")
 }
+StartupClock.mark("mic start returned")
 
 let systemWriterBox = LateBoundWriter()
 let systemCapture = SystemCapture(
@@ -428,11 +436,14 @@ let systemCapture = SystemCapture(
 // socket creation, accept barrier, mic start) must find the system chain in
 // Teardown so the tap/aggregate are destroyed on the way out.
 Teardown.shared.registerSystem(systemCapture)
+StartupClock.mark("system start begins")
 do {
     try systemCapture.start()
 } catch {
     fail(ExitCode.systemAudioFailed, "system capture: \(error)")
 }
+
+StartupClock.mark("system start returned")
 
 // MARK: - 3. listening sockets (the supervisor waits on these)
 
@@ -446,6 +457,8 @@ do {
 } catch {
     fail(ExitCode.socketFailed, "creating sockets: \(error)")
 }
+
+StartupClock.mark("sockets listening")
 
 // MARK: - 4+5. startup barrier: accept both, handshake each as it arrives
 
@@ -489,6 +502,7 @@ systemWriterBox.attach(systemWriter)
 // Attach the mic writer last: mic frames begin streaming here (the mic
 // capture itself has been running since before the tap preflight).
 micWriterBox.attach(micWriter)
+StartupClock.mark("streaming (both writers attached)")
 
 // MARK: - signals → graceful teardown
 

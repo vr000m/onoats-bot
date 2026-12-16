@@ -1,4 +1,5 @@
 // onoats-capturer — shared helpers: logging, errors, exit codes, monotonic clock.
+// Depends on no other Sources file: a test compiles it standalone with swiftc.
 //
 // Production capturer for AUDIO_SOURCE=socket (wire contract v1,
 // docs/audio-socket-contract.md). Built from the recipe proven by the
@@ -8,8 +9,34 @@
 import Foundation
 import Darwin
 
+/// Local wall-clock `HH:MM:SS.mmm`, the same clock the supervisor's own log
+/// timestamps use, so a capturer line can be placed against `spawning capturer`.
+func clockStamp() -> String {
+    var tv = timeval()
+    gettimeofday(&tv, nil)
+    var secs = tv.tv_sec
+    var parts = tm()
+    localtime_r(&secs, &parts)
+    return String(
+        format: "%02d:%02d:%02d.%03d", Int(parts.tm_hour), Int(parts.tm_min),
+        Int(parts.tm_sec), Int(tv.tv_usec) / 1000)
+}
+
 func logLine(_ s: String) {
-    FileHandle.standardError.write(("onoats-capturer: " + s + "\n").data(using: .utf8)!)
+    writeStderrLine("onoats-capturer: " + clockStamp() + " " + s)
+}
+
+/// Startup stage marks: elapsed seconds since the first mark (the "launched"
+/// mark in main.swift, right after SIGPIPE is ignored; process start-up before
+/// it is not counted), so one log shows where the Start-to-streaming time goes.
+enum StartupClock {
+    private static let launchNs = MonotonicClock.nowNanos()
+
+    static func mark(_ stage: String) {
+        let launch = launchNs  // force the lazy init BEFORE reading "now"
+        let sec = Double(MonotonicClock.nowNanos() &- launch) / 1e9
+        logLine("startup: \(stage) (+\(String(format: "%.2f", sec))s)")
+    }
 }
 
 /// Machine-parseable event line for the supervisor's stderr reader
@@ -18,8 +45,42 @@ func logLine(_ s: String) {
 /// prologue), values are single tokens except a trailing `hint=` field, which
 /// consumes the rest of the line. One line per event; never multi-line.
 func emitEvent(_ type: String, _ fields: String = "") {
-    let line = "ONOATS-EVENT " + type + (fields.isEmpty ? "" : " " + fields) + "\n"
-    FileHandle.standardError.write(line.data(using: .utf8)!)
+    let line = "ONOATS-EVENT " + type + (fields.isEmpty ? "" : " " + fields)
+    writeStderrLine(line)
+}
+
+/// The only stderr writer. The supervisor splits stderr on newlines and parses
+/// any line that starts with the event prefix, and both log and event text can
+/// carry coreaudiod strings (device name/UID) holding any character, so the
+/// one-line guarantee is enforced here, not per caller.
+///
+/// A raw write(2), not FileHandle: with SIGPIPE ignored, a closed stderr pipe
+/// makes FileHandle raise an Objective-C exception that aborts the process,
+/// where write(2) just returns EPIPE and the line is dropped.
+private func writeStderrLine(_ text: String) {
+    let bytes = Array((singleLine(text) + "\n").utf8)
+    var offset = 0
+    while offset < bytes.count {
+        let n = bytes[offset...].withUnsafeBytes { write(STDERR_FILENO, $0.baseAddress, $0.count) }
+        if n > 0 {
+            offset += n
+        } else if n < 0 && errno == EINTR {
+            continue
+        } else {
+            return
+        }
+    }
+}
+
+/// Replaces every C0/DEL/C1 control character (newline, CR, ESC, NEL, …) with
+/// a space, so the text cannot start a second, forged line.
+private func singleLine(_ text: String) -> String {
+    var body = String.UnicodeScalarView()
+    for scalar in text.unicodeScalars {
+        let control = scalar.value < 0x20 || (0x7F...0x9F).contains(scalar.value)
+        body.append(control ? " " : scalar)
+    }
+    return String(body)
 }
 
 struct CapturerError: Error, CustomStringConvertible {

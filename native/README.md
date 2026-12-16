@@ -448,6 +448,31 @@ leftover taps) that no `onoats-*` aggregate or process tap survived:
 against the production binary's own subcommands — see the dev plans'
 manual-smoke checklists.)
 
+### Live-run check (startup, rebind and stall paths)
+
+The mic-startup tests (`tests/test_capturer_mic_liveness.py`) pin the source
+shape; they cannot make `coreaudiod` slow. `live_run_check.sh` is the manual
+evidence step, run from a local terminal:
+
+```sh
+./live_run_check.sh run                 # sign-cli, run `onoats bot` with this capturer, tee a log
+./live_run_check.sh report <logfile>    # which paths did that log exercise?
+```
+
+`run` builds only the capturer (never `setup-cli`, which re-points the installed
+`onoats` at this checkout). Speak, play audio, switch the default input a few
+times, then Ctrl-C. `report` prints the quiet-start offsets, then a HIT / `--`
+line for each path: bind, default-input rebind, slow bind steps, the 5 s stall
+WARNING, the slow first CoreAudio call, the retry hold, stall retries, the
+exhaustion ERROR, the 60 s cap, the no-listener retry, the slow-start status
+note and a clean shutdown, then lists any ERROR, Traceback or unexpected-exit
+lines under "problems" (the exhaustion ERROR also appears there when that path
+is hit). The slow paths only fire when the Start takes more
+than 5 s (connect AirPods, or play audio from several apps while starting); a
+`--` there means the path was not exercised, not that it passed. Last run
+2026-12-15: quiet start (0.35-0.79 s) and four input switches HIT; every slow
+path not exercised.
+
 ## History: Phase-4 Pre-req spikes (archived)
 
 A throwaway spike kit in `native/spike/` de-risked Phase 4 before any
