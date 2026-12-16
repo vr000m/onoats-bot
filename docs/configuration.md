@@ -297,7 +297,8 @@ approve it in **System Settings → Login Items** if macOS requires approval.
 ## Audio heartbeat
 
 The recorder warns when both audio branches stay silent for longer than a
-threshold. The default is 120 seconds. Set the threshold with `[tuning].audio_heartbeat_sec` or an environment variable. From
+threshold. The default is 120 seconds. Set the threshold with
+`[tuning].audio_heartbeat_sec` or an environment variable. From
 highest to lowest, the settings are:
 
 1. `ONOATS_AUDIO_HEARTBEAT_SEC`;

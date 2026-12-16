@@ -473,7 +473,7 @@ data-dir rule; making 0 disable the heartbeat; wiring `[tuning].silence_timeout_
 
 ### Test Results
 - PR 1 (Phases 1-3), 2026-12-15: full suite 10568 passed, 13 skipped, 2 deselected (the two `mlx_whisper` tests in `tests/test_stt_config_wiring.py` fail on `main` too, environmental). `ruff format`, `ruff check` and `scripts/check_review_markers.py` clean. Review-gauntlet ran 10 rounds and ended at its cap.
-- Phases 4-5 (PR 2), 2026-12-16: full suite 10696 passed, 13 skipped, 2 deselected; Swift harness ok; review-gauntlet on PR #50 in progress.
+- Phases 4-5 (PR 2), 2026-12-15: full suite 10696 passed, 13 skipped, 2 deselected; Swift harness ok; review-gauntlet on PR #50 in progress.
 
 ### Edge Cases Tested
 - Config missing, unreadable or invalid TOML; empty category list; `KODA_DATA_DIR` only; `XDG_DATA_HOME` set; `[storage].data_dir` with `~`, with a literal `'...'` string, and empty; config-only data dir reports a `config:` source; `--data-dir` with `--json`.
@@ -494,7 +494,7 @@ data-dir rule; making 0 disable the heartbeat; wiring `[tuning].silence_timeout_
 - `uv run ruff format`, `uv run ruff check`, `python3 scripts/check_review_markers.py` and the full suite pass for each PR; koda is sent the SHA, flag names and JSON shape per PR.
 - Code reviewed and approved; docs updated.
 
-<!-- reviewed: 2026-12-14 @ b8d6f9d8c3749165c92b59f198d812e2c1cc4d09 -->
+<!-- reviewed: 2026-12-14 @ 5194faad84a872728c31cc601234c6e1f55b9dea -->
 
 <!-- /review-plan writes the marker line above. Everything below is the workspace: edits here do NOT invalidate the marker. -->
 
