@@ -38,7 +38,8 @@ lexically normalised (symlinks NOT resolved), and ``agree`` compares paths in th
 form. ``--data-dir`` is the exception to ``~`` expansion: it is used as given, as
 ``status``, ``flush`` and ``stop`` use it, and only made absolute.
 ``recorder.stopped_at`` and each ``warning_at`` are ``null`` when the status file
-records no such time (a record from before the stamps, or a branch with none).
+records no such time (a record from before the stamps, or a branch with none);
+``recorder.stopped_at`` is also ``null`` while the recorder is running.
 """
 
 from __future__ import annotations

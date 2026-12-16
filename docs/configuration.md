@@ -309,10 +309,10 @@ highest to lowest, the settings are:
 A setting counts only when it is a finite number above zero. Otherwise the next
 setting applies, so `0` never disables the heartbeat: `onoats init` writes
 `audio_heartbeat_sec = 0.0` into a new config, and it means "use the default".
-On a rerun it keeps a numeric value already in the file (a non-numeric one
-becomes `0.0`), never the environment's. A
-value that is not a finite number logs one warning and is skipped. The recorder reads
-the threshold once at Start. A threshold at or above the silence timeout is
+On a rerun it keeps a number already in the file, including one the recorder
+skips (`nan`, `inf`, zero or negative), and turns a non-number into `0.0`. It
+never copies the environment's value. A value that is not a finite number logs
+one warning and is skipped. The recorder reads the threshold once at Start. A threshold at or above the silence timeout is
 clamped to half of it.
 
 `[tuning].silence_timeout_sec` is not read by the recorder; only the bare
