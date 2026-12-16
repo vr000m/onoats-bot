@@ -54,11 +54,20 @@ The gear opens:
 - diagnostics, the current run log, and the logs folder.
 
 Selecting a microphone changes the macOS system default input. The native
-capturer binds the system default at Start, so a Start right after a pick waits
-(up to 3 seconds) until macOS reports the picked microphone as the default. If
-macOS rejects the change, the recording starts on the previous microphone and
-the panel says so; if the change is not confirmed in time, the recording starts
-anyway and the panel says it may use the previous microphone. Settings displays
+capturer binds the system default at Start, so a Start made before macOS reports
+the picked microphone as the default waits (up to 3 seconds, showing
+"Starting…" in the panel and the menu-bar icon). That includes a change macOS
+accepted but has not applied yet: the picker then shows the microphone macOS
+still reports, and every Start waits until the change shows up. If you pick
+another microphone during the wait, the Start waits for that one instead. If
+macOS rejects the change (or switches to a different microphone first), the
+recording starts on the microphone macOS reports and the panel says the change
+failed; if the change is not confirmed in time, the recording starts anyway and
+the panel says it may use the previous microphone. The waiting Start records in
+the data directory that was configured when you clicked it, and if a recorder
+started there in the meantime (for example from the CLI) it shows that one
+instead of starting a second. Quit cancels a waiting Start, and Start stays
+unavailable while Quit waits for a Stop or Flush to finish. Settings displays
 both the default input and output so the next recording does not silently use
 the wrong device.
 

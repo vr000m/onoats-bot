@@ -170,15 +170,23 @@ enum AudioDevices {
     }
 }
 
-/// How a wait for the latest mic pick to reach the system ended.
+/// How the latest mic pick ended, as a Start waiting for it reports it.
 enum MicChangeOutcome: Equatable, Sendable {
-    /// A read after every set completed reports the picked device as the default
+    /// A read after the latest set reports the picked device as the default
     /// (or no pick was waiting to be confirmed).
     case confirmed
-    /// The latest pick's set returned an error: the previous default stays.
+    /// The latest set returned an error, or the default moved to a third device
+    /// before the pick showed: the pick did not take.
     case failed
-    /// Neither happened in time; the default may still be the previous device.
+    /// The Start's deadline passed first (the model's, never the monitor's).
     case timedOut
+}
+
+/// The latest pick and whether it is resolved: `outcome` is nil while the pick
+/// may still change the default (`.confirmed` or `.failed` otherwise).
+struct MicChangeStatus: Equatable, Sendable {
+    let epoch: Int
+    let outcome: MicChangeOutcome?
 }
 
 /// Keeps an `AudioDeviceSnapshot` current without ever touching CoreAudio on the
@@ -225,16 +233,23 @@ final class AudioDeviceMonitor: @unchecked Sendable {
     private var pickEpoch = 0
     private var started = false
     private var stopped = false
-    // Sets queued or running.
-    private var pendingSets = 0
-    // The latest pick's set, once it has run: what it asked for and whether
-    // CoreAudio accepted it. A set returning is not the change being applied
-    // (the HAL may apply it asynchronously), so waiters are settled by the first
-    // read that runs after every set, not by the set itself.
-    private var lastSet: (target: AudioObjectID, accepted: Bool)?
-    // True from a pick until a read after every set has settled it.
-    private var unconfirmed = false
-    private var settleWaiters: [UUID: @Sendable (MicChangeOutcome) -> Void] = [:]
+    /// The one record of whether the latest pick (`pickEpoch`) is resolved.
+    /// A set returning is not the change being applied (the HAL may apply it
+    /// asynchronously), so only reads after the latest set move it on.
+    private enum Resolution {
+        /// The latest pick's set is queued or running.
+        case setting
+        /// The latest set has returned; no read has run since.
+        case awaitingRead(target: AudioObjectID, accepted: Bool)
+        /// Accepted, but a read after the set still reported `from`. Stays
+        /// unresolved until a read reports `target` (applied late, as the
+        /// default-input listener reports it) or a third device (the default
+        /// moved elsewhere, so the pick did not take).
+        case awaitingVisibility(target: AudioObjectID, from: AudioObjectID)
+        case resolved(MicChangeOutcome)
+    }
+    private var resolution = Resolution.resolved(.confirmed)
+    private var resolveWaiters: [UUID: @Sendable () -> Void] = [:]
     private var listeners: [(address: AudioObjectPropertyAddress, block: AudioObjectPropertyListenerBlock)] = []
     private var fallbackTimer: DispatchSourceTimer?
 
@@ -315,28 +330,45 @@ final class AudioDeviceMonitor: @unchecked Sendable {
                 snapshot.micDevice = pinned.name
             }
             self.publish(snapshot)
-            let (ready, outcome) = self.settle(reportedDefault: reportedDefault)
-            for waiter in ready { waiter(outcome) }
+            for waiter in self.advance(reportedDefault: reportedDefault) { waiter() }
         }
     }
 
-    /// Settles the latest pick against a read that just published, if every set
-    /// had finished before that read started (`pendingSets` is raised at pick
-    /// time, so 0 here means no set is queued behind or ran during this read).
-    private func settle(
-        reportedDefault: AudioObjectID
-    ) -> ([@Sendable (MicChangeOutcome) -> Void], MicChangeOutcome) {
+    /// Moves the latest pick on by a read that just published. Reads and sets
+    /// share this serial queue, and a pick enters `.setting` before its set is
+    /// queued, so a read that ran before the latest set leaves it untouched.
+    /// Returns the waiters to wake if the pick is now resolved.
+    private func advance(reportedDefault: AudioObjectID) -> [@Sendable () -> Void] {
         lock.lock()
         defer { lock.unlock() }
-        guard pendingSets == 0, let lastSet, unconfirmed || !settleWaiters.isEmpty
-        else { return ([], .confirmed) }
-        unconfirmed = false
-        if !lastSet.accepted { return (takeWaitersLocked(), .failed) }
-        if reportedDefault == lastSet.target { return (takeWaitersLocked(), .confirmed) }
-        // Accepted but not visible yet: the picker now shows the real default, and
-        // a waiting Start keeps waiting for the default-input listener's read (or
-        // its timeout) rather than recording a device the user did not pick.
-        return ([], .confirmed)
+        // A failed default read proves nothing about the pick.
+        guard reportedDefault != kAudioObjectUnknown else { return [] }
+        switch resolution {
+        case .setting, .resolved:
+            return []
+        case .awaitingRead(let target, let accepted):
+            if !accepted {
+                resolution = .resolved(.failed)
+            } else if reportedDefault == target {
+                resolution = .resolved(.confirmed)
+            } else {
+                // The picker now shows the real default; a waiting Start keeps
+                // waiting for the default-input listener's read.
+                resolution = .awaitingVisibility(target: target, from: reportedDefault)
+                return []
+            }
+        case .awaitingVisibility(let target, let from):
+            if reportedDefault == target {
+                resolution = .resolved(.confirmed)
+            } else if reportedDefault != from {
+                resolution = .resolved(.failed)
+            } else {
+                return []
+            }
+        }
+        let waiters = Array(resolveWaiters.values)
+        resolveWaiters = [:]
+        return waiters
     }
 
     /// Set the system default input off the caller's thread, then refresh.
@@ -353,8 +385,7 @@ final class AudioDeviceMonitor: @unchecked Sendable {
         pickEpoch += 1
         let epoch = pickEpoch
         pinned = device
-        pendingSets += 1
-        unconfirmed = true
+        resolution = .setting
         lock.unlock()
         let id = device.id
         readQueue.async { [weak self] in
@@ -367,14 +398,13 @@ final class AudioDeviceMonitor: @unchecked Sendable {
             // Reads run in order on this queue, so every read that could still
             // describe the old default has already published (pinned) by now.
             // Only the latest pick unpins and records its result: an earlier pick
-            // (A, B, A) must not drop the pin or settle a Start while later sets
-            // are still queued.
+            // (A, B, A) must not drop the pin or resolve while later sets are
+            // still queued.
             self.lock.lock()
             if self.pickEpoch == epoch {
                 self.pinned = nil
-                self.lastSet = (id, accepted)
+                self.resolution = .awaitingRead(target: id, accepted: accepted)
             }
-            self.pendingSets -= 1
             self.lock.unlock()
             // Always queued behind this block, so it observes the set's effect.
             self.requestRefresh()
@@ -382,42 +412,39 @@ final class AudioDeviceMonitor: @unchecked Sendable {
         return epoch
     }
 
-    /// True from a pick until a read after its set confirms or refutes it.
-    var hasUnconfirmedChange: Bool {
+    /// The latest pick and its resolution. Never blocks on CoreAudio.
+    var micChange: MicChangeStatus {
         lock.lock()
         defer { lock.unlock() }
-        return pendingSets > 0 || unconfirmed
+        if case .resolved(let outcome) = resolution {
+            return MicChangeStatus(epoch: pickEpoch, outcome: outcome)
+        }
+        return MicChangeStatus(epoch: pickEpoch, outcome: nil)
     }
 
-    /// Calls `completion` once the latest pick is settled by a read that ran after
-    /// every set (`.confirmed` at once if nothing is unconfirmed; `.failed` if
-    /// that set returned an error), or with `.timedOut` after `timeout`.
-    /// Runs on an arbitrary thread; never blocks the caller.
-    func whenSetsSettle(
-        timeout: TimeInterval, _ completion: @escaping @Sendable (MicChangeOutcome) -> Void
-    ) {
+    /// Calls `wake` (on an arbitrary thread) once the latest pick, whichever it
+    /// is by then, is resolved: at once if it already is, returning nil. The
+    /// caller re-reads `micChange` to learn which pick and how; there is no
+    /// timeout here (the caller owns its deadline). Returns a key for
+    /// `cancelWake`.
+    @discardableResult
+    func whenMicChangeResolves(_ wake: @escaping @Sendable () -> Void) -> UUID? {
         lock.lock()
-        if pendingSets == 0 && !unconfirmed {
+        if case .resolved = resolution {
             lock.unlock()
-            completion(.confirmed)
-            return
+            wake()
+            return nil
         }
         let key = UUID()
-        settleWaiters[key] = completion
+        resolveWaiters[key] = wake
         lock.unlock()
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeout) { [weak self] in
-            guard let self else { return }
-            self.lock.lock()
-            let waiter = self.settleWaiters.removeValue(forKey: key)
-            self.lock.unlock()
-            waiter?(.timedOut)
-        }
+        return key
     }
 
-    private func takeWaitersLocked() -> [@Sendable (MicChangeOutcome) -> Void] {
-        let waiters = Array(settleWaiters.values)
-        settleWaiters = [:]
-        return waiters
+    func cancelWake(_ key: UUID) {
+        lock.lock()
+        resolveWaiters[key] = nil
+        lock.unlock()
     }
 
     private func installObservers() {

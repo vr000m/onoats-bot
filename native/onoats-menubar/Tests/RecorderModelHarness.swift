@@ -1883,14 +1883,37 @@ private func testModelReadsAudioDevicesOffTheMainActor(_ root: URL) throws {
     try require(!probe.readOnMainThread, "CoreAudio was read on the main thread")
 
     // The 1 s lifecycle poll must not touch CoreAudio at all, through the
-    // injected reader OR directly: AudioDevices counts every round trip.
+    // injected reader OR directly: AudioDevices counts every round trip. Cover
+    // the timer's own entry point (`refreshInBackground`, both the off-main
+    // gather and its main-actor apply) as well as the inline `refresh()`.
+    final class Gathers: @unchecked Sendable {
+        let lock = NSLock()
+        private var count = 0
+        var calls: Int { lock.lock(); defer { lock.unlock() }; return count }
+        func note() { lock.lock(); count += 1; lock.unlock() }
+    }
+    let gathers = Gathers()
+    ops.background = RefreshReader(
+        readData: { url, _ in
+            if url.lastPathComponent == "onoats.pid" { gathers.note() }  // once per gather
+            return nil
+        },
+        processIsAlive: { _ in false }, commandLine: { _ in .absent })
+    try require(ops.scheduledIntervals.first == 1.0, "the lifecycle poll is not the first timer")
     let before = probe.calls
     let direct = AudioDevices.coreAudioCallCount
     for _ in 0..<5 { model.refresh() }
+    for round in 1...3 {
+        ops.pollActions[0]()  // the 1 s timer tick
+        try require(waitUntil(5) { gathers.calls >= round }, "the background poll never gathered")
+        _ = waitUntil(0.1) { false }  // let its main-actor apply run
+    }
+    ops.background = nil
+    ops.pollActions[0]()  // a tick without a background reader polls inline
     _ = waitUntil(0.2) { false }
-    try require(probe.calls == before, "refresh() read CoreAudio again")
+    try require(probe.calls == before, "the lifecycle poll read CoreAudio again")
     try require(AudioDevices.coreAudioCallCount == direct,
-                "refresh() called AudioDevices directly (main-actor CoreAudio)")
+                "the lifecycle poll called AudioDevices directly (main-actor CoreAudio)")
     // Prove the counter can fail: a real read must move it.
     _ = AudioDevices.inputDevices()
     try require(AudioDevices.coreAudioCallCount > direct, "the CoreAudio call counter is dead")
@@ -2098,7 +2121,8 @@ private func testStartWaitsForAPendingMicChange(_ root: URL) throws {
     model.start()
     _ = waitUntil(0.3) { false }
     try require(ops.requests.isEmpty, "Start spawned before the mic change reached the system")
-    try require(model.startDeferred && !model.canStart, "a deferred Start still offered Start")
+    try require(model.startDeferred && !model.canStart && model.displayState == .starting,
+                "a deferred Start still offered Start, or did not read as Starting")
     model.start()  // a second click while deferred must not queue another spawn
     fake.setGate.signal()
     try require(waitUntil(5) { ops.requests.count == 1 && !model.startDeferred },
@@ -2108,219 +2132,471 @@ private func testStartWaitsForAPendingMicChange(_ root: URL) throws {
     try require(model.flushNote == nil, "a confirmed mic change left a note: \(model.flushNote ?? "")")
 }
 
-/// The monitor settles a pick only on a read that ran after every set: a set
-/// returning is not the change being applied, and a rejected set never is.
-private func testMicChangeSettlesOnAReadAfterTheSet() throws {
-    final class Fake: @unchecked Sendable {
-        let lock = NSLock()
-        let readGate = DispatchSemaphore(value: 0)
-        private var current: AudioObjectID = 1
-        private var reads = 0
-        private var blockReads = false
-        let accepts: Bool
-        let applies: Bool
-        init(accepts: Bool, applies: Bool) { self.accepts = accepts; self.applies = applies }
-        var readCount: Int { lock.lock(); defer { lock.unlock() }; return reads }
-        func holdReads(_ hold: Bool) { lock.lock(); blockReads = hold; lock.unlock() }
-        func changeDefaultElsewhere(_ id: AudioObjectID) { lock.lock(); current = id; lock.unlock() }
-        func read() -> AudioDeviceSnapshot {
-            lock.lock(); reads += 1; let hold = blockReads; lock.unlock()
-            if hold { _ = readGate.wait(timeout: .now() + 10) }
-            lock.lock(); let now = current; lock.unlock()
-            return AudioDeviceSnapshot(
-                micDevice: "mic-\(now)", outputDevice: "out",
-                inputDevices: [AudioInputDevice(id: 1, name: "Old"), AudioInputDevice(id: 9, name: "New")],
-                defaultInputID: now)
-        }
-        func set(_ id: AudioObjectID) -> Bool {
-            lock.lock(); defer { lock.unlock() }
-            if accepts && applies { current = id }
-            return accepts
-        }
+/// Waits WITHOUT running the main run loop, so main-queue work (a monitor's
+/// queued snapshot or wake) stays queued while the condition is reached.
+private func park(_ timeout: TimeInterval, _ condition: () -> Bool) -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while !condition() {
+        if Date() > deadline { return false }
+        Thread.sleep(forTimeInterval: 0.002)
     }
-    final class Result: @unchecked Sendable {
-        let lock = NSLock()
-        private var stored: MicChangeOutcome?
-        var value: MicChangeOutcome? { lock.lock(); defer { lock.unlock() }; return stored }
-        func set(_ outcome: MicChangeOutcome) { lock.lock(); stored = outcome; lock.unlock() }
+    return true
+}
+
+/// A system default input driven step by step: sets and reads can each be
+/// held, each target has its own set result, and the default can move later
+/// (the HAL applying a set late, or another app changing it).
+private final class ScriptedMic: @unchecked Sendable {
+    let lock = NSLock()
+    let setGate = DispatchSemaphore(value: 0)
+    let readGate = DispatchSemaphore(value: 0)
+    private var current: AudioObjectID = 1
+    private var rules: [AudioObjectID: (accepts: Bool, applies: Bool)] = [:]
+    private var holdingSets = false
+    private var holdingReads = false
+    private var unknownNext = false
+    private var counts = (setsEntered: 0, setsDone: 0, readsEntered: 0, readsDone: 0)
+    func rule(_ id: AudioObjectID, accepts: Bool, applies: Bool) {
+        lock.lock(); rules[id] = (accepts, applies); lock.unlock()
     }
-    // (set accepted, set visible to reads, default changes later as the HAL
-    // listener would report, expected outcome)
-    let cells: [(Bool, Bool, Bool, MicChangeOutcome)] = [
-        (true, true, false, .confirmed),
-        (false, true, false, .failed),
-        (true, false, false, .timedOut),
-        (true, false, true, .confirmed),
+    func holdSets(_ hold: Bool) { lock.lock(); holdingSets = hold; lock.unlock() }
+    func holdReads(_ hold: Bool) { lock.lock(); holdingReads = hold; lock.unlock() }
+    func moveDefault(to id: AudioObjectID) { lock.lock(); current = id; lock.unlock() }
+    func reportUnknownOnce() { lock.lock(); unknownNext = true; lock.unlock() }
+    var setsEntered: Int { lock.lock(); defer { lock.unlock() }; return counts.setsEntered }
+    var setsDone: Int { lock.lock(); defer { lock.unlock() }; return counts.setsDone }
+    var readsEntered: Int { lock.lock(); defer { lock.unlock() }; return counts.readsEntered }
+    var readsDone: Int { lock.lock(); defer { lock.unlock() }; return counts.readsDone }
+    func read() -> AudioDeviceSnapshot {
+        lock.lock(); counts.readsEntered += 1; let hold = holdingReads; lock.unlock()
+        if hold { _ = readGate.wait(timeout: .now() + 10) }
+        lock.lock()
+        let id = unknownNext ? AudioObjectID(kAudioObjectUnknown) : current
+        unknownNext = false
+        counts.readsDone += 1
+        lock.unlock()
+        let devices = [
+            AudioInputDevice(id: 1, name: "Old"), AudioInputDevice(id: 5, name: "Other"),
+            AudioInputDevice(id: 9, name: "New"),
+        ]
+        return AudioDeviceSnapshot(
+            micDevice: devices.first { $0.id == id }?.name ?? "?", outputDevice: "out",
+            inputDevices: devices, defaultInputID: id)
+    }
+    func set(_ id: AudioObjectID) -> Bool {
+        lock.lock(); counts.setsEntered += 1; let hold = holdingSets; lock.unlock()
+        if hold { _ = setGate.wait(timeout: .now() + 10) }
+        lock.lock(); defer { lock.unlock() }
+        let rule = rules[id] ?? (accepts: true, applies: true)
+        if rule.accepts && rule.applies { current = id }
+        counts.setsDone += 1
+        return rule.accepts
+    }
+    /// A cell's cleanup: nothing may stay blocked on the monitor's queue.
+    func releaseAll() {
+        holdSets(false)
+        holdReads(false)
+        for _ in 0..<4 { setGate.signal(); readGate.signal() }
+    }
+}
+
+private final class WakeCount: @unchecked Sendable {
+    let lock = NSLock()
+    private var value = 0
+    var count: Int { lock.lock(); defer { lock.unlock() }; return value }
+    func add() { lock.lock(); value += 1; lock.unlock() }
+}
+
+/// Every read requested so far has published and moved the pick on: the
+/// monitor's queue is serial, and a read requested now runs after them.
+private func drainReads(_ monitor: AudioDeviceMonitor, _ mic: ScriptedMic) throws {
+    let done = mic.readsDone
+    monitor.requestRefresh()
+    try require(park(2) { mic.readsDone > done }, "a requested read never ran")
+    Thread.sleep(forTimeInterval: 0.05)  // its resolution step runs right after it returns
+}
+
+/// The monitor's one record of whether the latest pick is resolved, across set
+/// results and what later reads report. A set returning resolves nothing; an
+/// accepted pick that a read does not show yet stays unresolved (a Start must
+/// still wait) until a read shows it, or shows the default moved elsewhere.
+private func testMicChangeResolutionStateSpace() throws {
+    enum Later { case nothing, sameDefaultAgain, applied, movedElsewhere, unknownThenApplied }
+    let cells: [(accepts: Bool, applies: Bool, later: Later,
+                 afterRead: MicChangeOutcome?, final: MicChangeOutcome?)] = [
+        (true, true, .nothing, .confirmed, .confirmed),
+        (false, false, .nothing, .failed, .failed),
+        (true, false, .sameDefaultAgain, nil, nil),
+        (true, false, .applied, nil, .confirmed),
+        (true, false, .movedElsewhere, nil, .failed),
+        (true, false, .unknownThenApplied, nil, .confirmed),
     ]
-    for (accepts, applies, appliedLater, expected) in cells {
-        let cell = "accepts=\(accepts) applies=\(applies) appliedLater=\(appliedLater)"
-        let fake = Fake(accepts: accepts, applies: applies)
+    for c in cells {
+        let cell = "accepts=\(c.accepts) applies=\(c.applies) later=\(c.later)"
+        let mic = ScriptedMic()
+        defer { mic.releaseAll() }
+        mic.rule(9, accepts: c.accepts, applies: c.applies)
         let monitor = AudioDeviceMonitor(
-            read: { fake.read() }, observeSystem: false, setDefault: { fake.set($0) }
+            read: { mic.read() }, observeSystem: false, setDefault: { mic.set($0) }
         ) { _ in }
         monitor.start()
-        try require(waitUntil(2) { fake.readCount == 1 }, "first read never ran (\(cell))")
-        _ = waitUntil(0.1) { false }
-        fake.holdReads(true)
-        monitor.setDefaultInput(AudioInputDevice(id: 9, name: "New"))
-        // The set has returned and its follow-up read is now held.
-        try require(waitUntil(2) { fake.readCount == 2 }, "no read followed the set (\(cell))")
-        try require(monitor.hasUnconfirmedChange,
-                    "a returned set counted as confirmed before any read (\(cell))")
-        let result = Result()
-        monitor.whenSetsSettle(timeout: 1.0) { result.set($0) }
-        _ = waitUntil(0.2) { false }
-        try require(result.value == nil,
-                    "settled as \(String(describing: result.value)) before the post-set read (\(cell))")
-        fake.holdReads(false)
-        fake.readGate.signal()
-        if appliedLater {
-            _ = waitUntil(0.2) { false }
-            fake.changeDefaultElsewhere(9)
-            monitor.requestRefresh()  // what the default-input listener does
+        try require(park(2) { mic.readsDone == 1 }, "first read never ran (\(cell))")
+        try drainReads(monitor, mic)
+        try require(monitor.micChange == MicChangeStatus(epoch: 0, outcome: .confirmed),
+                    "with no pick the change did not read as resolved (\(cell))")
+        mic.holdReads(true)
+        let readsBefore = mic.readsEntered
+        let epoch = monitor.setDefaultInput(AudioInputDevice(id: 9, name: "New"))
+        try require(park(2) { mic.setsDone == 1 && mic.readsEntered > readsBefore },
+                    "no read followed the set (\(cell))")
+        try require(monitor.micChange == MicChangeStatus(epoch: epoch, outcome: nil),
+                    "a returned set counted as resolved before any read (\(cell))")
+        let wakes = WakeCount()
+        try require(monitor.whenMicChangeResolves { wakes.add() } != nil,
+                    "an unresolved pick woke a waiter at once (\(cell))")
+        let readsDone = mic.readsDone
+        mic.holdReads(false)
+        mic.readGate.signal()
+        try require(park(2) { mic.readsDone > readsDone }, "the post-set read never ran (\(cell))")
+        Thread.sleep(forTimeInterval: 0.05)
+        try require(monitor.micChange.outcome == c.afterRead,
+                    "after the post-set read: \(String(describing: monitor.micChange.outcome)) (\(cell))")
+        try require(wakes.count == (c.afterRead == nil ? 0 : 1),
+                    "woken \(wakes.count) times by the post-set read (\(cell))")
+        switch c.later {
+        case .nothing:
+            break
+        case .sameDefaultAgain:  // device-list events and the fallback timer
+            try drainReads(monitor, mic)
+            try drainReads(monitor, mic)
+        case .applied:  // the default-input listener's read
+            mic.moveDefault(to: 9)
+            try drainReads(monitor, mic)
+        case .movedElsewhere:
+            mic.moveDefault(to: 5)
+            try drainReads(monitor, mic)
+        case .unknownThenApplied:
+            mic.reportUnknownOnce()
+            try drainReads(monitor, mic)
+            try require(monitor.micChange.outcome == nil,
+                        "an unreadable default resolved the pick (\(cell))")
+            mic.moveDefault(to: 9)
+            try drainReads(monitor, mic)
         }
-        try require(waitUntil(3) { result.value != nil }, "never settled (\(cell))")
-        try require(result.value == expected,
-                    "settled as \(String(describing: result.value)), expected \(expected) (\(cell))")
-        try require(!monitor.hasUnconfirmedChange, "still unconfirmed after settling (\(cell))")
+        try require(monitor.micChange == MicChangeStatus(epoch: epoch, outcome: c.final),
+                    "final \(monitor.micChange), expected \(String(describing: c.final)) (\(cell))")
+        try require(wakes.count == (c.final == nil ? 0 : 1),
+                    "a resolution must wake each waiter exactly once, got \(wakes.count) (\(cell))")
+        if c.final != nil {
+            let late = WakeCount()
+            try require(monitor.whenMicChangeResolves { late.add() } == nil && late.count == 1,
+                        "a waiter registered after the resolution was not woken at once (\(cell))")
+        } else {
+            let cancelled = WakeCount()
+            if let key = monitor.whenMicChangeResolves({ cancelled.add() }) {
+                monitor.cancelWake(key)
+            }
+            mic.moveDefault(to: 9)
+            try drainReads(monitor, mic)
+            try require(monitor.micChange.outcome == .confirmed && wakes.count == 1
+                            && cancelled.count == 0,
+                        "late apply: \(monitor.micChange) wakes \(wakes.count) "
+                            + "cancelled \(cancelled.count) (\(cell))")
+        }
         monitor.stop()
     }
+
+    // An earlier pick's set returning never resolves a later pick.
+    let mic = ScriptedMic()
+    defer { mic.releaseAll() }
+    let monitor = AudioDeviceMonitor(
+        read: { mic.read() }, observeSystem: false, setDefault: { mic.set($0) }
+    ) { _ in }
+    monitor.start()
+    try require(park(2) { mic.readsDone == 1 }, "first read never ran (overtaken pick)")
+    mic.holdSets(true)
+    let first = monitor.setDefaultInput(AudioInputDevice(id: 9, name: "New"))
+    try require(park(2) { mic.setsEntered == 1 }, "the first set never started")
+    let second = monitor.setDefaultInput(AudioInputDevice(id: 5, name: "Other"))
+    mic.setGate.signal()
+    try require(park(2) { mic.setsDone == 1 }, "the first set never returned")
+    Thread.sleep(forTimeInterval: 0.05)
+    try require(first < second && monitor.micChange == MicChangeStatus(epoch: second, outcome: nil),
+                "an earlier pick's set resolved a later pick: \(monitor.micChange)")
+    mic.holdSets(false)
+    mic.setGate.signal()
+    try require(park(2) { monitor.micChange.outcome != nil }, "the later pick never resolved")
+    try require(monitor.micChange == MicChangeStatus(epoch: second, outcome: .confirmed),
+                "the later pick resolved as \(monitor.micChange)")
+    monitor.stop()
 }
 
-/// What a deferred Start does for each way the mic change can end.
 @MainActor
-private func testDeferredStartOutcomeStateSpace(_ root: URL) throws {
-    // (set accepted, set visible to reads, set returns at all, expected note)
-    let cells: [(Bool, Bool, Bool, String?)] = [
-        (true, true, true, nil),
-        (false, true, true, "microphone change failed"),
-        (true, false, true, "may use the previous microphone"),
-        (true, true, false, "may use the previous microphone"),
-    ]
-    for (index, (accepts, applies, returns, note)) in cells.enumerated() {
-        let cell = "accepts=\(accepts) applies=\(applies) returns=\(returns)"
-        let ops = FakeSystemOps()
-        let fake = GatedSetFake()
-        fake.configure(accepts: accepts, applies: applies)
-        defer { fake.setGate.signal() }
-        let model = makeAudioModel(root, "audio-start-outcome-\(index)", ops, fake)
-        model.micChangeWait = 0.5
-        try require(waitUntil(5) { model.audioDevicesLoaded }, "first snapshot never applied")
-        model.setMicDevice(AudioInputDevice(id: 9, name: "New"))
-        try require(waitUntil(5) { fake.setCalls == [9] }, "the set never started (\(cell))")
-        model.start()
-        try require(model.startDeferred, "Start did not defer behind the pending set (\(cell))")
-        if returns { fake.setGate.signal() }
-        try require(waitUntil(5) { ops.requests.count == 1 && !model.startDeferred },
-                    "the deferred Start never recorded (\(cell))")
-        if let note {
-            try require(model.flushNote?.contains(note) == true,
-                        "expected a note containing '\(note)' (\(cell)), got \(model.flushNote ?? "nil")")
-        } else {
-            try require(model.flushNote == nil,
-                        "a confirmed change left a note (\(cell)): \(model.flushNote ?? "")")
+private func makeScriptedModel(
+    _ ops: FakeSystemOps, _ mic: ScriptedMic, _ directory: DirectoryChoice, keep: MonitorBox
+) -> RecorderModel {
+    let defaults = UserDefaults(suiteName: "onoats.harness.audio-devices")!
+    defaults.removePersistentDomain(forName: "onoats.harness.audio-devices")
+    defaults.set("/fake/onoats", forKey: "cliPath")
+    return RecorderModel(
+        systemOps: ops, userDefaults: defaults,
+        resolveDataDir: { directory.url }, startPolling: true,
+        makeAudioMonitor: fakeMonitor(read: { mic.read() }, set: { mic.set($0) }, keep: keep))
+}
+
+private func requireMicNote(
+    _ note: String?, _ outcome: MicChangeOutcome, _ cell: String
+) throws {
+    switch outcome {
+    case .confirmed:
+        try require(note == nil, "a confirmed change left a note (\(cell)): \(note ?? "")")
+    case .failed:
+        try require(note?.contains("microphone change failed") == true,
+                    "expected the failed-change note (\(cell)), got \(note ?? "nil")")
+    case .timedOut:
+        try require(note?.contains("may use the previous microphone") == true,
+                    "expected the not-confirmed note (\(cell)), got \(note ?? "nil")")
+    }
+}
+
+private enum PickResult: CaseIterable { case visible, late, never, failed, hang }
+private enum NewerPick: CaseIterable { case none, confirming, failing }
+private enum StartTiming: CaseIterable {
+    case beforeSetReturns, afterSetBeforeRead, afterNotVisibleRead, afterResolved
+}
+
+/// What a Start does for every way the mic change can go: pick A's set result
+/// x a newer pick B made during the wait x when Start is clicked. The newer
+/// pick always lands in the race that lost B's failure before: A resolves and
+/// its wake is queued on the main queue, then B is picked and resolves, all
+/// before the main queue runs. The deadline is the model's SystemOps one-shot.
+@MainActor
+private func testDeferredStartStateSpace(_ root: URL) throws {
+    var index = 0
+    for result in PickResult.allCases {
+        for newer in NewerPick.allCases {
+            for timing in StartTiming.allCases {
+                if timing == .afterSetBeforeRead && result == .hang { continue }
+                if timing == .afterNotVisibleRead && result != .late && result != .never { continue }
+                if timing == .afterResolved
+                    && ((result != .visible && result != .failed) || newer != .none) { continue }
+                index += 1
+                try deferredStartCell(root, index, result, newer, timing)
+            }
+        }
+    }
+    try require(index == 35, "the state space shrank to \(index) cells")
+}
+
+@MainActor
+private func deferredStartCell(
+    _ root: URL, _ index: Int, _ result: PickResult, _ newer: NewerPick, _ timing: StartTiming
+) throws {
+    let cell = "A=\(result) B=\(newer) Start=\(timing)"
+    let ops = FakeSystemOps()
+    let mic = ScriptedMic()
+    defer { mic.releaseAll() }
+    let box = MonitorBox()
+    let directory = DirectoryChoice(root.appendingPathComponent("mic-start-\(index)"))
+    let model = makeScriptedModel(ops, mic, directory, keep: box)
+    try require(waitUntil(5) { model.audioDevicesLoaded }, "first snapshot never applied (\(cell))")
+    guard let monitor = box.monitor else { throw HarnessFailure(description: "no monitor") }
+    mic.rule(9, accepts: result != .failed, applies: result == .visible || result == .hang)
+    mic.rule(5, accepts: newer != .failing, applies: true)
+    mic.holdSets(timing == .beforeSetReturns || timing == .afterSetBeforeRead || result == .hang)
+    let readsBeforePick = mic.readsDone
+    let enteredBeforePick = mic.readsEntered
+    model.setMicDevice(AudioInputDevice(id: 9, name: "New"))
+    try require(park(2) { mic.setsEntered == 1 }, "the set never started (\(cell))")
+    switch timing {
+    case .beforeSetReturns:
+        break
+    case .afterSetBeforeRead:
+        mic.holdReads(true)
+        mic.holdSets(false)
+        mic.setGate.signal()
+        try require(park(2) { mic.setsDone == 1 && mic.readsEntered > enteredBeforePick },
+                    "the post-set read never started (\(cell))")
+    case .afterNotVisibleRead:
+        try require(park(2) { mic.setsDone == 1 && mic.readsDone > readsBeforePick },
+                    "the post-set read never ran (\(cell))")
+        Thread.sleep(forTimeInterval: 0.05)
+        try require(monitor.micChange.outcome == nil,
+                    "a read not showing the pick resolved it (\(cell))")
+    case .afterResolved:
+        try require(park(2) { monitor.micChange.outcome != nil }, "the pick never resolved (\(cell))")
+    }
+    model.start()
+    if timing == .afterResolved {
+        try require(ops.requests.count == 1 && !model.startDeferred && model.flushNote == nil,
+                    "a Start after the pick resolved did not record at once, unnoted (\(cell))")
+        return
+    }
+    try require(ops.requests.isEmpty && model.startDeferred && !model.canStart
+                    && model.state == .stopped && model.displayState == .starting,
+                "Start did not wait for the unresolved pick, shown as Starting (\(cell))")
+    try require(ops.oneShotActions.count == 1 && ops.oneShotActions[0].0 == model.micChangeWait,
+                "the deadline was not scheduled through SystemOps (\(cell))")
+    let deadline = ops.oneShotActions[0].1
+
+    // Let pick A run its course.
+    let readsBeforeRelease = mic.readsDone
+    switch timing {
+    case .beforeSetReturns where result != .hang:
+        mic.holdSets(false)
+        mic.setGate.signal()
+    case .afterSetBeforeRead:
+        mic.holdReads(false)
+        mic.readGate.signal()
+    default:
+        break
+    }
+    if result == .late {
+        // The post-set read still reports the old default; the HAL applies the
+        // set later and the default-input listener reads again.
+        if timing != .afterNotVisibleRead {
+            try require(park(2) { mic.readsDone > readsBeforeRelease },
+                        "the post-set read never ran (\(cell))")
+        }
+        _ = waitUntil(0.2) { false }
+        try require(ops.requests.isEmpty && model.startDeferred,
+                    "Start recorded while the accepted pick was not visible yet (\(cell))")
+        mic.moveDefault(to: 9)
+        monitor.requestRefresh()
+    }
+    if newer != .none {
+        if result != .never && result != .hang {
+            try require(park(2) { monitor.micChange.outcome != nil }, "pick A never resolved (\(cell))")
+        }
+        model.setMicDevice(AudioInputDevice(id: 5, name: "Other"))
+        if result != .hang {
+            try require(park(2) { monitor.micChange.epoch == 2 && monitor.micChange.outcome != nil },
+                        "pick B never resolved (\(cell))")
+        }
+    }
+    let expected: MicChangeOutcome
+    switch (result, newer) {
+    case (.hang, _): expected = .timedOut
+    case (_, .confirming): expected = .confirmed
+    case (_, .failing): expected = .failed
+    case (.never, .none): expected = .timedOut
+    case (.failed, .none): expected = .failed
+    default: expected = .confirmed
+    }
+    if expected == .timedOut {
+        _ = waitUntil(0.3) { false }
+        try require(ops.requests.isEmpty && model.startDeferred,
+                    "Start recorded before its deadline with the pick unresolved (\(cell))")
+        try ops.fireNextOneShot()
+    } else {
+        try require(waitUntil(5) { !model.startDeferred }, "the waiting Start never decided (\(cell))")
+        try require(deadline.cancelled, "a decided Start left its deadline armed (\(cell))")
+    }
+    try require(ops.requests.count == 1 && !model.startDeferred && model.displayState == .starting,
+                "expected one recorder starting (\(cell)), got \(ops.requests.count) \(model.displayState)")
+    try requireMicNote(model.flushNote, expected, cell)
+}
+
+private enum RecorderDuringWait: CaseIterable { case stopped, appears, owned }
+
+/// The rest of the Start's world while it waits: the recorder (none, a CLI one
+/// that appears in the launch directory, or ours already running), Quit (none,
+/// or waiting for a helper), and the configured data directory (unchanged, or
+/// changed during the wait), for a pick that resolves and one that times out.
+@MainActor
+private func testDeferredStartLifecycleStateSpace(_ root: URL) throws {
+    var index = 0
+    for resolves in [true, false] {
+        for recorder in RecorderDuringWait.allCases {
+            for quit in [false, true] {
+                for directoryChanges in [false, true] {
+                    index += 1
+                    try lifecycleCell(root, index, resolves, recorder, quit, directoryChanges)
+                }
+            }
         }
     }
 }
 
-/// A pick made after the first pick settled, but before that outcome reached the
-/// main queue, must be waited for too: the waiter was already taken.
 @MainActor
-private func testDeferredStartWaitsForANewerPick(_ root: URL) throws {
+private func lifecycleCell(
+    _ root: URL, _ index: Int, _ resolves: Bool, _ recorder: RecorderDuringWait,
+    _ quit: Bool, _ directoryChanges: Bool
+) throws {
+    let cell = "resolves=\(resolves) recorder=\(recorder) quit=\(quit) dirChanges=\(directoryChanges)"
     let ops = FakeSystemOps()
-    let fake = GatedSetFake()
+    let mic = ScriptedMic()
+    defer { mic.releaseAll() }
     let box = MonitorBox()
-    defer { fake.setGate.signal(); fake.setGate.signal() }
-    let model = makeAudioModel(root, "audio-start-newer-pick", ops, fake, keep: box)
-    try require(waitUntil(5) { model.audioDevicesLoaded }, "first snapshot never applied")
-    model.setMicDevice(AudioInputDevice(id: 9, name: "New"))
-    try require(waitUntil(5) { fake.setCalls == [9] }, "the first set never started")
-    model.start()
-    try require(model.startDeferred, "Start did not defer behind the pending set")
+    let launch = root.appendingPathComponent("mic-life-\(index)-a")
+    let directory = DirectoryChoice(launch)
+    let model = makeScriptedModel(ops, mic, directory, keep: box)
+    try require(waitUntil(5) { model.audioDevicesLoaded }, "first snapshot never applied (\(cell))")
     guard let monitor = box.monitor else { throw HarnessFailure(description: "no monitor") }
-    // Park the main thread so the first pick's outcome is queued, not delivered,
-    // when the second pick lands.
-    fake.setGate.signal()
-    let deadline = Date().addingTimeInterval(5)
-    while monitor.hasUnconfirmedChange && Date() < deadline { Thread.sleep(forTimeInterval: 0.002) }
-    try require(!monitor.hasUnconfirmedChange, "the first pick never settled")
-    Thread.sleep(forTimeInterval: 0.05)
-    model.setMicDevice(AudioInputDevice(id: 5, name: "Other"))
-    _ = waitUntil(0.3) { false }
-    try require(ops.requests.isEmpty && model.startDeferred,
-                "the deferred Start recorded while a newer mic change was still pending")
-    fake.setGate.signal()
-    try require(waitUntil(5) { ops.requests.count == 1 && !model.startDeferred },
-                "Start did not proceed once the newer change landed")
-    try require(fake.setCalls == [9, 5] && model.flushNote == nil,
-                "unexpected sets \(fake.setCalls) or note \(model.flushNote ?? "nil")")
-}
-
-/// Quit can stay pending behind a Flush helper; a Start deferred behind a mic
-/// change must not spawn a recorder Quit never asked to stop.
-@MainActor
-private func testQuitCancelsADeferredStart(_ root: URL) throws {
-    let name = "audio-start-quit"
-    let directory = root.appendingPathComponent(name)
-    let ops = FakeSystemOps()
-    let fake = GatedSetFake()
-    defer { fake.setGate.signal() }
-    let model = makeAudioModel(root, name, ops, fake)
-    try require(waitUntil(5) { model.audioDevicesLoaded }, "first snapshot never applied")
-    putPid(ops, directory: directory, pid: 88, epoch: 40)
-    model.refresh()
-    model.flush()
-    try require(ops.requests.count == 1, "the external Flush helper did not spawn")
-    let helper = ops.processes[0]
-    removePid(ops, directory: directory, pid: 88)
-    model.refresh()
-    try require(model.state == .stopped && model.canStart, "the external recorder did not exit")
-    model.setMicDevice(AudioInputDevice(id: 9, name: "New"))
-    try require(waitUntil(5) { fake.setCalls == [9] }, "the set never started")
-    model.start()
-    try require(model.startDeferred, "Start did not defer behind the pending set")
-    model.quitApp()
-    try require(ops.applicationTerminations == 0, "Quit did not wait for the Flush helper")
-    try require(!model.startDeferred, "Quit left the deferred Start pending")
-    fake.setGate.signal()
-    _ = waitUntil(0.5) { false }
-    try require(ops.requests.count == 1, "a deferred Start spawned a recorder after Quit")
-    ops.finish(helper, status: 0)
-    try require(ops.applicationTerminations == 1, "Quit never completed after the helper exited")
-}
-
-/// The deferred Start decides on fresh liveness, not on the last 1 s poll:
-/// a CLI recorder that appeared or exited during the wait must be seen.
-@MainActor
-private func testDeferredStartDecidesOnFreshLiveness(_ root: URL) throws {
-    for appeared in [true, false] {
-        let name = "audio-start-fresh-\(appeared)"
-        let directory = root.appendingPathComponent(name)
-        let ops = FakeSystemOps()
-        let fake = GatedSetFake()
-        defer { fake.setGate.signal() }
-        let model = makeAudioModel(root, name, ops, fake)
-        try require(waitUntil(5) { model.audioDevicesLoaded }, "first snapshot never applied")
-        model.setMicDevice(AudioInputDevice(id: 9, name: "New"))
-        try require(waitUntil(5) { fake.setCalls == [9] }, "the set never started")
+    mic.rule(9, accepts: true, applies: resolves)
+    var helper: FakeProcess?
+    if quit {
+        // A Flush helper for a CLI recorder that has since exited keeps Quit waiting.
+        putPid(ops, directory: launch, pid: 88, epoch: 40)
+        model.refresh()
+        model.flush()
+        helper = ops.processes.last
+        removePid(ops, directory: launch, pid: 88)
+        model.refresh()
+        try require(helper != nil && model.state == .stopped && model.canStart,
+                    "Quit setup failed (\(cell))")
+    }
+    if recorder == .owned {
         model.start()
-        try require(model.startDeferred, "Start did not defer behind the pending set")
-        putPid(ops, directory: directory, pid: 88, epoch: 40)
-        if !appeared {
-            // Seen running by a poll, then gone before the next one.
-            model.refresh()
-            try require(model.state == .running(ours: false), "the external recorder was not seen")
-            removePid(ops, directory: directory, pid: 88)
-        }
-        fake.setGate.signal()
-        try require(waitUntil(5) { !model.startDeferred }, "the deferred Start never settled")
-        if appeared {
-            try require(ops.requests.isEmpty && model.state == .running(ours: false),
-                        "a deferred Start spawned over a recorder that appeared during the wait")
-        } else {
-            try require(ops.requests.count == 1,
-                        "a deferred Start was dropped for a recorder that had already exited")
-        }
+        try require(model.isOwnedSession, "our recorder did not spawn (\(cell))")
+    }
+    let spawnsBefore = ops.requests.count
+    mic.holdSets(true)
+    model.setMicDevice(AudioInputDevice(id: 9, name: "New"))
+    try require(park(2) { mic.setsEntered == 1 }, "the set never started (\(cell))")
+    model.start()
+    if recorder == .owned {
+        try require(!model.startDeferred && ops.requests.count == spawnsBefore,
+                    "a Start while our recorder runs was not refused (\(cell))")
+        return
+    }
+    try require(model.startDeferred, "Start did not wait (\(cell))")
+    if directoryChanges { directory.url = root.appendingPathComponent("mic-life-\(index)-b") }
+    if recorder == .appears { putPid(ops, directory: launch, pid: 77, epoch: 50) }
+    if quit {
+        model.quitApp()
+        try require(ops.applicationTerminations == 0, "Quit did not wait for the helper (\(cell))")
+        try require(!model.startDeferred && !model.canStart,
+                    "Quit left a Start waiting or offered (\(cell))")
+        model.start()
+        try require(!model.startDeferred && ops.requests.count == spawnsBefore,
+                    "a Start was accepted while Quit waits (\(cell))")
+    }
+    mic.holdSets(false)
+    mic.setGate.signal()
+    if resolves {
+        try require(park(2) { monitor.micChange.outcome != nil }, "the pick never resolved (\(cell))")
+        _ = waitUntil(0.3) { !model.startDeferred }
+    } else {
+        _ = waitUntil(0.2) { false }
+        try ops.fireNextOneShot()
+    }
+    _ = waitUntil(0.2) { false }
+    try require(!model.startDeferred, "the Start is still waiting (\(cell))")
+    if quit {
+        try require(ops.requests.count == spawnsBefore, "a waiting Start spawned after Quit (\(cell))")
+        if let helper { ops.finish(helper, status: 0) }
+        try require(ops.applicationTerminations == 1, "Quit never completed (\(cell))")
+    } else if recorder == .appears {
+        try require(ops.requests.count == spawnsBefore && model.state == .running(ours: false)
+                        && model.activeDataDir?.path == launch.path,
+                    "did not yield to the recorder in the launch directory (\(cell)): "
+                        + "\(model.state) \(model.activeDataDir?.path ?? "nil")")
+    } else {
+        try require(ops.requests.count == spawnsBefore + 1
+                        && ops.requests.last?.environment?[RecorderModel.dataDirEnvironment]
+                            == launch.path,
+                    "the Start did not launch in the directory it was clicked with (\(cell))")
     }
 }
 
@@ -2333,6 +2609,35 @@ private func testStartIsImmediateWithNoPendingMicChange(_ root: URL) throws {
     model.start()
     try require(ops.requests.count == 1 && !model.startDeferred,
                 "Start deferred with no mic change pending")
+}
+
+/// A published lifecycle result may be up to one poll old, so a recorder that
+/// exited (its PID even recycled) after the poll's identity probe can briefly
+/// show as running. The bound: Stop/Flush carry that generation's PID and start
+/// epoch for the CLI to re-verify, and the next poll's probe corrects it.
+@MainActor
+private func testRecycledPidPublicationIsBoundedByIdentityCheckedControls(_ root: URL) throws {
+    let directory = root.appendingPathComponent("bg-recycled-pid")
+    let ops = FakeSystemOps()
+    let model = makeModel(ops, suite: "onoats.harness.background-poll", directory: DirectoryChoice(directory))
+    putPid(ops, directory: directory, pid: 88, epoch: 40)
+    let gated = GatedRefreshReader(pidText: "88\nonoats-bot\nonoats bot\n40\n")
+    ops.background = gated.reader
+    model.refreshInBackground()
+    try require(waitUntil(5) { gated.entered }, "the background gather never started")
+    // The recorder crashes (its PID file stays) and an unrelated process takes PID 88.
+    ops.commands[88] = "/usr/bin/unrelated"
+    gated.gate.signal()
+    try require(waitUntil(5) { gated.done && model.state == .running(ours: false) },
+                "the stale result was not applied (the window this test bounds)")
+    model.stopExternal()
+    let stop = ops.requests.last?.arguments ?? []
+    try require(stop.starts(with: ["stop", "--data-dir", directory.path])
+                    && stop.suffix(4) == ["--expected-pid", "88", "--expected-start-epoch", "40.0"],
+                "Stop did not carry the published generation for the CLI to re-verify: \(stop)")
+    ops.background = nil
+    model.refreshInBackground()
+    try require(model.state == .stopped, "the next poll's identity probe kept the recycled PID running")
 }
 
 private func testMonitorStartIsIdempotentAndStopSilencesSets() throws {
@@ -2348,16 +2653,15 @@ private func testMonitorStartIsIdempotentAndStopSilencesSets() throws {
     _ = waitUntil(0.2) { false }
     try require(probe.calls == 1, "a second start() requested another read (\(probe.calls))")
 
-    final class Flag: @unchecked Sendable { var value: MicChangeOutcome? }
-    let immediate = Flag()
-    monitor.whenSetsSettle(timeout: 5) { immediate.value = $0 }
-    try require(immediate.value == .confirmed,
-                "whenSetsSettle did not complete at once with no set pending")
+    let immediate = WakeCount()
+    try require(monitor.whenMicChangeResolves { immediate.add() } == nil && immediate.count == 1
+                    && monitor.micChange.outcome == .confirmed,
+                "with no pick, the change did not read as resolved at once")
 
     monitor.stop()
     monitor.setDefaultInput(AudioInputDevice(id: 9, name: "New"))
     _ = waitUntil(0.2) { false }
-    try require(fake.setCalls.isEmpty && !monitor.hasUnconfirmedChange,
+    try require(fake.setCalls.isEmpty && monitor.micChange.outcome == .confirmed,
                 "a stopped monitor still changed the default input")
 }
 
@@ -2656,17 +2960,16 @@ struct RecorderModelHarness {
         try testSetMicDeviceUpdatesThePickerAtOnce(root)
         try testPickSurvivesAnAlreadyQueuedSnapshot(root)
         try testStartWaitsForAPendingMicChange(root)
-        try testMicChangeSettlesOnAReadAfterTheSet()
-        try testDeferredStartOutcomeStateSpace(root)
-        try testDeferredStartWaitsForANewerPick(root)
-        try testQuitCancelsADeferredStart(root)
-        try testDeferredStartDecidesOnFreshLiveness(root)
+        try testMicChangeResolutionStateSpace()
+        try testDeferredStartStateSpace(root)
+        try testDeferredStartLifecycleStateSpace(root)
         try testStartIsImmediateWithNoPendingMicChange(root)
         try testMonitorStartIsIdempotentAndStopSilencesSets()
         try testMicAccessReachesTheModelAndBlocksOnlyWhenOff(root)
         try testLifecyclePollRunsItsReadsOffTheMainActor(root)
         try testLifecycleTimerPollsOffTheMainActor(root)
         try testBackgroundResultInvalidationStateSpace(root)
+        try testRecycledPidPublicationIsBoundedByIdentityCheckedControls(root)
         try testGenerationCacheRequiresPidCommandAndPositiveEpoch(root)
         try testUnknownIdentityProbeKeepsTheLastProvenVerdict(root)
         try testConfigStoreReadIsBoundedAndNeverOverwritesUnreadable(root)

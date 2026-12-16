@@ -75,14 +75,25 @@ enum CommandLineProbe: Equatable {
     case unknown
 }
 
-/// The reads a lifecycle refresh makes. `SystemOps.backgroundReader` supplies
-/// one whose closures run on any thread (the 1 s poll's queue), so a slow disk or
-/// a stalled `ps` cannot freeze the menu; the model also wraps its main-actor
-/// `ops` in one for the inline `refresh()`, whose closures run only there.
-struct RefreshReader: Sendable {
+/// The reads a lifecycle refresh makes, so one gather serves both the 1 s poll
+/// (off the main actor) and the inline `refresh()` (on it).
+protocol RefreshReading {
+    func read(_ url: URL, maxBytes: Int) -> Data?
+    func isAlive(_ pid: Int32) -> Bool
+    func command(of pid: Int32) -> CommandLineProbe
+}
+
+/// The reads for the 1 s poll, callable from any thread (the poll's queue), so a
+/// slow disk or a stalled `ps` cannot freeze the menu. Supplied by
+/// `SystemOps.backgroundReader`.
+struct RefreshReader: RefreshReading, Sendable {
     let readData: @Sendable (URL, Int) -> Data?
     let processIsAlive: @Sendable (Int32) -> Bool
     let commandLine: @Sendable (Int32) -> CommandLineProbe
+
+    func read(_ url: URL, maxBytes: Int) -> Data? { readData(url, maxBytes) }
+    func isAlive(_ pid: Int32) -> Bool { processIsAlive(pid) }
+    func command(of pid: Int32) -> CommandLineProbe { commandLine(pid) }
 }
 
 /// All process, signal, file, clock and polling effects used by the model.

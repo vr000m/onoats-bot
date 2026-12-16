@@ -106,16 +106,28 @@ final class RecorderModel: ObservableObject {
         didSet { invalidateBackgroundRefresh() }
     }
     private var auxiliary: [ObjectIdentifier: ProcessHandle] = [:]
-    private var quitRequestedAt: Date?
+    /// Published because it gates `canStart`.
+    @Published private var quitRequestedAt: Date?
     private var quitPoll: PollHandle?
     private var userRequestedStop = false
     private var spawnedAt: Date?
     private var statusPoll: PollHandle?
     private var audioMonitor: AudioDeviceMonitor?
     private var latestPickEpoch = 0
+    /// A Start waiting for the latest mic pick to resolve. Everything it launches
+    /// with is fixed at the click; the outcome is read from the monitor when it
+    /// decides.
+    private struct PendingStart {
+        let token: UInt64
+        let directory: URL
+        let seminar: Bool
+        let deadline: PollHandle
+        var wake: UUID?
+    }
+    @Published private var pendingStart: PendingStart?
+    private var pendingStartToken: UInt64 = 0
     /// True while `start()` waits for a queued mic change to reach the system.
-    @Published private(set) var startDeferred = false
-    private var deferredStartToken: UInt64 = 0
+    var startDeferred: Bool { pendingStart != nil }
     /// How long `start()` waits for a pending mic change before recording anyway.
     var micChangeWait: TimeInterval = 3
     /// False until the first background CoreAudio snapshot has been applied.
@@ -186,6 +198,15 @@ final class RecorderModel: ObservableObject {
     var dataDir: URL { nextDataDir }
     var logsDirectory: URL {
         URL(fileURLWithPath: NSHomeDirectory() + "/Library/Logs/Onoats", isDirectory: true)
+    }
+
+    /// The phase the panel and the menu-bar icon show: `state`, except that a
+    /// Start waiting for a mic change already reads as Starting.
+    var displayState: RecorderState {
+        switch state {
+        case .stopped, .failed: return startDeferred ? .starting : state
+        case .starting, .running, .stopping: return state
+        }
     }
 
     var isOwnedSession: Bool {
@@ -294,7 +315,7 @@ final class RecorderModel: ObservableObject {
     ) -> Bool {
         let result = Self.probeAlive(
             pid, storedCmdline: storedCmdline, startEpoch: startEpoch,
-            prior: identityVerdict, reader: mainActorReader())
+            prior: identityVerdict, reader: MainActorRefreshReader(ops: ops))
         identityVerdict = result.verdict
         return result.alive
     }
@@ -303,18 +324,18 @@ final class RecorderModel: ObservableObject {
     /// Pure of model state so the lifecycle poll can run it off the main actor.
     nonisolated fileprivate static func probeAlive(
         _ pid: Int32, storedCmdline: String, startEpoch: Double,
-        prior: IdentityVerdict?, reader: RefreshReader
+        prior: IdentityVerdict?, reader: some RefreshReading
     ) -> (alive: Bool, verdict: IdentityVerdict?) {
         guard !storedCmdline.isEmpty, startEpoch.isFinite, startEpoch > 0 else {
             return (false, prior)
         }
-        guard reader.processIsAlive(pid) else { return (false, nil) }
+        guard reader.isAlive(pid) else { return (false, nil) }
         // A PID may be recycled while a cached fingerprint is still fresh.
         // Revalidate the live command on every lifecycle refresh; the PID file's
         // positive epoch still keys downstream status and telemetry authority.
         let generation = IdentityVerdict(
             pid: pid, cmdline: storedCmdline, startEpoch: startEpoch, alive: true)
-        switch reader.commandLine(pid) {
+        switch reader.command(of: pid) {
         case .command(let live):
             let matches = live == storedCmdline
             return (matches, IdentityVerdict(
@@ -333,15 +354,19 @@ final class RecorderModel: ObservableObject {
         }
     }
 
-    /// Reads through `ops` on the main actor. Only for inline use: the closures
-    /// trap if called from another thread.
-    private func mainActorReader() -> RefreshReader {
-        RefreshReader(
-            readData: { [ops] url, maxBytes in
-                MainActor.assumeIsolated { ops.readData(at: url, maxBytes: maxBytes) }
-            },
-            processIsAlive: { [ops] pid in MainActor.assumeIsolated { ops.processIsAlive(pid) } },
-            commandLine: { [ops] pid in MainActor.assumeIsolated { ops.commandLine(pid) } })
+    /// The inline `refresh()`'s reads, through the main-actor `ops`. Not
+    /// Sendable, so it cannot be handed to the poll's queue, where it would trap.
+    fileprivate struct MainActorRefreshReader: RefreshReading {
+        let ops: SystemOps
+        func read(_ url: URL, maxBytes: Int) -> Data? {
+            MainActor.assumeIsolated { ops.readData(at: url, maxBytes: maxBytes) }
+        }
+        func isAlive(_ pid: Int32) -> Bool {
+            MainActor.assumeIsolated { ops.processIsAlive(pid) }
+        }
+        func command(of pid: Int32) -> CommandLineProbe {
+            MainActor.assumeIsolated { ops.commandLine(pid) }
+        }
     }
 
     fileprivate struct IdentityVerdict {
@@ -395,14 +420,15 @@ final class RecorderModel: ObservableObject {
     /// none, so it can run on a background queue.
     nonisolated fileprivate static func gatherRefresh(
         resolveDataDir: @Sendable () -> URL, activeDataDir: URL?, prior: IdentityVerdict?,
-        reader: RefreshReader
+        reader: some RefreshReading
     ) -> RefreshFacts {
         let stt = ConfigStore.readValue(section: "stt", key: "service") ?? "whisper"
         let configured = resolveDataDir()
         let directory = activeDataDir ?? configured
+        let read = { (url: URL, maxBytes: Int) in reader.read(url, maxBytes: maxBytes) }
         let status = RecorderRecordReader.status(
-            under: directory, expectedSchema: statusSchemaVersion, read: reader.readData)
-        let pid = RecorderRecordReader.pid(under: directory, read: reader.readData)
+            under: directory, expectedSchema: statusSchemaVersion, read: read)
+        let pid = RecorderRecordReader.pid(under: directory, read: read)
         var verdict = prior
         var alive = false
         if let pid {
@@ -453,8 +479,12 @@ final class RecorderModel: ObservableObject {
                     guard generation == self.refreshGeneration else { return }
                     var facts = facts
                     // An external recorder that exited after the probe leaves no
-                    // bump behind. Re-checking the PID (a non-blocking signal-0
-                    // probe) keeps it from being published as running.
+                    // bump behind; a non-blocking signal-0 re-check catches the
+                    // common case. It is not an identity proof (a recycled PID
+                    // passes), and need not be: any published liveness is up to
+                    // one poll old anyway, the next poll's `ps` probe corrects it,
+                    // and Stop/Flush send --expected-pid/--expected-start-epoch,
+                    // which the CLI re-verifies against the live command line.
                     if facts.alive, let pid = facts.pid, !self.ops.processIsAlive(pid.pid) {
                         facts.alive = false
                         facts.verdict = nil
@@ -465,11 +495,15 @@ final class RecorderModel: ObservableObject {
         }
     }
 
-    func refresh() {
+    func refresh() { refresh(launchDirectory: nil) }
+
+    /// `launchDirectory`: with no active directory, check this one instead of
+    /// the configured one, so a Start decides on the directory it launches in.
+    private func refresh(launchDirectory: URL?) {
         invalidateBackgroundRefresh()
         applyRefresh(Self.gatherRefresh(
-            resolveDataDir: dataDirResolver, activeDataDir: activeDataDir,
-            prior: identityVerdict, reader: mainActorReader()))
+            resolveDataDir: dataDirResolver, activeDataDir: activeDataDir ?? launchDirectory,
+            prior: identityVerdict, reader: MainActorRefreshReader(ops: ops)))
     }
 
     private func applyRefresh(_ facts: RefreshFacts) {
@@ -606,7 +640,12 @@ final class RecorderModel: ObservableObject {
     private var canSpawnRecorder: Bool {
         proc == nil && mostRecentRunLogSink == nil && cliAvailable
     }
-    var canStart: Bool { canSpawnRecorder && !automaticRecoveryActive && !startDeferred }
+    /// A user Start may spawn: also refused while Quit waits for its helpers,
+    /// which never asked a new recorder to stop.
+    private var userStartAllowed: Bool {
+        canSpawnRecorder && !automaticRecoveryActive && quitRequestedAt == nil
+    }
+    var canStart: Bool { userStartAllowed && pendingStart == nil }
 
     func start() {
         guard canStart else { return }
@@ -616,58 +655,55 @@ final class RecorderModel: ObservableObject {
         // The capturer binds the system default input at launch, so a mic change
         // still queued behind a slow CoreAudio read must land first, or the
         // session records the old device while the picker shows the new one.
-        guard let monitor = audioMonitor, monitor.hasUnconfirmedChange else {
+        guard let monitor = audioMonitor, monitor.micChange.outcome == nil else {
             beginStart(directory: directory, seminar: seminar, automatic: false)
             return
         }
-        startDeferred = true
-        deferredStartToken &+= 1
-        awaitMicChange(
-            monitor, token: deferredStartToken, deadline: Date().addingTimeInterval(micChangeWait),
-            directory: directory, seminar: seminar)
+        pendingStartToken &+= 1
+        let token = pendingStartToken
+        let deadline = ops.schedule(after: micChangeWait) { [weak self] in
+            self?.decidePendingStart(token: token, deadlinePassed: true)
+        }
+        pendingStart = PendingStart(
+            token: token, directory: directory, seminar: seminar, deadline: deadline)
+        armPendingStartWake(token: token)
     }
 
-    private func awaitMicChange(
-        _ monitor: AudioDeviceMonitor, token: UInt64, deadline: Date,
-        directory: URL, seminar: Bool
-    ) {
-        monitor.whenSetsSettle(timeout: max(0, deadline.timeIntervalSinceNow)) { [weak self] outcome in
+    private func armPendingStartWake(token: UInt64) {
+        guard let monitor = audioMonitor else { return }
+        let key = monitor.whenMicChangeResolves { [weak self] in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    self?.finishDeferredStart(
-                        outcome, token: token, deadline: deadline,
-                        directory: directory, seminar: seminar)
+                    self?.decidePendingStart(token: token, deadlinePassed: false)
                 }
             }
         }
+        if pendingStart?.token == token { pendingStart?.wake = key }
     }
 
-    private func finishDeferredStart(
-        _ settled: MicChangeOutcome, token: UInt64, deadline: Date,
-        directory: URL, seminar: Bool
-    ) {
-        // Quit (or a later deferral) retired this one.
-        guard startDeferred, token == deferredStartToken else { return }
-        var outcome = settled
-        // The waiter is taken before this hop reaches the main queue, so a pick
-        // made in between is still unconfirmed: wait for it too, within the
-        // same deadline, or report it as not yet applied.
-        if outcome != .timedOut, let monitor = audioMonitor, monitor.hasUnconfirmedChange {
-            if deadline.timeIntervalSinceNow > 0 {
-                awaitMicChange(
-                    monitor, token: token, deadline: deadline,
-                    directory: directory, seminar: seminar)
-                return
-            }
+    /// The one decision point for a waiting Start, on a wake from the monitor or
+    /// at its deadline. The outcome is the monitor's resolution of the latest
+    /// pick read now, not what woke it: a wake can be overtaken by a newer pick.
+    private func decidePendingStart(token: UInt64, deadlinePassed: Bool) {
+        guard let pending = pendingStart, pending.token == token,
+              let monitor = audioMonitor else { return }
+        let outcome: MicChangeOutcome
+        if let resolved = monitor.micChange.outcome {
+            outcome = resolved
+        } else if deadlinePassed {
             outcome = .timedOut
+        } else {
+            armPendingStartWake(token: token)
+            return
         }
-        startDeferred = false
-        // `canStart` was only checked at the click, and the last poll may be up to
-        // a second old: decide on fresh liveness whether a recorder started
+        retirePendingStart()
+        guard userStartAllowed else { return }
+        // The last poll may be up to a second old: decide on fresh liveness, in
+        // the directory this Start launches in, whether a recorder started
         // elsewhere (the CLI) during the wait owns the session now.
-        refresh()
+        refresh(launchDirectory: pending.directory)
         if case .running = state { return }
-        beginStart(directory: directory, seminar: seminar, automatic: false)
+        beginStart(directory: pending.directory, seminar: pending.seminar, automatic: false)
         guard proc != nil else { return }
         // Set after `beginStart`, which clears the note.
         switch outcome {
@@ -681,6 +717,13 @@ final class RecorderModel: ObservableObject {
             flushNote = "Started before the microphone change reached macOS; "
                 + "this recording may use the previous microphone"
         }
+    }
+
+    private func retirePendingStart() {
+        guard let pending = pendingStart else { return }
+        pending.deadline.cancel()
+        if let key = pending.wake { audioMonitor?.cancelWake(key) }
+        pendingStart = nil
     }
 
     /// Ask for a fresh device read (Settings opened); never blocks.
@@ -811,12 +854,7 @@ final class RecorderModel: ObservableObject {
     func quitApp() {
         guard quitRequestedAt == nil else { return }
         quitRequestedAt = ops.now()
-        // A Start still waiting on a mic change must not spawn a recorder that
-        // this Quit never asked to stop.
-        if startDeferred {
-            startDeferred = false
-            deferredStartToken &+= 1
-        }
+        retirePendingStart()
         if automaticRecoveryActive, proc?.isRunning != true {
             cancelAutomaticRecovery()
         } else if let handle = proc, handle.isRunning, !userRequestedStop {
@@ -1279,3 +1317,6 @@ final class RecorderModel: ObservableObject {
         if let epoch = audioMonitor?.setDefaultInput(device) { latestPickEpoch = epoch }
     }
 }
+
+@available(*, unavailable)
+extension RecorderModel.MainActorRefreshReader: Sendable {}

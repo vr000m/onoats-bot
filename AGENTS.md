@@ -394,27 +394,41 @@ which would hand the abandoned task more turns — and the process hard-exits.
   snapshots carry a pick epoch so one already queued on the main queue when the
   pick lands cannot flip the picker back
   (`testPickSurvivesAnAlreadyQueuedSnapshot`);
-  `AudioDevices.coreAudioCallCount` lets the harness prove `refresh()` makes no
+  `AudioDevices.coreAudioCallCount` lets the harness prove the lifecycle poll
+  (the 1 s timer's `refreshInBackground()` and the inline `refresh()`) makes no
   CoreAudio call at all, not only none through the injected reader.
   Reads and sets share one serial `.userInitiated` queue: the pin depends on a
   set running after every earlier read has published, so do not split them.
-  `start()` waits (up to `micChangeWait`, 3 s) for a mic change to be
-  confirmed, because the capturer binds the default input at launch. A set
-  returning is not the change being applied (the HAL may apply it
-  asynchronously), so the monitor settles a pick (`MicChangeOutcome`) only on a
-  read that ran after every set: `.confirmed` when that read (or a later,
-  listener-driven one) reports the picked default, `.failed` when the latest
-  set returned an error, `.timedOut` otherwise. The Start then records anyway;
-  `.failed` notes that it uses the previous microphone, `.timedOut` logs and
-  notes that it may. `canStart` is false meanwhile (`startDeferred`). A pick
-  made while the outcome is on its way to the main queue is waited for too,
-  within the same deadline. Before spawning, the deferred Start runs an inline
-  `refresh()` and yields if a recorder is running (fresh liveness, not the last
-  poll's), and Quit retires a pending deferred Start so it never spawns after
-  Quit. Pinned by `testStartWaitsForAPendingMicChange`,
-  `testMicChangeSettlesOnAReadAfterTheSet`, `testDeferredStartOutcomeStateSpace`,
-  `testDeferredStartWaitsForANewerPick`, `testQuitCancelsADeferredStart`,
-  `testDeferredStartDecidesOnFreshLiveness` and
+  `start()` waits (up to `micChangeWait`, 3 s) for the latest mic pick to be
+  resolved, because the capturer binds the default input at launch. The
+  monitor owns the one record of that (`micChange`: the latest pick epoch and
+  its `MicChangeOutcome`, nil while unresolved). A set returning resolves
+  nothing (the HAL may apply it asynchronously); only reads after the latest
+  set do: `.failed` if that set returned an error, `.confirmed` once a read
+  reports the picked default. An accepted pick a read does not show yet stays
+  unresolved (a later Start still waits) until a read shows it (the
+  default-input listener's) or shows a third device (the default moved
+  elsewhere: `.failed`); an unreadable default proves nothing. An earlier
+  pick's set never resolves a later pick. `whenMicChangeResolves` only wakes
+  the caller (no timer in the monitor). A Start clicked while the pick is
+  unresolved becomes one `PendingStart` that carries the click's directory and
+  Seminar choice; its deadline is a `SystemOps.schedule(after:)` one-shot. On a
+  wake or at the deadline, `decidePendingStart` reads `micChange` on the main
+  actor (the latest pick, so a newer pick made during the wait is waited for
+  and its outcome, not an older one's, is reported): unresolved and before the
+  deadline it waits again; otherwise it records anyway, noting `.failed` (uses
+  the previous microphone) or `.timedOut` (may use it). Before spawning it runs
+  an inline `refresh` of the directory it launches in (not the configured one,
+  which may have changed) and yields if a recorder runs there. `canStart` is
+  false while a Start waits and while Quit waits for its helpers
+  (`quitRequestedAt`): Quit retires a waiting Start, and the decision re-checks
+  the same gate, so no Start spawns a recorder Quit never asked to stop.
+  `displayState` folds a waiting Start into `.starting`; the panel and the
+  menu-bar icon read it, not `state`. Pinned by
+  `testStartWaitsForAPendingMicChange`, `testMicChangeResolutionStateSpace`,
+  `testDeferredStartStateSpace` (pick result x newer pick x when Start is
+  clicked), `testDeferredStartLifecycleStateSpace` (recorder x Quit x data
+  directory) and
   `testStartIsImmediateWithNoPendingMicChange`. Opening Settings requests a
   refresh and shows "reading devices…" until the first snapshot
   (`audioDevicesLoaded`). The single-value `defaultInput*` helpers were
@@ -432,14 +446,21 @@ which would hand the abandoned task more turns — and the process hard-exits.
   not checked.
   The 1 s lifecycle poll is `refreshInBackground()`: the config, status and PID
   reads and the `ps` identity probe (`gatherRefresh`) run on a serial queue
-  through `SystemOps.backgroundReader` (a `RefreshReader`; `NativeSystemOps`
-  builds it per poll from copies of its probe seams), then `applyRefresh` runs on
-  the main actor. A result gathered before any write to `proc`,
-  `activeDataDir` or `identityVerdict` (their `didSet`s bump
-  `refreshGeneration`) or before an inline `refresh()` is dropped; one that
-  still says alive is re-checked with a signal-0 probe, so an external recorder
-  that exited after the probe is not shown running. A tick is skipped while a
-  read is in flight. `refresh()` itself stays synchronous for action paths and
+  through `SystemOps.backgroundReader` (a Sendable `RefreshReader`;
+  `NativeSystemOps` builds it per poll from copies of its probe seams), then
+  `applyRefresh` runs on the main actor. The inline `refresh()` gathers through
+  `MainActorRefreshReader`, which is deliberately not Sendable (it traps off
+  the main actor); both conform to `RefreshReading`. A result gathered before
+  any write to `proc`, `activeDataDir` or `identityVerdict` (their `didSet`s
+  bump `refreshGeneration`) or before an inline `refresh()` is dropped; one
+  that still says alive is re-checked with a signal-0 probe, so an external
+  recorder that exited after the probe is usually not shown running. That
+  re-check is not an identity proof (a recycled PID passes) and need not be:
+  published liveness is up to one poll old in any case, the next poll's `ps`
+  probe corrects it, and Stop/Flush pass `--expected-pid`/
+  `--expected-start-epoch`, which the CLI re-verifies against the live command
+  line (`testRecycledPidPublicationIsBoundedByIdentityCheckedControls`). A
+  tick is skipped while a read is in flight. `refresh()` itself stays synchronous for action paths and
   tests; fakes offer no `backgroundReader` unless a test sets one, so they poll
   inline. Anything the gather calls must be `nonisolated` and `@Sendable` (the
   data-dir resolver included): a main-actor closure called from the queue traps

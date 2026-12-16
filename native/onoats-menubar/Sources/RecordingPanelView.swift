@@ -70,12 +70,12 @@ struct RecordingPanelView: View {
                 }
             }
 
-            if case .running(ours: false) = model.state {
+            if case .running(ours: false) = model.displayState {
                 Text("Recording started outside the menu bar")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            if case .failed(let reason, let detail) = model.state {
+            if case .failed(let reason, let detail) = model.displayState {
                 Text(model.seminarConfigurationFailure
                     ? "Seminar needs 'seminars' in config.toml [categories]"
                     : "Last session failed: \(reason)")
@@ -196,7 +196,7 @@ struct RecordingPanelView: View {
                 HStack {
                     if model.canOpenLogForCurrentSurface {
                         Button("Open Log") { model.openLog() }
-                    } else if case .running(ours: false) = model.state {
+                    } else if case .running(ours: false) = model.displayState {
                         Text("Log not captured (started outside the menu bar)")
                             .font(.caption).foregroundStyle(.secondary)
                     }
@@ -226,7 +226,7 @@ struct RecordingPanelView: View {
 
     @ViewBuilder
     private var controls: some View {
-        switch model.state {
+        switch model.displayState {
         case .stopped, .failed:
             HStack(spacing: 10) {
                 Image(systemName: "person.3.fill")
@@ -247,7 +247,7 @@ struct RecordingPanelView: View {
             }
             .padding(10)
             .background(.quaternary.opacity(0.7), in: RoundedRectangle(cornerRadius: 10))
-            Button(model.startDeferred ? "Starting…" : "Start Recording") { model.start() }
+            Button("Start Recording") { model.start() }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
                 .frame(maxWidth: .infinity)
@@ -255,7 +255,6 @@ struct RecordingPanelView: View {
                 .keyboardShortcut(.defaultAction)
                 .disabled(!model.canStart)
                 .help(!model.cliAvailable ? "CLI unavailable; see Settings, Diagnostics"
-                      : model.startDeferred ? "Applying the microphone change"
                       : model.canStart ? "Start recording" : "Finishing previous recording")
         case .running(let ours):
             HStack(spacing: 10) {
@@ -295,7 +294,7 @@ struct RecordingPanelView: View {
     }
 
     private var initialFocus: FocusTarget {
-        switch model.state {
+        switch model.displayState {
         case .stopped, .failed: return .seminar
         case .running: return .primary
         case .starting, .stopping: return .settings
@@ -303,7 +302,7 @@ struct RecordingPanelView: View {
     }
 
     private var isRunning: Bool {
-        if case .running = model.state { return true }
+        if case .running = model.displayState { return true }
         return false
     }
 
@@ -317,16 +316,15 @@ struct RecordingPanelView: View {
         if let hint = launch.loginItemHint, !hint.isEmpty { values.append(hint) }
         if model.seminarConfigurationFailure {
             values.append("Seminar configuration needs attention")
-        } else if case .failed = model.state, model.canOpenLogForCurrentSurface {
+        } else if case .failed = model.displayState, model.canOpenLogForCurrentSurface {
             values.append("The app-owned recorder exited unexpectedly")
         }
         return values
     }
 
     private var statusTitle: String {
-        switch model.state {
+        switch model.displayState {
         case .stopped:
-            if model.startDeferred { return "Starting…" }
             return model.cliAvailable ? "Ready to record" : "Recorder unavailable"
         case .starting: return model.automaticRecoveryActive ? "Recovering…" : "Starting…"
         case .running: return model.stopRequested ? "Stopping (draining)…" : "Recording"
@@ -336,12 +334,11 @@ struct RecordingPanelView: View {
     }
 
     private var statusColour: Color {
-        switch model.state {
+        switch model.displayState {
         case .running: return model.warning == nil ? .red : .orange
         case .starting, .stopping: return .orange
         case .failed: return .red
         case .stopped:
-            if model.startDeferred { return .orange }
             return model.cliAvailable ? .secondary : .orange
         }
     }
