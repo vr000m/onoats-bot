@@ -11,6 +11,14 @@ enum RecorderState: Equatable {
     case running(ours: Bool)
     case stopping
     case failed(reason: String, detail: String?)
+
+    /// The menu shows a recorder: the panel offers Stop, not Start.
+    var showsRecorder: Bool {
+        switch self {
+        case .stopped, .failed: return false
+        case .starting, .running, .stopping: return true
+        }
+    }
 }
 
 
@@ -45,7 +53,11 @@ final class RecorderModel: ObservableObject {
         return environment
     }
 
-    @Published var state: RecorderState = .stopped
+    /// A waiting Start is spent once the menu shows a recorder, so that
+    /// recorder exiting before the Start decides cannot revive the click.
+    @Published var state: RecorderState = .stopped {
+        didSet { if state.showsRecorder { retirePendingStart() } }
+    }
     @Published var micDevice = "—"
     @Published var outputDevice = "—"
     @Published var inputDevices: [AudioInputDevice] = []
@@ -481,7 +493,9 @@ final class RecorderModel: ObservableObject {
     /// The generations whose poll read is still running. A read stuck on an
     /// unresponsive volume holds back only later ticks of its own generation, so
     /// a spawn, an exit or a new directory gets its own read at once; the cap
-    /// bounds the workers a dead volume can hold.
+    /// bounds the workers a dead volume can hold. A stuck read keeps its slot
+    /// after its generation is obsolete, so four stuck at once stop every
+    /// poll until one returns (an accepted bound; see AGENTS.md).
     private var pollGathers: Set<Int> = []
     static let maxPollGathers = 4
 
@@ -673,13 +687,8 @@ final class RecorderModel: ObservableObject {
     /// which never asked a new recorder to stop, and while the menu shows a
     /// recorder (the panel offers Start only when it shows none).
     private var userStartAllowed: Bool {
-        guard canSpawnRecorder, !automaticRecoveryActive, quitRequestedAt == nil else {
-            return false
-        }
-        switch state {
-        case .stopped, .failed: return true
-        case .starting, .running, .stopping: return false
-        }
+        canSpawnRecorder && !automaticRecoveryActive && quitRequestedAt == nil
+            && !state.showsRecorder
     }
     var canStart: Bool { userStartAllowed && pendingStart == nil }
 
@@ -734,8 +743,8 @@ final class RecorderModel: ObservableObject {
     /// The one decision point for a Start: on the click, a wake and the
     /// deadline. It reads no recorder record or process, so it decides from
     /// what the model shows (kept by the 1 s poll): a
-    /// recorder the poll adopted meanwhile wins (the panel already shows it);
-    /// one that appeared since the last poll is refused by the CLI's directory
+    /// recorder the poll adopted meanwhile already retired it (`state`); one
+    /// that appeared since the last poll is refused by the CLI's directory
     /// lock. The capturer binds the system default input at launch, so a pick
     /// macOS does not report yet must land first, or the session records the
     /// old device while the picker shows the new one.

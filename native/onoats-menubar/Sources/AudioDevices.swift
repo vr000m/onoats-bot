@@ -382,6 +382,7 @@ final class AudioDeviceMonitor: @unchecked Sendable {
     ) -> [@Sendable () -> Void] {
         lock.lock()
         defer { lock.unlock() }
+        if stopped { return [] }
         // An unreadable default proves nothing about the pick, and neither does
         // a read a device change overlapped: it read the default first and the
         // slow device list after, so the default may already be gone.

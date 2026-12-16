@@ -2614,8 +2614,8 @@ private enum RecorderDuringWait: CaseIterable {
     /// A poll adopts a CLI recorder in the newly configured directory, and it
     /// is still running when the Start decides.
     case adoptedElsewhere
-    /// As above, but a later poll sees that recorder gone before the Start
-    /// decides.
+    /// As above, but a later poll sees that recorder gone before the pick
+    /// resolves: the Start was spent when the recorder showed.
     case adoptedElsewhereThenExits
 }
 
@@ -2624,9 +2624,9 @@ private enum RecorderDuringWait: CaseIterable {
 /// without a poll after it, or one adopted in the newly configured directory
 /// that keeps running or exits), Quit (none, or waiting for a helper), and the
 /// configured data directory (unchanged, or changed during the wait), for a
-/// pick that resolves and one that times out. The Start decides from what the
-/// model shows when it decides: it yields to a recorder the panel shows, and
-/// otherwise launches where it was clicked.
+/// pick that resolves and one that times out. The Start stands down the moment
+/// the panel shows a recorder (even one that exits again before the pick
+/// resolves), and otherwise launches where it was clicked.
 @MainActor
 private func testDeferredStartLifecycleStateSpace(_ root: URL) throws {
     var index = 0
@@ -2704,6 +2704,7 @@ private func lifecycleCell(
         model.refresh()
         try require(model.state == .running(ours: false) && model.activeDataDir?.path == elsewhere.path,
                     "the poll did not adopt the recorder in the new directory (\(cell))")
+        try require(!model.startDeferred, "the adopted recorder did not retire the Start (\(cell))")
         if recorder == .adoptedElsewhereThenExits {
             removePid(ops, directory: elsewhere, pid: 66)
             model.refresh()
@@ -2712,7 +2713,7 @@ private func lifecycleCell(
     case .stopped, .owned:
         break
     }
-    let shown = model.state == .running(ours: false)
+    let shown = model.state == .running(ours: false) || recorder == .adoptedElsewhereThenExits
     if quit {
         model.quitApp()
         try require(ops.applicationTerminations == 0, "Quit did not wait for the helper (\(cell))")
@@ -2738,11 +2739,12 @@ private func lifecycleCell(
         if let helper { ops.finish(helper, status: 0) }
         try require(ops.applicationTerminations == 1, "Quit never completed (\(cell))")
     } else if shown {
-        try require(recorder == .appears ? !directoryChanges : recorder == .adoptedElsewhere,
+        try require(recorder == .appears ? !directoryChanges : recorder != .appearsUnpolled,
                     "the model showed a recorder it should not (\(cell))")
-        try require(ops.requests.count == spawnsBefore && model.state == .running(ours: false)
-                        && model.flushNote == nil,
-                    "did not yield to the recorder the panel shows (\(cell)): \(model.state)")
+        let exited = recorder == .adoptedElsewhereThenExits
+        try require(ops.requests.count == spawnsBefore && model.flushNote == nil
+                        && model.state == (exited ? .stopped : .running(ours: false)),
+                    "did not stand down for the recorder the panel showed (\(cell)): \(model.state)")
     } else {
         // Nothing shown: it launches where it was clicked. A recorder the poll
         // has not seen (or reads in another directory) is refused by the CLI.
@@ -2820,7 +2822,8 @@ private final class ChosenSystem: @unchecked Sendable {
 
 private enum InterleavingStep: Equatable, CustomStringConvertible {
     case pick(AudioObjectID), setReturns(accepted: Bool), read(AudioObjectID, overlapped: Bool)
-    case deviceChange, start, fireDeadline, quit, deliver, adopt, externalExits, exit, helperExits
+    case deviceChange, start, fireDeadline, quit, deliver, adopt, stopRecording, externalExits
+    case exit, helperExits
     var description: String {
         switch self {
         case .pick(let id): return "pick(\(id))"
@@ -2832,6 +2835,7 @@ private enum InterleavingStep: Equatable, CustomStringConvertible {
         case .quit: return "quit"
         case .deliver: return "deliver"
         case .adopt: return "adopt"
+        case .stopRecording: return "stop-recording"
         case .externalExits: return "external-exits"
         case .exit: return "exit"
         case .helperExits: return "helper-exits"
@@ -2856,7 +2860,8 @@ private final class InterleavingWorld {
     /// Exploration starts from each of these, so short suffixes reach a Start
     /// waiting on a set, a Start whose wake is queued over a confirmed pick, a
     /// decided Start whose fired deadline's callback is still queued, and a
-    /// Start waiting while the poll shows a recorder.
+    /// waiting Start the poll's adopted recorder retired (that recorder then
+    /// stopped from the panel or exiting before the pick resolves).
     static let seeds: [(name: String, steps: [InterleavingStep])] = {
         let wakeQueued: [InterleavingStep] = [
             .pick(usb), .start, .setReturns(accepted: true), .read(usb, overlapped: false),
@@ -2867,7 +2872,7 @@ private final class InterleavingWorld {
             ("a Start's wake is queued over a confirmed pick", wakeQueued),
             ("a decided Start's fired deadline is still queued",
              wakeQueued + [.fireDeadline, .deliver, .deliver, .helperExits, .exit]),
-            ("a Start waits while the poll shows a recorder", [.pick(usb), .start, .adopt]),
+            ("an adopted recorder retired a waiting Start", [.pick(usb), .start, .adopt]),
         ]
     }()
 
@@ -2895,6 +2900,11 @@ private final class InterleavingWorld {
     private var owners: [ObjectIdentifier: (handle: PollHandle, start: Int)] = [:]
     private var recorder: FakeProcess?
     private var helper: FakeProcess?
+    /// The Stop Recording helper for the adopted recorder; it returns once
+    /// that recorder has exited.
+    private var stopHelper: FakeProcess?
+    /// The trace index of the latest Start click the model offered.
+    private var lastClick: Int?
     /// Quit finished: the app is gone and the sequence ends.
     var terminated: Bool { ops.applicationTerminations > 0 }
     private(set) var trace: [InterleavingStep] = []
@@ -3000,6 +3010,7 @@ private final class InterleavingWorld {
         if main.count > 0 { out.append(.deliver) }
         if external {
             out.append(.externalExits)
+            if !model.stopRequested { out.append(.stopRecording) }
         } else if recorder?.isRunning != true {
             out.append(.adopt)
         }
@@ -3073,10 +3084,18 @@ private final class InterleavingWorld {
             model.refresh()
             external = true
             guard model.state == .running(ours: false) else { throw fail("the poll did not adopt") }
+        case .stopRecording:
+            model.stopExternal()
+            stopHelper = ops.processes.last
+            guard model.stopRequested, stopHelper?.isRunning == true else {
+                throw fail("Stop Recording did not ask the CLI to stop the adopted recorder")
+            }
         case .externalExits:
             removePid(ops, directory: directory, pid: Self.externalPid)
             model.refresh()
             external = false
+            if let stop = stopHelper { ops.finish(stop, status: 0) }
+            stopHelper = nil
             switch model.state {
             case .stopped, .failed: break
             default: throw fail("the poll still shows \(model.state)")
@@ -3115,6 +3134,7 @@ private final class InterleavingWorld {
                 guard !quit, !external, recorder?.isRunning != true else {
                     throw fail("Start was offered while Quit waits or a recorder shows")
                 }
+                lastClick = trace.count - 1
                 if before.micReady {
                     expect = .spawn
                 } else {
@@ -3123,13 +3143,14 @@ private final class InterleavingWorld {
                     expect = .waits
                 }
             }
-        case (.quit, _):
+        case (.quit, _), (.adopt, _):
+            // The model now shows a recorder (or quits): the click is spent.
             if waiting != 0 { expect = .retires }
         case (.deliver, .wake(let s)?) where s == waiting && s != 0:
-            expect = external ? .retires : micReady ? .spawn : .waits
+            expect = micReady ? .spawn : .waits
         case (.deliver, .deadline(let s)?) where s == waiting && s != 0:
             deadlinePassed = true
-            expect = external ? .retires : .spawn
+            expect = .spawn
         case (.deliver, .snapshot?):
             break
         case (.deliver, _):
@@ -3157,6 +3178,11 @@ private final class InterleavingWorld {
             switch before.state {
             case .stopped, .failed: break
             default: throw fail("a Start spawned while the model showed \(before.state)")
+            }
+            // I9, from the trace alone: once the poll showed a recorder, only a
+            // click made after that may record, even after the recorder exits.
+            if let shown = trace.lastIndex(of: .adopt), (lastClick ?? -1) < shown {
+                throw fail("a click made before the poll showed a recorder recorded")
             }
             // I7: from the step's mic read to the spawn nothing blocking ran on
             // the main actor but the run-log reservation, so the outcome it
@@ -3351,26 +3377,31 @@ private func testWaitingStartRereadsTheMicAtLaunch(_ root: URL) throws {
     try requireMicNote(world.model.flushNote, .timedOut, "re-read at launch")
 }
 
-/// A Start waiting for a pick yields to a recorder the poll adopted meanwhile:
-/// no spawn and no note, the panel keeps showing that recorder, and once it
-/// exits a new click records.
+/// A Start waiting for a pick stands down the moment the poll shows a
+/// recorder: no spawn, no note, nothing left armed. That recorder then
+/// exiting, stopped from the panel or on its own, before the pick resolves
+/// does not revive the click; only a new click records.
 @MainActor
-private func testWaitingStartYieldsToAnAdoptedRecorder(_ root: URL) throws {
-    for decidedBy: InterleavingStep in [.read(InterleavingWorld.usb, overlapped: false), .fireDeadline] {
-        var steps = InterleavingWorld.seeds[4].steps
-        if decidedBy == .fireDeadline { steps += [.fireDeadline] } else {
-            steps += [.setReturns(accepted: true), decidedBy, .deliver]
-        }
-        let world = try scriptedWorld(root, steps + [.deliver])
-        try require(!world.model.startDeferred && world.ops.requests.count == 1
-                        && world.model.state == .running(ours: false) && world.model.flushNote == nil,
-                    "a waiting Start did not yield to the adopted recorder (\(decidedBy))")
-        try require(!world.model.canStart, "Start offered while the poll shows a recorder")
-        for step: InterleavingStep in [.externalExits, .start] { try world.perform(step) }
-        // Over the confirmed pick it records at once; over the unresolved one it waits.
-        try require(decidedBy == .fireDeadline
-                        ? world.model.startDeferred : world.ops.requests.count == 2,
-                    "a click after the recorder exited did not start (\(decidedBy))")
+private func testStoppingAnAdoptedRecorderCannotReviveARetiredStart(_ root: URL) throws {
+    let usb = InterleavingWorld.usb
+    for stoppedFromPanel in [false, true] {
+        let cell = "stopped from the panel: \(stoppedFromPanel)"
+        let world = try scriptedWorld(root, InterleavingWorld.seeds[4].steps)
+        let bots = { world.ops.requests.filter { $0.arguments.first == "bot" }.count }
+        let armed = { world.ops.oneShotActions.filter { !$0.1.cancelled }.count }
+        try require(!world.model.startDeferred && world.model.state == .running(ours: false)
+                        && world.model.flushNote == nil && !world.model.canStart
+                        && world.monitor.registeredWakeCount == 0 && armed() == 0,
+                    "the adopted recorder did not retire the waiting Start (\(cell))")
+        let exits: [InterleavingStep] = (stoppedFromPanel ? [.stopRecording] : [])
+            + [.externalExits, .setReturns(accepted: true), .read(usb, overlapped: false)]
+        for step in exits { try world.perform(step) }
+        while world.main.count > 0 { try world.perform(.deliver) }
+        try require(bots() == 0 && !world.model.startDeferred && world.model.canStart,
+                    "the retired Start recorded once the adopted recorder exited (\(cell))")
+        try world.perform(.start)
+        try require(bots() == 1 && world.model.flushNote == nil,
+                    "a new click over the confirmed pick did not record at once (\(cell))")
     }
 }
 
@@ -3651,20 +3682,32 @@ private func testMonitorStartIsIdempotentAndStopSilencesSets() throws {
 }
 
 /// A set already queued when the monitor stops neither changes the default
-/// nor wakes a waiter when it runs, and one running when it stops wakes none.
+/// nor wakes a waiter when it runs, one running when it stops wakes none, and
+/// neither records nor wakes a read running when it stops, even one that shows
+/// the pick.
 private func testSetQueuedBeforeStopDoesNotRun() throws {
-    for stopDuringSet in [false, true] {
+    enum StopLands { case beforeSet, duringSet, duringRead }
+    for stopLands in [StopLands.beforeSet, .duringSet, .duringRead] {
         let runner = ManualSerialRunner()
-        final class Box: @unchecked Sendable { var sets = 0; var monitor: AudioDeviceMonitor? }
+        final class Box: @unchecked Sendable {
+            var sets = 0
+            var reported: AudioObjectID = 1
+            var stopInRead = false
+            var monitor: AudioDeviceMonitor?
+        }
         let box = Box()
         let monitor = AudioDeviceMonitor(
-            read: { AudioDeviceSnapshot(micDevice: "Built-in", outputDevice: "out", inputDevices: [],
-                                        defaultInputID: 1) },
+            read: {
+                if box.stopInRead { box.monitor?.stop() }
+                return AudioDeviceSnapshot(micDevice: "Built-in", outputDevice: "out", inputDevices: [],
+                                           defaultInputID: box.reported)
+            },
             observeSystem: false,
             setDefault: { _ in
                 box.sets += 1
-                if stopDuringSet { box.monitor?.stop() }
-                return false  // a rejected set resolves the pick at once
+                if stopLands == .duringSet { box.monitor?.stop() }
+                // Accepted, the pick waits for a read; rejected, it resolves at once.
+                return stopLands == .duringRead
             },
             runSerially: runner.background) { _ in }
         box.monitor = monitor
@@ -3674,11 +3717,17 @@ private func testSetQueuedBeforeStopDoesNotRun() throws {
         monitor.setDefaultInput(AudioInputDevice(id: 9, name: "New"))
         let woken = WakeCount()
         try require(monitor.whenMicChangeResolves { woken.add() } != nil, "setup: the pick resolved at once")
-        if !stopDuringSet { monitor.stop() }
+        if stopLands == .beforeSet { monitor.stop() }
         runner.runNext()
-        try require(box.sets == (stopDuringSet ? 1 : 0) && woken.count == 0 && runner.count == 0,
-                    "a set ran or woke a waiter after stop() (stop during set: \(stopDuringSet)): "
-                        + "\(box.sets) sets, \(woken.count) wakes")
+        if stopLands == .duringRead {
+            try require(woken.count == 0 && runner.count == 1, "setup: no read queued behind the set")
+            (box.reported, box.stopInRead) = (9, true)
+            runner.runNext()
+        }
+        try require(box.sets == (stopLands == .beforeSet ? 0 : 1) && woken.count == 0
+                        && runner.count == 0 && monitor.micChange.outcome == nil,
+                    "the monitor acted after stop() (\(stopLands)): \(box.sets) sets, "
+                        + "\(woken.count) wakes, outcome \(String(describing: monitor.micChange.outcome))")
     }
 }
 
@@ -3988,7 +4037,7 @@ struct RecorderModelHarness {
         print("RecorderModelHarness: \(sequences) mic-pick/Start interleavings to depth "
               + "\(interleavingDepth) in \(Int(Date().timeIntervalSince(began))) s")
         try testWaitingStartRereadsTheMicAtLaunch(root)
-        try testWaitingStartYieldsToAnAdoptedRecorder(root)
+        try testStoppingAnAdoptedRecorderCannotReviveARetiredStart(root)
         try testStaleTimerCallbacksCannotDecideALaterStart(root)
         try testDeviceChangeDuringASnapshotCannotConfirmThePick()
         try testDeviceChangeInvalidatesAnEarlierConfirmation()
