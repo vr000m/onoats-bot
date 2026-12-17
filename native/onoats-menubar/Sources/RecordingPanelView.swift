@@ -308,7 +308,7 @@ struct RecordingPanelView: View {
 
     private var warningMessages: [String] {
         var values: [String] = []
-        if let micWarning = model.micAccessWarning { values.append(micWarning) }
+        if let micWarning = model.panelMicAccessWarning { values.append(micWarning) }
         if let warning = model.warning, !warning.isEmpty { values.append(warning) }
         if let detail = model.prestartDetail, !detail.isEmpty { values.append(detail) }
         if model.schemaDrift { values.append("Status file schema drift — update onoats / this app") }

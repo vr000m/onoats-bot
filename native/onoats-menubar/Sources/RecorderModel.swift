@@ -181,6 +181,15 @@ final class RecorderModel: ObservableObject {
         case .granted, .notDetermined: return nil
         }
     }
+    /// The recording panel's copy of the warning. While a recorder shows, the
+    /// panel offers no Start, so "recording will fail to start" would contradict
+    /// the recorder it displays; Settings keeps `micAccessWarning`.
+    var panelMicAccessWarning: String? {
+        Self.panelMicAccessWarning(micAccessWarning, state: state)
+    }
+    static func panelMicAccessWarning(_ warning: String?, state: RecorderState) -> String? {
+        state.showsRecorder ? nil : warning
+    }
     private var telemetryPoll: PollHandle?
     private var stopRequestedForPid: Int32?
     private var stopRequestedForStartEpoch: Double?

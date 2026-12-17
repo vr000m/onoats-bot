@@ -90,7 +90,8 @@ the next recording does not silently use the wrong device, and the picker
 always lists the microphone it shows as selected (its name can lag until macOS
 reports the change).
 
-If macOS microphone access is off for Onoats, the panel and Settings say so:
+If macOS microphone access is off for Onoats, the panel and Settings say so
+(the panel drops it while a recorder shows, since it offers no Start then):
 the capturer then exits with `mic-denied` before recording either channel, so
 Start fails until access is turned on. The warning is checked with each device
 read, so while macOS is slow to answer about devices, turning access on can

@@ -3808,6 +3808,19 @@ private func testMicAccessReachesTheModelAndBlocksOnlyWhenOff(_ root: URL) throw
         model.applyAudioDevices(AudioDeviceSnapshot(micAccess: access))
         try require(model.micAccessWarning == nil, "\(access) mic access warned")
     }
+    // The panel drops the warning while a recorder shows (it offers no Start
+    // then); Settings keeps it. A waiting Start still shows `.stopped`, so it warns.
+    let warning = RecorderModel.micAccessWarningText
+    for state in [RecorderState.stopped, .failed(reason: "x", detail: nil)] {
+        try require(RecorderModel.panelMicAccessWarning(warning, state: state) == warning,
+                    "the panel hid the mic warning in \(state)")
+    }
+    for state in [RecorderState.starting, .running(ours: false), .running(ours: true), .stopping] {
+        try require(RecorderModel.panelMicAccessWarning(warning, state: state) == nil,
+                    "the panel showed the mic warning next to a recorder in \(state)")
+    }
+    try require(RecorderModel.panelMicAccessWarning(nil, state: .stopped) == nil,
+                "the panel invented a mic warning")
 }
 
 /// A real `NativeSystemOps` over a temp directory whose `ps` is a stub that logs
