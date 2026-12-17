@@ -114,6 +114,20 @@ The workflow does not create the GitHub release. After it goes green, run
 `CHANGELOG.md` section and owns the release-note shape, so don't hand-type
 `gh release create`. v1.7.2 shipped to PyPI without one for that reason.
 
+## Changelog entries
+
+Release notes are cut from the `CHANGELOG.md` section (`/release X.Y.Z`), and
+GitHub renders a newline inside a release body as a line break. So new entries:
+
+- **Lead with the user.** Each `###` bullet is one bold headline plus one or two
+  plain sentences on what a menu-bar-app user sees (what was wrong, what is
+  different now). That lead is what a release digest keeps; keep it short.
+- **Put maintainer detail in indented sub-bullets** under the lead (internals,
+  thresholds, review-round reasoning, test names). They are the first thing a
+  digest drops, so a release body stays near 3,000 characters or less.
+- **Do not hard-wrap.** One bullet or sub-bullet per line, however long.
+  Sections up to 1.7.2 are wrapped at 80 columns; leave them be.
+
 ## Supervisor ↔ capturer lifecycle (`cli._run_socket_supervisor`)
 
 - The **supervisor owns the capturer process.** It mints a private `0700` socket
