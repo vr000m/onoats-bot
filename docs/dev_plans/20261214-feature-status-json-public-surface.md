@@ -494,7 +494,7 @@ data-dir rule; making 0 disable the heartbeat; wiring `[tuning].silence_timeout_
 - `uv run ruff format`, `uv run ruff check`, `python3 scripts/check_review_markers.py` and the full suite pass for each PR; koda is sent the SHA, flag names and JSON shape per PR.
 - Code reviewed and approved; docs updated.
 
-<!-- reviewed: 2026-12-14 @ 15510dd6097f1c4a628a380c52dd02eb92be8079 -->
+<!-- reviewed: 2026-12-14 @ eab2ed6de559de5aef2d535b253e26630c5b8886 -->
 
 <!-- /review-plan writes the marker line above. Everything below is the workspace: edits here do NOT invalidate the marker. -->
 
