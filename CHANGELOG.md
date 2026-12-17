@@ -17,97 +17,28 @@ Annotated tags exist from `v0.9.0` forward.
 
 ### Fixed
 
-- **The menu bar no longer freezes on a slow CoreAudio answer.** `RecorderModel`
-  read the default input, default output and the full input-device list on the
-  main actor every second, so one slow `coreaudiod` reply (3-8 s observed on
-  macOS 27) stalled the menu click, and the polling added load while the
-  capturer was starting. `AudioDeviceMonitor` now reads them on a background
-  queue, coalesces requests, refreshes on CoreAudio device/default-device
-  notifications plus a 30 s fallback (and when `coreaudiod` itself restarts,
-  which makes everything known about devices stale and drops the app's
-  notification registrations, so they are registered again), and the 1 s
-  lifecycle poll never touches CoreAudio. Changing the mic from the picker
-  also sets the default off the main thread; the picker moves at once and is
-  not flipped back (to the old ID or name) by a slow read that was already
-  running, and it always lists the mic it shows as selected (under a name that
-  can be stale until the change's own read returns). Start waits up to 3 s
-  until macOS reports the picked mic as the default, so a recording does not
-  bind the previous device while Settings shows the new one (the panel and the
-  menu-bar icon read "Starting…" meanwhile). The wait decides on what macOS
-  reports at that moment (a mic unplugged after it showed, a device change
-  since it showed, a change while the device list was being read, or an earlier
-  pick landing late, does not count as the new mic, and after a device change
-  even a rejected change waits for the next read), the outcome is read again
-  in the step that launches the recorder, and a mic picked during the wait is
-  waited for instead. A mic change still
-  queued when the app quits is dropped (one that runs while Quit waits for a
-  Stop or Flush helper still applies). If macOS rejects the change, or it is not
-  confirmed in time, the recording starts anyway and the panel says it uses, or
-  may use, the previous microphone (a rejected change is reported as such even
-  when the macOS default already was the picked mic, which then records). Only
-  the first recording after a pick waits for it and carries that note, including
-  when the change failed before the click. The waiting Start records in the data
-  directory and with the Seminar choice of the click (Settings keeps showing a
-  directory chosen since as the next one), and stands down for good, without a
-  note, the moment the menu shows a recorder (that recorder stopping before the
-  mic change lands does not restart it); like any Start it otherwise relies on
-  the menu's state (at most one poll old) and on the CLI's data-directory lock,
-  which refuses a second recorder; a Start that lock refuses still uses up the
-  pick's one wait. A device change after the Start decided, or a pick made while
-  automatic recovery restarts capture, is not waited for. Quit cancels a waiting
-  Start, and Start stays unavailable while Quit waits for a helper. Opening
-  Settings refreshes the device list, and the picker reads "reading devices…"
-  until the first read returns. A failed mic change is logged. The panel and
-  Settings warn when macOS microphone access is off for Onoats (checked with
-  `AVCaptureDevice.authorizationStatus`, read with the device snapshot, so a
-  stalled device read delays a changed grant): recording then fails to start
-  with `mic-denied`. A restricted grant (set by a management profile or Screen
-  Time) gets its own warning, since the user cannot turn it on. System-audio
-  access has no public check, so it is not covered. The 1 s lifecycle poll no
-  longer reads `config.toml`, the status and PID files or runs the `ps` identity
-  probe on the main thread (a slow disk or a stalled `ps` could freeze the menu
-  for up to a second per tick), and a read stuck on an unresponsive volume no
-  longer holds back the poll for a newly started recorder or a newly chosen data
-  directory (unless four such reads are stuck at once; one stuck read still
-  keeps an exited CLI recorder showing, with Start unavailable, until it
-  returns). A result that is overtaken by a spawn, an exit, a directory change
-  or a newer identity probe is discarded, and a recorder that exited after the
-  probe is usually not shown running (at most for one poll; Stop and Flush still
-  carry the recorder's identity for the CLI to re-verify).
+- **The menu bar no longer freezes when macOS audio is slow.** Picking a microphone now takes effect before a recording starts, and Settings warns when macOS microphone access is off for Onoats.
+  - `RecorderModel` read the default input, default output and the full input-device list on the main actor every second, so one slow `coreaudiod` reply (3-8 s observed on macOS 27) stalled the menu click, and the polling added load while the capturer was starting.
+  - `AudioDeviceMonitor` now reads them on a background queue, coalesces requests, refreshes on CoreAudio device/default-device notifications plus a 30 s fallback, and the 1 s lifecycle poll never touches CoreAudio. When `coreaudiod` itself restarts, everything known about devices is stale and the app's notification registrations are dropped, so they are registered again.
+  - Changing the mic from the picker sets the default off the main thread. The picker moves at once and is not flipped back (to the old ID or name) by a slow read that was already running, and it always lists the mic it shows as selected (under a name that can be stale until the change's own read returns).
+  - Start waits up to 3 s until macOS reports the picked mic as the default, so a recording does not bind the previous device while Settings shows the new one (the panel and the menu-bar icon read "Starting…" meanwhile). If macOS rejects the change, or it is not confirmed in time, the recording starts anyway and the panel says it uses, or may use, the previous microphone (a rejected change is reported as such even when the macOS default already was the picked mic, which then records). Only the first recording after a pick waits for it and carries that note, including when the change failed before the click.
+  - The wait decides on what macOS reports at that moment. A mic unplugged after it showed, a device change since it showed, a change while the device list was being read, or an earlier pick landing late, does not count as the new mic, and after a device change even a rejected change waits for the next read. The outcome is read again in the step that launches the recorder, and a mic picked during the wait is waited for instead.
+  - The waiting Start records in the data directory and with the Seminar choice of the click (Settings keeps showing a directory chosen since as the next one). It stands down for good, without a note, the moment the menu shows a recorder (that recorder stopping before the mic change lands does not restart it). Like any Start it otherwise relies on the menu's state (at most one poll old) and on the CLI's data-directory lock, which refuses a second recorder; a Start that lock refuses still uses up the pick's one wait. A device change after the Start decided, or a pick made while automatic recovery restarts capture, is not waited for.
+  - Quit cancels a waiting Start, and Start stays unavailable while Quit waits for a helper. A mic change still queued when the app quits is dropped (one that runs while Quit waits for a Stop or Flush helper still applies). Opening Settings refreshes the device list, and the picker reads "reading devices…" until the first read returns. A failed mic change is logged.
+  - The panel and Settings warn when macOS microphone access is off for Onoats (checked with `AVCaptureDevice.authorizationStatus`, read with the device snapshot, so a stalled device read delays a changed grant): recording then fails to start with `mic-denied`. A restricted grant (set by a management profile or Screen Time) gets its own warning, since the user cannot turn it on. System-audio access has no public check, so it is not covered.
+  - The 1 s lifecycle poll no longer reads `config.toml`, the status and PID files or runs the `ps` identity probe on the main thread (a slow disk or a stalled `ps` could freeze the menu for up to a second per tick). A read stuck on an unresponsive volume no longer holds back the poll for a newly started recorder or a newly chosen data directory (unless four such reads are stuck at once; one stuck read still keeps an exited CLI recorder showing, with Start unavailable, until it returns).
+  - A result that is overtaken by a spawn, an exit, a directory change or a newer identity probe is discarded, and a recorder that exited after the probe is usually not shown running (at most for one poll; Stop and Flush still carry the recorder's identity for the CLI to re-verify).
 
-- **The capturer no longer adds load to a slow `coreaudiod` while starting the
-  mic, and a stalled first CoreAudio call is now visible.** In live runs on the
-  maintainer's machine (2026-12-14/15 capturer logs) Start took 9-11 s and
-  occasionally 36-40 s, with `coreaudiod` itself waiting on one internal lock.
-  The capturer now (a) installs its device-change listener, its
-  first CoreAudio call and the slow HAL client initialisation, on the bind thread
-  and logs a WARNING every 5 s while it is pending (the Start fails loudly at
-  60 s), instead of blocking the main thread silently; the system-audio start
-  still waits for that call to return (up to 60 s) and then for the first bind
-  to commit or reach its 5 s bound, as before; (b) does not start the background
-  retry bind while the youngest bind is under 12 s old, only when a bind looks
-  stuck, and a retry launched after another bind committed returns before any
-  CoreAudio call; (c) skips the post-start "is the default input still this
-  device" round trip while a device-change listener is installed: a
-  notification counted since the device lookup (compared when the bind commits)
-  makes the bind yield to the rebind that notification queued, and the lookup
-  still runs when no listener is installed; (d) reads the device name and UID
-  once per bind instead of repeating the reads and two default-device lookups
-  for the `capturing from` line and status event, after the bind commits, so a
-  slow `coreaudiod` no longer holds the tap start; and (e) retries at once when
-  the first bind is discarded as stale and no device-change listener is
-  installed, which previously left the mic on silence for the session. Capturer
-  log lines now carry a local timestamp, bind steps slower than 50 ms (was 1 s)
-  are logged, and startup stages are logged with their offset from launch.
-  Every capturer stderr line (log or event) replaces control characters with
-  spaces, so a newline in a device name can no longer forge an event line, and
-  is written with `write(2)`, so a closed stderr pipe drops the line instead of
-  aborting the capturer (SIGPIPE is ignored before the first stderr write).
-  While the supervisor's socket wait is extended, the
-  status note and the timeout error now name a slow `coreaudiod` as well as the
-  system-audio permission prompt. `native/live_run_check.sh run` builds only the
-  capturer, runs `onoats bot` with it and tees a log; `report <log>` lists which
-  startup, rebind and stall paths that log exercised.
+- **Starting a recording is less likely to stall on a slow macOS audio service, and a stall now shows in the log.** On the maintainer's machine (2026-12-14/15 capturer logs) Start took 9-11 s and occasionally 36-40 s, with `coreaudiod` itself waiting on one internal lock.
+  - The capturer installs its device-change listener, its first CoreAudio call and the slow HAL client initialisation, on the bind thread and logs a WARNING every 5 s while it is pending (the Start fails loudly at 60 s), instead of blocking the main thread silently. The system-audio start still waits for that call to return (up to 60 s) and then for the first bind to commit or reach its 5 s bound, as before.
+  - It does not start the background retry bind while the youngest bind is under 12 s old, only when a bind looks stuck, and a retry launched after another bind committed returns before any CoreAudio call.
+  - It skips the post-start "is the default input still this device" round trip while a device-change listener is installed: a notification counted since the device lookup (compared when the bind commits) makes the bind yield to the rebind that notification queued, and the lookup still runs when no listener is installed.
+  - It reads the device name and UID once per bind instead of repeating the reads and two default-device lookups for the `capturing from` line and status event, after the bind commits, so a slow `coreaudiod` no longer holds the tap start.
+  - It retries at once when the first bind is discarded as stale and no device-change listener is installed, which previously left the mic on silence for the session.
+  - Capturer log lines now carry a local timestamp, bind steps slower than 50 ms (was 1 s) are logged, and startup stages are logged with their offset from launch.
+  - Every capturer stderr line (log or event) replaces control characters with spaces, so a newline in a device name can no longer forge an event line, and is written with `write(2)`, so a closed stderr pipe drops the line instead of aborting the capturer (SIGPIPE is ignored before the first stderr write).
+  - While the supervisor's socket wait is extended, the status note and the timeout error now name a slow `coreaudiod` as well as the system-audio permission prompt.
+  - `native/live_run_check.sh run` builds only the capturer, runs `onoats bot` with it and tees a log; `report <log>` lists which startup, rebind and stall paths that log exercised.
 
 ## [1.7.2] - 2026-12-14
 
