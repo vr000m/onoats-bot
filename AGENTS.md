@@ -478,9 +478,10 @@ which would hand the abandoned task more turns — and the process hard-exits.
   `runtime.resolve_silence_timeout_sec` / `resolve_segment_hint_threshold` feed
   `RecorderSessionConfig.silence_timeout_sec` / `.segment_hint_threshold`
   (`SILENCE_TIMEOUT_SEC` > `[tuning].silence_timeout_sec` > 300 s, and
-  `SEGMENT_HINT_THRESHOLD` > `[tuning].segment_hint_threshold` > 120 s; a non-finite or non-positive value
-  warns and uses 300 s; text, a boolean, a non-table `[tuning]` or an integer
-  `float()` cannot hold reads as unset, quietly, in `OnoatsConfig._tuning_float`).
+  `SEGMENT_HINT_THRESHOLD` > `[tuning].segment_hint_threshold` > 120 s; a
+  non-finite or non-positive value warns and uses that key's own default; text,
+  a boolean, a non-table `[tuning]` or an integer `float()` cannot hold reads as
+  unset, quietly, in `OnoatsConfig._tuning_float`).
   An unusable higher layer does not fall through to a lower one. Neither
   entrypoint reads the environment itself, and `onoats init` carries only the
   FILE's value across a rerun (`init._file_tuning_seconds`, as for the

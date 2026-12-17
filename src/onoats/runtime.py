@@ -345,9 +345,10 @@ def _env_float(
 #      avoid a hung-feeling exit. A CancelFrame *aborts* in-flight STT, so this
 #      fallback is best-effort teardown, not a transcript-preserving path.
 #
-# Both are env-only operator escape hatches (no config.toml [tuning] key),
-# matching how ``__main__`` reads its other tunables (e.g. SILENCE_TIMEOUT_SEC)
-# raw from the environment without loading config.
+# Both are env-only operator escape hatches (no config.toml [tuning] key), read
+# raw from the environment without loading config. (The silence timeout and the
+# segment-hint gap are NOT in this class: ``RecorderSessionConfig`` resolves
+# them through ``OnoatsConfig``.)
 SHUTDOWN_DRAIN_TIMEOUT_SEC = _env_float(
     "SHUTDOWN_DRAIN_TIMEOUT_SEC", 8.0, min_value=0.0
 )

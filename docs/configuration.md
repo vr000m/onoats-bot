@@ -316,16 +316,19 @@ never copies the environment's value. A value that is not a finite number logs
 one warning and is skipped. The recorder reads the threshold once at Start. A threshold at or above the silence timeout is
 clamped to half of it.
 
+## Silence timeout and segment hints
+
 The silence timeout resolves from `SILENCE_TIMEOUT_SEC`, then
 `[tuning].silence_timeout_sec`, then the built-in 300 seconds. The gap that
 writes a `silence_gap` hint into the transcript resolves the same way from
 `SEGMENT_HINT_THRESHOLD`, then `[tuning].segment_hint_threshold`, then 120
-seconds. For either, a number that is
-not finite or not above zero logs one warning and the default applies (it does
-not fall through to the next setting). Text that is not a number, a boolean, or
-a `[tuning]` that is not a table is ignored without a warning and the default
-applies. `onoats init` keeps the number already in the file on a rerun and never
-copies the environment's value. The recorder reads both once at Start.
+seconds. For either, a number that is not finite or not above zero logs one
+warning and the default applies (it does not fall through to the next setting).
+Text that is not a number and a boolean are ignored without a warning, and so is
+a `[tuning]` that is not a table (an environment variable still applies in that
+case); the default applies. `onoats init` keeps the number already in the file on
+a rerun and never copies the environment's value. The recorder reads both once
+at Start.
 
 ## Shutdown timing
 
