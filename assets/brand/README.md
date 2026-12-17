@@ -46,9 +46,11 @@ and copies an explicit resource allowlist into the signed bundle.
 | `Onoats.icns` | 16 through 1024 | `onoats-mark.svg`, square app-icon export |
 
 `State` is `Idle`, `Recording`, `Warning`, `Busy`, or `Failed`. Idle is the
-plain grain wave. Recording adds a solid status dot, Warning a triangular cue,
-Busy a small open ring, and Failed a cross. State cues occupy the same lower
-right badge area, leaving the shared grain-wave silhouette recognisable.
+plain grain wave. Recording adds a solid dot. Busy uses an open ring of the
+same size. A triangle signals a warning during recording, and a cross signals
+failure. All four badges occupy the lower right corner. Run
+`swift assets/brand/render_menu_bar_badges.swift` from the repository root
+to regenerate the badges at 1× and 2× using the Idle template at each scale.
 
 The full mark was reviewed at header scale and the template silhouette at 16,
 18, and 22 points. Website work should consume the SVG sources directly and

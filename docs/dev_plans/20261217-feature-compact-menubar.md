@@ -40,3 +40,15 @@
 - Refocusing or revealing retained Settings refreshes the status from macOS.
   The native harness covers a return from approval and verifies that Quit
   observes the saved handoff.
+
+## Menu-bar status follow-up
+
+- Keep the idle grain mark. Give busy and recording the same larger badge
+  area and distinguish them by the hollow ring and solid dot. Keep the warning
+  triangle and failure cross distinct at 18 points.
+- Map the badge and native image description from the displayed recorder
+  state. Starting, recovering, and stopping share a badge and each has its
+  own VoiceOver label.
+- Checked the glyphs at 16, 18, and 22 points and verified that the 1× and
+  2× exports preserve the idle mark. The native menu-bar probe verified the
+  accessibility title for all seven presentation states.

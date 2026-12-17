@@ -915,40 +915,19 @@ def test_unused_ui_telemetry_compatibility_facade_is_absent():
 
 
 def test_menu_bar_uses_distinct_template_images_for_every_recorder_state():
-    """Template rendering is explicit and state is carried by glyph shape.
-
-    A runtime tint cannot be the only discriminator: macOS discards source
-    colour for template images, and light/dark menu bars need the same mapping.
+    """The native template glyph and its accessibility description share the
+    panel's displayed recorder state.
     """
-    swift = MENU_BAR_APP.read_text(encoding="utf-8")
-    switch_start = swift.index("private var menuImageName")
-    switch_end = swift.index("private var menuImage: NSImage", switch_start)
-    menu_image_switch = swift[switch_start:switch_end]
-    expected = {
-        "Idle": "OnoatsMenuBarTemplateIdle",
-        "Recording": "OnoatsMenuBarTemplateRecording",
-        "Warning": "OnoatsMenuBarTemplateWarning",
-        "Busy": "OnoatsMenuBarTemplateBusy",
-        "Failed": "OnoatsMenuBarTemplateFailed",
-    }
-    for state, resource in expected.items():
-        assert f'"{resource}"' in swift, f"missing {state.lower()} menu image"
-
-    assert len(set(expected.values())) == len(expected), (
-        "each recorder presentation state must use a distinct pre-rendered image"
-    )
-    assert re.search(r"\.isTemplate\s*=\s*true", swift), (
-        "the custom menu glyph must be marked as an AppKit template image"
-    )
-
-    # The state switch must cover idle, recording, warning, busy
-    # (starting/stopping), and failed rather than selecting one colour asset
-    # and attempting to tint it at runtime.
-    for case in ("stopped", "starting", "running", "stopping", "failed"):
-        assert re.search(rf"case\s+[^:\n]*\.{case}\b", menu_image_switch), case
-    assert "OnoatsHeader" not in swift.split("MenuBarExtra", 1)[1].split("}", 1)[0], (
-        "the full-colour header mark must not be used as the menu-bar glyph"
-    )
+    app = MENU_BAR_APP.read_text(encoding="utf-8")
+    status = MENU_BAR_APP.with_name("MenuBarStatus.swift").read_text(encoding="utf-8")
+    assert "MenuBarStatus(" in app and "state: model.displayState" in app
+    assert "Image(nsImage: status.image())" in app
+    assert "OnoatsHeader" not in app
+    assert "OnoatsMenuBarTemplate" in status
+    assert re.search(r"\.isTemplate\s*=\s*true", status)
+    assert "image.accessibilityDescription = accessibilityLabel" in status
+    for glyph in ("idle", "busy", "recording", "warning", "failed"):
+        assert f'case {glyph} = "{glyph.title()}"' in status
 
 
 # --- window-style recording panel contracts (menu-bar Phase 6) ------------

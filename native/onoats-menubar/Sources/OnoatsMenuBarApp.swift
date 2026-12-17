@@ -2,7 +2,6 @@
 // `onoats` CLI. GUI launch makes Onoats.app the TCC responsible process, which
 // is the entire reason this app exists (terminal launches attribute the mic +
 // system-audio grants to the terminal and cost ~2-3 s of tap-creation dropout).
-import AppKit
 import SwiftUI
 
 @main
@@ -14,43 +13,13 @@ struct OnoatsMenuBarApp: App {
         MenuBarExtra {
             ControlPanelRoot(model: model, launch: launch)
         } label: {
-            Image(nsImage: menuImage)
-                .accessibilityLabel("Onoats")
+            let status = MenuBarStatus(
+                state: model.displayState, stopRequested: model.stopRequested,
+                hasWarning: model.warning != nil, isRecovering: model.automaticRecoveryActive)
+            Image(nsImage: status.image())
+                .accessibilityLabel(status.accessibilityLabel)
         }
         .menuBarExtraStyle(.window)
-    }
-
-    private var menuImageName: String {
-        switch model.displayState {
-        // A live capture warning (all-zero input — likely a denied grant or a
-        // muted mic) changes the icon so the anomaly is visible without
-        // opening the menu. Warning, not failure: the session keeps running.
-        case .running:
-            // An external stop in flight reuses the draining glyph so the icon
-            // tracks the menu's "stopping…" affordance.
-            if model.stopRequested { return "OnoatsMenuBarTemplateBusy" }
-            return model.warning == nil
-                ? "OnoatsMenuBarTemplateRecording"
-                : "OnoatsMenuBarTemplateWarning"
-        case .starting, .stopping: return "OnoatsMenuBarTemplateBusy"
-        case .failed: return "OnoatsMenuBarTemplateFailed"
-        case .stopped: return "OnoatsMenuBarTemplateIdle"
-        }
-    }
-
-    /// AppKit template rendering adapts the pre-rendered monochrome glyph to
-    /// light and dark menu bars. Recorder state is carried by shape, not tint.
-    private var menuImage: NSImage {
-        guard let image = Bundle.main.image(forResource: menuImageName) else {
-            let fallback = NSImage(
-                systemSymbolName: "waveform.circle",
-                accessibilityDescription: "Onoats"
-            ) ?? NSImage(size: NSSize(width: 18, height: 18))
-            fallback.isTemplate = true
-            return fallback
-        }
-        image.isTemplate = true
-        return image
     }
 }
 

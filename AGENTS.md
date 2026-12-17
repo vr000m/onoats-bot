@@ -449,6 +449,11 @@ which would hand the abandoned task more turns — and the process hard-exits.
   successful Settings change, startup accepts the legacy `[app].launch_at_login`
   fallback. After that, macOS owns the registration and external Login Items
   changes persist across Onoats launches.
+- **The menu-bar badge and accessibility description share a state mapping.**
+  `MenuBarStatus` reads `RecorderModel.displayState` and gives each transition
+  its own label, including external Stop while the recorder drains. Keep the
+  description on the native `NSImage` and the template treatment. The
+  [brand guide](assets/brand/README.md) documents the badge exports.
 - **One immutable recorder configuration per Start.** Both entrypoints capture
   `RecorderSessionConfig` once after the instance lock and initial config read.
   STT construction for both arms, banner/display text, telemetry, diarization

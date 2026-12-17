@@ -7,6 +7,12 @@ Launch it through Finder, Spotlight, or LaunchServices so macOS treats Onoats
 as the microphone and system-audio permission subject. The app has no Dock icon;
 its stateful menu-bar icon opens a compact control panel.
 
+The plain grain mark means no recording is active. An open ring means Onoats
+is starting, recovering, or draining a recording. A solid dot means recording
+is active. A triangle flags a warning during recording, and a cross indicates
+failure. VoiceOver names the current state, including the separate stages
+that share the ring.
+
 ## Primary controls
 
 ### Start, Stop, and Flush

@@ -112,7 +112,8 @@ and does not need a virtual loopback device.
 
 ## Menu bar (macOS)
 
-The menu-bar app puts the common actions first:
+The menu-bar icon shows when the recorder is idle, changing state, recording,
+or needs attention. Click it for the common actions:
 
 - **Start / Stop / Flush** control the current recorder generation.
 - **Seminar** locks that category for the next app-owned recording.

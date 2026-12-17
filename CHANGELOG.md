@@ -19,6 +19,7 @@ Annotated tags exist from `v0.9.0` forward.
 
 - **The recorder and Settings have a more compact layout.** Switch between System, Light, and Dark while the panel is open. During recording, Flush is on the left and Stop Recording is on the right.
 - **Manage Open at Login from Settings.** Onoats shows when macOS needs approval and waits for an in-progress login-item change before quitting.
+- **The menu-bar icon is easier to read at a glance.** A wider ring marks a transition and a larger solid dot marks an active recording. VoiceOver names the current state.
 
 ### Fixed
 

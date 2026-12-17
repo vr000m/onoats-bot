@@ -4,6 +4,31 @@ import Foundation
 import ServiceManagement
 import SwiftUI
 
+private func testMenuBarStatus() throws {
+    let scenarios: [(RecorderState, Bool, Bool, Bool, String, String)] = [
+        (.stopped, false, false, false, "Idle", "no active recording"),
+        (.stopped, true, true, true, "Idle", "no active recording"),
+        (.starting, false, false, false, "Busy", "starting recording"),
+        (.starting, false, false, true, "Busy", "recovering recording"),
+        (.running(ours: true), false, false, false, "Recording", "recording"),
+        (.running(ours: false), false, false, false, "Recording", "recording"),
+        (.running(ours: true), false, true, false, "Warning", "recording with a warning"),
+        (.running(ours: false), false, true, false, "Warning", "recording with a warning"),
+        (.running(ours: false), true, true, false, "Busy", "stopping recording"),
+        (.stopping, false, false, false, "Busy", "stopping recording"),
+        (.failed(reason: "capture", detail: nil), false, true, false, "Failed", "recording failed"),
+    ]
+    for (state, stop, warning, recovery, glyph, label) in scenarios {
+        let presentation = MenuBarStatus(
+            state: state, stopRequested: stop, hasWarning: warning, isRecovering: recovery)
+        try require(presentation.imageName == "OnoatsMenuBarTemplate\(glyph)",
+                    "wrong glyph for \(state)")
+        let image = presentation.image()
+        try require(image.isTemplate && image.accessibilityDescription == "Onoats, \(label)",
+                    "the native menu image does not describe \(label)")
+    }
+}
+
 private func testLoginItemRegistration() throws {
     var status = SMAppService.Status.enabled
     var calls: [String] = []
@@ -4191,6 +4216,7 @@ struct RecorderModelHarness {
         let home = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         let root = home.appendingPathComponent("data")
+        try testMenuBarStatus()
         try testLoginItemRegistration()
         try testLaunchStateRefreshAndQuit(root)
         try testAppVersionLabel()
