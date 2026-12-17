@@ -67,7 +67,7 @@ struct OnoatsMenuBarApp: App {
     }
 
     private var menuImageName: String {
-        switch model.state {
+        switch model.displayState {
         // A live capture warning (all-zero input — likely a denied grant or a
         // muted mic) changes the icon so the anomaly is visible without
         // opening the menu. Warning, not failure: the session keeps running.

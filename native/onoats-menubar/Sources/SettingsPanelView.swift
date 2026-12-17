@@ -20,7 +20,10 @@ struct SettingsPanelView: View {
         }
         .padding(16)
         .frame(width: 360)
-        .onAppear { focus = .back }
+        .onAppear {
+            focus = .back
+            model.refreshAudioDevices()
+        }
     }
 
     private var header: some View {
@@ -40,15 +43,24 @@ struct SettingsPanelView: View {
         VStack(alignment: .leading, spacing: 12) {
             GroupBox("Audio") {
                 VStack(alignment: .leading, spacing: 8) {
-                    Picker("Microphone (Me)", selection: micSelection) {
-                        ForEach(model.inputDevices) { device in
-                            Text(device.name).tag(device.id)
+                    if model.audioDevicesLoaded {
+                        Picker("Microphone (Me)", selection: micSelection) {
+                            ForEach(model.inputDevices) { device in
+                                Text(device.name).tag(device.id)
+                            }
                         }
+                        .focused($focus, equals: .microphone)
+                    } else {
+                        Text("Microphone (Me): reading devices…")
+                            .foregroundStyle(.secondary)
                     }
-                    .focused($focus, equals: .microphone)
                     Text("System output (Them): \(model.outputDevice)")
                         .font(.caption).foregroundStyle(.secondary)
-                    Text("Microphone changes update the macOS system default immediately")
+                    if let micWarning = model.micAccessWarning {
+                        Text(micWarning)
+                            .font(.caption).foregroundStyle(.orange)
+                    }
+                    Text("Microphone changes set the macOS system default input")
                         .font(.caption2).foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)

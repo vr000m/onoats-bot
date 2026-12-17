@@ -11,12 +11,22 @@ enum RecorderState: Equatable {
     case running(ours: Bool)
     case stopping
     case failed(reason: String, detail: String?)
+
+    /// The lifecycle has a recorder (starting, running or stopping), so a user
+    /// Start is refused. The menu renders `RecorderModel.displayState`, which
+    /// also reads Starting while a Start waits for a mic change.
+    var showsRecorder: Bool {
+        switch self {
+        case .stopped, .failed: return false
+        case .starting, .running, .stopping: return true
+        }
+    }
 }
 
 
 @MainActor
 final class RecorderModel: ObservableObject {
-    static let statusSchemaVersion = 2
+    nonisolated static let statusSchemaVersion = 2
     static let sttServices = ["whisper", "websocket", "deepgram"]
     static let seminarCategory = "seminars"
     static let dataDirEnvironment = "ONOATS_DATA_DIR"
@@ -45,7 +55,11 @@ final class RecorderModel: ObservableObject {
         return environment
     }
 
-    @Published var state: RecorderState = .stopped
+    /// A waiting Start is spent once the state has a recorder, so that
+    /// recorder exiting before the Start decides cannot revive the click.
+    @Published private(set) var state: RecorderState = .stopped {
+        didSet { if state.showsRecorder { retirePendingStart() } }
+    }
     @Published var micDevice = "—"
     @Published var outputDevice = "—"
     @Published var inputDevices: [AudioInputDevice] = []
@@ -58,7 +72,9 @@ final class RecorderModel: ObservableObject {
     @Published var sttService = "whisper"
     @Published var seminarMode = false
     @Published var dataDirDisplay = ""
-    @Published private(set) var activeDataDir: URL?
+    @Published private(set) var activeDataDir: URL? {
+        didSet { invalidateBackgroundRefresh() }
+    }
     @Published private(set) var nextDataDir: URL
     @Published private(set) var activeDataDirDisplay: String?
     @Published private(set) var nextDataDirDisplay = ""
@@ -98,15 +114,82 @@ final class RecorderModel: ObservableObject {
     }
 
     private let ops: SystemOps
+    private let hop: MainActorHop
     private let defaults: UserDefaults
-    private let dataDirResolver: () -> URL
-    private var proc: ProcessHandle?
+    private let dataDirResolver: @Sendable () -> URL
+    private var proc: ProcessHandle? {
+        didSet { invalidateBackgroundRefresh() }
+    }
     private var auxiliary: [ObjectIdentifier: ProcessHandle] = [:]
-    private var quitRequestedAt: Date?
+    /// Published because it gates `canStart`.
+    @Published private var quitRequestedAt: Date?
     private var quitPoll: PollHandle?
     private var userRequestedStop = false
     private var spawnedAt: Date?
     private var statusPoll: PollHandle?
+    private var audioMonitor: AudioDeviceMonitor?
+    /// The latest mic pick a started recording has accounted for (waited for
+    /// and noted). A pick is waited for by at most one recording, so a pick
+    /// macOS never applies costs one Start its wait, not every later one.
+    private var reportedPickEpoch = 0
+    /// What a Start notes about the latest pick. `timedOut` is the Start's own
+    /// deadline, never a monitor outcome.
+    private enum MicNote { case none, failed, timedOut }
+    private struct MicDecision {
+        let epoch: Int
+        let note: MicNote
+    }
+    /// A clicked Start, until `advancePendingStart` launches or retires it.
+    /// Everything it launches with is fixed at the click.
+    private struct PendingStart {
+        let token: UInt64
+        let directory: URL
+        let seminar: Bool
+        /// `micChangeWait` after the first wait. A one-shot's callback can
+        /// already be queued when it is cancelled, so every callback carries
+        /// `token`.
+        var deadline: PollHandle?
+        var deadlinePassed = false
+        var wake: UUID?
+    }
+    @Published private var pendingStart: PendingStart?
+    private var pendingStartToken: UInt64 = 0
+    /// True while a Start waits for a mic change.
+    var startDeferred: Bool { pendingStart != nil }
+    /// How long `start()` waits for a pending mic change before recording anyway.
+    var micChangeWait: TimeInterval = 3
+    /// False until the first background CoreAudio snapshot has been applied.
+    @Published private(set) var audioDevicesLoaded = false
+    /// Microphone privacy state as of the last background read.
+    @Published private(set) var micAccess = MicAccess.notDetermined
+    /// The capturer checks the same grant before opening either audio socket and
+    /// exits `mic-denied`, so with access off a menu-bar Start fails outright.
+    static let micAccessWarningText =
+        "Microphone access is off for Onoats, so recording will fail to start (mic-denied). "
+        + "Turn it on in System Settings › Privacy & Security › Microphone."
+    /// `.restricted`: a policy (a device-management profile or Screen Time) holds
+    /// the setting, so the user cannot turn it on from System Settings.
+    static let micAccessRestrictedWarningText =
+        "Microphone access for Onoats is restricted on this Mac, so recording will fail to "
+        + "start (mic-denied). Ask whoever manages this Mac to allow it."
+    /// What the panel and Settings show about microphone access, or nil.
+    var micAccessWarning: String? {
+        guard audioDevicesLoaded else { return nil }
+        switch micAccess {
+        case .denied: return Self.micAccessWarningText
+        case .restricted: return Self.micAccessRestrictedWarningText
+        case .granted, .notDetermined: return nil
+        }
+    }
+    /// The recording panel's copy of the warning. While a recorder shows, the
+    /// panel offers no Start, so "recording will fail to start" would contradict
+    /// the recorder it displays; Settings keeps `micAccessWarning`.
+    var panelMicAccessWarning: String? {
+        Self.panelMicAccessWarning(micAccessWarning, state: state)
+    }
+    static func panelMicAccessWarning(_ warning: String?, state: RecorderState) -> String? {
+        state.showsRecorder ? nil : warning
+    }
     private var telemetryPoll: PollHandle?
     private var stopRequestedForPid: Int32?
     private var stopRequestedForStartEpoch: Double?
@@ -154,6 +237,12 @@ final class RecorderModel: ObservableObject {
         URL(fileURLWithPath: NSHomeDirectory() + "/Library/Logs/Onoats", isDirectory: true)
     }
 
+    /// The phase the panel and the menu-bar icon show: `state`, except that a
+    /// Start waiting for a mic change already reads as Starting.
+    var displayState: RecorderState {
+        !state.showsRecorder && startDeferred ? .starting : state
+    }
+
     var isOwnedSession: Bool {
         if case .running(ours: true) = state { return true }
         return proc != nil
@@ -165,32 +254,55 @@ final class RecorderModel: ObservableObject {
         return false
     }
 
-    static func resolveDataDir() -> URL {
+    nonisolated static func resolveDataDir() -> URL {
         if let value = ConfigStore.readValue(section: "storage", key: "data_dir") {
             return URL(fileURLWithPath: (value as NSString).expandingTildeInPath)
         }
         return URL(fileURLWithPath: NSHomeDirectory() + "/.local/share/onoats")
     }
 
+    /// Builds the device monitor around the model's publish callback; tests pass
+    /// one with a fake read/set and `observeSystem: false`.
+    typealias AudioMonitorFactory =
+        (@escaping @Sendable (AudioDeviceSnapshot) -> Void) -> AudioDeviceMonitor
+
     init(
         systemOps: SystemOps? = nil,
         userDefaults: UserDefaults = .standard,
-        resolveDataDir: (() -> URL)? = nil,
-        startPolling: Bool = true
+        resolveDataDir: (@Sendable () -> URL)? = nil,
+        startPolling: Bool = true,
+        makeAudioMonitor: AudioMonitorFactory? = nil
     ) {
         ops = systemOps ?? NativeSystemOps()
+        hop = ops.mainActorHop
         defaults = userDefaults
-        dataDirResolver = resolveDataDir ?? Self.resolveDataDir
+        dataDirResolver = resolveDataDir ?? { Self.resolveDataDir() }
         nextDataDir = dataDirResolver()
         transcriptPreviewEnabled = userDefaults.bool(forKey: Self.transcriptPreviewDefaultsKey)
+        // A passed factory always builds the monitor; without one, only a
+        // polling model reads the real devices.
+        let factory = makeAudioMonitor ?? (startPolling ? { AudioDeviceMonitor(publish: $0) } : nil)
+        if let factory {
+            // CoreAudio is read off the main actor: a slow coreaudiod answer
+            // must never freeze the menu (see AudioDeviceMonitor).
+            let hop = hop
+            let publish: @Sendable (AudioDeviceSnapshot) -> Void = { [weak self] snapshot in
+                // In order, so snapshots apply in the order they were read.
+                hop.submit { [weak self] in self?.applyAudioDevices(snapshot) }
+            }
+            let monitor = factory(publish)
+            audioMonitor = monitor
+            monitor.start()
+        }
         refresh()
         if startPolling {
-            statusPoll = ops.schedule(every: 1.0) { [weak self] in self?.refresh() }
+            statusPoll = ops.schedule(every: 1.0) { [weak self] in self?.refreshInBackground() }
             telemetryPoll = ops.schedule(every: 0.25) { [weak self] in self?.refreshTelemetry() }
         }
     }
 
     deinit {
+        audioMonitor?.stop()
         statusPoll?.cancel()
         telemetryPoll?.cancel()
         quitPoll?.cancel()
@@ -212,9 +324,13 @@ final class RecorderModel: ObservableObject {
     }
 
     private func readStatus(under directory: URL) -> StatusRecord? {
-        switch RecorderRecordReader.status(
-            under: directory, expectedSchema: Self.statusSchemaVersion, using: ops
-        ) {
+        adoptStatus(RecorderRecordReader.status(
+            under: directory, expectedSchema: Self.statusSchemaVersion, using: ops))
+    }
+
+    /// The one mapping from a status read to `schemaDrift` and a usable record.
+    private func adoptStatus(_ read: StatusRecordRead) -> StatusRecord? {
+        switch read {
         case .missingOrInvalid:
             schemaDrift = false
             return nil
@@ -234,40 +350,63 @@ final class RecorderModel: ObservableObject {
     private func processAlive(
         _ pid: Int32, storedCmdline: String, startEpoch: Double
     ) -> Bool {
+        let result = Self.probeAlive(
+            pid, storedCmdline: storedCmdline, startEpoch: startEpoch,
+            prior: identityVerdict, reader: MainActorRefreshReader(ops: ops))
+        identityVerdict = result.verdict
+        return result.alive
+    }
+
+    /// Whether the recorded PID is still the recorder, and the verdict to keep.
+    /// Pure of model state so the lifecycle poll can run it off the main actor.
+    nonisolated fileprivate static func probeAlive(
+        _ pid: Int32, storedCmdline: String, startEpoch: Double,
+        prior: IdentityVerdict?, reader: some RefreshReading
+    ) -> (alive: Bool, verdict: IdentityVerdict?) {
         guard !storedCmdline.isEmpty, startEpoch.isFinite, startEpoch > 0 else {
-            return false
+            return (false, prior)
         }
-        guard ops.processIsAlive(pid) else {
-            identityVerdict = nil
-            return false
-        }
+        guard reader.isAlive(pid) else { return (false, nil) }
         // A PID may be recycled while a cached fingerprint is still fresh.
         // Revalidate the live command on every lifecycle refresh; the PID file's
         // positive epoch still keys downstream status and telemetry authority.
         let generation = IdentityVerdict(
             pid: pid, cmdline: storedCmdline, startEpoch: startEpoch, alive: true)
-        switch ops.commandLine(pid) {
+        switch reader.command(of: pid) {
         case .command(let live):
             let matches = live == storedCmdline
-            identityVerdict = IdentityVerdict(
-                pid: pid, cmdline: storedCmdline, startEpoch: startEpoch, alive: matches)
-            return matches
+            return (matches, IdentityVerdict(
+                pid: pid, cmdline: storedCmdline, startEpoch: startEpoch, alive: matches))
         case .absent:
-            identityVerdict = nil
-            return false
+            return (false, nil)
         case .unknown:
             // A stalled probe proves nothing: keep the last proven verdict for
             // this exact generation (so a slow `ps` cannot flip a live recorder
             // to Stopped and invite a second Start). With no prior proof the
             // refresh fails closed.
-            if let prior = identityVerdict, prior.sameGeneration(as: generation) {
-                return prior.alive
+            if let prior, prior.sameGeneration(as: generation) {
+                return (prior.alive, prior)
             }
-            return false
+            return (false, prior)
         }
     }
 
-    private struct IdentityVerdict {
+    /// The inline `refresh()`'s reads, through the main-actor `ops`. Not
+    /// Sendable, so it cannot be handed to the poll's queue, where it would trap.
+    fileprivate struct MainActorRefreshReader: RefreshReading {
+        let ops: SystemOps
+        func read(_ url: URL, maxBytes: Int) -> Data? {
+            MainActor.assumeIsolated { ops.readData(at: url, maxBytes: maxBytes) }
+        }
+        func isAlive(_ pid: Int32) -> Bool {
+            MainActor.assumeIsolated { ops.processIsAlive(pid) }
+        }
+        func command(of pid: Int32) -> CommandLineProbe {
+            MainActor.assumeIsolated { ops.commandLine(pid) }
+        }
+    }
+
+    fileprivate struct IdentityVerdict {
         let pid: Int32
         let cmdline: String
         let startEpoch: Double
@@ -276,7 +415,9 @@ final class RecorderModel: ObservableObject {
             pid == other.pid && cmdline == other.cmdline && startEpoch == other.startEpoch
         }
     }
-    private var identityVerdict: IdentityVerdict?
+    private var identityVerdict: IdentityVerdict? {
+        didSet { invalidateBackgroundRefresh() }
+    }
 
     private func setControlAuthority(_ authority: ControlAuthority?) {
         if controlAuthority != authority { clearTelemetry() }
@@ -284,21 +425,147 @@ final class RecorderModel: ObservableObject {
         if authority == nil { clearTelemetry() }
     }
 
-    func refresh() {
-        micDevice = AudioDevices.defaultInputName()
-        outputDevice = AudioDevices.defaultOutputName()
-        inputDevices = AudioDevices.inputDevices()
-        defaultInputID = AudioDevices.defaultInputID()
-        sttService = ConfigStore.readValue(section: "stt", key: "service") ?? "whisper"
+    /// Publish a background CoreAudio read. Assigns only what changed so the
+    /// views are not invalidated by identical snapshots.
+    func applyAudioDevices(_ snapshot: AudioDeviceSnapshot) {
+        if !audioDevicesLoaded { audioDevicesLoaded = true }
+        if micAccess != snapshot.micAccess { micAccess = snapshot.micAccess }
+        if outputDevice != snapshot.outputDevice { outputDevice = snapshot.outputDevice }
+        // A snapshot decided before the user's latest pick (already queued on the
+        // main queue when the pick landed) still reports the old default.
+        if snapshot.pickEpoch >= audioMonitor?.micChange.epoch ?? 0 {
+            if micDevice != snapshot.micDevice { micDevice = snapshot.micDevice }
+            if defaultInputID != snapshot.defaultInputID {
+                defaultInputID = snapshot.defaultInputID
+            }
+        }
+        setPickerOptions(snapshot.inputDevices)
+    }
 
-        let configured = dataDirResolver()
+    /// The picker's options always contain its selection: a read can list the
+    /// devices without the one just picked (pinned) or without the default it
+    /// reports, and a picker whose selection has no option shows nothing.
+    private func setPickerOptions(_ devices: [AudioInputDevice]) {
+        var options = devices
+        if defaultInputID != kAudioObjectUnknown,
+           !options.contains(where: { $0.id == defaultInputID }) {
+            options.append(AudioInputDevice(id: defaultInputID, name: micDevice))
+            options.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        }
+        if inputDevices != options { inputDevices = options }
+    }
+
+    /// Everything the lifecycle poll reads from disk and the process table.
+    fileprivate struct RefreshFacts {
+        let sttService: String
+        let configured: URL
+        let directory: URL
+        let status: StatusRecordRead
+        let pid: RecorderPidRecord?
+        var alive: Bool
+        var verdict: IdentityVerdict?
+    }
+
+    /// The blocking half of a refresh: config, status and PID file reads and the
+    /// `ps` identity probe. Takes copies of the model state it needs and touches
+    /// none, so it can run on a background queue.
+    nonisolated fileprivate static func gatherRefresh(
+        resolveDataDir: @Sendable () -> URL, activeDataDir: URL?, prior: IdentityVerdict?,
+        reader: some RefreshReading
+    ) -> RefreshFacts {
+        let stt = ConfigStore.readValue(section: "stt", key: "service") ?? "whisper"
+        let configured = resolveDataDir()
         let directory = activeDataDir ?? configured
+        let read = { (url: URL, maxBytes: Int) in reader.read(url, maxBytes: maxBytes) }
+        let status = RecorderRecordReader.status(
+            under: directory, expectedSchema: statusSchemaVersion, read: read)
+        let pid = RecorderRecordReader.pid(under: directory, read: read)
+        var verdict = prior
+        var alive = false
+        if let pid {
+            (alive, verdict) = probeAlive(
+                pid.pid, storedCmdline: pid.cmdline, startEpoch: pid.startEpoch,
+                prior: prior, reader: reader)
+        }
+        return RefreshFacts(
+            sttService: stt, configured: configured, directory: directory,
+            status: status, pid: pid, alive: alive, verdict: verdict)
+    }
+
+    /// A background result gathered before a bump is dropped instead of applied
+    /// over newer state. The complete set of bumps: every write to `proc` (spawn,
+    /// exit), `activeDataDir` (the directory the gather reads) and
+    /// `identityVerdict` (the gather's prior, also written by main-actor probes),
+    /// each through its `didSet`, plus every inline `refresh()`.
+    private var refreshGeneration = 0
+    /// The generations whose poll read is still running. A read stuck on an
+    /// unresponsive volume holds back only later ticks of its own generation, so
+    /// a spawn, an exit or a new directory gets its own read at once; the cap
+    /// bounds the workers a dead volume can hold. A stuck read keeps its slot
+    /// after its generation is obsolete, so four stuck at once stop every
+    /// poll until one returns (an accepted bound; see AGENTS.md).
+    private var pollGathers: Set<Int> = []
+    static let maxPollGathers = 4
+
+    private func invalidateBackgroundRefresh() { refreshGeneration &+= 1 }
+
+    /// The 1 s lifecycle poll: the blocking reads run off the main actor and are
+    /// applied on it.
+    func refreshInBackground() {
+        let generation = refreshGeneration
+        guard !pollGathers.contains(generation), pollGathers.count < Self.maxPollGathers
+        else { return }
+        pollGathers.insert(generation)
+        let reader = ops.backgroundReader
+        let resolve = dataDirResolver
+        let activeDir = activeDataDir
+        let prior = identityVerdict
+        let hop = hop
+        ops.backgroundRunner.submit { [weak self] in
+            let facts = Self.gatherRefresh(
+                resolveDataDir: resolve, activeDataDir: activeDir, prior: prior, reader: reader)
+            hop.submit { [weak self] in
+                guard let self else { return }
+                self.pollGathers.remove(generation)
+                guard generation == self.refreshGeneration else { return }
+                self.applyGathered(facts)
+            }
+        }
+    }
+
+    /// Applies a lifecycle read made off the main actor.
+    private func applyGathered(_ facts: RefreshFacts) {
+        var facts = facts
+        // An external recorder that exited after the probe leaves no bump
+        // behind; a non-blocking signal-0 re-check catches the common case. It
+        // is not an identity proof (a recycled PID passes), and need not be: any
+        // published liveness is up to one poll old anyway, the next poll's `ps`
+        // probe corrects it, and Stop/Flush send --expected-pid/
+        // --expected-start-epoch, which the CLI re-verifies against the live
+        // command line.
+        if facts.alive, let pid = facts.pid, !ops.processIsAlive(pid.pid) {
+            facts.alive = false
+            facts.verdict = nil
+        }
+        applyRefresh(facts)
+    }
+
+    func refresh() {
+        invalidateBackgroundRefresh()
+        applyRefresh(Self.gatherRefresh(
+            resolveDataDir: dataDirResolver, activeDataDir: activeDataDir,
+            prior: identityVerdict, reader: MainActorRefreshReader(ops: ops)))
+    }
+
+    private func applyRefresh(_ facts: RefreshFacts) {
+        sttService = facts.sttService
+        let configured = facts.configured
+        let directory = facts.directory
         refreshDirectoryDisplays(configured: configured)
-        let status = readStatus(under: directory)
-        let pid = readPid(under: directory)
-        let alive = pid.map {
-            processAlive($0.pid, storedCmdline: $0.cmdline, startEpoch: $0.startEpoch)
-        } ?? false
+        let status = adoptStatus(facts.status)
+        identityVerdict = facts.verdict
+        let pid = facts.pid
+        let alive = facts.alive
         if proc == nil, alive, activeDataDir == nil {
             activeDataDir = directory
             activeDataDirDisplay = displayPath(directory)
@@ -424,13 +691,120 @@ final class RecorderModel: ObservableObject {
     private var canSpawnRecorder: Bool {
         proc == nil && mostRecentRunLogSink == nil && cliAvailable
     }
-    var canStart: Bool { canSpawnRecorder && !automaticRecoveryActive }
+    /// A user Start may spawn: also refused while Quit waits for its helpers,
+    /// which never asked a new recorder to stop, and while the menu shows a
+    /// recorder (the panel offers Start only when it shows none).
+    private var userStartAllowed: Bool {
+        canSpawnRecorder && !automaticRecoveryActive && quitRequestedAt == nil
+            && !state.showsRecorder
+    }
+    var canStart: Bool { userStartAllowed && pendingStart == nil }
 
     func start() {
         guard canStart else { return }
         invalidateHeartbeatRecovery(resetBudget: true)
-        beginStart(directory: dataDirResolver(), seminar: seminarMode, automatic: false)
+        pendingStartToken &+= 1
+        let directory = dataDirResolver()
+        refreshDirectoryDisplays(configured: directory)
+        pendingStart = PendingStart(
+            token: pendingStartToken, directory: directory, seminar: seminarMode)
+        advancePendingStart()
     }
+
+    /// What a Start records with, from the monitor's record as it is NOW (a wake
+    /// is only a prompt: a newer pick or read can land between it and this).
+    /// nil: keep waiting.
+    private func micDecision(deadlinePassed: Bool) -> MicDecision? {
+        guard let monitor = audioMonitor else {
+            return MicDecision(epoch: reportedPickEpoch, note: .none)
+        }
+        let change = monitor.micChange
+        guard change.epoch > reportedPickEpoch else {
+            return MicDecision(epoch: reportedPickEpoch, note: .none)
+        }
+        switch change.outcome {
+        case .confirmed?: return MicDecision(epoch: change.epoch, note: .none)
+        case .failed?: return MicDecision(epoch: change.epoch, note: .failed)
+        case nil: return deadlinePassed ? MicDecision(epoch: change.epoch, note: .timedOut) : nil
+        }
+    }
+
+    private func armPendingStartWake(token: UInt64) {
+        guard let monitor = audioMonitor else { return }
+        if let stale = pendingStart?.wake { monitor.cancelWake(stale) }
+        let hop = hop
+        let key = monitor.whenMicChangeResolves { [weak self] in
+            hop.submit { [weak self] in self?.pendingStartWoke(token: token) }
+        }
+        if pendingStart?.token == token { pendingStart?.wake = key }
+    }
+
+    private func pendingStartWoke(token: UInt64) {
+        guard pendingStart?.token == token else { return }
+        advancePendingStart()
+    }
+
+    private func pendingStartDeadlinePassed(token: UInt64) {
+        guard pendingStart?.token == token else { return }
+        pendingStart?.deadlinePassed = true
+        advancePendingStart()
+    }
+
+    /// The one decision point for a Start: on the click, a wake and the
+    /// deadline. It reads no recorder record or process, so it decides from
+    /// what the model shows (kept by the 1 s poll): a
+    /// recorder the poll adopted meanwhile already retired it (`state`); one
+    /// that appeared since the last poll is refused by the CLI's directory
+    /// lock. The capturer binds the system default input at launch, so a pick
+    /// macOS does not report yet must land first, or the session records the
+    /// old device while the picker shows the new one.
+    private func advancePendingStart() {
+        guard let pending = pendingStart else { return }
+        guard userStartAllowed else {
+            retirePendingStart()
+            return
+        }
+        guard let decision = micDecision(deadlinePassed: pending.deadlinePassed) else {
+            if pending.deadline == nil {
+                let token = pending.token
+                pendingStart?.deadline = ops.schedule(after: micChangeWait) { [weak self] in
+                    self?.pendingStartDeadlinePassed(token: token)
+                }
+            }
+            armPendingStartWake(token: pending.token)
+            return
+        }
+        retirePendingStart()
+        launch(directory: pending.directory, seminar: pending.seminar, decision)
+    }
+
+    private func launch(directory: URL, seminar: Bool, _ decision: MicDecision) {
+        beginStart(directory: directory, seminar: seminar, automatic: false)
+        guard proc != nil else { return }
+        reportedPickEpoch = decision.epoch
+        // Set after `beginStart`, which clears the note.
+        switch decision.note {
+        case .none:
+            break
+        case .failed:
+            flushNote = "The microphone change failed; this recording uses the previous microphone"
+        case .timedOut:
+            NSLog("onoats: the mic change was not confirmed after %.1f s; starting anyway",
+                  micChangeWait)
+            flushNote = "Started before the microphone change reached macOS; "
+                + "this recording may use the previous microphone"
+        }
+    }
+
+    private func retirePendingStart() {
+        guard let pending = pendingStart else { return }
+        pending.deadline?.cancel()
+        if let key = pending.wake { audioMonitor?.cancelWake(key) }
+        pendingStart = nil
+    }
+
+    /// Ask for a fresh device read (Settings opened); never blocks.
+    func refreshAudioDevices() { audioMonitor?.requestRefresh() }
 
     private func beginStart(directory pinned: URL, seminar: Bool, automatic: Bool) {
         guard canSpawnRecorder else { return }
@@ -444,7 +818,8 @@ final class RecorderModel: ObservableObject {
         setControlAuthority(nil)
         seminarMode = seminar
         activeDataDir = pinned
-        refreshDirectoryDisplays(configured: pinned)
+        // `pinned` may predate a poll that read a newer configured directory.
+        refreshDirectoryDisplays(configured: nextDataDir)
         let attempt = ops.now()
         spawnedAt = attempt
         runLogReservationAttempted = true
@@ -557,6 +932,7 @@ final class RecorderModel: ObservableObject {
     func quitApp() {
         guard quitRequestedAt == nil else { return }
         quitRequestedAt = ops.now()
+        retirePendingStart()
         if automaticRecoveryActive, proc?.isRunning != true {
             cancelAutomaticRecovery()
         } else if let handle = proc, handle.isRunning, !userRequestedStop {
@@ -1009,7 +1385,15 @@ final class RecorderModel: ObservableObject {
 
     func openConfig() { NSWorkspace.shared.open(ConfigStore.configURL) }
     func setMicDevice(_ device: AudioInputDevice) {
-        AudioDevices.setDefaultInput(device.id)
-        refresh()
+        // Show the pick at once; the monitor pins it against stale reads and the
+        // next snapshot after the set reports the real default (so a failed set
+        // reverts the picker). Without a monitor nothing sets the system default.
+        defaultInputID = device.id
+        micDevice = device.name
+        setPickerOptions(inputDevices)
+        audioMonitor?.setDefaultInput(device)
     }
 }
+
+@available(*, unavailable)
+extension RecorderModel.MainActorRefreshReader: Sendable {}

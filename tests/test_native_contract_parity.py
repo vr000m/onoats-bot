@@ -58,6 +58,7 @@ RECORDING_PANEL = (
 SETTINGS_PANEL = (
     REPO / "native" / "onoats-menubar" / "Sources" / "SettingsPanelView.swift"
 )
+AUDIO_DEVICES = REPO / "native" / "onoats-menubar" / "Sources" / "AudioDevices.swift"
 UI_FIXTURES = REPO / "tests" / "fixtures" / "ui_telemetry"
 
 
@@ -612,11 +613,9 @@ def test_seminars_toggle_passes_a_category_the_cli_accepts():
     category = re.search(r'seminarCategory\s*=\s*"([^"]+)"', swift)
     assert category, "RecorderModel.seminarCategory literal not found"
     assert category.group(1) == SEMINAR_CATEGORY
-    assert re.search(
-        r"beginStart\(directory: dataDirResolver\(\), seminar: seminarMode, "
-        r"automatic: false\)",
-        swift,
-    ), "manual start no longer snapshots the Seminar selection"
+    # Which Seminar choice a Start launches with (the one at the click) is
+    # Swift-internal behaviour, pinned by the harness's
+    # `testWaitingStartLaunchesWithTheClickedSeminarChoice` on the spawned argv.
     assert re.search(
         r'if seminar \{ p\.arguments\? \+= \["--category", Self\.seminarCategory\] \}',
         swift,
@@ -1087,7 +1086,7 @@ def test_next_start_caption_is_scoped_to_deferred_configuration_controls():
     assert "appliesNextStart" not in settings[audio:speech]
     assert settings[speech:storage].count("appliesNextStart") == 1
     assert settings[storage:diagnostics].count("appliesNextStart") == 1
-    assert "Microphone changes update the macOS system default immediately" in settings
+    assert "Microphone changes set the macOS system default input" in settings
     assert "Transcript preview visibility updates immediately" in settings
 
 
@@ -1210,3 +1209,19 @@ def test_sigpipe_is_ignored_before_the_first_stderr_write():
     )
     assert early is None, "a top-level stderr write precedes signal(SIGPIPE, SIG_IGN)"
     assert re.search(r"^StartupClock\.mark\(", main_swift, re.MULTILINE)
+
+
+def test_audio_device_monitor_registers_removable_coreaudio_listeners():
+    """On macOS 27 `AudioObjectRemovePropertyListenerBlock` returns noErr and
+    leaves the block registered (measured against a live HAL), so a `stop()` or
+    a re-registration after a coreaudiod restart built on it stacks listeners.
+    The monitor must use the C-proc API, whose removal does stop deliveries.
+    The Swift harness runs with `observeSystem: false`, so only this pin sees it.
+    """
+    swift = AUDIO_DEVICES.read_text(encoding="utf-8")
+    code = "\n".join(
+        line for line in swift.splitlines() if not line.lstrip().startswith("//")
+    )
+    assert "AudioObjectAddPropertyListener(" in code
+    assert "AudioObjectRemovePropertyListener(" in code
+    assert "PropertyListenerBlock" not in code
