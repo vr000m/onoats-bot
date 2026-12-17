@@ -109,6 +109,11 @@ PyPI rejects direct-URL `Requires-Dist` entries — dependencies must come
 from PyPI (this is why `pipecat-local-stt-server` is a `>=0.7.0,<0.8`
 registry dep, not a git pin).
 
+The workflow does not create the GitHub release. After it goes green, run
+`/release X.Y.Z` (skein) from `main`: it derives the title and notes from the
+`CHANGELOG.md` section and owns the release-note shape, so don't hand-type
+`gh release create`. v1.7.2 shipped to PyPI without one for that reason.
+
 ## Supervisor ↔ capturer lifecycle (`cli._run_socket_supervisor`)
 
 - The **supervisor owns the capturer process.** It mints a private `0700` socket
