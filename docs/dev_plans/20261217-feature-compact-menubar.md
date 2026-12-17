@@ -20,3 +20,11 @@
 
 - The macOS 14.4-targeted build and resource allowlist passed. Native SwiftUI fixture captures cover idle, recording, and Settings in both appearances. The [menu-bar guide](../menu-bar.md) uses the new captures.
 - The recorder model harness covers login-item compatibility, approval, idempotence, request failures, and changes managed in macOS. Service mutations share one path and the app owner admits one request at a time. Actual login and approval on a signed installed app remain a manual check.
+
+## Appearance and recording controls follow-up
+
+- Apply appearance inside the panel so a host-supplied scheme cannot keep
+  overrides from taking effect. `native/test_panel_appearance.sh` checks
+  live overrides and returning to System in one hosted view.
+- Put the bordered Flush button at the leading edge of the active session
+  controls, with Stop at the trailing edge.

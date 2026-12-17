@@ -1,14 +1,33 @@
 import SwiftUI
 
+enum PanelAppearance: String, CaseIterable, Identifiable {
+    case system = "System", light = "Light", dark = "Dark"
+
+    var id: Self { self }
+
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+}
+
 /// The window and inset groups use one set of neutral surfaces in each appearance.
 struct PanelChrome: ViewModifier {
-    @Environment(\.colorScheme) private var colorScheme
+    let appearance: PanelAppearance
+    @Environment(\.colorScheme) private var inheritedColorScheme
 
     func body(content: Content) -> some View {
-        content
+        // The menu-bar host can supply its own scheme. Apply the override to
+        // the open panel's view hierarchy and inherit the host's value in System.
+        let colorScheme = appearance.colorScheme ?? inheritedColorScheme
+        return content
             .background(colorScheme == .dark
                 ? Color(red: 0.149, green: 0.161, blue: 0.184)
                 : Color(red: 0.969, green: 0.973, blue: 0.980))
+            .environment(\.colorScheme, colorScheme)
     }
 }
 

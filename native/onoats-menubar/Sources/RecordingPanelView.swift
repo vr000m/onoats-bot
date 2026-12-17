@@ -277,11 +277,12 @@ struct RecordingPanelView: View {
                       : model.canStart ? "Start recording" : "Finishing previous recording")
         case .running(let ours):
             HStack(spacing: 10) {
-                Spacer()
                 Button("Flush") { model.flush() }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
                     .focused($focus, equals: .flush)
                     .help("Rotate the current transcript and keep recording")
+                Spacer(minLength: 12)
                 Button("Stop Recording", systemImage: "stop.fill") {
                     if ours { model.stop() } else { model.stopExternal() }
                 }

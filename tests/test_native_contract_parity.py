@@ -996,11 +996,12 @@ def test_recording_panel_keeps_primary_actions_and_live_distinctions_visible():
         "case .starting:", 1
     )[0]
     assert re.search(
-        r'HStack\s*\([^)]*\)\s*\{.*Button\("Flush"\).*'
+        r'HStack\s*\([^)]*\)\s*\{\s*Button\("Flush"\).*'
+        r"\.buttonStyle\(\.bordered\).*Spacer\([^)]*\).*"
         r'Button\("Stop Recording",',
         running,
         re.DOTALL,
-    ), "Flush must be the secondary action beside the prominent Stop action"
+    ), "Flush must be a bordered button on the left, separated from Stop"
 
     # Start/Stop stay prominent; Flush shares the recording action row as the
     # secondary action. Enablement remains tied to the model authorities.

@@ -111,20 +111,6 @@ struct OnoatsMenuBarApp: App {
     }
 }
 
-enum PanelAppearance: String, CaseIterable, Identifiable {
-    case system = "System", light = "Light", dark = "Dark"
-
-    var id: Self { self }
-
-    var colorScheme: ColorScheme? {
-        switch self {
-        case .system: return nil
-        case .light: return .light
-        case .dark: return .dark
-        }
-    }
-}
-
 private enum PanelDestination {
     case recording
     case settings
@@ -151,8 +137,7 @@ struct ControlPanelRoot: View {
             }
         }
         .frame(width: 360)
-        .modifier(PanelChrome())
-        .preferredColorScheme(appearance.colorScheme)
+        .modifier(PanelChrome(appearance: appearance))
         .onExitCommand { dismiss() }
     }
 }

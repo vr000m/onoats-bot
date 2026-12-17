@@ -15,7 +15,8 @@ its stateful menu-bar icon opens a compact control panel.
 
 Start launches `onoats bot` through the socket supervisor and native
 capturer. Stop asks the recorder to drain in-flight audio and rotate its final
-buffer. Flush rotates the current buffer without ending the session.
+buffer. While recording, the **Flush** button on the left rotates the current
+buffer without ending the session. **Stop Recording** stays on the right.
 
 Normal Stop and Flush requests use the recorder-owned Unix control socket, not
 a PID signal. Every request names the complete PID and start-epoch generation,
@@ -55,8 +56,8 @@ The gear opens:
 - diagnostics, the current run log, and the logs folder.
 
 **Appearance** follows macOS by default. Choose **Light** or **Dark** to
-override it for the recorder, Settings, and Diagnostics. The choice takes
-effect immediately and is saved for the next launch.
+override it for the recorder, Settings, and Diagnostics. The open panel
+updates immediately, and the choice is saved for the next launch.
 
 **Open at Login** opens the menu-bar app after you sign in. Click **Start
 Recording** when you want to record. If macOS needs approval, Settings shows
