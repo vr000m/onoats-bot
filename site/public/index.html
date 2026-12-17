@@ -162,8 +162,8 @@
       </div>
       </div>
       <figure>
-        <img src="/img/onoats-1.6.0-2-recording.png" width="760" height="516" loading="lazy" alt="The onoats menu-bar panel mid-recording, with separate live levels for Me and Them, speech-to-text ready, and Flush and Stop Recording buttons.">
-        <figcaption>Recording: separate live levels for Me and Them, with Flush and Stop.</figcaption>
+        <img src="/img/onoats-1.7.2-compact-recording.png" width="720" height="454" loading="lazy" alt="The recorder in Dark appearance, with separate Me and Them levels, Flush on the left, and Stop Recording on the right.">
+        <figcaption>Flush closes the current transcript and keeps recording. Stop Recording ends the session.</figcaption>
       </figure>
     </div>
   </section>
@@ -172,7 +172,7 @@
     <div class="wrap">
       <h2 class="t">What you get</h2>
       <dl>
-        <div><dt>A menu-bar app</dt><dd>Start, Stop, and Flush from the menu bar, with live levels for both channels and the state of speech-to-text.</dd></div>
+        <div><dt>A menu-bar app</dt><dd>Start, Stop, and Flush from the menu bar, with live levels for both channels and speech-to-text status. The icon shows when you’re recording and when the recorder is starting, stopping, or idle.</dd></div>
         <div><dt>Your choice of speech-to-text</dt><dd>Local Whisper-MLX on Apple Silicon, or a WebSocket server such as <a href="https://github.com/vr000m/pipecat-local-stt-server">pipecat-local-stt-server</a>. See <a href="/local-models/">the local models</a>.</dd></div>
         <div><dt>Split remote speakers</dt><dd>Opt in to the Nemotron diarizer on Apple Silicon and the <code>them</code> channel gets S1, S2, and so on, live. If labelling fails, transcripts keep flowing without labels.</dd></div>
         <div><dt>Failures you can see</dt><dd>The recorder exits non-zero and says why when audio capture fails, the speech-to-text server is unreachable at start, or a session can't be moved into the queue. A session cut short still lands in the queue. A transcript line it can't write to disk is logged as an error; recording carries on.</dd></div>
@@ -194,11 +194,11 @@
   claimed/   <span class="c">a consumer moves a file here</span>
   done/
   failed/</pre>
-        <p class="muted prose">The menu-bar app and the CLI read the same <code>config.toml</code>. A running session keeps the settings it started with.</p>
+        <p class="muted prose">The menu-bar app and CLI share recorder settings in <code>config.toml</code>. A running session keeps the settings it started with.</p>
       </div>
       <figure>
-        <img src="/img/onoats-1.6.0-3-settings.png" width="834" height="1040" loading="lazy" alt="The onoats settings panel with audio, speech-to-text, storage, and privacy options.">
-        <figcaption>Settings: microphone, speech-to-text service, data directory, and privacy.</figcaption>
+        <img src="/img/onoats-1.7.2-compact-settings.png" width="720" height="1156" loading="lazy" alt="Onoats Settings in Light appearance, with Appearance, Open at Login, audio, speech-to-text, storage, and privacy controls.">
+        <figcaption>Choose System, Light, or Dark in Settings. Open at Login launches the app. Click Start Recording to begin.</figcaption>
       </figure>
     </div>
   </section>

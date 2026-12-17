@@ -53,6 +53,12 @@ ASSET_COPIES = {
     Path("site/public/img/onoats-1.6.0-3-settings.png"): Path(
         "assets/screenshots/onoats-1.6.0-3-settings.png"
     ),
+    Path("site/public/img/onoats-1.7.2-compact-recording.png"): Path(
+        "assets/screenshots/onoats-compact-recording-dark.png"
+    ),
+    Path("site/public/img/onoats-1.7.2-compact-settings.png"): Path(
+        "assets/screenshots/onoats-compact-settings-light.png"
+    ),
 }
 VERSIONED_IMAGE = re.compile(
     r"[a-z0-9][a-z0-9-]*-\d+\.\d+\.\d+(?:-[a-z0-9-]+)?\.(?:avif|gif|jpe?g|png|svg|webp)"
