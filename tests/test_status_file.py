@@ -299,6 +299,27 @@ def test_write_prestart_waiting_note_is_not_branch_grammar(tmp_path: Path):
     assert after.warning == "mic: check hardware mute"
 
 
+def test_production_permission_wait_note_is_dropped_by_the_start_write(tmp_path: Path):
+    """The real pre-start note (not a stand-in) must stay outside the branch
+    grammar. A ``": "`` in it parses as a branch entry, and ``write_running``'s
+    carry-forward then copies it into the running session's ``warning``, where
+    no ``zero-run-clear`` ever removes it: the menu bar would show "still
+    starting" for the whole session."""
+    from onoats.cli import _PERMISSION_WAIT_NOTE
+
+    assert _parse_warning_branches(_PERMISSION_WAIT_NOTE) == {}
+    write_prestart_waiting(tmp_path, audio_source="socket", note=_PERMISSION_WAIT_NOTE)
+    before = read_status(tmp_path)
+    assert before is not None and before.warning == _PERMISSION_WAIT_NOTE
+
+    write_running(
+        tmp_path, pid=before.pid, audio_source="socket", stt_label="mlx-whisper"
+    )
+    started = read_status(tmp_path)
+    assert started is not None and started.running is True
+    assert started.warning is None
+
+
 # ---------------------------------------------------------------------------
 # Phase 2 (self-healing plan): set_warning_branch — per-branch merge/replace
 # against the same `warning` field, sorted by branch name, so mic/system/stt
@@ -587,9 +608,10 @@ def test_set_devices_sets_fields_without_clobbering(tmp_path: Path):
 
 
 def test_set_devices_noop_on_stopped_record(tmp_path: Path):
-    """Device events fire within the capturer's first second, when the on-disk
-    record may still be the PREVIOUS session's — a stopped record must never be
-    device-stamped (unlike set_warning_branch, which only requires existence)."""
+    """Device events can fire before the recorder's start write, when the
+    on-disk record may still be the PREVIOUS session's — a stopped record must
+    never be device-stamped (unlike set_warning_branch, which only requires
+    existence)."""
     write_running(tmp_path, pid=4242, audio_source="socket", stt_label="x")
     write_stopped(tmp_path, exit_reason="graceful")
     assert set_devices(tmp_path, mic_device="Some Mic (uid=u1)") is None

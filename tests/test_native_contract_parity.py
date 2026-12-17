@@ -23,8 +23,8 @@ the same change whenever the Swift writer changes.
 
 from __future__ import annotations
 
-import re
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -146,8 +146,8 @@ def test_recorder_publication_status_is_distinct_from_prestart_status(
 
 
 def test_pid_marker_and_path_match_swift():
-    from onoats.cli import PID_FILENAME
     from onoats._vendor.pid import PID_MARKER
+    from onoats.cli import PID_FILENAME
 
     swift_marker = _extract(r'lines\[1\]\s*==\s*"([^"]+)"', RECORDER_RECORDS)
     assert swift_marker == PID_MARKER
@@ -998,7 +998,7 @@ def test_recording_panel_keeps_primary_actions_and_live_distinctions_visible():
         r'HStack\s*\([^)]*\)\s*\{.*Button\("Flush"\).*'
         r'Button\("Stop Recording"\)',
         running,
-        re.S,
+        re.DOTALL,
     ), "Flush must be the secondary action beside the prominent Stop action"
 
     # Start/Stop stay prominent; Flush shares the recording action row as the
@@ -1149,5 +1149,62 @@ def test_system_ops_protocol_stays_main_actor_isolated():
     source = (REPO / "native/onoats-menubar/Sources/RecorderSystemOps.swift").read_text(
         encoding="utf-8"
     )
-    assert re.search(r"^@MainActor\nprotocol SystemOps: AnyObject \{", source, re.M)
-    assert not re.search(r"^@MainActor\n(?:///.*\n)*enum ", source, re.M)
+    assert re.search(
+        r"^@MainActor\nprotocol SystemOps: AnyObject \{", source, re.MULTILINE
+    )
+    assert not re.search(r"^@MainActor\n(?:///.*\n)*enum ", source, re.MULTILINE)
+
+
+def test_capturer_start_hold_fits_inside_the_supervisor_socket_wait():
+    """MicCapture.start() can hold the capturer for up to halInitCapSec (first
+    CoreAudio call) plus startTimeoutSec (first bind) BEFORE the sockets exist.
+    The supervisor only outlasts that because `waiting-for-permission` extends
+    its 10 s socket wait by _PERMISSION_WAIT_EXTRA_SEC; if the event moved after
+    `micCapture.start()` or the extension shrank, the supervisor would kill the
+    capturer before its own loud 60 s failure."""
+    from onoats.cli import _PERMISSION_WAIT_EXTRA_SEC, _SOCKET_WAIT_TIMEOUT_SEC
+
+    sources = REPO / "native" / "onoats-capturer" / "Sources"
+    # _extract fails the test if either constant disappears.
+    hal_cap = float(
+        _extract(r"static let halInitCapSec = ([0-9.]+)", sources / "MicCapture.swift")
+    )
+    bind_bound = float(
+        _extract(
+            r"static let startTimeoutSec = ([0-9.]+)", sources / "MicCapture.swift"
+        )
+    )
+    assert hal_cap + bind_bound < _SOCKET_WAIT_TIMEOUT_SEC + _PERMISSION_WAIT_EXTRA_SEC
+
+    main_swift = (sources / "main.swift").read_text(encoding="utf-8")
+    # Column-0 statements only: a helper defined above but called later would
+    # not count as the top-level emit.
+    emit = re.search(
+        r'^emitEvent\(\s*"waiting-for-permission"', main_swift, re.MULTILINE
+    )
+    start = re.search(r"^\s*try micCapture\.start\(\)", main_swift, re.MULTILINE)
+    assert emit and start
+    emit_pos, start_pos = emit.start(), start.start()
+    assert emit_pos < start_pos, (
+        "waiting-for-permission must be announced before micCapture.start(), "
+        "which can hold up to halInitCapSec + startTimeoutSec"
+    )
+
+
+def test_sigpipe_is_ignored_before_the_first_stderr_write():
+    """A closed stderr pipe must not kill the capturer: SIGPIPE is ignored
+    before the first log or startup mark writes to stderr."""
+    main_swift = (
+        REPO / "native" / "onoats-capturer" / "Sources" / "main.swift"
+    ).read_text(encoding="utf-8")
+    ignore = re.search(r"^signal\(SIGPIPE, SIG_IGN\)", main_swift, re.MULTILINE)
+    assert ignore
+    # No top-level stderr write (log, event or startup mark) may precede it.
+    # Calls inside helper bodies are indented, so column 0 selects load-time code.
+    early = re.search(
+        r"^(?:logLine|emitEvent|StartupClock\.mark|fail)\(",
+        main_swift[: ignore.start()],
+        re.MULTILINE,
+    )
+    assert early is None, "a top-level stderr write precedes signal(SIGPIPE, SIG_IGN)"
+    assert re.search(r"^StartupClock\.mark\(", main_swift, re.MULTILINE)

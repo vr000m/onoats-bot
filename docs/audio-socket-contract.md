@@ -369,8 +369,12 @@ ONOATS-EVENT <type> k=v …
 - The line **starts with** `ONOATS-EVENT ` (no `onoats-capturer:` prologue).
 - Field values are single space-delimited tokens, **except `hint=`**, which is
   by contract the trailing field and consumes the rest of the line (free text).
-- One line per event; never multi-line. Unknown event types / extra fields are
-  ignored by the supervisor (forward-compatible).
+- One line per event; never multi-line (the capturer replaces every control
+  character in the event text, e.g. one in a device name, with a space). Its
+  log lines go through the same scrub, so no log line can carry a newline
+  that starts a forged event line.
+  Unknown event types / extra fields are ignored by the supervisor
+  (forward-compatible).
 
 Defined events:
 
@@ -378,8 +382,8 @@ Defined events:
 |---|---|---|
 | `zero-run-warning` | `branch=<mic\|system> hint=<text>` | sets the status-file `warning` (schema v2) to `"<branch>: <hint>"`; per-branch messages merge `; `-joined in branch order. Emitted once per zero-run (30 s of all-zero real input); re-armed by real audio. |
 | `zero-run-clear` | `branch=<mic\|system>` | removes that branch's message; clears `warning` to `null` when none remain. |
-| `device` | `branch=<mic\|system> hint=<name> (uid=<uid>)` | populates the status-file `mic_device` / `system_device` (schema v2) with the hint text verbatim — the trailing free-text `hint` is load-bearing here, since device names contain spaces. Mic: emitted on **every successful bind** (initial + default-input rebind), naming the bound device. System: emitted **once per session**; the tap is global (all processes' output), not bound to one output device, so the description is `system-output tap (uid=<aggregate uid>)`. The events outrun the recorder's start write, so the supervisor records them and applies via a deferred task keyed on this session's `write_running` (`cli._apply_device_fields_when_recorded`); a non-running record is never device-stamped. |
-| `waiting-for-permission` | `branch=system hint=<text>` | emitted on **every start**, immediately before the TCC-prompting tap call (there is no TCC preflight API, so the capturer cannot know whether the call will block). If the supervisor's base socket wait then expires, it extends the wait once (+120 s) and writes the prompt-pending status record; on the granted/fast path the event has no effect. |
+| `device` | `branch=<mic\|system> hint=<name> (uid=<uid>)` | populates the status-file `mic_device` / `system_device` (schema v2) with the hint text verbatim — the trailing free-text `hint` is load-bearing here, since device names contain spaces. Mic: emitted **once per bind still current when its device-identity read finishes** (initial + default-input rebind), naming the bound device; a bind superseded by a rebind (whose bind announces instead) or closed by stop() before then emits nothing. System: emitted **once per session**; the tap is global (all processes' output), not bound to one output device, so the description is `system-output tap (uid=<aggregate uid>)`. The events can arrive before or after the recorder's start write: the supervisor records each one and applies those that arrive first via a deferred task keyed on this session's `write_running` (`cli._apply_device_fields_when_recorded`), while later ones (the mic announcement is read off the bind path and can land after it) apply live; a non-running record is never device-stamped. |
+| `waiting-for-permission` | `branch=system hint=<text>` | emitted on **every start**, immediately before the TCC-prompting tap call (there is no TCC preflight API, so the capturer cannot know whether the call will block). If the supervisor's base socket wait then expires, it extends the wait once (+120 s) and writes the prompt-pending status record; on the granted/fast path the event has no effect. The same extension covers the capturer's mic-start hold (up to 65 s before the sockets exist) when `coreaudiod` is slow; the status note then names both causes. |
 
 ### Default-device changes (capturer requirement, verified live)
 

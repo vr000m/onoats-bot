@@ -101,6 +101,7 @@ final class SystemCapture {
                     + "Settings ▸ Privacy & Security ▸ Screen & System Audio Recording.")
         }
         tapID = newTapID
+        StartupClock.mark("system: tap created")
 
         // 2. Tap stream format (typically 48 kHz / 2 ch float interleaved).
         var formatAddr = AudioObjectPropertyAddress(
@@ -143,6 +144,7 @@ final class SystemCapture {
                 "AudioHardwareCreateAggregateDevice failed (OSStatus \(fourCC(aggErr)))")
         }
         aggregateID = newAggregateID
+        StartupClock.mark("system: aggregate device created")
 
         // 4. Worker thread (wrap → resample → chunk off the realtime thread).
         let workerThread = Thread { [weak self] in self?.runWorker() }
@@ -179,11 +181,13 @@ final class SystemCapture {
                 "AudioDeviceCreateIOProcIDWithBlock failed (OSStatus \(fourCC(procErr)))")
         }
         ioProcID = proc
+        StartupClock.mark("system: IOProc created")
 
         let startErr = AudioDeviceStart(aggregateID, proc)
         guard startErr == noErr else {
             throw CapturerError("AudioDeviceStart failed (OSStatus \(fourCC(startErr)))")
         }
+        StartupClock.mark("system: AudioDeviceStart returned")
         chunker.activate()
         logLine(
             "system: capturing via process tap at \(Int(format.sampleRate)) Hz / "

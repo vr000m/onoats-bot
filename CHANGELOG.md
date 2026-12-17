@@ -75,6 +75,40 @@ Annotated tags exist from `v0.9.0` forward.
   probe is usually not shown running (at most for one poll; Stop and Flush still
   carry the recorder's identity for the CLI to re-verify).
 
+- **The capturer no longer adds load to a slow `coreaudiod` while starting the
+  mic, and a stalled first CoreAudio call is now visible.** In live runs on the
+  maintainer's machine (2026-12-14/15 capturer logs) Start took 9-11 s and
+  occasionally 36-40 s, with `coreaudiod` itself waiting on one internal lock.
+  The capturer now (a) installs its device-change listener, its
+  first CoreAudio call and the slow HAL client initialisation, on the bind thread
+  and logs a WARNING every 5 s while it is pending (the Start fails loudly at
+  60 s), instead of blocking the main thread silently; the system-audio start
+  still waits for that call to return (up to 60 s) and then for the first bind
+  to commit or reach its 5 s bound, as before; (b) does not start the background
+  retry bind while the youngest bind is under 12 s old, only when a bind looks
+  stuck, and a retry launched after another bind committed returns before any
+  CoreAudio call; (c) skips the post-start "is the default input still this
+  device" round trip while a device-change listener is installed: a
+  notification counted since the device lookup (compared when the bind commits)
+  makes the bind yield to the rebind that notification queued, and the lookup
+  still runs when no listener is installed; (d) reads the device name and UID
+  once per bind instead of repeating the reads and two default-device lookups
+  for the `capturing from` line and status event, after the bind commits, so a
+  slow `coreaudiod` no longer holds the tap start; and (e) retries at once when
+  the first bind is discarded as stale and no device-change listener is
+  installed, which previously left the mic on silence for the session. Capturer
+  log lines now carry a local timestamp, bind steps slower than 50 ms (was 1 s)
+  are logged, and startup stages are logged with their offset from launch.
+  Every capturer stderr line (log or event) replaces control characters with
+  spaces, so a newline in a device name can no longer forge an event line, and
+  is written with `write(2)`, so a closed stderr pipe drops the line instead of
+  aborting the capturer (SIGPIPE is ignored before the first stderr write).
+  While the supervisor's socket wait is extended, the
+  status note and the timeout error now name a slow `coreaudiod` as well as the
+  system-audio permission prompt. `native/live_run_check.sh run` builds only the
+  capturer, runs `onoats bot` with it and tees a log; `report <log>` lists which
+  startup, rebind and stall paths that log exercised.
+
 ## [1.7.2] - 2026-12-14
 
 ### Fixed
