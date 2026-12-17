@@ -651,7 +651,7 @@ async def run_onoats_dual(
     async def on_silence_timeout() -> None:
         await _flush_continuation("Dual silence timeout fired")
 
-    silence_timeout_sec = float(os.getenv("SILENCE_TIMEOUT_SEC", "300"))
+    silence_timeout_sec = cfg.silence_timeout_sec
     silence_detector = DualSilenceDetector(
         on_silence_timeout=on_silence_timeout,
         silence_timeout=silence_timeout_sec,

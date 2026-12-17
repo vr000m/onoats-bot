@@ -1,0 +1,70 @@
+"""The silence timeout: env > [tuning].silence_timeout_sec > 300 s, captured once per Start."""
+
+from __future__ import annotations
+
+import pytest
+from loguru import logger
+
+from onoats import runtime
+from onoats.config import _DEFAULTS, OnoatsConfig
+
+
+@pytest.fixture(autouse=True)
+def _clean_env(monkeypatch):
+    monkeypatch.delenv("SILENCE_TIMEOUT_SEC", raising=False)
+
+
+@pytest.fixture
+def warnings_seen():
+    seen: list[str] = []
+    handler = logger.add(lambda m: seen.append(str(m)), level="WARNING")
+    yield seen
+    logger.remove(handler)
+
+
+def _cfg(value=None) -> OnoatsConfig:
+    tuning = {} if value is None else {"silence_timeout_sec": value}
+    return OnoatsConfig(raw={"tuning": tuning})
+
+
+def test_default_matches_the_config_default():
+    assert (
+        float(_DEFAULTS["tuning"]["silence_timeout_sec"])
+        == runtime.SILENCE_TIMEOUT_DEFAULT_SEC
+    )
+
+
+def test_unset_config_yields_the_default():
+    assert runtime.resolve_silence_timeout_sec(_cfg()) == 300.0
+
+
+def test_config_key_takes_effect():
+    assert runtime.resolve_silence_timeout_sec(_cfg(120)) == 120.0
+    assert runtime.resolve_silence_timeout_sec(_cfg("45.5")) == 45.5
+
+
+def test_env_beats_config(monkeypatch):
+    monkeypatch.setenv("SILENCE_TIMEOUT_SEC", "600")
+    assert runtime.resolve_silence_timeout_sec(_cfg(120)) == 600.0
+
+
+@pytest.mark.parametrize("bad", [0, -5, "0", "nan", "inf", "-inf"])
+def test_unusable_value_falls_back_with_one_warning(bad, warnings_seen):
+    assert runtime.resolve_silence_timeout_sec(_cfg(bad)) == 300.0
+    assert len(warnings_seen) == 1
+    assert "silence timeout" in warnings_seen[0]
+
+
+def test_non_numeric_text_uses_the_config_default_quietly(warnings_seen):
+    # OnoatsConfig already maps unparseable text to its built-in default.
+    assert runtime.resolve_silence_timeout_sec(_cfg("soon")) == 300.0
+    assert warnings_seen == []
+
+
+def test_session_snapshot_carries_the_value(monkeypatch):
+    snap = runtime.RecorderSessionConfig.capture(_cfg(90))
+    assert snap.silence_timeout_sec == 90.0
+    monkeypatch.setenv("SILENCE_TIMEOUT_SEC", "200")
+    # Captured once: a later env change does not move an existing snapshot.
+    assert snap.silence_timeout_sec == 90.0
+    assert runtime.RecorderSessionConfig.capture(_cfg(90)).silence_timeout_sec == 200.0

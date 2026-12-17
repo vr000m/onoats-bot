@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import enum
+import math
 import os
 import platform
 import signal
@@ -79,6 +80,28 @@ BOT_NAME = "onoats"
 #: (``tests/test_heartbeat_threshold.py`` pins them equal) so the resolver does
 #: not import pipecat.
 HEARTBEAT_DEFAULT_SEC = 120.0
+
+#: Built-in silence timeout. Mirrors ``[tuning].silence_timeout_sec``'s default in
+#: ``onoats.config`` (``tests/test_silence_timeout_config.py`` pins them equal).
+SILENCE_TIMEOUT_DEFAULT_SEC = 300.0
+
+
+def resolve_silence_timeout_sec(config: OnoatsConfig) -> float:
+    """Resolve the silence timeout: ``SILENCE_TIMEOUT_SEC`` > ``[tuning]`` > 300 s.
+
+    ``OnoatsConfig.silence_timeout_sec`` already layers the environment over the
+    config file over the default. This only rejects a value the detector cannot
+    use (``nan``, ``inf``, zero or negative) with one WARNING, and falls back to
+    the 300 s default instead of arming a timer that fires at once or never.
+    """
+    value = config.silence_timeout_sec
+    if math.isfinite(value) and value > 0:
+        return value
+    logger.warning(
+        f"silence timeout {value!r} is not a finite number above zero; "
+        f"using the default {SILENCE_TIMEOUT_DEFAULT_SEC:g}s"
+    )
+    return SILENCE_TIMEOUT_DEFAULT_SEC
 
 
 def resolve_heartbeat_sec(config: OnoatsConfig) -> float:
@@ -144,6 +167,7 @@ class RecorderSessionConfig:
     display_label: str
     secrets: Mapping[str, str] = field(repr=False)
     heartbeat_sec: float = HEARTBEAT_DEFAULT_SEC
+    silence_timeout_sec: float = SILENCE_TIMEOUT_DEFAULT_SEC
 
     @classmethod
     def capture(cls, config: OnoatsConfig | None = None) -> RecorderSessionConfig:
@@ -185,6 +209,7 @@ class RecorderSessionConfig:
             display_label=_stt_banner_for_config(config),
             secrets=secrets,
             heartbeat_sec=resolve_heartbeat_sec(config),
+            silence_timeout_sec=resolve_silence_timeout_sec(config),
         )
 
     def require_secret(

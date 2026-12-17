@@ -252,7 +252,7 @@ async def run_onoats(
     async def on_silence_timeout() -> None:
         await _flush_continuation("Silence timeout fired")
 
-    silence_timeout_sec = float(os.getenv("SILENCE_TIMEOUT_SEC", "300"))
+    silence_timeout_sec = cfg.silence_timeout_sec
     silence_detector = SilenceDetector(
         on_silence_timeout=on_silence_timeout,
         silence_timeout=silence_timeout_sec,

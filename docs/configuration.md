@@ -316,8 +316,10 @@ never copies the environment's value. A value that is not a finite number logs
 one warning and is skipped. The recorder reads the threshold once at Start. A threshold at or above the silence timeout is
 clamped to half of it.
 
-`[tuning].silence_timeout_sec` is not read by the recorder; only the bare
-`SILENCE_TIMEOUT_SEC` environment variable sets the silence timeout.
+The silence timeout resolves from `SILENCE_TIMEOUT_SEC`, then
+`[tuning].silence_timeout_sec`, then the built-in 300 seconds. A setting that is
+not a finite number above zero logs one warning and the default applies. The
+recorder reads it once at Start.
 
 ## Shutdown timing
 

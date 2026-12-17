@@ -545,7 +545,8 @@ class OnoatsConfig:
     # Note: the shutdown timers (SHUTDOWN_DRAIN_TIMEOUT_SEC /
     # SHUTDOWN_CANCEL_TIMEOUT_SEC) are intentionally NOT exposed here — they are
     # env-only operator escape hatches read raw in ``onoats.runtime`` (which
-    # never loads config), matching how ``__main__`` reads SILENCE_TIMEOUT_SEC.
+    # never loads config). The silence timeout is NOT env-only: the recorder
+    # reads it through ``runtime.resolve_silence_timeout_sec``.
     # Don't add ``_tuning_float`` accessors for them without also routing the
     # runtime reads through config, or you create a second config path.
     def _tuning_float(self, key: str, env_name: str) -> float:

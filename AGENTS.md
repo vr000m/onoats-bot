@@ -474,6 +474,11 @@ which would hand the abandoned task more turns — and the process hard-exits.
   non-numeric one becomes `0.0`; never the environment's).
   `OnoatsConfig.audio_heartbeat_sec` is not the recorder's source; do not
   route a reader through it. Pinned by `tests/test_heartbeat_threshold.py`.
+  The silence timeout follows the same shape: `runtime.resolve_silence_timeout_sec`
+  feeds `RecorderSessionConfig.silence_timeout_sec` (`SILENCE_TIMEOUT_SEC` >
+  `[tuning].silence_timeout_sec` > 300 s; a non-finite or non-positive value
+  warns and uses 300 s). Neither entrypoint reads the environment itself. Pinned
+  by `tests/test_silence_timeout_config.py`.
 
 - **One immutable recorder configuration per Start.** Both entrypoints capture
   `RecorderSessionConfig` once after the instance lock and initial config read.
