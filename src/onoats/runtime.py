@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import enum
+import math
 import os
 import platform
 import signal
@@ -79,6 +80,52 @@ BOT_NAME = "onoats"
 #: (``tests/test_heartbeat_threshold.py`` pins them equal) so the resolver does
 #: not import pipecat.
 HEARTBEAT_DEFAULT_SEC = 120.0
+
+#: Built-in silence timeout. Mirrors ``[tuning].silence_timeout_sec``'s default in
+#: ``onoats.config`` (``tests/test_tuning_config.py`` pins them equal).
+SILENCE_TIMEOUT_DEFAULT_SEC = 300.0
+
+
+#: Built-in segment-hint threshold. Mirrors ``[tuning].segment_hint_threshold``'s
+#: default in ``onoats.config`` (``tests/test_tuning_config.py`` pins it).
+SEGMENT_HINT_DEFAULT_SEC = 120.0
+
+
+def _finite_positive_or_default(value: float, default: float, label: str) -> float:
+    """Return ``value`` if finite and ``> 0``; otherwise warn once and use ``default``."""
+    if math.isfinite(value) and value > 0:
+        return value
+    logger.warning(
+        f"{label} {value!r} is not a finite number above zero; using the default {default:g}s"
+    )
+    return default
+
+
+def resolve_silence_timeout_sec(config: OnoatsConfig) -> float:
+    """Resolve the silence timeout: ``SILENCE_TIMEOUT_SEC`` > ``[tuning]`` > 300 s.
+
+    ``OnoatsConfig.silence_timeout_sec`` already layers the environment over the
+    config file over the default. This only rejects a value the detector cannot
+    use (``nan``, ``inf``, zero or negative) with one WARNING, and falls back to
+    the 300 s default instead of arming a timer that fires at once or never.
+    """
+    return _finite_positive_or_default(
+        config.silence_timeout_sec, SILENCE_TIMEOUT_DEFAULT_SEC, "silence timeout"
+    )
+
+
+def resolve_segment_hint_threshold(config: OnoatsConfig) -> float:
+    """Resolve the segment-hint gap: ``SEGMENT_HINT_THRESHOLD`` > ``[tuning]`` > 120 s.
+
+    Same rule as the silence timeout: ``OnoatsConfig`` layers the sources, and a
+    value that is not a finite number above zero warns once and uses 120 s
+    rather than hinting on every pause.
+    """
+    return _finite_positive_or_default(
+        config.segment_hint_threshold,
+        SEGMENT_HINT_DEFAULT_SEC,
+        "segment hint threshold",
+    )
 
 
 def resolve_heartbeat_sec(config: OnoatsConfig) -> float:
@@ -144,6 +191,8 @@ class RecorderSessionConfig:
     display_label: str
     secrets: Mapping[str, str] = field(repr=False)
     heartbeat_sec: float = HEARTBEAT_DEFAULT_SEC
+    silence_timeout_sec: float = SILENCE_TIMEOUT_DEFAULT_SEC
+    segment_hint_threshold: float = SEGMENT_HINT_DEFAULT_SEC
 
     @classmethod
     def capture(cls, config: OnoatsConfig | None = None) -> RecorderSessionConfig:
@@ -185,6 +234,8 @@ class RecorderSessionConfig:
             display_label=_stt_banner_for_config(config),
             secrets=secrets,
             heartbeat_sec=resolve_heartbeat_sec(config),
+            silence_timeout_sec=resolve_silence_timeout_sec(config),
+            segment_hint_threshold=resolve_segment_hint_threshold(config),
         )
 
     def require_secret(
@@ -294,9 +345,10 @@ def _env_float(
 #      avoid a hung-feeling exit. A CancelFrame *aborts* in-flight STT, so this
 #      fallback is best-effort teardown, not a transcript-preserving path.
 #
-# Both are env-only operator escape hatches (no config.toml [tuning] key),
-# matching how ``__main__`` reads its other tunables (e.g. SILENCE_TIMEOUT_SEC)
-# raw from the environment without loading config.
+# Both are env-only operator escape hatches (no config.toml [tuning] key), read
+# raw from the environment without loading config. (The silence timeout and the
+# segment-hint gap are NOT in this class: ``RecorderSessionConfig`` resolves
+# them through ``OnoatsConfig``.)
 SHUTDOWN_DRAIN_TIMEOUT_SEC = _env_float(
     "SHUTDOWN_DRAIN_TIMEOUT_SEC", 8.0, min_value=0.0
 )

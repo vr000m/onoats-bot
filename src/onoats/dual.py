@@ -523,6 +523,7 @@ async def run_onoats_dual(
 
     transcript_buffer = TranscriptBuffer(
         data_dir=data_dir,
+        segment_hint_threshold=cfg.segment_hint_threshold,
         track_vad_gaps=True,
         use_frame_source=True,
         locked_category=locked_category,
@@ -651,7 +652,7 @@ async def run_onoats_dual(
     async def on_silence_timeout() -> None:
         await _flush_continuation("Dual silence timeout fired")
 
-    silence_timeout_sec = float(os.getenv("SILENCE_TIMEOUT_SEC", "300"))
+    silence_timeout_sec = cfg.silence_timeout_sec
     silence_detector = DualSilenceDetector(
         on_silence_timeout=on_silence_timeout,
         silence_timeout=silence_timeout_sec,

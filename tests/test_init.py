@@ -1071,6 +1071,55 @@ def test_rerun_never_bakes_the_heartbeat_env_into_the_config(_isolate_env, monke
     assert _load_toml(config_toml_path())["tuning"]["audio_heartbeat_sec"] == 45.0
 
 
+def test_rerun_never_bakes_the_silence_timeout_env_into_the_config(
+    _isolate_env, monkeypatch
+):
+    # The recorder now reads [tuning].silence_timeout_sec, so an init-time
+    # SILENCE_TIMEOUT_SEC must not become every later Start's timeout.
+    from onoats.config import config_toml_path
+
+    assert init_mod.main(["--categories", "work", "--no-preflight"]) == 0
+    assert _load_toml(config_toml_path())["tuning"]["silence_timeout_sec"] == 300.0
+
+    monkeypatch.setenv("SILENCE_TIMEOUT_SEC", "5")
+    _force_tty(monkeypatch, value=False)
+    assert init_mod.main(["--no-preflight"]) == 0
+    assert _load_toml(config_toml_path())["tuning"]["silence_timeout_sec"] == 300.0
+
+    # A value written in the FILE is still carried across a rerun.
+    path = config_toml_path()
+    path.write_text(
+        path.read_text().replace(
+            "silence_timeout_sec = 300.0", "silence_timeout_sec = 120.0"
+        )
+    )
+    monkeypatch.delenv("SILENCE_TIMEOUT_SEC")
+    assert init_mod.main(["--no-preflight"]) == 0
+    assert _load_toml(config_toml_path())["tuning"]["silence_timeout_sec"] == 120.0
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (None, 300.0),
+        (True, 300.0),
+        (120, 120.0),
+        (30.5, 30.5),
+        ("12", 12.0),
+        ("soon", 300.0),
+        ([1], 300.0),
+        (10**400, 300.0),
+    ],
+    ids=lambda v: repr(v)[:12],
+)
+def test_file_silence_timeout_sec_never_raises(value, expected):
+    from onoats.config import OnoatsConfig
+
+    tuning = {} if value is None else {"silence_timeout_sec": value}
+    existing = OnoatsConfig(raw={"tuning": tuning})
+    assert init_mod._file_silence_timeout_sec(existing) == expected
+
+
 @pytest.mark.parametrize(
     ("value", "expected"),
     [
@@ -1092,3 +1141,31 @@ def test_file_heartbeat_sec_never_raises(value, expected):
     tuning = {} if value is None else {"audio_heartbeat_sec": value}
     existing = OnoatsConfig(raw={"tuning": tuning})
     assert init_mod._file_heartbeat_sec(existing) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (None, 120.0),
+        (45, 45.0),
+        ("12", 12.0),
+        ("soon", 120.0),
+        (True, 120.0),
+        (10**400, 120.0),
+    ],
+    ids=lambda v: repr(v)[:12],
+)
+def test_file_segment_hint_threshold_never_raises(value, expected):
+    from onoats.config import OnoatsConfig
+
+    tuning = {} if value is None else {"segment_hint_threshold": value}
+    existing = OnoatsConfig(raw={"tuning": tuning})
+    assert init_mod._file_segment_hint_threshold(existing) == expected
+
+
+def test_init_rerun_does_not_copy_the_hint_threshold_from_the_environment(monkeypatch):
+    from onoats.config import OnoatsConfig
+
+    monkeypatch.setenv("SEGMENT_HINT_THRESHOLD", "5")
+    existing = OnoatsConfig(raw={"tuning": {"segment_hint_threshold": 45}})
+    assert init_mod._file_segment_hint_threshold(existing) == 45.0
