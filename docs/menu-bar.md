@@ -11,7 +11,7 @@ its stateful menu-bar icon opens a compact control panel.
 
 ### Start, Stop, and Flush
 
-![Menu-bar panel while recording](../assets/screenshots/onoats-1.6.0-2-recording.png)
+<img width="360" src="../assets/screenshots/onoats-compact-recording-dark.png" alt="Menu-bar panel while recording in dark appearance">
 
 Start launches `onoats bot` through the socket supervisor and native
 capturer. Stop asks the recorder to drain in-flight audio and rotate its final
@@ -31,7 +31,7 @@ termination signal has latched even if its Stop has not yet been processed. See 
 
 ### Seminar
 
-![Menu-bar panel ready to record, with the Seminar toggle](../assets/screenshots/onoats-1.6.0-1-ready.png)
+<img width="360" src="../assets/screenshots/onoats-compact-ready-light.png" alt="Menu-bar panel ready to record, with the Seminar toggle">
 
 Before Start, Seminar adds `--category seminars` to the next app-owned
 recording. During that session it becomes a read-only lock badge and resets
@@ -42,16 +42,25 @@ missing, the failed-Start panel explains the problem and offers **Open Config**.
 
 ## Settings
 
-![Settings panel](../assets/screenshots/onoats-1.6.0-3-settings.png)
+<img width="360" src="../assets/screenshots/onoats-compact-settings-light.png" alt="Settings panel in light appearance">
 
 The gear opens:
 
+- **Appearance** and **Open at Login**;
 - the microphone picker;
 - the configured STT service;
 - the data-directory chooser;
 - the latest-transcript preview preference;
 - **Open Config**; and
 - diagnostics, the current run log, and the logs folder.
+
+**Appearance** follows macOS by default. Choose **Light** or **Dark** to
+override it for the recorder, Settings, and Diagnostics. The choice takes
+effect immediately and is saved for the next launch.
+
+**Open at Login** opens the menu-bar app after you sign in. Click **Start
+Recording** when you want to record. If macOS needs approval, Settings shows
+an **Approve in Login Items…** button.
 
 Selecting a microphone changes the macOS system default input. The native
 capturer binds the system default at Start, so a Start made before macOS
@@ -100,9 +109,9 @@ Screen Time controls it, so the switch cannot be changed), the warning says so
 and asks whoever manages the Mac to allow it. System-audio access cannot be
 checked ahead of time; see the permission prompts above.
 
-The app edits the same `~/.config/onoats/config.toml` as the CLI, except for
-the UI-only transcript-preview preference. A running session keeps its captured
-settings; edits apply at the next Start.
+The app and CLI share `~/.config/onoats/config.toml` for recorder settings. A
+running session keeps its captured configuration. Edits apply at the next Start.
+Appearance and transcript preview are local app preferences.
 
 The app reads `config.toml` through a bounded, non-blocking read (1 MiB limit,
 regular files only). It never overwrites a config it could not read: Settings
@@ -187,14 +196,16 @@ After 60 seconds of authoritative health, a recurring intermittent fault can
 trigger another automatic recovery; this release has no per-hour cap. The panel
 notice is transient, while each app-owned generation retains its own run log.
 
-### Login item warning
+### Login item status
 
-`[app].launch_at_login` accepts TOML `true` or `false`. Invalid values,
-registration failures, and unregister failures appear as non-blocking warnings.
-Omitting the key performs no action and never silently opts the user in.
+Until you change **Open at Login** in Onoats, the app checks the legacy
+`[app].launch_at_login` preference at launch. It accepts TOML `true` or
+`false`. Omitting the key leaves the macOS registration alone.
 
-The app synchronises the requested state at launch. macOS may still require
-approval in **System Settings → Login Items**.
+After your first successful change in Onoats, macOS owns the saved registration.
+Later changes in **System Settings → Login Items** take effect as well. A
+registered item that still needs approval displays the approval button. Invalid
+legacy values and registration failures appear as warnings.
 
 ## Logs
 

@@ -11,16 +11,16 @@ consume the same filesystem queue without depending on onoats internals.
 
 <table>
   <tr>
-    <td width="69%" valign="top">
-      <img src="https://raw.githubusercontent.com/vr000m/onoats-bot/main/assets/screenshots/onoats-1.6.0-2-recording.png" alt="Onoats menu-bar panel recording, with live Me and Them levels">
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/vr000m/onoats-bot/main/assets/screenshots/onoats-compact-recording-dark.png" alt="Onoats menu-bar panel recording in dark appearance, with Me and Them levels">
     </td>
-    <td width="31%" valign="top">
-      <img src="https://raw.githubusercontent.com/vr000m/onoats-bot/main/assets/screenshots/onoats-1.6.0-3-settings.png" alt="Onoats settings panel">
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/vr000m/onoats-bot/main/assets/screenshots/onoats-compact-settings-dark.png" alt="Onoats settings in dark appearance, with Appearance and Open at Login">
     </td>
   </tr>
   <tr>
     <td align="center"><em>Watch both channels live, then Flush or Stop.</em></td>
-    <td align="center"><em>Choose audio, STT, storage, and privacy settings.</em></td>
+    <td align="center"><em>Manage app preferences and recorder settings.</em></td>
   </tr>
 </table>
 
@@ -116,8 +116,8 @@ The menu-bar app puts the common actions first:
 
 - **Start / Stop / Flush** control the current recorder generation.
 - **Seminar** locks that category for the next app-owned recording.
-- **Settings** manages the microphone, STT service, data directory, transcript
-  preview, configuration file, and diagnostics.
+- **Settings** includes appearance, Open at Login, microphone, STT service,
+  data directory, transcript preview, configuration file, and diagnostics.
 - Live, display-only telemetry shows audio activity and STT health without
   becoming an authority for capture or persistence.
 

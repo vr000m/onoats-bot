@@ -3,179 +3,268 @@ import SwiftUI
 
 struct SettingsPanelView: View {
     @ObservedObject var model: RecorderModel
+    @ObservedObject var launch: LaunchState
+    @Binding var appearance: PanelAppearance
     let goBack: () -> Void
 
     private enum Destination { case settings, diagnostics }
     private enum FocusTarget: Hashable {
-        case back, microphone, stt, dataDirectory, config, preview, diagnostics, openLog, logs, quit
+        case back, appearance, login, loginItems, microphone, stt, dataDirectory
+        case config, preview, diagnostics, openLog, logs, quit
     }
 
     @State private var destination: Destination = .settings
     @FocusState private var focus: FocusTarget?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 10) {
             header
             if destination == .settings { settings } else { diagnostics }
         }
         .padding(16)
-        .frame(width: 360)
+        .groupBoxStyle(PanelGroupStyle())
+        .controlSize(.small)
         .onAppear {
             focus = .back
             model.refreshAudioDevices()
+            launch.refreshLoginItem()
         }
     }
 
     private var header: some View {
-        HStack {
-            Button(action: backAction) { Image(systemName: "chevron.left") }
+        HStack(spacing: 9) {
+            Button(action: backAction) { PanelIcon(name: "chevron.left") }
                 .buttonStyle(.plain)
                 .focused($focus, equals: .back)
                 .accessibilityLabel(destination == .settings ? "Back to recording" : "Back to settings")
                 .help(destination == .settings ? "Back to recording controls" : "Back to settings")
             Text(destination == .settings ? "Settings" : "Diagnostics")
-                .font(.headline)
-            Spacer()
+                .font(.title3.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var settings: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 7) {
+            general
+
             GroupBox("Audio") {
-                VStack(alignment: .leading, spacing: 8) {
+                panelRow("Microphone (Me)") {
                     if model.audioDevicesLoaded {
                         Picker("Microphone (Me)", selection: micSelection) {
                             ForEach(model.inputDevices) { device in
                                 Text(device.name).tag(device.id)
                             }
                         }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                        .frame(maxWidth: 172, alignment: .trailing)
                         .focused($focus, equals: .microphone)
                     } else {
-                        Text("Microphone (Me): reading devices…")
+                        Text("Reading devices…")
                             .foregroundStyle(.secondary)
                     }
-                    Text("System output (Them): \(model.outputDevice)")
-                        .font(.caption).foregroundStyle(.secondary)
-                    if let micWarning = model.micAccessWarning {
-                        Text(micWarning)
-                            .font(.caption).foregroundStyle(.orange)
-                    }
-                    Text("Microphone changes set the macOS system default input")
-                        .font(.caption2).foregroundStyle(.secondary)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                Divider()
+                panelRow("System output (Them)") {
+                    Text(model.outputDevice)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.trailing)
+                }
+                if let micWarning = model.micAccessWarning {
+                    Label(micWarning, systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                caption("Microphone changes set the macOS system default input")
             }
 
             GroupBox("Speech to text") {
-                VStack(alignment: .leading, spacing: 8) {
+                panelRow("Configured service") {
                     Picker("Configured service", selection: sttSelection) {
                         ForEach(RecorderModel.sttServices, id: \.self) { service in
-                            Text(service).tag(service)
+                            Text(service == "websocket" ? "WebSocket" : service.capitalized).tag(service)
                         }
                     }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
                     .focused($focus, equals: .stt)
-                    Button("Open config.toml for endpoint settings") { model.openConfig() }
-                        .focused($focus, equals: .config)
-                    appliesNextStart
-                    if let failure = model.configWriteFailure {
-                        Text(failure)
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                appliesNextStart
+                Divider()
+                Button("Open config.toml", systemImage: "arrow.up.right") { model.openConfig() }
+                    .labelStyle(TrailingIconLabelStyle())
+                    .buttonStyle(.plain)
+                    .focused($focus, equals: .config)
+                    .help("Open endpoint settings in config.toml")
+                if let failure = model.configWriteFailure {
+                    Text(failure)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             GroupBox("Storage and privacy") {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Data directory: \(model.nextDataDirDisplay)")
-                        .font(.caption).textSelection(.enabled)
-                    Button("Change Data Directory…") { model.chooseDataDir() }
+                panelRow("Data Directory") {
+                    Button("Change…") { model.chooseDataDir() }
                         .focused($focus, equals: .dataDirectory)
-                    appliesNextStart
-                    Toggle(
-                        "Show latest transcript preview",
-                        isOn: Binding(
-                            get: { model.transcriptPreviewEnabled },
-                            set: { model.setTranscriptPreviewEnabled($0) })
-                    )
-                    .focused($focus, equals: .preview)
-                    .accessibilityHint("Off by default; affects display only")
-                    Text("Transcript preview visibility updates immediately")
-                        .font(.caption2).foregroundStyle(.secondary)
+                        .accessibilityLabel("Change Data Directory")
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                Text(model.nextDataDirDisplay)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                appliesNextStart
+                Divider()
+                panelRow("Show latest transcript preview", labelHiddenFromAccessibility: true) {
+                    Toggle("Show latest transcript preview", isOn: Binding(
+                        get: { model.transcriptPreviewEnabled },
+                        set: { model.setTranscriptPreviewEnabled($0) }
+                    ))
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .focused($focus, equals: .preview)
+                    .accessibilityHint("Off by default. Affects display only.")
+                }
+                caption("Transcript preview visibility updates immediately")
             }
 
-            Button("Diagnostics…") { destination = .diagnostics; focus = .openLog }
-                .focused($focus, equals: .diagnostics)
-
-            Text(appVersionLabel(info: Bundle.main.infoDictionary))
-                .font(.caption2).foregroundStyle(.secondary)
-                .textSelection(.enabled)
+            Button("Diagnostics", systemImage: "chevron.right") {
+                destination = .diagnostics
+                focus = .openLog
+            }
+            .labelStyle(TrailingIconLabelStyle())
+            .buttonStyle(.plain)
+            .focused($focus, equals: .diagnostics)
+            .padding(.vertical, 3)
 
             Divider()
-            Button(quitLabel) { model.quitApp() }
-                .focused($focus, equals: .quit)
-                .keyboardShortcut("q")
-                .help(quitLabel)
+            HStack {
+                Text(appVersionLabel(info: Bundle.main.infoDictionary))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                Spacer()
+                Button(quitLabel) { model.quitApp() }
+                    .buttonStyle(.plain)
+                    .focused($focus, equals: .quit)
+                    .keyboardShortcut("q")
+            }
+        }
+    }
+
+    private var general: some View {
+        GroupBox("General") {
+            panelRow("Appearance") {
+                Picker("Appearance", selection: $appearance) {
+                    ForEach(PanelAppearance.allCases) { option in
+                        Text(option.rawValue).tag(option)
+                    }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .focused($focus, equals: .appearance)
+            }
+            Divider()
+            panelRow("Open at Login", labelHiddenFromAccessibility: true) {
+                Toggle("Open at Login", isOn: Binding(
+                    get: { launch.registration?.isRegistered == true },
+                    set: { launch.setOpenAtLogin($0) }
+                ))
+                .toggleStyle(.switch)
+                .labelsHidden()
+                .focused($focus, equals: .login)
+                .disabled(launch.loginItemBusy)
+            }
+            caption("Opens Onoats in the menu bar.")
+            if let warning = launch.registration?.warning {
+                Text(warning)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if launch.registration?.requiresApproval == true {
+                Button("Approve in Login Items…") { launch.openLoginItems() }
+                    .focused($focus, equals: .loginItems)
+            }
         }
     }
 
     private var diagnostics: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 7) {
             GroupBox("Logs") {
-                VStack(alignment: .leading, spacing: 8) {
-                    if let started = model.mostRecentRunStartedAt {
-                        Text("Most recent app-owned run: \(started.formatted(date: .abbreviated, time: .standard))")
-                            .font(.caption).foregroundStyle(.secondary)
-                    } else {
-                        Text("No app-owned run in this launch")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
+                if let started = model.mostRecentRunStartedAt {
+                    caption("Most recent app-owned run: \(started.formatted(date: .abbreviated, time: .standard))")
+                } else {
+                    caption("No app-owned run in this launch")
+                }
+                HStack(spacing: 7) {
                     Button("Open Log") { model.openLog() }
                         .focused($focus, equals: .openLog)
                     Button("Show Logs Folder") { model.showLogsFolder() }
                         .focused($focus, equals: .logs)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
 
             GroupBox("Command line") {
-                VStack(alignment: .leading, spacing: 5) {
-                    LabeledContent("Path", value: model.cliPath)
-                    LabeledContent("Status", value: model.cliAvailable ? "Available" : "Missing or not executable")
-                    if !model.cliAvailable {
-                        Text("Install the CLI with `make -C native install-cli`, or correct the cliPath preference.")
-                            .font(.caption).foregroundStyle(.orange)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                diagnosticRow("CLI path", model.cliPath)
+                Divider()
+                diagnosticRow("Status", model.cliAvailable ? "Available" : "Missing or not executable")
+                if !model.cliAvailable {
+                    Text("Install the CLI with `make -C native install-cli`, or correct the cliPath preference.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .font(.caption)
-                .textSelection(.enabled)
             }
 
             GroupBox("Directories") {
-                VStack(alignment: .leading, spacing: 5) {
-                    if let active = model.activeDataDirDisplay {
-                        LabeledContent("Active", value: active)
-                    } else {
-                        LabeledContent("Active", value: "None")
-                    }
-                    LabeledContent("Next recording", value: model.nextDataDirDisplay)
-                }
-                .font(.caption)
-                .textSelection(.enabled)
+                diagnosticRow("Active", model.activeDataDirDisplay ?? "None")
+                Divider()
+                diagnosticRow("Next recording", model.nextDataDirDisplay)
             }
-
-            Spacer(minLength: 0)
         }
     }
 
+    private func panelRow<Content: View>(
+        _ title: String, labelHiddenFromAccessibility: Bool = false,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .layoutPriority(1)
+                .accessibilityHidden(labelHiddenFromAccessibility)
+            Spacer(minLength: 0)
+            content()
+        }
+        .frame(minHeight: 21)
+    }
+
+    private func diagnosticRow(_ label: String, _ value: String) -> some View {
+        panelRow(label) {
+            Text(value)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.trailing)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+        }
+        .font(.caption)
+    }
+
+    private func caption(_ text: String) -> some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
     private var appliesNextStart: some View {
-        Text("Changes apply on next Start")
-            .font(.caption2).foregroundStyle(.secondary)
+        caption("Changes apply on next Start")
     }
 
     private func backAction() {
@@ -204,5 +293,16 @@ struct SettingsPanelView: View {
 
     private var sttSelection: Binding<String> {
         Binding(get: { model.sttService }, set: { model.setSTTService($0) })
+    }
+}
+
+private struct TrailingIconLabelStyle: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack {
+            configuration.title.fontWeight(.medium)
+            Spacer()
+            configuration.icon.font(.caption).foregroundStyle(.secondary)
+        }
+        .contentShape(Rectangle())
     }
 }

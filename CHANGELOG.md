@@ -15,6 +15,10 @@ Annotated tags exist from `v0.9.0` forward.
 
 ## [Unreleased]
 
+### Changed
+
+- **The recorder and Settings have a more compact layout.** Pick System, Light, or Dark and manage Open at Login directly from Settings.
+
 ### Fixed
 
 - **The menu bar no longer freezes when macOS audio is slow.** Picking a microphone now takes effect before a recording starts, and Settings warns when macOS microphone access is off for Onoats.

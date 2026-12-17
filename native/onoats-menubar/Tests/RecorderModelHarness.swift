@@ -1,5 +1,52 @@
 import CoreAudio
 import Foundation
+import ServiceManagement
+
+private func testLoginItemRegistration() throws {
+    var status = SMAppService.Status.enabled
+    var calls: [String] = []
+    var reject = false
+    let service = LoginItemManager.Service(
+        status: { status },
+        register: {
+            calls.append("register")
+            if reject { throw HarnessFailure(description: "register failed") }
+            status = .requiresApproval
+        },
+        unregister: {
+            calls.append("unregister")
+            if reject { throw HarnessFailure(description: "unregister failed") }
+            status = .notRegistered
+        })
+
+    var result = LoginItemManager.sync(
+        usesSystemRegistration: false, readLegacy: { .absent }, service: service)
+    try require(result.isRegistered && calls.isEmpty, "an absent key must leave a login item alone")
+    status = .notRegistered
+    result = LoginItemManager.sync(
+        usesSystemRegistration: true, readLegacy: { .value("true") }, service: service)
+    try require(!result.isRegistered && calls.isEmpty, "a later macOS change must survive launch")
+    result = LoginItemManager.sync(
+        usesSystemRegistration: false, readLegacy: { .malformed }, service: service)
+    try require(result.warning != nil && calls.isEmpty, "malformed config must warn without a mutation")
+
+    result = LoginItemManager.sync(
+        usesSystemRegistration: false, readLegacy: { .value("true") }, service: service)
+    try require(result.requiresApproval && result.isRegistered && calls == ["register"],
+                "a pending approval must stay visible as a registered login item")
+    result = LoginItemManager.setEnabled(true, service: service)
+    try require(result.requiresApproval && calls == ["register"], "enabling a pending item must be idempotent")
+    reject = true
+    result = LoginItemManager.setEnabled(false, service: service)
+    try require(result.isRegistered && result.warning != nil, "a rejected disable must still show enabled")
+    reject = false
+    result = LoginItemManager.sync(
+        usesSystemRegistration: false, readLegacy: { .value("false") }, service: service)
+    try require(!result.isRegistered && result.warning == nil, "legacy false must remove a pending item")
+    reject = true
+    result = LoginItemManager.setEnabled(true, service: service)
+    try require(!result.isRegistered && result.warning != nil, "a rejected enable must still show disabled")
+}
 
 private struct HarnessFailure: Error, CustomStringConvertible {
     let description: String
@@ -4046,6 +4093,7 @@ struct RecorderModelHarness {
         let home = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         let root = home.appendingPathComponent("data")
+        try testLoginItemRegistration()
         try testAppVersionLabel()
         try testStartAuxiliaryStateSpace(root)
         try testExitDiagnosticIdentityStateSpace(root)

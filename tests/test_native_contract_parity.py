@@ -965,12 +965,12 @@ def _panel_sources() -> tuple[str, str, str]:
 
 
 def test_menu_bar_opens_window_style_fixed_width_recording_panel():
-    app, recording, _ = _panel_sources()
+    app, _, _ = _panel_sources()
     assert ".menuBarExtraStyle(.window)" in app
     assert re.search(r"ControlPanelRoot\s*\(", app)
     assert re.search(r"RecordingPanelView\s*\(", app)
-    width = re.search(r"\.frame\s*\(\s*width:\s*(\d+(?:\.\d+)?)", recording)
-    assert width, "the main panel must declare a stable fixed width"
+    width = re.search(r"\.frame\s*\(\s*width:\s*(\d+(?:\.\d+)?)", app)
+    assert width, "the shared panel must declare a stable fixed width"
     assert 280 <= float(width.group(1)) <= 480
 
 
@@ -997,14 +997,15 @@ def test_recording_panel_keeps_primary_actions_and_live_distinctions_visible():
     )[0]
     assert re.search(
         r'HStack\s*\([^)]*\)\s*\{.*Button\("Flush"\).*'
-        r'Button\("Stop Recording"\)',
+        r'Button\("Stop Recording",',
         running,
         re.DOTALL,
     ), "Flush must be the secondary action beside the prominent Stop action"
 
     # Start/Stop stay prominent; Flush shares the recording action row as the
     # secondary action. Enablement remains tied to the model authorities.
-    assert recording.count(".buttonStyle(.borderedProminent)") >= 1
+    for action in ("start", "stop"):
+        assert f".buttonStyle(PanelActionStyle(action: .{action}))" in recording
     assert ".frame(maxWidth: .infinity)" in recording
     assert re.search(r"\.disabled\s*\(\s*!model\.canStart\s*\)", recording)
     assert re.search(r"\.disabled\s*\(\s*model\.stopRequested\s*\)", recording)

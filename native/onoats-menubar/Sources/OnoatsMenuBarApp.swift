@@ -3,51 +3,62 @@
 // is the entire reason this app exists (terminal launches attribute the mic +
 // system-audio grants to the terminal and cost ~2-3 s of tap-creation dropout).
 import AppKit
-import CoreAudio
+import ServiceManagement
 import SwiftUI
 
-/// App-lifecycle state that belongs to the launch itself, not to the recorder.
-///
-/// The login-item sync is an "every launch" checkpoint (dev plan Phase 5): it
-/// reconciles `config.toml`'s `launch_at_login` against `SMAppService`'s actual
-/// registration once, at startup. It has no relationship to recorder state, and
-/// living on `RecorderModel` — whose job is consuming the status file and
-/// backstopping pid-file liveness — was justified only by that class happening
-/// to be constructed once at startup. That is a coincidence of construction
-/// timing, not an ownership claim, and it put an unrelated `@Published` field
-/// in front of every view that observes recorder state.
-///
-/// Owned by `OnoatsMenuBarApp` via `@StateObject`, so it is created exactly
-/// once for the app's lifetime — the same "every launch" guarantee, from the
-/// object that actually represents the launch.
+/// Owns login-item registration for the lifetime of the app. All Service
+/// Management reads and mutations run off the main actor, one at a time.
 @MainActor
 final class LaunchState: ObservableObject {
-    /// Login-item registration hint — set once at launch by
-    /// `LoginItemManager.sync()`, e.g. `.requiresApproval` or a registration
-    /// failure. nil once `launch_at_login` is absent, matches the registered
-    /// state already, or was never configured.
-    @Published var loginItemHint: String?
+    private static let systemRegistrationKey = "usesSystemLoginItemRegistration"
+
+    @Published private(set) var registration: LoginItemManager.Registration?
+    @Published private(set) var loginItemBusy = true
+
+    var loginItemHint: String? {
+        registration?.warning ?? (registration?.requiresApproval == true
+            ? "Approve Onoats in System Settings → Login Items" : nil)
+    }
 
     init() {
-        // `SMAppService`'s `.status`/`.register()`/`.unregister()` are
-        // synchronous XPC round-trips to the background-task-management daemon
-        // (up to 3 blocking calls) — right at login, when that daemon is
-        // busiest. Run off the main actor so a slow daemon can't stall the menu
-        // bar's first render; hop back only to publish the result.
+        let usesSystemRegistration = UserDefaults.standard.bool(forKey: Self.systemRegistrationKey)
         Task.detached { [weak self] in
-            let hint = LoginItemManager.sync()
-            guard let self else { return }
-            await self.applyLoginItemHint(hint)
+            let result = LoginItemManager.sync(usesSystemRegistration: usesSystemRegistration)
+            await self?.applyRegistration(result)
         }
     }
 
-    /// Publishes the login-item sync result. A dedicated `@MainActor`-isolated
-    /// method (rather than an inline `MainActor.run { self?...}` closure) so
-    /// the actor hop from `Task.detached` above doesn't recapture `self` in a
-    /// nested closure — that pattern is a warning today and an error under the
-    /// Swift 6 language mode (`self` isn't provably `Sendable`).
-    private func applyLoginItemHint(_ hint: String?) {
-        loginItemHint = hint
+    func refreshLoginItem() {
+        guard !loginItemBusy else { return }
+        let warning = registration?.warning
+        loginItemBusy = true
+        Task.detached { [weak self] in
+            let result = LoginItemManager.current(warning: warning)
+            await self?.applyRegistration(result)
+        }
+    }
+
+    func setOpenAtLogin(_ enabled: Bool) {
+        guard !loginItemBusy else { return }
+        loginItemBusy = true
+        Task.detached { [weak self] in
+            let result = LoginItemManager.setEnabled(enabled)
+            await self?.applyRegistration(result, saveSystemOwnership: result.warning == nil)
+        }
+    }
+
+    func openLoginItems() {
+        SMAppService.openSystemSettingsLoginItems()
+    }
+
+    private func applyRegistration(
+        _ result: LoginItemManager.Registration, saveSystemOwnership: Bool = false
+    ) {
+        if saveSystemOwnership {
+            UserDefaults.standard.set(true, forKey: Self.systemRegistrationKey)
+        }
+        registration = result
+        loginItemBusy = false
     }
 }
 
@@ -100,6 +111,20 @@ struct OnoatsMenuBarApp: App {
     }
 }
 
+enum PanelAppearance: String, CaseIterable, Identifiable {
+    case system = "System", light = "Light", dark = "Dark"
+
+    var id: Self { self }
+
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+}
+
 private enum PanelDestination {
     case recording
     case settings
@@ -108,6 +133,7 @@ private enum PanelDestination {
 struct ControlPanelRoot: View {
     @ObservedObject var model: RecorderModel
     @ObservedObject var launch: LaunchState
+    @AppStorage("panelAppearance") private var appearance = PanelAppearance.system
     @Environment(\.dismiss) private var dismiss
     @State private var destination: PanelDestination = .recording
 
@@ -119,10 +145,14 @@ struct ControlPanelRoot: View {
                     destination = .settings
                 }
             case .settings:
-                SettingsPanelView(model: model) { destination = .recording }
+                SettingsPanelView(model: model, launch: launch, appearance: $appearance) {
+                    destination = .recording
+                }
             }
         }
         .frame(width: 360)
+        .modifier(PanelChrome())
+        .preferredColorScheme(appearance.colorScheme)
         .onExitCommand { dismiss() }
     }
 }

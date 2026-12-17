@@ -1858,7 +1858,7 @@ def test_login_item_sync_is_owned_by_app_lifecycle_not_the_recorder_model():
     assert "loginItemHint" not in recorder
 
     assert "final class LaunchState" in app
-    assert "LoginItemManager.sync()" in app
+    assert "LoginItemManager.sync(usesSystemRegistration:" in app
     # Owned once per launch by the App, and observed by the menu separately
     # from recorder state.
     assert "@StateObject private var launch = LaunchState()" in app
@@ -1868,7 +1868,7 @@ def test_login_item_sync_is_owned_by_app_lifecycle_not_the_recorder_model():
     # rather than a nested closure recapturing `self`.
     assert "@MainActor\nfinal class LaunchState" in app
     assert "Task.detached" in app
-    assert "private func applyLoginItemHint(" in app
+    assert "private func applyRegistration(" in app
 
 
 def _pid_payload(pid: int = 4321, epoch: float = 10.5) -> str:
