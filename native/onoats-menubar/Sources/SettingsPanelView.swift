@@ -1,3 +1,5 @@
+import AppKit
+import Combine
 import CoreAudio
 import SwiftUI
 
@@ -28,6 +30,11 @@ struct SettingsPanelView: View {
             focus = .back
             model.refreshAudioDevices()
             launch.refreshLoginItem()
+        }
+        .background {
+            PanelWindowActivity(onShow: launch.refreshLoginItem)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
         }
     }
 
@@ -150,10 +157,13 @@ struct SettingsPanelView: View {
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
                 Spacer()
-                Button(quitLabel) { model.quitApp() }
+                Button(launch.isQuitPending ? "Waiting for Open at Login…" : quitLabel) {
+                    launch.quitWhenReady(model.quitApp)
+                }
                     .buttonStyle(.plain)
                     .focused($focus, equals: .quit)
                     .keyboardShortcut("q")
+                    .disabled(launch.isQuitPending || model.isQuitting)
             }
         }
     }
@@ -171,15 +181,24 @@ struct SettingsPanelView: View {
                 .focused($focus, equals: .appearance)
             }
             Divider()
-            panelRow("Open at Login", labelHiddenFromAccessibility: true) {
-                Toggle("Open at Login", isOn: Binding(
-                    get: { launch.registration?.isRegistered == true },
-                    set: { launch.setOpenAtLogin($0) }
-                ))
-                .toggleStyle(.switch)
-                .labelsHidden()
-                .focused($focus, equals: .login)
-                .disabled(launch.loginItemBusy)
+            if let registered = launch.registration?.isRegistered {
+                panelRow("Open at Login", labelHiddenFromAccessibility: true) {
+                    Toggle("Open at Login", isOn: Binding(
+                        get: { launch.registration?.isRegistered ?? registered },
+                        set: { enabled in
+                            if !model.isQuitting { launch.setOpenAtLogin(enabled) }
+                        }
+                    ))
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .focused($focus, equals: .login)
+                    .disabled(launch.loginItemBusy || model.isQuitting)
+                }
+            } else {
+                panelRow("Open at Login") {
+                    Text(launch.loginItemBusy ? "Checking…" : "Unavailable")
+                        .foregroundStyle(.secondary)
+                }
             }
             caption("Opens Onoats in the menu bar.")
             if let warning = launch.registration?.warning {
@@ -293,6 +312,36 @@ struct SettingsPanelView: View {
 
     private var sttSelection: Binding<String> {
         Binding(get: { model.sttService }, set: { model.setSTTService($0) })
+    }
+}
+
+/// MenuBarExtra can hide and reveal its window without remounting Settings.
+private struct PanelWindowActivity: NSViewRepresentable {
+    let onShow: @MainActor () -> Void
+
+    func makeNSView(context: Context) -> Observer { Observer() }
+
+    func updateNSView(_ view: Observer, context: Context) {
+        view.onShow = onShow
+    }
+
+    final class Observer: NSView {
+        var onShow: (@MainActor () -> Void)?
+        private var activity: AnyCancellable?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            activity = nil
+            guard let window else { return }
+            let center = NotificationCenter.default
+            let revealed = center.publisher(
+                for: NSWindow.didChangeOcclusionStateNotification, object: window
+            ).filter { [weak window] _ in window?.occlusionState.contains(.visible) == true }
+            activity = center.publisher(for: NSWindow.didBecomeKeyNotification, object: window)
+                .merge(with: revealed)
+                .receive(on: RunLoop.main)
+                .sink { [weak self] _ in self?.onShow?() }
+        }
     }
 }
 

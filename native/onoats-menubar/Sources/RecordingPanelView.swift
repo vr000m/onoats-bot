@@ -267,12 +267,15 @@ struct RecordingPanelView: View {
                     .accessibilityHint("Applies to the next recording only")
             }
             .padding(.vertical, 5)
-            Button("Start Recording", systemImage: "record.circle") { model.start() }
+            Button("Start Recording", systemImage: "record.circle") {
+                if !launch.isQuitPending { model.start() }
+            }
                 .buttonStyle(PanelActionStyle(action: .start))
                 .frame(maxWidth: .infinity)
                 .focused($focus, equals: .primary)
                 .keyboardShortcut(.defaultAction)
                 .disabled(!model.canStart)
+                .disabled(launch.isQuitPending)
                 .help(!model.cliAvailable ? "CLI unavailable; see Settings, Diagnostics"
                       : model.canStart ? "Start recording" : "Finishing previous recording")
         case .running(let ours):

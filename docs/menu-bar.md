@@ -206,7 +206,10 @@ Until you change **Open at Login** in Onoats, the app checks the legacy
 After your first successful change in Onoats, macOS owns the saved registration.
 Later changes in **System Settings → Login Items** take effect as well. A
 registered item that still needs approval displays the approval button. Invalid
-legacy values and registration failures appear as warnings.
+legacy values and registration failures appear as warnings. When macOS cannot
+report the registration, Settings shows **Unavailable**. The status refreshes
+when you return to the panel. If you choose **Quit** during a change, Onoats
+waits for macOS to report the result before quitting.
 
 ## Logs
 

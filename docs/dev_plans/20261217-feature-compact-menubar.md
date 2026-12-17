@@ -28,3 +28,13 @@
   live overrides and returning to System in one hosted view.
 - Put the bordered Flush button at the leading edge of the active session
   controls, with Stop at the trailing edge.
+
+## Login-item review fixes
+
+- Only a known macOS registration matching the request commits the handoff.
+  An unavailable status stays unknown, including after a failed removal.
+- In-app Quit waits for an ongoing login-item change to settle. A queued
+  Quit prevents Start, and recorder drain prevents a new login-item change.
+- Refocusing or revealing retained Settings refreshes the status from macOS.
+  The native harness covers a return from approval and verifies that Quit
+  observes the saved handoff.

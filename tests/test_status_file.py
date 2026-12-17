@@ -1850,6 +1850,7 @@ def test_login_item_sync_is_owned_by_app_lifecycle_not_the_recorder_model():
     )
     recorder = (sources / "RecorderModel.swift").read_text(encoding="utf-8")
     app = (sources / "OnoatsMenuBarApp.swift").read_text(encoding="utf-8")
+    launch = (sources / "LaunchState.swift").read_text(encoding="utf-8")
 
     assert "LoginItemManager" not in recorder, (
         "the login-item sync is back in RecorderModel; it belongs to app "
@@ -1857,8 +1858,8 @@ def test_login_item_sync_is_owned_by_app_lifecycle_not_the_recorder_model():
     )
     assert "loginItemHint" not in recorder
 
-    assert "final class LaunchState" in app
-    assert "LoginItemManager.sync(usesSystemRegistration:" in app
+    assert "final class LaunchState" in launch
+    assert "LoginItemManager.sync(" in launch
     # Owned once per launch by the App, and observed by the menu separately
     # from recorder state.
     assert "@StateObject private var launch = LaunchState()" in app
@@ -1866,9 +1867,9 @@ def test_login_item_sync_is_owned_by_app_lifecycle_not_the_recorder_model():
     # The @MainActor isolation verified in round 8 is preserved: the sync runs
     # off the main actor and hops back through a dedicated isolated method
     # rather than a nested closure recapturing `self`.
-    assert "@MainActor\nfinal class LaunchState" in app
-    assert "Task.detached" in app
-    assert "private func applyRegistration(" in app
+    assert "@MainActor\nfinal class LaunchState" in launch
+    assert "Task.detached" in launch
+    assert "private func applyRegistration(" in launch
 
 
 def _pid_payload(pid: int = 4321, epoch: float = 10.5) -> str:

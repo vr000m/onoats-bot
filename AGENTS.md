@@ -439,8 +439,10 @@ which would hand the abandoned task more turns — and the process hard-exits.
 - **Menu-bar preferences are app-owned.** The shared panel applies the saved
   appearance to all destinations through the panel's SwiftUI environment.
   `native/test_panel_appearance.sh` exercises live changes in one host.
-  `LaunchState` runs login-item
-  work off the main actor and serializes its requests. Until the first
+  `LaunchState` runs login-item work off the main actor and serializes its
+  requests. A service lookup error leaves registration unknown. Only a
+  confirmed change saves the handoff. In-app Quit waits for a pending
+  change and closes Start admission while it waits. Until the first
   successful Settings change, startup accepts the legacy `[app].launch_at_login`
   fallback. After that, macOS owns the registration and external Login Items
   changes persist across Onoats launches.

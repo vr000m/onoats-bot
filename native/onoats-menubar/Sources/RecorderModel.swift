@@ -929,6 +929,8 @@ final class RecorderModel: ObservableObject {
         }
     }
 
+    var isQuitting: Bool { quitRequestedAt != nil }
+
     func quitApp() {
         guard quitRequestedAt == nil else { return }
         quitRequestedAt = ops.now()

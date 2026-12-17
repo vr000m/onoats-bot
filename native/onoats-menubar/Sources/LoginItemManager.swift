@@ -4,9 +4,19 @@ import ServiceManagement
 enum LoginItemManager {
     struct Registration: Sendable {
         let status: SMAppService.Status
-        var warning: String? = nil
+        var operationWarning: String? = nil
 
-        var isRegistered: Bool { status == .enabled || status == .requiresApproval }
+        var isRegistered: Bool? {
+            switch status {
+            case .enabled, .requiresApproval: return true
+            case .notRegistered: return false
+            default: return nil
+            }
+        }
+
+        var warning: String? {
+            operationWarning ?? (isRegistered == nil ? "Open at Login status is unavailable." : nil)
+        }
         var requiresApproval: Bool { status == .requiresApproval }
     }
 
@@ -51,12 +61,12 @@ enum LoginItemManager {
     }
 
     static func current(warning: String? = nil, service: Service = .mainApp) -> Registration {
-        Registration(status: service.status(), warning: warning)
+        Registration(status: service.status(), operationWarning: warning)
     }
 
     static func setEnabled(_ enabled: Bool, service: Service = .mainApp) -> Registration {
         let before = current(service: service)
-        guard before.isRegistered != enabled else { return before }
+        guard let registered = before.isRegistered, registered != enabled else { return before }
         do {
             if enabled {
                 try service.register()
@@ -71,12 +81,12 @@ enum LoginItemManager {
             let action = enabled ? "enable" : "disable"
             return Registration(
                 status: after.status,
-                warning: "Could not \(action) Open at Login: \(error.localizedDescription)")
+                operationWarning: "Could not \(action) Open at Login: \(error.localizedDescription)")
         }
         let after = current(service: service)
         if after.isRegistered != enabled {
             let verb = enabled ? "register" : "unregister"
-            return Registration(status: after.status, warning: "macOS did not \(verb) Onoats.")
+            return Registration(status: after.status, operationWarning: "macOS did not confirm that it could \(verb) Onoats.")
         }
         return after
     }

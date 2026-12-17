@@ -3,64 +3,7 @@
 // is the entire reason this app exists (terminal launches attribute the mic +
 // system-audio grants to the terminal and cost ~2-3 s of tap-creation dropout).
 import AppKit
-import ServiceManagement
 import SwiftUI
-
-/// Owns login-item registration for the lifetime of the app. All Service
-/// Management reads and mutations run off the main actor, one at a time.
-@MainActor
-final class LaunchState: ObservableObject {
-    private static let systemRegistrationKey = "usesSystemLoginItemRegistration"
-
-    @Published private(set) var registration: LoginItemManager.Registration?
-    @Published private(set) var loginItemBusy = true
-
-    var loginItemHint: String? {
-        registration?.warning ?? (registration?.requiresApproval == true
-            ? "Approve Onoats in System Settings → Login Items" : nil)
-    }
-
-    init() {
-        let usesSystemRegistration = UserDefaults.standard.bool(forKey: Self.systemRegistrationKey)
-        Task.detached { [weak self] in
-            let result = LoginItemManager.sync(usesSystemRegistration: usesSystemRegistration)
-            await self?.applyRegistration(result)
-        }
-    }
-
-    func refreshLoginItem() {
-        guard !loginItemBusy else { return }
-        let warning = registration?.warning
-        loginItemBusy = true
-        Task.detached { [weak self] in
-            let result = LoginItemManager.current(warning: warning)
-            await self?.applyRegistration(result)
-        }
-    }
-
-    func setOpenAtLogin(_ enabled: Bool) {
-        guard !loginItemBusy else { return }
-        loginItemBusy = true
-        Task.detached { [weak self] in
-            let result = LoginItemManager.setEnabled(enabled)
-            await self?.applyRegistration(result, saveSystemOwnership: result.warning == nil)
-        }
-    }
-
-    func openLoginItems() {
-        SMAppService.openSystemSettingsLoginItems()
-    }
-
-    private func applyRegistration(
-        _ result: LoginItemManager.Registration, saveSystemOwnership: Bool = false
-    ) {
-        if saveSystemOwnership {
-            UserDefaults.standard.set(true, forKey: Self.systemRegistrationKey)
-        }
-        registration = result
-        loginItemBusy = false
-    }
-}
 
 @main
 struct OnoatsMenuBarApp: App {

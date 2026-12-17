@@ -1,11 +1,14 @@
+import AppKit
 import CoreAudio
 import Foundation
 import ServiceManagement
+import SwiftUI
 
 private func testLoginItemRegistration() throws {
     var status = SMAppService.Status.enabled
     var calls: [String] = []
     var reject = false
+    var loseService = false
     let service = LoginItemManager.Service(
         status: { status },
         register: {
@@ -15,37 +18,132 @@ private func testLoginItemRegistration() throws {
         },
         unregister: {
             calls.append("unregister")
+            if loseService { status = .notFound }
             if reject { throw HarnessFailure(description: "unregister failed") }
-            status = .notRegistered
+            if !loseService { status = .notRegistered }
         })
 
     var result = LoginItemManager.sync(
         usesSystemRegistration: false, readLegacy: { .absent }, service: service)
-    try require(result.isRegistered && calls.isEmpty, "an absent key must leave a login item alone")
+    try require(result.isRegistered == true && calls.isEmpty, "an absent key must leave a login item alone")
     status = .notRegistered
     result = LoginItemManager.sync(
         usesSystemRegistration: true, readLegacy: { .value("true") }, service: service)
-    try require(!result.isRegistered && calls.isEmpty, "a later macOS change must survive launch")
+    try require(result.isRegistered == false && calls.isEmpty, "a later macOS change must survive launch")
     result = LoginItemManager.sync(
         usesSystemRegistration: false, readLegacy: { .malformed }, service: service)
     try require(result.warning != nil && calls.isEmpty, "malformed config must warn without a mutation")
 
     result = LoginItemManager.sync(
         usesSystemRegistration: false, readLegacy: { .value("true") }, service: service)
-    try require(result.requiresApproval && result.isRegistered && calls == ["register"],
+    try require(result.requiresApproval && result.isRegistered == true && calls == ["register"],
                 "a pending approval must stay visible as a registered login item")
     result = LoginItemManager.setEnabled(true, service: service)
     try require(result.requiresApproval && calls == ["register"], "enabling a pending item must be idempotent")
     reject = true
     result = LoginItemManager.setEnabled(false, service: service)
-    try require(result.isRegistered && result.warning != nil, "a rejected disable must still show enabled")
+    try require(result.isRegistered == true && result.warning != nil, "a rejected disable must still show enabled")
+    loseService = true
+    result = LoginItemManager.setEnabled(false, service: service)
+    try require(result.isRegistered == nil && result.operationWarning != nil,
+                "a lost service must not hide an unregister error")
+    loseService = false
     reject = false
+    status = .requiresApproval
     result = LoginItemManager.sync(
         usesSystemRegistration: false, readLegacy: { .value("false") }, service: service)
-    try require(!result.isRegistered && result.warning == nil, "legacy false must remove a pending item")
+    try require(result.isRegistered == false && result.warning == nil, "legacy false must remove a pending item")
     reject = true
     result = LoginItemManager.setEnabled(true, service: service)
-    try require(!result.isRegistered && result.warning != nil, "a rejected enable must still show disabled")
+    try require(result.isRegistered == false && result.warning != nil, "a rejected enable must still show disabled")
+
+    status = .enabled
+    reject = false
+    loseService = true
+    result = LoginItemManager.setEnabled(false, service: service)
+    try require(result.isRegistered == nil && result.warning != nil,
+                "an unregister call must be confirmed by a known status")
+
+    let unavailable = LoginItemManager.Service(
+        status: { .notFound }, register: {}, unregister: { calls.append("unexpected unregister") })
+    result = LoginItemManager.setEnabled(false, service: unavailable)
+    try require(result.isRegistered == nil && result.warning != nil && calls.last != "unexpected unregister",
+                "a failed initial lookup must not be treated as confirmed Off")
+}
+
+private final class LoginItemServiceProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var status: SMAppService.Status = .requiresApproval
+    let unregisterStarted = DispatchSemaphore(value: 0)
+    let finishUnregister = DispatchSemaphore(value: 0)
+
+    func setStatus(_ value: SMAppService.Status) { lock.withLock { status = value } }
+
+    func service() -> LoginItemManager.Service {
+        LoginItemManager.Service(
+            status: { self.lock.withLock { self.status } },
+            register: {},
+            unregister: {
+                self.unregisterStarted.signal()
+                guard self.finishUnregister.wait(timeout: .now() + 5) == .success else {
+                    throw HarnessFailure(description: "unregister did not settle")
+                }
+                self.setStatus(.notRegistered)
+            })
+    }
+}
+
+@MainActor
+private func testLaunchStateRefreshAndQuit(_ root: URL) throws {
+    NSApplication.shared.setActivationPolicy(.prohibited)
+    let suite = "onoats.harness.login-items"
+    let defaults = UserDefaults(suiteName: suite)!
+    defaults.removePersistentDomain(forName: suite)
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let ownershipKey = "usesSystemLoginItemRegistration"
+    let probe = LoginItemServiceProbe()
+    defer { probe.finishUnregister.signal() }
+    let launch = LaunchState(defaults: defaults, makeService: { probe.service() })
+    try require(waitUntil(2) { launch.registration?.requiresApproval == true && !launch.loginItemBusy },
+                "initial service approval state was not published")
+
+    let model = makeModel(FakeSystemOps(), suite: "onoats.harness.login-items-panel",
+                          directory: DirectoryChoice(root))
+    defer { cleanupSuite("onoats.harness.login-items-panel") }
+    let panel = NSHostingView(rootView: SettingsPanelView(
+        model: model, launch: launch, appearance: .constant(.system), goBack: {}))
+    let window = NSWindow(
+        contentRect: NSRect(x: -2000, y: -2000, width: 360, height: 650),
+        styleMask: .borderless, backing: .buffered, defer: false)
+    window.contentView = panel
+    panel.layoutSubtreeIfNeeded()
+    try require(waitUntil(2) { !launch.loginItemBusy }, "the initial Settings refresh did not settle")
+    probe.setStatus(.enabled)
+    let otherWindow = NSWindow(
+        contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
+    NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: otherWindow)
+    try require(!waitUntil(0.1) { launch.registration?.status == .enabled },
+                "an unrelated window must not refresh Settings")
+    NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: window)
+    try require(waitUntil(2) { launch.registration?.status == .enabled && !launch.loginItemBusy },
+                "a retained Settings view did not pick up macOS approval")
+
+    launch.setOpenAtLogin(false)
+    try require(waitUntil(2) { probe.unregisterStarted.wait(timeout: .now()) == .success },
+                "the login-item change did not start")
+    var quitCount = 0
+    var savedBeforeQuit = false
+    launch.quitWhenReady {
+        quitCount += 1
+        savedBeforeQuit = defaults.bool(forKey: ownershipKey)
+    }
+    launch.quitWhenReady { quitCount += 1 }
+    try require(launch.isQuitPending && quitCount == 0 && !defaults.bool(forKey: ownershipKey),
+                "Quit must wait for the result of a login-item change")
+    probe.finishUnregister.signal()
+    try require(waitUntil(2) { quitCount == 1 }, "Quit was not delivered after the login-item change")
+    try require(savedBeforeQuit && !launch.isQuitPending && launch.registration?.isRegistered == false,
+                "the confirmed change and ownership handoff must be published before Quit")
 }
 
 private struct HarnessFailure: Error, CustomStringConvertible {
@@ -4094,6 +4192,7 @@ struct RecorderModelHarness {
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         let root = home.appendingPathComponent("data")
         try testLoginItemRegistration()
+        try testLaunchStateRefreshAndQuit(root)
         try testAppVersionLabel()
         try testStartAuxiliaryStateSpace(root)
         try testExitDiagnosticIdentityStateSpace(root)
