@@ -477,8 +477,13 @@ which would hand the abandoned task more turns — and the process hard-exits.
   The silence timeout follows the same shape: `runtime.resolve_silence_timeout_sec`
   feeds `RecorderSessionConfig.silence_timeout_sec` (`SILENCE_TIMEOUT_SEC` >
   `[tuning].silence_timeout_sec` > 300 s; a non-finite or non-positive value
-  warns and uses 300 s). Neither entrypoint reads the environment itself. Pinned
-  by `tests/test_silence_timeout_config.py`.
+  warns and uses 300 s; text, a boolean, a non-table `[tuning]` or an integer
+  `float()` cannot hold reads as unset, quietly, in `OnoatsConfig._tuning_float`).
+  An unusable higher layer does not fall through to a lower one. Neither
+  entrypoint reads the environment itself, and `onoats init` carries only the
+  FILE's value across a rerun (`init._file_silence_timeout_sec`, as for the
+  heartbeat). Pinned by `tests/test_silence_timeout_config.py` and
+  `tests/test_init.py`.
 
 - **One immutable recorder configuration per Start.** Both entrypoints capture
   `RecorderSessionConfig` once after the instance lock and initial config read.

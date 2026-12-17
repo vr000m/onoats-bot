@@ -61,6 +61,43 @@ def test_non_numeric_text_uses_the_config_default_quietly(warnings_seen):
     assert warnings_seen == []
 
 
+@pytest.mark.parametrize("bad", [True, False, 10**400, [1], {"a": 1}])
+def test_boolean_and_unrepresentable_values_use_the_default(bad, warnings_seen):
+    # ``float(True)`` is 1.0: a TOML ``true`` must not become a 1 s timeout, and an
+    # integer float() cannot represent must not raise out of ``capture()``.
+    assert runtime.resolve_silence_timeout_sec(_cfg(bad)) == 300.0
+    assert warnings_seen == []
+
+
+@pytest.mark.parametrize("tuning", ["x", 5, [1], True])
+def test_a_malformed_tuning_table_uses_the_default(tuning):
+    # ``tuning = "x"`` (not a table) must not crash every Start.
+    cfg = OnoatsConfig(raw={"tuning": tuning})
+    assert runtime.resolve_silence_timeout_sec(cfg) == 300.0
+    assert runtime.RecorderSessionConfig.capture(cfg).silence_timeout_sec == 300.0
+
+
+def test_a_malformed_tuning_table_still_honours_the_env(monkeypatch):
+    monkeypatch.setenv("SILENCE_TIMEOUT_SEC", "75")
+    cfg = OnoatsConfig(raw={"tuning": "x"})
+    assert runtime.resolve_silence_timeout_sec(cfg) == 75.0
+
+
+def test_entrypoints_pass_the_session_value_to_the_detectors():
+    import inspect
+    from pathlib import Path
+
+    from onoats import dual
+
+    dual_src = inspect.getsource(dual.run_onoats_dual)
+    single_src = (Path(dual.__file__).parent / "__main__.py").read_text()
+    for src in (dual_src, single_src):
+        assert "silence_timeout_sec = cfg.silence_timeout_sec" in src
+        # Neither entrypoint reads the environment for it again.
+        assert 'getenv("SILENCE_TIMEOUT_SEC"' not in src
+        assert 'environ.get("SILENCE_TIMEOUT_SEC"' not in src
+
+
 def test_session_snapshot_carries_the_value(monkeypatch):
     snap = runtime.RecorderSessionConfig.capture(_cfg(90))
     assert snap.silence_timeout_sec == 90.0

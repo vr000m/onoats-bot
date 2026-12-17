@@ -317,9 +317,12 @@ one warning and is skipped. The recorder reads the threshold once at Start. A th
 clamped to half of it.
 
 The silence timeout resolves from `SILENCE_TIMEOUT_SEC`, then
-`[tuning].silence_timeout_sec`, then the built-in 300 seconds. A setting that is
-not a finite number above zero logs one warning and the default applies. The
-recorder reads it once at Start.
+`[tuning].silence_timeout_sec`, then the built-in 300 seconds. A number that is
+not finite or not above zero logs one warning and the default applies (it does
+not fall through to the next setting). Text that is not a number, a boolean, or
+a `[tuning]` that is not a table is ignored without a warning and the default
+applies. `onoats init` keeps the number already in the file on a rerun and never
+copies the environment's value. The recorder reads it once at Start.
 
 ## Shutdown timing
 

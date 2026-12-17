@@ -550,12 +550,17 @@ class OnoatsConfig:
     # Don't add ``_tuning_float`` accessors for them without also routing the
     # runtime reads through config, or you create a second config path.
     def _tuning_float(self, key: str, env_name: str) -> float:
-        val = _env_or(env_name, self.raw.get("tuning", {}).get(key))
-        if val is None:
+        # A ``[tuning]`` that is not a table, a boolean (``float(True)`` is 1.0)
+        # and an integer too large for a float all read as "unset", never as a
+        # crash or a 1 s timeout: the recorder now reads this on every Start.
+        tuning = self.raw.get("tuning", {})
+        file_value = tuning.get(key) if isinstance(tuning, dict) else None
+        val = _env_or(env_name, file_value)
+        if val is None or isinstance(val, bool):
             return float(_DEFAULTS["tuning"][key])
         try:
             return float(val)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return float(_DEFAULTS["tuning"][key])
 
     @property

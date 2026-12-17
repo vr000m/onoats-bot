@@ -39,6 +39,7 @@ import tomllib
 from pathlib import Path
 
 from onoats.config import (
+    _DEFAULTS,
     config_toml_path,
     load_config,
     normalize_launchd_label,
@@ -507,6 +508,25 @@ def _file_heartbeat_sec(existing) -> float:
         return 0.0
 
 
+def _file_silence_timeout_sec(existing) -> float:
+    """The silence timeout in the config FILE, never the environment's.
+
+    The recorder reads ``[tuning].silence_timeout_sec`` (it was inert before), so
+    baking a ``SILENCE_TIMEOUT_SEC`` from the init-time environment into
+    ``config.toml`` would silently change every later Start. A missing or
+    unparseable value is the shipped default.
+    """
+    default = float(_DEFAULTS["tuning"]["silence_timeout_sec"])
+    tuning = existing.raw.get("tuning", {})
+    value = tuning.get("silence_timeout_sec") if isinstance(tuning, dict) else None
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
 def _write_config_toml(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
@@ -972,7 +992,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # ---- 5/6. tuning + dictionary ----
     tuning = {
-        "silence_timeout_sec": existing.silence_timeout_sec,
+        "silence_timeout_sec": _file_silence_timeout_sec(existing),
         "segment_hint_threshold": existing.segment_hint_threshold,
         "audio_heartbeat_sec": _file_heartbeat_sec(existing),
     }

@@ -14,7 +14,8 @@ Config (config.toml / secrets.env or environment):
     STT_MODEL            - Model override for chosen STT backend
     ONOATS_DATA_DIR      - Override the XDG data root
     INPUT_DEVICE         - Override mic device index (int); skips interactive picker
-    SILENCE_TIMEOUT_SEC  - Seconds of mic silence before flushing buffer (default 300)
+    SILENCE_TIMEOUT_SEC  - Seconds of mic silence before flushing buffer (default 300);
+                           beats [tuning].silence_timeout_sec in config.toml
     SEGMENT_HINT_THRESHOLD - Seconds of silence to mark a segment hint (default 120)
     SHUTDOWN_DRAIN_TIMEOUT_SEC - Max seconds to drain the pipeline on Ctrl+C so a
                            final in-flight transcript lands before flush (default 8.0)
