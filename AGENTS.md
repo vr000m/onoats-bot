@@ -474,15 +474,17 @@ which would hand the abandoned task more turns — and the process hard-exits.
   non-numeric one becomes `0.0`; never the environment's).
   `OnoatsConfig.audio_heartbeat_sec` is not the recorder's source; do not
   route a reader through it. Pinned by `tests/test_heartbeat_threshold.py`.
-  The silence timeout follows the same shape: `runtime.resolve_silence_timeout_sec`
-  feeds `RecorderSessionConfig.silence_timeout_sec` (`SILENCE_TIMEOUT_SEC` >
-  `[tuning].silence_timeout_sec` > 300 s; a non-finite or non-positive value
+  The silence timeout and the segment-hint gap follow the same shape:
+  `runtime.resolve_silence_timeout_sec` / `resolve_segment_hint_threshold` feed
+  `RecorderSessionConfig.silence_timeout_sec` / `.segment_hint_threshold`
+  (`SILENCE_TIMEOUT_SEC` > `[tuning].silence_timeout_sec` > 300 s, and
+  `SEGMENT_HINT_THRESHOLD` > `[tuning].segment_hint_threshold` > 120 s; a non-finite or non-positive value
   warns and uses 300 s; text, a boolean, a non-table `[tuning]` or an integer
   `float()` cannot hold reads as unset, quietly, in `OnoatsConfig._tuning_float`).
   An unusable higher layer does not fall through to a lower one. Neither
   entrypoint reads the environment itself, and `onoats init` carries only the
-  FILE's value across a rerun (`init._file_silence_timeout_sec`, as for the
-  heartbeat). Pinned by `tests/test_silence_timeout_config.py` and
+  FILE's value across a rerun (`init._file_tuning_seconds`, as for the
+  heartbeat). Pinned by `tests/test_tuning_config.py` and
   `tests/test_init.py`.
 
 - **One immutable recorder configuration per Start.** Both entrypoints capture

@@ -82,8 +82,23 @@ BOT_NAME = "onoats"
 HEARTBEAT_DEFAULT_SEC = 120.0
 
 #: Built-in silence timeout. Mirrors ``[tuning].silence_timeout_sec``'s default in
-#: ``onoats.config`` (``tests/test_silence_timeout_config.py`` pins them equal).
+#: ``onoats.config`` (``tests/test_tuning_config.py`` pins them equal).
 SILENCE_TIMEOUT_DEFAULT_SEC = 300.0
+
+
+#: Built-in segment-hint threshold. Mirrors ``[tuning].segment_hint_threshold``'s
+#: default in ``onoats.config`` (``tests/test_tuning_config.py`` pins it).
+SEGMENT_HINT_DEFAULT_SEC = 120.0
+
+
+def _finite_positive_or_default(value: float, default: float, label: str) -> float:
+    """Return ``value`` if finite and ``> 0``; otherwise warn once and use ``default``."""
+    if math.isfinite(value) and value > 0:
+        return value
+    logger.warning(
+        f"{label} {value!r} is not a finite number above zero; using the default {default:g}s"
+    )
+    return default
 
 
 def resolve_silence_timeout_sec(config: OnoatsConfig) -> float:
@@ -94,14 +109,23 @@ def resolve_silence_timeout_sec(config: OnoatsConfig) -> float:
     use (``nan``, ``inf``, zero or negative) with one WARNING, and falls back to
     the 300 s default instead of arming a timer that fires at once or never.
     """
-    value = config.silence_timeout_sec
-    if math.isfinite(value) and value > 0:
-        return value
-    logger.warning(
-        f"silence timeout {value!r} is not a finite number above zero; "
-        f"using the default {SILENCE_TIMEOUT_DEFAULT_SEC:g}s"
+    return _finite_positive_or_default(
+        config.silence_timeout_sec, SILENCE_TIMEOUT_DEFAULT_SEC, "silence timeout"
     )
-    return SILENCE_TIMEOUT_DEFAULT_SEC
+
+
+def resolve_segment_hint_threshold(config: OnoatsConfig) -> float:
+    """Resolve the segment-hint gap: ``SEGMENT_HINT_THRESHOLD`` > ``[tuning]`` > 120 s.
+
+    Same rule as the silence timeout: ``OnoatsConfig`` layers the sources, and a
+    value that is not a finite number above zero warns once and uses 120 s
+    rather than hinting on every pause.
+    """
+    return _finite_positive_or_default(
+        config.segment_hint_threshold,
+        SEGMENT_HINT_DEFAULT_SEC,
+        "segment hint threshold",
+    )
 
 
 def resolve_heartbeat_sec(config: OnoatsConfig) -> float:
@@ -168,6 +192,7 @@ class RecorderSessionConfig:
     secrets: Mapping[str, str] = field(repr=False)
     heartbeat_sec: float = HEARTBEAT_DEFAULT_SEC
     silence_timeout_sec: float = SILENCE_TIMEOUT_DEFAULT_SEC
+    segment_hint_threshold: float = SEGMENT_HINT_DEFAULT_SEC
 
     @classmethod
     def capture(cls, config: OnoatsConfig | None = None) -> RecorderSessionConfig:
@@ -210,6 +235,7 @@ class RecorderSessionConfig:
             secrets=secrets,
             heartbeat_sec=resolve_heartbeat_sec(config),
             silence_timeout_sec=resolve_silence_timeout_sec(config),
+            segment_hint_threshold=resolve_segment_hint_threshold(config),
         )
 
     def require_secret(

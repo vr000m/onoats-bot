@@ -16,7 +16,8 @@ Config (config.toml / secrets.env or environment):
     INPUT_DEVICE         - Override mic device index (int); skips interactive picker
     SILENCE_TIMEOUT_SEC  - Seconds of mic silence before flushing buffer (default 300);
                            beats [tuning].silence_timeout_sec in config.toml
-    SEGMENT_HINT_THRESHOLD - Seconds of silence to mark a segment hint (default 120)
+    SEGMENT_HINT_THRESHOLD - Seconds of silence to mark a segment hint (default 120);
+                           beats [tuning].segment_hint_threshold in config.toml
     SHUTDOWN_DRAIN_TIMEOUT_SEC - Max seconds to drain the pipeline on Ctrl+C so a
                            final in-flight transcript lands before flush (default 8.0)
     SHUTDOWN_CANCEL_TIMEOUT_SEC - Hard-cancel grace (s) if the drain stalls;
@@ -206,7 +207,10 @@ async def run_onoats(
     # ----------------------------------------------------------------
 
     # TranscriptBuffer: accumulates utterances + silence_gap hints → .active/session_*.jsonl
-    transcript_buffer = TranscriptBuffer(locked_category=locked_category)
+    transcript_buffer = TranscriptBuffer(
+        segment_hint_threshold=cfg.segment_hint_threshold,
+        locked_category=locked_category,
+    )
 
     async def _rotate_flush(reason: str, continue_session: bool) -> bool:
         """Flush the transcript buffer and rotate the session file into pending/.

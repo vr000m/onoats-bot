@@ -1,4 +1,7 @@
-"""The silence timeout: env > [tuning].silence_timeout_sec > 300 s, captured once per Start."""
+"""The [tuning] seconds the recorder reads: silence timeout and segment-hint gap.
+
+Each resolves env > [tuning] > built-in default, captured once per Start.
+"""
 
 from __future__ import annotations
 
@@ -12,6 +15,7 @@ from onoats.config import _DEFAULTS, OnoatsConfig
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
     monkeypatch.delenv("SILENCE_TIMEOUT_SEC", raising=False)
+    monkeypatch.delenv("SEGMENT_HINT_THRESHOLD", raising=False)
 
 
 @pytest.fixture
@@ -105,3 +109,55 @@ def test_session_snapshot_carries_the_value(monkeypatch):
     # Captured once: a later env change does not move an existing snapshot.
     assert snap.silence_timeout_sec == 90.0
     assert runtime.RecorderSessionConfig.capture(_cfg(90)).silence_timeout_sec == 200.0
+
+
+# ---- segment_hint_threshold: same rules, same resolver shape ----------------
+
+
+def _hint_cfg(value=None) -> OnoatsConfig:
+    tuning = {} if value is None else {"segment_hint_threshold": value}
+    return OnoatsConfig(raw={"tuning": tuning})
+
+
+def test_hint_default_matches_the_config_and_buffer_defaults():
+    from onoats.processors import transcript_buffer
+
+    default = float(_DEFAULTS["tuning"]["segment_hint_threshold"])
+    assert default == runtime.SEGMENT_HINT_DEFAULT_SEC
+    assert default == float(transcript_buffer._SEGMENT_HINT_THRESHOLD_DEFAULT)
+
+
+def test_hint_config_key_and_env_precedence(monkeypatch):
+    assert runtime.resolve_segment_hint_threshold(_hint_cfg()) == 120.0
+    assert runtime.resolve_segment_hint_threshold(_hint_cfg(45)) == 45.0
+    monkeypatch.setenv("SEGMENT_HINT_THRESHOLD", "30")
+    assert runtime.resolve_segment_hint_threshold(_hint_cfg(45)) == 30.0
+
+
+@pytest.mark.parametrize("bad", [0, -5, "nan", "inf"])
+def test_hint_unusable_number_warns_once_and_uses_the_default(bad, warnings_seen):
+    assert runtime.resolve_segment_hint_threshold(_hint_cfg(bad)) == 120.0
+    assert len(warnings_seen) == 1
+    assert "segment hint threshold" in warnings_seen[0]
+
+
+@pytest.mark.parametrize("bad", [True, 10**400, "soon", [1]])
+def test_hint_boolean_text_and_huge_values_use_the_default_quietly(bad, warnings_seen):
+    assert runtime.resolve_segment_hint_threshold(_hint_cfg(bad)) == 120.0
+    assert warnings_seen == []
+
+
+def test_hint_snapshot_and_entrypoints():
+    import inspect
+    from pathlib import Path
+
+    from onoats import dual
+
+    assert (
+        runtime.RecorderSessionConfig.capture(_hint_cfg(60)).segment_hint_threshold
+        == 60.0
+    )
+    dual_src = inspect.getsource(dual.run_onoats_dual)
+    single_src = (Path(dual.__file__).parent / "__main__.py").read_text()
+    for src in (dual_src, single_src):
+        assert "segment_hint_threshold=cfg.segment_hint_threshold" in src

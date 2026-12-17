@@ -508,23 +508,32 @@ def _file_heartbeat_sec(existing) -> float:
         return 0.0
 
 
-def _file_silence_timeout_sec(existing) -> float:
-    """The silence timeout in the config FILE, never the environment's.
+def _file_tuning_seconds(existing, key: str) -> float:
+    """A ``[tuning]`` number from the config FILE, never the environment's.
 
-    The recorder reads ``[tuning].silence_timeout_sec`` (it was inert before), so
-    baking a ``SILENCE_TIMEOUT_SEC`` from the init-time environment into
-    ``config.toml`` would silently change every later Start. A missing or
-    unparseable value is the shipped default.
+    The recorder reads ``silence_timeout_sec`` and ``segment_hint_threshold``
+    from ``[tuning]`` (both were inert before), so baking the init-time
+    ``SILENCE_TIMEOUT_SEC`` / ``SEGMENT_HINT_THRESHOLD`` into ``config.toml``
+    would silently change every later Start. A missing or unparseable value is
+    the shipped default.
     """
-    default = float(_DEFAULTS["tuning"]["silence_timeout_sec"])
+    default = float(_DEFAULTS["tuning"][key])
     tuning = existing.raw.get("tuning", {})
-    value = tuning.get("silence_timeout_sec") if isinstance(tuning, dict) else None
+    value = tuning.get(key) if isinstance(tuning, dict) else None
     if value is None or isinstance(value, bool):
         return default
     try:
         return float(value)
     except (TypeError, ValueError, OverflowError):
         return default
+
+
+def _file_silence_timeout_sec(existing) -> float:
+    return _file_tuning_seconds(existing, "silence_timeout_sec")
+
+
+def _file_segment_hint_threshold(existing) -> float:
+    return _file_tuning_seconds(existing, "segment_hint_threshold")
 
 
 def _write_config_toml(path: Path, content: str) -> None:
@@ -993,7 +1002,7 @@ def main(argv: list[str] | None = None) -> int:
     # ---- 5/6. tuning + dictionary ----
     tuning = {
         "silence_timeout_sec": _file_silence_timeout_sec(existing),
-        "segment_hint_threshold": existing.segment_hint_threshold,
+        "segment_hint_threshold": _file_segment_hint_threshold(existing),
         "audio_heartbeat_sec": _file_heartbeat_sec(existing),
     }
     dict_path = _seed_dictionary(args.import_dictionary)

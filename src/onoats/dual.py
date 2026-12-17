@@ -523,6 +523,7 @@ async def run_onoats_dual(
 
     transcript_buffer = TranscriptBuffer(
         data_dir=data_dir,
+        segment_hint_threshold=cfg.segment_hint_threshold,
         track_vad_gaps=True,
         use_frame_source=True,
         locked_category=locked_category,

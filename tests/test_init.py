@@ -1141,3 +1141,31 @@ def test_file_heartbeat_sec_never_raises(value, expected):
     tuning = {} if value is None else {"audio_heartbeat_sec": value}
     existing = OnoatsConfig(raw={"tuning": tuning})
     assert init_mod._file_heartbeat_sec(existing) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (None, 120.0),
+        (45, 45.0),
+        ("12", 12.0),
+        ("soon", 120.0),
+        (True, 120.0),
+        (10**400, 120.0),
+    ],
+    ids=lambda v: repr(v)[:12],
+)
+def test_file_segment_hint_threshold_never_raises(value, expected):
+    from onoats.config import OnoatsConfig
+
+    tuning = {} if value is None else {"segment_hint_threshold": value}
+    existing = OnoatsConfig(raw={"tuning": tuning})
+    assert init_mod._file_segment_hint_threshold(existing) == expected
+
+
+def test_init_rerun_does_not_copy_the_hint_threshold_from_the_environment(monkeypatch):
+    from onoats.config import OnoatsConfig
+
+    monkeypatch.setenv("SEGMENT_HINT_THRESHOLD", "5")
+    existing = OnoatsConfig(raw={"tuning": {"segment_hint_threshold": 45}})
+    assert init_mod._file_segment_hint_threshold(existing) == 45.0
