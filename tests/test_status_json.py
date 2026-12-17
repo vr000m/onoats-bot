@@ -1072,10 +1072,35 @@ def test_parse_warning_branches_public_matches_private_and_unparsed_is_remainder
     assert status.unparsed_warning_text("just a note") == "just a note"
 
 
-def test_warning_at_and_stopped_at_are_null(home):
+def test_warning_at_and_stopped_at_are_null_without_stamps(home):
     w = _warnings(home, "mic: x; stt: y")
     assert all(b["warning_at"] is None for b in w["branches"].values())
     assert _build(home)["recorder"]["stopped_at"] is None
+
+
+def test_warning_at_and_stopped_at_are_reported_as_timestamps(home):
+    record = _record(
+        warning="mic: x; stt: y",
+        warning_at={"mic": 1_700_000_000.5},
+        stopped_at=1_700_000_100.0,
+        running=False,
+    )
+    live = status.Liveness(alive=False, pid=None, status=record)
+    obj = _build(home, liveness=lambda d: live)
+    branches = obj["warnings"]["branches"]
+    assert branches["mic"]["warning_at"] == {
+        "iso": "2023-11-14T22:13:20.500000Z",
+        "epoch": 1_700_000_000.5,
+    }
+    assert branches["stt"]["warning_at"] is None  # a branch with no stamp
+    assert obj["recorder"]["stopped_at"] == {
+        "iso": "2023-11-14T22:15:00Z",
+        "epoch": 1_700_000_100.0,
+    }
+    # A stamp for a branch no longer in the warning text is not reported.
+    gone = _record(warning="mic: x", warning_at={"system": 5.0})
+    live = status.Liveness(alive=True, pid=1, status=gone)
+    assert "system" not in _build(home, liveness=lambda d: live)["warnings"]["branches"]
 
 
 # Every place warning text reaches the output x every secret shape: userinfo
@@ -1725,3 +1750,10 @@ def test_read_app_cli_path_uses_injected_runner_and_never_spawns(tmp_path):
     assert res.value == "/Users/x/bin/onoats"
     assert res.source == "defaults:net.varunsingh.onoats[cliPath]"
     assert note is None
+
+
+def test_stopped_at_is_not_reported_while_the_recorder_is_alive(home):
+    # pid alive but the file is still the previous run's stopped record.
+    leftover = _record(running=False, stopped_at=1_700_000_100.0)
+    live = status.Liveness(alive=True, pid=7, status=leftover)
+    assert _build(home, liveness=lambda d: live)["recorder"]["stopped_at"] is None

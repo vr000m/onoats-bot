@@ -28,11 +28,12 @@ whatever ``onoats status`` reads at any instant.
 from __future__ import annotations
 
 import json
+import math
 import os
 import stat
 import tempfile
 import time
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 from loguru import logger
@@ -174,6 +175,17 @@ class StatusRecord:
     warning: str | None = None
     mic_device: str | None = None
     system_device: str | None = None
+    # Additive, optional (no schema bump: a reader that does not know them
+    # ignores extra keys, and a record without them reads as empty/None).
+    # `warning_at` maps a warning branch to the epoch seconds at which that
+    # branch's message was set or last changed; a branch in `warning` with no
+    # entry has no known time. `stopped_at` is the epoch of the FIRST terminal
+    # stamp for the run (`write_stopped`, `write_prestart_failure`, or
+    # `stamp_supervisor_failure` when nothing stamped first). They let a
+    # consumer tell a live warning from one a stopped run left behind.
+    # A mutable dict makes this frozen record unhashable; nothing hashes it.
+    warning_at: dict[str, float] = field(default_factory=dict)
+    stopped_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -287,6 +299,42 @@ def _read_status_bytes(path: Path) -> bytes | None:
         os.close(fd)
 
 
+def _finite_epoch(value: object) -> float | None:
+    """``value`` as a finite float, or ``None`` for anything else.
+
+    A JSON integer too large for a float (``10**400``) makes ``float()`` and
+    ``math.isfinite`` raise ``OverflowError``; that reads as "not a finite
+    number" here instead of rejecting the whole record.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        out = float(value)
+    except OverflowError:
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _parse_warning_at(value: object) -> dict[str, float]:
+    """Read ``warning_at`` tolerantly: display metadata never rejects a record.
+
+    Anything but an object reads as empty, and an entry whose key is not a
+    string or whose value is not a finite number is dropped.
+    """
+    if not isinstance(value, dict):
+        return {}
+    out: dict[str, float] = {}
+    for key, stamp in value.items():
+        epoch = _finite_epoch(stamp)
+        if isinstance(key, str) and epoch is not None:
+            out[key] = epoch
+    return out
+
+
+def _parse_stopped_at(value: object) -> float | None:
+    return _finite_epoch(value)
+
+
 def read_status(data_dir: Path) -> StatusRecord | None:
     """Read the status file. Returns ``None`` if absent, half-written, malformed,
     or written under a different ``schema`` version.
@@ -353,6 +401,8 @@ def read_status(data_dir: Path) -> StatusRecord | None:
                 if obj.get("system_device") is not None
                 else None
             ),
+            warning_at=_parse_warning_at(obj.get("warning_at")),
+            stopped_at=_parse_stopped_at(obj.get("stopped_at")),
         )
     except (KeyError, TypeError, ValueError, OverflowError):
         # Missing/typewrong required field → treat as no status, not a crash.
@@ -405,6 +455,7 @@ def write_running(
             "format_warning_branch) — writing it anyway, but a later "
             "set_warning_branch() call will not be able to merge it"
         )
+    merged_warning, warning_at = _carry_forward_warning(data_dir, pid, warning)
     return write_status(
         data_dir,
         StatusRecord(
@@ -414,12 +465,15 @@ def write_running(
             audio_source=audio_source,
             stt_label=stt_label,
             running=True,
-            warning=_carry_forward_warning(data_dir, pid, warning),
+            warning=merged_warning,
+            warning_at=warning_at,
         ),
     )
 
 
-def _carry_forward_warning(data_dir: Path, pid: int, warning: str | None) -> str | None:
+def _carry_forward_warning(
+    data_dir: Path, pid: int, warning: str | None
+) -> tuple[str | None, dict[str, float]]:
     """Merge branches already on this session's record under ``warning``.
 
     :func:`write_running` builds a **fresh** record, which is right for every
@@ -444,27 +498,33 @@ def _carry_forward_warning(data_dir: Path, pid: int, warning: str | None) -> str
     carries no ``": "`` entry, so :func:`_parse_warning_branches` drops it
     exactly as :func:`write_prestart_waiting` documents — the successor
     overwrites it, as before.
+
+    Returns the merged ``warning`` and its ``warning_at`` map, stamped by
+    :func:`_restamp` (the rule :func:`set_warning_branch` also uses).
     """
     if warning is not None and not _is_well_formed_warning(warning):
         # Already logged by the caller. A value the grammar cannot parse
         # cannot be merged *into* the grammar either — re-rendering would
         # silently drop it, turning a visible misuse into an invisible one.
-        return warning
+        return warning, {}
+    incoming = _parse_warning_branches(warning)
     current = read_status(data_dir)
-    if current is None or not current.running:
-        return warning
-    if current.pid not in (os.getpid(), pid):
-        return warning
-    branches = _parse_warning_branches(current.warning)
-    if not branches:
-        return warning
-    branches.update(_parse_warning_branches(warning))
-    return (
+    carried: dict[str, str] = {}
+    carried_at: dict[str, float] = {}
+    if current is not None and current.running and current.pid in (os.getpid(), pid):
+        carried = _parse_warning_branches(current.warning)
+        carried_at = current.warning_at
+    branches = {**carried, **incoming}
+    stamps = _restamp(carried, carried_at, branches, time.time())
+    if not carried:
+        return warning, stamps
+    merged = (
         WARNING_ENTRY_DELIMITER.join(
             format_warning_branch(b, branches[b]) for b in sorted(branches)
         )
         or None
     )
+    return merged, stamps
 
 
 def mark_rotation(data_dir: Path, *, when: float | None = None) -> Path | None:
@@ -482,8 +542,40 @@ def mark_rotation(data_dir: Path, *, when: float | None = None) -> Path | None:
     )
 
 
+def _same_message(branch: str, old: str, new: str) -> bool:
+    """Whether two messages for ``branch`` render identically once sanitized."""
+    return format_warning_branch(branch, old) == format_warning_branch(branch, new)
+
+
+def _restamp(
+    old: dict[str, str],
+    old_at: dict[str, float],
+    new: dict[str, str],
+    now: float,
+) -> dict[str, float]:
+    """The ``warning_at`` stamp rule, shared by both ``warning`` writers.
+
+    ``old``/``old_at`` are the record's branches and stamps before the write,
+    ``new`` the branches after it. A branch that is new, or whose message
+    changed (compared after sanitizing, as it will read back), is stamped
+    ``now``; an unchanged branch keeps its stamp, or stays unstamped if it had
+    none; a branch absent from ``new`` (cleared) loses its stamp.
+    """
+    stamps: dict[str, float] = {}
+    for branch, message in new.items():
+        if branch in old and _same_message(branch, old[branch], message):
+            if branch in old_at:
+                stamps[branch] = old_at[branch]
+        else:
+            stamps[branch] = now
+    return stamps
+
+
 def _write_warning_field(
-    data_dir: Path, current: StatusRecord, warning: str | None
+    data_dir: Path,
+    current: StatusRecord,
+    warning: str | None,
+    warning_at: dict[str, float],
 ) -> Path:
     """Write the merged ``warning`` field onto an already-read record.
 
@@ -508,8 +600,13 @@ def _write_warning_field(
     branches" property structural rather than conventional for this update
     path: there is no longer a supported way to merge a branch change into
     an existing record's ``warning`` without going through the grammar.
+
+    ``warning_at`` is required, not defaulted to the old stamps: a caller that
+    changes ``warning`` must say which stamps go with it (see :func:`_restamp`).
     """
-    return write_status(data_dir, replace(current, warning=warning))
+    return write_status(
+        data_dir, replace(current, warning=warning, warning_at=warning_at)
+    )
 
 
 # Status-warning branch key for the SHARED startup-preflight STT recovery (one
@@ -749,18 +846,20 @@ def set_warning_branch(data_dir: Path, branch: str, message: str | None) -> Path
     # sole choke point — see its docstring — but its output isn't parsed back
     # through this dict, so the key here must be pre-sanitized identically.)
     branch = sanitize_warning_branch(branch)
-    branches = _parse_warning_branches(current.warning)
+    old = _parse_warning_branches(current.warning)
+    branches = dict(old)
     if message is None:
         branches.pop(branch, None)
     else:
         branches[branch] = message
+    warning_at = _restamp(old, current.warning_at, branches, time.time())
     merged = (
         WARNING_ENTRY_DELIMITER.join(
             format_warning_branch(b, branches[b]) for b in sorted(branches)
         )
         or None
     )
-    return _write_warning_field(data_dir, current, merged)
+    return _write_warning_field(data_dir, current, merged, warning_at)
 
 
 def set_devices(
@@ -819,6 +918,17 @@ def write_stopped(
             exit_reason=exit_reason,
             last_error=last_error,
             supervisor_rc=supervisor_rc,
+            # Keep this run's earlier stop stamp (a supervisor verdict can land
+            # first when a slow recorder writes its own stop late). Only the same
+            # process's record counts: a leftover record from a previous run
+            # belongs to another pid and is stamped afresh.
+            stopped_at=(
+                current.stopped_at
+                if current.stopped_at is not None
+                and not current.running
+                and current.pid == os.getpid()
+                else time.time()
+            ),
         )
     else:
         record = StatusRecord(
@@ -831,6 +941,7 @@ def write_stopped(
             exit_reason=exit_reason,
             last_error=last_error,
             supervisor_rc=supervisor_rc,
+            stopped_at=time.time(),
         )
     return write_status(data_dir, record)
 
@@ -863,6 +974,7 @@ def write_prestart_failure(
             exit_reason=exit_reason,
             last_error=last_error,
             supervisor_rc=supervisor_rc,
+            stopped_at=time.time(),
         ),
     )
 
@@ -956,6 +1068,10 @@ def stamp_supervisor_failure(
             exit_reason=exit_reason,
             supervisor_rc=supervisor_rc,
             last_error=last_error if last_error is not None else current.last_error,
+            # The first terminal stamp wins, as with the native first-terminal event.
+            stopped_at=current.stopped_at
+            if current.stopped_at is not None
+            else time.time(),
         ),
     )
 

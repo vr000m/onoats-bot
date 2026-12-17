@@ -15,6 +15,18 @@ struct StatusRecord: Decodable {
     let warning: String?
     let mic_device: String?
     let system_device: String?
+    let warning_at: Lenient<[String: Double]>?
+    let stopped_at: Lenient<Double>?
+}
+
+/// Display metadata that never rejects the record it sits on: a wrongly typed
+/// value decodes as `nil`, as Python's tolerant `read_status` drops it.
+struct Lenient<T: Decodable>: Decodable {
+    let value: T?
+
+    init(from decoder: Decoder) throws {
+        value = try? T(from: decoder)
+    }
 }
 
 struct RecorderPidRecord {

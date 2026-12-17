@@ -655,6 +655,7 @@ async def run_onoats_dual(
     silence_detector = DualSilenceDetector(
         on_silence_timeout=on_silence_timeout,
         silence_timeout=silence_timeout_sec,
+        heartbeat_threshold=cfg.heartbeat_sec,
     )
 
     mic_vad = VADProcessor(

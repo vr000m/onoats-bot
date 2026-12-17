@@ -454,6 +454,27 @@ which would hand the abandoned task more turns — and the process hard-exits.
   its own label, including external Stop while the recorder drains. Keep the
   description on the native `NSImage` and the template treatment. The
   [brand guide](assets/brand/README.md) documents the badge exports.
+- **Status stamps are additive and first-terminal-wins.** `StatusRecord.warning_at`
+  (branch -> epoch of the last set or change) and `stopped_at` ride the existing
+  schema 2: no bump, `read_status` parses both tolerantly (a malformed value reads
+  as empty/`None`, never rejects the record), and the Swift mirror carries them in
+  Python's field order, each wrapped in `Lenient` so a wrongly typed stamp decodes
+  as `nil` there too. `set_warning_branch` and `write_running` stamp through one
+  helper, `status._restamp`: a branch is stamped only when its **sanitized**
+  message is new or changed, and loses its time when it clears; `write_stopped` and `write_prestart_failure` stamp `stopped_at`;
+  `stamp_supervisor_failure` keeps an existing one. `warning` survives a stop, so
+  consumers compare the two times. Pinned by `tests/test_status_file.py`.
+- **The heartbeat threshold has one resolver.** `runtime.resolve_heartbeat_sec`
+  runs in `RecorderSessionConfig.capture()` and feeds `heartbeat_sec`, which
+  `dual.run_onoats_dual` hands to `DualSilenceDetector`; the detector never reads
+  the environment. Layers: `ONOATS_AUDIO_HEARTBEAT_SEC` > `AUDIO_HEARTBEAT_SEC` >
+  `[tuning].audio_heartbeat_sec` > 120 s, each used only when finite and `> 0`.
+  **`0` means "default", never "off"**: `onoats init` writes `0.0` into new
+  configs and keeps a numeric value already in the file on rerun (a
+  non-numeric one becomes `0.0`; never the environment's).
+  `OnoatsConfig.audio_heartbeat_sec` is not the recorder's source; do not
+  route a reader through it. Pinned by `tests/test_heartbeat_threshold.py`.
+
 - **One immutable recorder configuration per Start.** Both entrypoints capture
   `RecorderSessionConfig` once after the instance lock and initial config read.
   STT construction for both arms, banner/display text, telemetry, diarization
@@ -1110,7 +1131,7 @@ its scope; this list is a pointer, not the contract itself.
   shared by `runtime` (`_ws_env` layers, `_resolve_stt_ws_target` selects) and
   the status report: `effective.resolve_effective` runs
   `layer_ws_env` + `select_endpoint`, and `status_json` uses only
-  `endpoint_kind` and the `ORIGIN_*` constants. No `onoats`
+  `endpoint_kind`, the `ORIGIN_*` constants and `DEFAULT_LEGACY_SOCKET`. No `onoats`
   imports; the legacy socket path and default host/port are parameters, and
   `stt_server` is imported lazily inside `select_endpoint`.
 - `src/onoats/_redact.py` — `safe_exc_text()`/`redact_uri()`, stripping

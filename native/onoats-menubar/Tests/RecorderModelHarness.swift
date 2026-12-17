@@ -410,9 +410,10 @@ private func removePid(_ ops: FakeSystemOps, directory: URL, pid: Int32) {
 }
 
 private func status(
-    pid: Int32, epoch: Double, warning: String? = nil, running: Bool = true
+    pid: Int32, epoch: Double, warning: String? = nil, running: Bool = true,
+    stamps: Bool = false, extra: [String: Any] = [:]
 ) -> [String: Any] {
-    [
+    var record: [String: Any] = [
         "schema": 2,
         "pid": pid,
         "start_time": epoch,
@@ -427,6 +428,14 @@ private func status(
         "mic_device": NSNull(),
         "system_device": NSNull(),
     ]
+    // Additive Python-side fields: a record that carries them must decode the
+    // same, and a record without them (every other case) must still decode.
+    if stamps {
+        record["warning_at"] = ["system": epoch]
+        record["stopped_at"] = epoch
+    }
+    record.merge(extra) { _, new in new }
+    return record
 }
 
 private func stoppedStatus(
@@ -805,11 +814,11 @@ private func testPrestartDetailBoundaries(_ root: URL) throws {
 
     try ops.putJSON(
         status(pid: supervisor.pid, epoch: ops.nowValue.timeIntervalSince1970,
-               warning: "waiting-for-permission"),
+               warning: "waiting-for-permission", stamps: true),
         active(directory, "onoats.status.json"))
     model.refresh()
     try require(model.prestartDetail == "waiting-for-permission",
-                "equal attempt timestamp was rejected")
+                "equal attempt timestamp was rejected, or a record carrying warning_at/stopped_at did not decode")
     try require(model.state == .starting, "pre-PID detail established liveness")
 
     try ops.putJSON(
@@ -1315,6 +1324,49 @@ private func testStatusRecordsUseTheBoundedAuthorityReader(_ root: URL) throws {
     }
     try require(ops.boundedReadLimits.last == 65_536,
                 "status polling bypassed the bounded authority reader")
+}
+
+@MainActor
+private func testStampFieldsNeverRejectTheStatusRecord(_ root: URL) throws {
+    // Every shape of warning_at/stopped_at decodes the record; the menu bar
+    // reads neither field, so a malformed stamp must change nothing.
+    let directory = root.appendingPathComponent("stamp-tolerance")
+    let ops = FakeSystemOps()
+    let shapes: [(String, [String: Any])] = [
+        ("absent", [:]),
+        ("null", ["warning_at": NSNull(), "stopped_at": NSNull()]),
+        ("well-typed", ["warning_at": ["system": 84.0], "stopped_at": 85.0]),
+        ("wrong-typed", ["warning_at": "x", "stopped_at": "later"]),
+        ("wrong-entry", ["warning_at": ["system": "x"], "stopped_at": [1]]),
+        ("wrong-container", ["warning_at": [84.0], "stopped_at": ["at": 1]]),
+    ]
+    for (name, extra) in shapes {
+        try ops.putJSON(
+            status(pid: 42, epoch: 84, warning: "system: silent", extra: extra),
+            active(directory, "onoats.status.json"))
+        guard case .record(let record) = RecorderRecordReader.status(
+            under: directory, expectedSchema: 2, using: ops
+        ) else {
+            throw HarnessFailure(description: "\(name) stamps rejected the status record")
+        }
+        try require(record.pid == 42 && record.running && record.warning == "system: silent",
+                    "\(name) stamps changed the decoded record")
+    }
+
+    let choice = DirectoryChoice(root.appendingPathComponent("stamp-tolerance-model"))
+    let modelOps = FakeSystemOps()
+    let model = makeModel(modelOps, suite: "onoats.harness.stamp-tolerance", directory: choice)
+    model.start()
+    let supervisor = modelOps.processes[0]
+    try modelOps.putJSON(
+        status(pid: supervisor.pid, epoch: modelOps.nowValue.timeIntervalSince1970,
+               warning: "waiting-for-permission",
+               extra: ["warning_at": "x", "stopped_at": "later"]),
+        active(choice.url, "onoats.status.json"))
+    model.refresh()
+    try require(model.prestartDetail == "waiting-for-permission",
+                "malformed stamps hid the prestart detail")
+    try require(model.state == .starting, "malformed stamps changed liveness")
 }
 
 @MainActor
@@ -4241,6 +4293,7 @@ struct RecorderModelHarness {
         try testNativeBoundedReadStateSpace(home)
         try testNativeCommandLineProbeIsBounded(home)
         try testStatusRecordsUseTheBoundedAuthorityReader(home)
+        try testStampFieldsNeverRejectTheStatusRecord(root)
         try testSchemaDriftClearsOnlyWhenEvidenceDisappears(home)
         try testNativeAppendIsAtomicAcrossSeparateWriters(home)
         try testOpenLogResolution(home)

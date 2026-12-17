@@ -37,8 +37,9 @@ timestamp is ``{iso, epoch}`` or ``null``; every path is ``~``-expanded, absolut
 lexically normalised (symlinks NOT resolved), and ``agree`` compares paths in that
 form. ``--data-dir`` is the exception to ``~`` expansion: it is used as given, as
 ``status``, ``flush`` and ``stop`` use it, and only made absolute.
-``recorder.stopped_at`` and every ``warning_at`` are ``null`` until the status file
-carries them.
+``recorder.stopped_at`` and each ``warning_at`` are ``null`` when the status file
+records no such time (a record from before the stamps, or a branch with none);
+``recorder.stopped_at`` is also ``null`` while the recorder is running.
 """
 
 from __future__ import annotations
@@ -431,7 +432,11 @@ def _newest_session_file(data_dir: Path) -> dict[str, Any]:
     }
 
 
-def _warnings_block(warning: str | None, token: str = "") -> dict[str, Any]:
+def _warnings_block(
+    warning: str | None,
+    token: str = "",
+    warning_at: dict[str, float] | None = None,
+) -> dict[str, Any]:
     # Warning text is free prose from the status file and may quote a connect URI;
     # ``display_uri`` is the redact-then-strip-query owner and scans a whole
     # message, as ``safe_exc_text`` does for exception text.
@@ -442,7 +447,11 @@ def _warnings_block(warning: str | None, token: str = "") -> dict[str, Any]:
     for key, message in _status.parse_warning_branches(warning).items():
         branches[key] = {
             "message": shown(message),
-            "warning_at": None,
+            "warning_at": (
+                timestamp(warning_at[key])
+                if warning_at is not None and key in warning_at
+                else None
+            ),
             "known": key in WARNING_BRANCH_KEYS,
         }
     unparsed = _status.unparsed_warning_text(warning)
@@ -619,11 +628,21 @@ def build_status(
             "endpoint": _endpoint_block(recorder_snapshot, attribute),
             "legacy_socket_present": legacy_present,
         },
-        "recorder": {"running": running, "pid": pid, "stopped_at": None},
+        "recorder": {
+            "running": running,
+            "pid": pid,
+            "stopped_at": (
+                timestamp(record.stopped_at)
+                if record is not None and not running and record.stopped_at is not None
+                else None
+            ),
+        },
         "status_file": {"path": os.path.abspath(status_path), "mtime": status_mtime},
         "newest_session_file": newest,
         "warnings": _warnings_block(
-            record.warning if record is not None else None, token
+            record.warning if record is not None else None,
+            token,
+            record.warning_at if record is not None else None,
         ),
         "onoats": {"version": version, "commit_id": commit_id},
         "view": {

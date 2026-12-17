@@ -489,6 +489,24 @@ def _render_config_toml(
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _file_heartbeat_sec(existing) -> float:
+    """The heartbeat value in the config FILE, never the environment's.
+
+    The recorder reads ``audio_heartbeat_sec`` (it was inert before), so baking
+    a value from ``ONOATS_AUDIO_HEARTBEAT_SEC`` in the init-time environment into
+    ``config.toml`` would silently change every later Start. ``0.0`` is the
+    shipped value and means "use the default".
+    """
+    tuning = existing.raw.get("tuning", {})
+    value = tuning.get("audio_heartbeat_sec") if isinstance(tuning, dict) else None
+    if value is None or isinstance(value, bool):
+        return 0.0
+    try:
+        return float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+
+
 def _write_config_toml(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
@@ -956,7 +974,7 @@ def main(argv: list[str] | None = None) -> int:
     tuning = {
         "silence_timeout_sec": existing.silence_timeout_sec,
         "segment_hint_threshold": existing.segment_hint_threshold,
-        "audio_heartbeat_sec": existing.audio_heartbeat_sec,
+        "audio_heartbeat_sec": _file_heartbeat_sec(existing),
     }
     dict_path = _seed_dictionary(args.import_dictionary)
 

@@ -113,8 +113,17 @@ status file's `STATUS_SCHEMA_VERSION` (`src/onoats/status.py`) and starts at `1`
   output.
 - **`status_file.mtime`** is `null` unless the status file is one the status reader
   accepts: a regular file, not a symlink, of at most 1 MiB.
-- **`recorder.stopped_at` is `null`** and every `warnings.branches.*.warning_at` is
-  `null` until the status file records those times.
+- **`recorder.stopped_at`** is when the run first stopped, and
+  **`warnings.branches.*.warning_at`** is when that branch's message was set or last
+  changed (an unchanged re-set keeps the original time). Each is `null` when the
+  status file records no such time: a record written before the stamps existed, or
+  a branch with no stamp (`warning_at`); a run that has not stopped (`stopped_at`).
+  A live warning carries its `warning_at`. A `warning` survives a stop,
+  so a consumer can tell a live warning from one a stopped run left behind by
+  comparing the two times. A branch event that lands in the short drain window after the stop
+  (trailing capturer diagnostics) is stamped when it arrives, so its `warning_at` can
+  be a moment later than `stopped_at`. `stopped_at` is `null` while the recorder is
+  alive, even if the file still holds the previous run's stopped record.
 - **`newest_session_file`** scans `sessions/{pending,claimed,done,failed}` (not
   `.active/`) with a bounded entry count; `truncated: true` means the bound cut the
   scan. An empty queue or a scan failure is `value: null` with a `reason`.
@@ -204,7 +213,7 @@ informative; `path` is an absolute string, `timestamp` is `{iso, epoch}`.
 | `recorder` | object | |
 | `recorder.running` | bool | pid-authoritative, identity-checked |
 | `recorder.pid` | int\|null | null unless running |
-| `recorder.stopped_at` | timestamp\|null | null for now |
+| `recorder.stopped_at` | timestamp\|null | first stop of the run |
 | `status_file` | object | |
 | `status_file.path` | path | |
 | `status_file.mtime` | timestamp\|null | |
@@ -218,7 +227,7 @@ informative; `path` is an absolute string, `timestamp` is `{iso, epoch}`.
 | `warnings.branches` | object | keyed by branch |
 | `warnings.branches.*` | object | |
 | `warnings.branches.*.message` | string | |
-| `warnings.branches.*.warning_at` | timestamp\|null | null for now |
+| `warnings.branches.*.warning_at` | timestamp\|null | when the message was set or changed |
 | `warnings.branches.*.known` | bool | key is in the closed set below |
 | `warnings.unparsed` | string\|null | |
 | `onoats` | object | |

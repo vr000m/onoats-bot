@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 from typing import Callable, Optional
 
 from loguru import logger
@@ -33,27 +32,6 @@ _SPEAKING_STALENESS_MULTIPLIER = 1.5
 # path) within ~2 min instead of bleeding the entire call.
 _HEARTBEAT_THRESHOLD_DEFAULT = 120.0
 _HEARTBEAT_STARTUP_GRACE = 30.0
-
-
-def _heartbeat_threshold_from_env() -> float:
-    raw = os.environ.get("AUDIO_HEARTBEAT_SEC")
-    if raw is None:
-        return _HEARTBEAT_THRESHOLD_DEFAULT
-    try:
-        value = float(raw)
-    except ValueError:
-        logger.warning(
-            f"AUDIO_HEARTBEAT_SEC={raw!r} is not a number; "
-            f"using default {_HEARTBEAT_THRESHOLD_DEFAULT}s"
-        )
-        return _HEARTBEAT_THRESHOLD_DEFAULT
-    if value <= 0:
-        logger.warning(
-            f"AUDIO_HEARTBEAT_SEC={value} must be positive; "
-            f"using default {_HEARTBEAT_THRESHOLD_DEFAULT}s"
-        )
-        return _HEARTBEAT_THRESHOLD_DEFAULT
-    return value
 
 
 class DualSilenceDetector(FrameProcessor):
@@ -86,8 +64,10 @@ class DualSilenceDetector(FrameProcessor):
         self._fired = False
         self._monitor_task: Optional[asyncio.Task] = None
 
+        # The caller resolves every config/env layer (``runtime.resolve_heartbeat_sec``);
+        # this class never reads the environment, so ``None`` means the built-in default.
         if heartbeat_threshold is None:
-            heartbeat_threshold = _heartbeat_threshold_from_env()
+            heartbeat_threshold = _HEARTBEAT_THRESHOLD_DEFAULT
         if heartbeat_threshold >= self._timeout:
             clamped = self._timeout / 2
             logger.warning(
