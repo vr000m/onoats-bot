@@ -13,13 +13,15 @@
 
 ## Checks
 
-- Build the native app at the macOS 14.4 deployment floor. Render the native views in both appearances and check compact rows, long labels, status, and action layout.
-- Exercise the isolated login-item outcomes and run the recorder model harness, native contract tests, Python formatting and lint, and the full Python suite.
+- [x] Build and sign the app targeting macOS 14.4. Render the idle, recording, and Settings panels in light and dark appearances.
+- [x] Run the appearance and recorder model harnesses, native contracts, Python formatting and lint, and the full Python suite.
+- [x] The maintainer confirmed Light and Dark switching in the installed app.
+- [ ] Check long device names and paths in Settings, returning to System appearance, Flush and Stop, and the Open at Login approval and Quit flow in the signed app.
 
 ## Evidence
 
-- The macOS 14.4-targeted build and resource allowlist passed. Native SwiftUI fixture captures cover idle, recording, and Settings in both appearances. The [menu-bar guide](../menu-bar.md) uses the new captures.
-- The recorder model harness covers login-item compatibility, approval, idempotence, request failures, and changes managed in macOS. Service mutations share one path and the app owner admits one request at a time. Actual login and approval on a signed installed app remain a manual check.
+- The build, signature, and resource allowlist passed. The [menu-bar guide](../menu-bar.md) uses the native fixture captures.
+- All nine hosted appearance checks passed. The recorder model harness and focused login-item regressions passed. The full Python suite returned 8,612 passed and 4 skipped.
 
 ## Appearance and recording controls follow-up
 

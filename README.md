@@ -121,8 +121,10 @@ The menu-bar app puts the common actions first:
 - Live, display-only telemetry shows audio activity and STT health without
   becoming an authority for capture or persistence.
 
-The app and CLI read the same `config.toml`. A running session snapshots its
-configuration and data directory, so edits apply to the next Start.
+Appearance follows macOS by default. Choose Light or Dark in Settings to
+update the open panel. The app and CLI share recorder settings in
+`config.toml`. A running session keeps its configuration and data directory
+until it ends, so edits to those settings apply to the next Start.
 
 See the [menu-bar guide](https://github.com/vr000m/onoats-bot/blob/main/docs/menu-bar.md)
 for permissions, status meanings,

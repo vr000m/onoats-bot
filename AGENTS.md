@@ -442,7 +442,10 @@ which would hand the abandoned task more turns — and the process hard-exits.
   `LaunchState` runs login-item work off the main actor and serializes its
   requests. A service lookup error leaves registration unknown. Only a
   confirmed change saves the handoff. In-app Quit waits for a pending
-  change and closes Start admission while it waits. Until the first
+  change and closes Start admission while it waits. The Settings host window
+  refreshes registration when it becomes visible or key, including on return
+  from approval. `native/test_recorder_model.sh` covers the handoff ordering
+  and refocus paths with a fake login service. Until the first
   successful Settings change, startup accepts the legacy `[app].launch_at_login`
   fallback. After that, macOS owns the registration and external Login Items
   changes persist across Onoats launches.
