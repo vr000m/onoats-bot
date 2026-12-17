@@ -13,28 +13,39 @@ struct RecordingPanelView: View {
     }
 
     @FocusState private var focus: FocusTarget?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var grainBounce = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 10) {
             header
+            Divider()
             statusSection
             warningSection
             directoryDisclosure
-            Divider()
             controls
         }
         .padding(16)
-        .frame(width: 360)
         .onAppear {
             focus = initialFocus
             model.refreshAudioDevices()
         }
+        .onChange(of: isRunning) { _, running in
+            if running && !reduceMotion { grainBounce.toggle() }
+        }
     }
 
     private var header: some View {
-        HStack(spacing: 10) {
+        let motionAllowed = !reduceMotion
+        return HStack(spacing: 10) {
             OatsMarkView()
-                .frame(width: 28, height: 28)
+                .frame(width: 32, height: 32)
+                .keyframeAnimator(initialValue: CGFloat.zero, trigger: grainBounce) { mark, lift in
+                    mark.offset(y: motionAllowed ? lift : 0)
+                } keyframes: { _ in
+                    LinearKeyframe(-3, duration: 0.12)
+                    CubicKeyframe(0, duration: 0.22)
+                }
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 0) {
                 Text("Oats").font(.headline)
@@ -46,7 +57,7 @@ struct RecordingPanelView: View {
             .accessibilityLabel("Oats - Organized Transcript System")
             Spacer()
             Button(action: showSettings) {
-                Image(systemName: "gearshape")
+                PanelIcon(name: "gearshape")
             }
             .buttonStyle(.plain)
             .focused($focus, equals: .settings)
@@ -58,13 +69,18 @@ struct RecordingPanelView: View {
     @ViewBuilder
     private var statusSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Circle().fill(statusColour).frame(width: 9, height: 9)
-                Text(statusTitle).font(.headline)
+            HStack(spacing: 7) {
+                Circle()
+                    .fill(statusColour)
+                    .frame(width: 7, height: 7)
+                    .accessibilityHidden(true)
+                Text(statusTitle)
+                    .font(.title3.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
                 Spacer()
                 if let start = model.startTime, isRunning {
                     Text(start, style: .timer)
-                        .font(.caption.monospacedDigit())
+                        .font(.system(.callout, design: .monospaced).weight(.medium))
                         .foregroundStyle(.secondary)
                         .accessibilityLabel("Recording elapsed time")
                 }
@@ -119,19 +135,20 @@ struct RecordingPanelView: View {
 
     private func activityRow(_ label: String, activity: UiTelemetryActivity?) -> some View {
         HStack(spacing: 8) {
-            Text(label).frame(width: 38, alignment: .leading)
+            Text(label).font(.callout).frame(width: 38, alignment: .leading)
             if let activity, model.telemetryAvailable {
                 ProgressView(value: activity.level, total: 1)
                     .progressViewStyle(.linear)
+                    .tint(.teal)
                 Text(activity.level > 0 ? "Signal" : "Silent")
                     .font(.caption).foregroundStyle(.secondary)
-                    .frame(width: 76, alignment: .trailing)
+                    .frame(width: 67, alignment: .trailing)
             } else {
                 ProgressView(value: 0, total: 1)
                     .progressViewStyle(.linear).opacity(0.45)
                 Text(model.telemetryAvailable ? "No signal" : "Unavailable")
                     .font(.caption).foregroundStyle(.secondary)
-                    .frame(width: 76, alignment: .trailing)
+                    .frame(width: 67, alignment: .trailing)
             }
         }
         .accessibilityElement(children: .combine)
@@ -139,15 +156,19 @@ struct RecordingPanelView: View {
 
     @ViewBuilder
     private var sttRow: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text("STT").frame(width: 38, alignment: .leading)
-            Circle().fill(sttColour).frame(width: 8, height: 8)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(sttSummary).font(.callout)
-                if let aggregate = model.aggregateStt, aggregate != .ready {
-                    if let me = model.meStt { sttDetail("Me", me) }
-                    if let them = model.themStt { sttDetail("Them", them) }
-                }
+        VStack(alignment: .leading, spacing: 3) {
+            Divider()
+            HStack(spacing: 6) {
+                Text("STT").fixedSize()
+                Spacer(minLength: 4)
+                Circle().fill(sttColour).frame(width: 6, height: 6)
+                    .accessibilityHidden(true)
+                Text(sttSummary).multilineTextAlignment(.trailing)
+            }
+            .font(.callout)
+            if let aggregate = model.aggregateStt, aggregate != .ready {
+                if let me = model.meStt { sttDetail("Me", me) }
+                if let them = model.themStt { sttDetail("Them", them) }
             }
         }
         .accessibilityElement(children: .combine)
@@ -229,7 +250,7 @@ struct RecordingPanelView: View {
         switch model.displayState {
         case .stopped, .failed:
             HStack(spacing: 10) {
-                Image(systemName: "person.3.fill")
+                Image(systemName: "person.2")
                     .foregroundStyle(.secondary)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
@@ -245,15 +266,16 @@ struct RecordingPanelView: View {
                     .accessibilityLabel("Seminar")
                     .accessibilityHint("Applies to the next recording only")
             }
-            .padding(10)
-            .background(.quaternary.opacity(0.7), in: RoundedRectangle(cornerRadius: 10))
-            Button("Start Recording") { model.start() }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
+            .padding(.vertical, 5)
+            Button("Start Recording", systemImage: "record.circle") {
+                if !launch.isQuitPending { model.start() }
+            }
+                .buttonStyle(PanelActionStyle(action: .start))
                 .frame(maxWidth: .infinity)
                 .focused($focus, equals: .primary)
                 .keyboardShortcut(.defaultAction)
                 .disabled(!model.canStart)
+                .disabled(launch.isQuitPending)
                 .help(!model.cliAvailable ? "CLI unavailable; see Settings, Diagnostics"
                       : model.canStart ? "Start recording" : "Finishing previous recording")
         case .running(let ours):
@@ -263,12 +285,11 @@ struct RecordingPanelView: View {
                     .controlSize(.large)
                     .focused($focus, equals: .flush)
                     .help("Rotate the current transcript and keep recording")
-                Button("Stop Recording") {
+                Spacer(minLength: 12)
+                Button("Stop Recording", systemImage: "stop.fill") {
                     if ours { model.stop() } else { model.stopExternal() }
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .frame(maxWidth: .infinity)
+                .buttonStyle(PanelActionStyle(action: .stop))
                 .focused($focus, equals: .primary)
                 .keyboardShortcut(.defaultAction)
                 .disabled(model.stopRequested)

@@ -1,86 +1,93 @@
-// Syncs Onoats.app's login-item registration to `[app].launch_at_login` in
-// config.toml (dev plan Phase 5) — checked once at every launch, via the
-// existing ConfigStore line-editor (no new parsing infrastructure).
-//
-// `config.toml` is deliberately the ONLY control surface (no menu toggle,
-// per explicit user decision — consistent with config.toml already being
-// "one source of truth" for GUI-managed settings). Absent is a strict
-// no-op, distinct from explicit `false`: it never silently opts a user in,
-// and it never overrides a login item registered out-of-band (e.g. via
-// System Settings ▸ Login Items directly).
 import Foundation
 import ServiceManagement
 
 enum LoginItemManager {
-    /// Reads `[app].launch_at_login` and registers/unregisters
-    /// `SMAppService.mainApp` to match, only when the current `.status`
-    /// disagrees with what the config wants — never calls `.register()` on
-    /// an already-`.enabled` service or `.unregister()` on one that isn't.
-    /// Returns a menu-bar hint string for anything worth surfacing (a
-    /// registration failure, `.requiresApproval`, or an unrecognized
-    /// value), or nil when there's nothing to show.
-    static func sync() -> String? {
-        let raw: String
-        switch ConfigStore.readValuePresence(section: "app", key: "launch_at_login") {
-        case .absent:
-            return nil  // absent: no action, ever — see file header
-        case .malformed:
-            // Round-10 finding: a present-but-empty or unterminated-quote
-            // value (e.g. `launch_at_login = ""` or a dangling `"`) used to
-            // read back as plain `nil` via `readValue`, identical to the
-            // key being absent — so it silently no-opped instead of
-            // surfacing the same warning an unrecognized value gets below.
-            return
-                "launch_at_login: empty or malformed value in config.toml (expected true/false) — ignored"
-        case .value(let v):
-            raw = v
-        }
-        // Only bare-spelled TOML booleans are meaningful (ConfigStore's
-        // quote-stripping means `"true"` reads back identically to `true` —
-        // both accepted). Anything else (e.g. Python-style "True") is
-        // treated as absent, but logged as a hint so a typo doesn't
-        // silently no-op forever.
-        let wantsEnabled: Bool
-        switch raw {
-        case "true": wantsEnabled = true
-        case "false": wantsEnabled = false
-        default:
-            return
-                "launch_at_login: unrecognized value \"\(raw)\" in config.toml (expected true/false) — ignored"
+    struct Registration: Sendable {
+        let status: SMAppService.Status
+        var operationWarning: String? = nil
+
+        var isRegistered: Bool? {
+            switch status {
+            case .enabled, .requiresApproval: return true
+            case .notRegistered: return false
+            default: return nil
+            }
         }
 
-        let service = SMAppService.mainApp
+        var warning: String? {
+            operationWarning ?? (isRegistered == nil ? "Open at Login status is unavailable." : nil)
+        }
+        var requiresApproval: Bool { status == .requiresApproval }
+    }
+
+    struct Service {
+        let status: () -> SMAppService.Status
+        let register: () throws -> Void
+        let unregister: () throws -> Void
+
+        static var mainApp: Service {
+            let service = SMAppService.mainApp
+            return Service(status: { service.status }, register: service.register,
+                           unregister: service.unregister)
+        }
+    }
+
+    /// After the first successful in-app change, macOS owns the saved choice.
+    /// Legacy TOML applies only until that handoff.
+    static func sync(
+        usesSystemRegistration: Bool,
+        readLegacy: () -> ConfigStore.ReadResult = {
+            ConfigStore.readValuePresence(section: "app", key: "launch_at_login")
+        },
+        service: Service = .mainApp
+    ) -> Registration {
+        if usesSystemRegistration { return current(service: service) }
+        switch readLegacy() {
+        case .absent:
+            return current(service: service)
+        case .malformed:
+            return current(
+                warning: "launch_at_login: empty or malformed value in config.toml (expected true/false)",
+                service: service)
+        case .value("true"):
+            return setEnabled(true, service: service)
+        case .value("false"):
+            return setEnabled(false, service: service)
+        case .value:
+            return current(
+                warning: "launch_at_login: unrecognized value in config.toml (expected true/false)",
+                service: service)
+        }
+    }
+
+    static func current(warning: String? = nil, service: Service = .mainApp) -> Registration {
+        Registration(status: service.status(), operationWarning: warning)
+    }
+
+    static func setEnabled(_ enabled: Bool, service: Service = .mainApp) -> Registration {
+        let before = current(service: service)
+        guard let registered = before.isRegistered, registered != enabled else { return before }
         do {
-            // `.requiresApproval` means a registration EXISTS but the user
-            // has not approved it in System Settings yet. It counts as
-            // registered for both branches:
-            //   * enabling: re-`register()`ing it changes nothing (the
-            //     pending item is already there) — skip the XPC round trip;
-            //   * disabling: NOT unregistering it would leave a pending item
-            //     that a later user approval silently turns on, re-enabling
-            //     exactly what `launch_at_login = false` asked us to disable.
-            let isRegistered =
-                service.status == .enabled || service.status == .requiresApproval
-            if wantsEnabled {
-                if !isRegistered {
-                    try service.register()
-                }
-            } else if isRegistered {
+            if enabled {
+                try service.register()
+            } else {
                 try service.unregister()
             }
         } catch {
-            return
-                "launch_at_login: failed to \(wantsEnabled ? "register" : "unregister") — \(error.localizedDescription)"
+            let after = current(service: service)
+            // System Settings can make the same change between the status read
+            // and the request, leaving the service already in the wanted state.
+            if after.isRegistered == enabled { return after }
+            let action = enabled ? "enable" : "disable"
+            return Registration(
+                status: after.status,
+                operationWarning: "Could not \(action) Open at Login: \(error.localizedDescription)")
         }
-
-        // A fresh .register() can land in .requiresApproval (System
-        // Settings hasn't approved it yet) rather than throwing — surface
-        // it the same "show state, let the user notice" way as every other
-        // menu hint, instead of silently leaving the app not actually
-        // launching at login.
-        if wantsEnabled, service.status == .requiresApproval {
-            return "launch_at_login: approve Onoats in System Settings ▸ Login Items"
+        let after = current(service: service)
+        if after.isRegistered != enabled {
+            let verb = enabled ? "register" : "unregister"
+            return Registration(status: after.status, operationWarning: "macOS did not confirm that it could \(verb) Onoats.")
         }
-        return nil
+        return after
     }
 }

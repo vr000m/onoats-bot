@@ -330,6 +330,12 @@ Context lifecycle — what enters context at each step, and whether it clears or
 
 ## Findings
 
+### 2026-12-17 login-item ownership
+
+The [compact menu-bar Settings](20261217-feature-compact-menubar.md) supersede
+the config-only login-item decision. The legacy value still applies at launch
+until the first successful in-app change hands registration ownership to macOS.
+
 - **2026-11-05 correction — recovery-warning publication is conditional on the
   fail-open display boundary.** Phase 11 of
   [`20261028-feature-menubar-control-panel.md`](20261028-feature-menubar-control-panel.md)

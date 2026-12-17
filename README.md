@@ -11,16 +11,16 @@ consume the same filesystem queue without depending on onoats internals.
 
 <table>
   <tr>
-    <td width="69%" valign="top">
-      <img src="https://raw.githubusercontent.com/vr000m/onoats-bot/main/assets/screenshots/onoats-1.6.0-2-recording.png" alt="Onoats menu-bar panel recording, with live Me and Them levels">
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/vr000m/onoats-bot/main/assets/screenshots/onoats-compact-recording-dark.png" alt="Onoats menu-bar panel recording in dark appearance, with Me and Them levels">
     </td>
-    <td width="31%" valign="top">
-      <img src="https://raw.githubusercontent.com/vr000m/onoats-bot/main/assets/screenshots/onoats-1.6.0-3-settings.png" alt="Onoats settings panel">
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/vr000m/onoats-bot/main/assets/screenshots/onoats-compact-settings-dark.png" alt="Onoats settings in dark appearance, with Appearance and Open at Login">
     </td>
   </tr>
   <tr>
     <td align="center"><em>Watch both channels live, then Flush or Stop.</em></td>
-    <td align="center"><em>Choose audio, STT, storage, and privacy settings.</em></td>
+    <td align="center"><em>Manage app preferences and recorder settings.</em></td>
   </tr>
 </table>
 
@@ -112,17 +112,20 @@ and does not need a virtual loopback device.
 
 ## Menu bar (macOS)
 
-The menu-bar app puts the common actions first:
+The menu-bar icon shows when the recorder is idle, changing state, recording,
+or needs attention. Click it for the common actions:
 
 - **Start / Stop / Flush** control the current recorder generation.
 - **Seminar** locks that category for the next app-owned recording.
-- **Settings** manages the microphone, STT service, data directory, transcript
-  preview, configuration file, and diagnostics.
+- **Settings** includes appearance, Open at Login, microphone, STT service,
+  data directory, transcript preview, configuration file, and diagnostics.
 - Live, display-only telemetry shows audio activity and STT health without
   becoming an authority for capture or persistence.
 
-The app and CLI read the same `config.toml`. A running session snapshots its
-configuration and data directory, so edits apply to the next Start.
+Appearance follows macOS by default. Choose Light or Dark in Settings to
+update the open panel. The app and CLI share recorder settings in
+`config.toml`. A running session keeps its configuration and data directory
+until it ends, so edits to those settings apply to the next Start.
 
 See the [menu-bar guide](https://github.com/vr000m/onoats-bot/blob/main/docs/menu-bar.md)
 for permissions, status meanings,

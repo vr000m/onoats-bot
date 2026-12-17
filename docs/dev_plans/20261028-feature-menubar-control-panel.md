@@ -683,6 +683,13 @@ sequenceDiagram
 
 ## Findings
 
+### 2026-12-17 login-item control
+
+The [compact panel design](20261217-feature-compact-menubar.md) supersedes the
+config-only login-item decision. The first successful Settings change hands
+registration ownership to macOS. The legacy TOML value still applies at
+launch until that handoff.
+
 ### Manual release gates, run 2026-11-07 (build `032b36c5…e4259`, CLI `efec856`)
 
 - Signed build, release identity, installed-app smoke and `install-staged` passed

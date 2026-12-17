@@ -7,15 +7,22 @@ Launch it through Finder, Spotlight, or LaunchServices so macOS treats Onoats
 as the microphone and system-audio permission subject. The app has no Dock icon;
 its stateful menu-bar icon opens a compact control panel.
 
+The plain grain mark means no recording is active. An open ring means Onoats
+is starting, recovering, or draining a recording. A solid dot means recording
+is active. A triangle flags a warning during recording, and a cross indicates
+failure. VoiceOver names the current state, including the separate stages
+that share the ring.
+
 ## Primary controls
 
 ### Start, Stop, and Flush
 
-![Menu-bar panel while recording](../assets/screenshots/onoats-1.6.0-2-recording.png)
+<img width="360" src="../assets/screenshots/onoats-compact-recording-dark.png" alt="Menu-bar panel while recording in dark appearance">
 
 Start launches `onoats bot` through the socket supervisor and native
 capturer. Stop asks the recorder to drain in-flight audio and rotate its final
-buffer. Flush rotates the current buffer without ending the session.
+buffer. While recording, the **Flush** button on the left rotates the current
+buffer without ending the session. **Stop Recording** stays on the right.
 
 Normal Stop and Flush requests use the recorder-owned Unix control socket, not
 a PID signal. Every request names the complete PID and start-epoch generation,
@@ -31,7 +38,7 @@ termination signal has latched even if its Stop has not yet been processed. See 
 
 ### Seminar
 
-![Menu-bar panel ready to record, with the Seminar toggle](../assets/screenshots/onoats-1.6.0-1-ready.png)
+<img width="360" src="../assets/screenshots/onoats-compact-ready-light.png" alt="Menu-bar panel ready to record, with the Seminar toggle">
 
 Before Start, Seminar adds `--category seminars` to the next app-owned
 recording. During that session it becomes a read-only lock badge and resets
@@ -42,16 +49,25 @@ missing, the failed-Start panel explains the problem and offers **Open Config**.
 
 ## Settings
 
-![Settings panel](../assets/screenshots/onoats-1.6.0-3-settings.png)
+<img width="360" src="../assets/screenshots/onoats-compact-settings-light.png" alt="Settings panel in light appearance">
 
 The gear opens:
 
+- **Appearance** and **Open at Login**;
 - the microphone picker;
 - the configured STT service;
 - the data-directory chooser;
 - the latest-transcript preview preference;
 - **Open Config**; and
 - diagnostics, the current run log, and the logs folder.
+
+**Appearance** follows macOS by default. Choose **Light** or **Dark** to
+override it for the recorder, Settings, and Diagnostics. The open panel
+updates immediately, and the choice is saved for the next launch.
+
+**Open at Login** opens the menu-bar app after you sign in. Click **Start
+Recording** when you want to record. If macOS needs approval, Settings shows
+an **Approve in Login Items…** button.
 
 Selecting a microphone changes the macOS system default input. The native
 capturer binds the system default at Start, so a Start made before macOS
@@ -100,9 +116,9 @@ Screen Time controls it, so the switch cannot be changed), the warning says so
 and asks whoever manages the Mac to allow it. System-audio access cannot be
 checked ahead of time; see the permission prompts above.
 
-The app edits the same `~/.config/onoats/config.toml` as the CLI, except for
-the UI-only transcript-preview preference. A running session keeps its captured
-settings; edits apply at the next Start.
+The app and CLI share `~/.config/onoats/config.toml` for recorder settings. A
+running session keeps its captured configuration. Edits apply at the next Start.
+Appearance and transcript preview are local app preferences.
 
 The app reads `config.toml` through a bounded, non-blocking read (1 MiB limit,
 regular files only). It never overwrites a config it could not read: Settings
@@ -187,14 +203,19 @@ After 60 seconds of authoritative health, a recurring intermittent fault can
 trigger another automatic recovery; this release has no per-hour cap. The panel
 notice is transient, while each app-owned generation retains its own run log.
 
-### Login item warning
+### Login item status
 
-`[app].launch_at_login` accepts TOML `true` or `false`. Invalid values,
-registration failures, and unregister failures appear as non-blocking warnings.
-Omitting the key performs no action and never silently opts the user in.
+Until you change **Open at Login** in Onoats, the app checks the legacy
+`[app].launch_at_login` preference at launch. It accepts TOML `true` or
+`false`. Omitting the key leaves the macOS registration alone.
 
-The app synchronises the requested state at launch. macOS may still require
-approval in **System Settings → Login Items**.
+After your first successful change in Onoats, macOS owns the saved registration.
+Later changes in **System Settings → Login Items** take effect as well. A
+registered item that still needs approval displays the approval button. Invalid
+legacy values and registration failures appear as warnings. When macOS cannot
+report the registration, Settings shows **Unavailable**. The status refreshes
+when you return to the panel. If you choose **Quit** during a change, Onoats
+waits for macOS to report the result before quitting.
 
 ## Logs
 

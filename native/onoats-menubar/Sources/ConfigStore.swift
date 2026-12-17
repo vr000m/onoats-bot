@@ -107,7 +107,7 @@ enum ConfigStore {
     /// which is fine for GUI-managed keys with a sensible default fallback
     /// like `[stt].service`, but wrong for a key whose whole contract is
     /// "absent = no-op, present = must be acted on or warned about", e.g.
-    /// `[app].launch_at_login` — see `LoginItemManager.sync()`).
+    /// `[app].launch_at_login` — see `LoginItemManager.sync`).
     enum ReadResult {
         case absent
         case malformed
