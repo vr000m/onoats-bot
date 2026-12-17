@@ -15,8 +15,15 @@ Annotated tags exist from `v0.9.0` forward.
 
 ## [Unreleased]
 
+### Added
+
+- **`onoats status --json [--app-view]`**: one machine-readable object with the effective data root (CLI rule and Onoats.app rule, with sources and `agree`), config path, category set, STT service and endpoint, recorder liveness, status-file and newest-session mtimes, warning branches, onoats version and `commit_id`. Exits 0 with problems listed in `errors`. `--app-view` resolves values as Onoats.app launched by launchd would, from an empty environment plus a fixed `launchctl getenv` allowlist. Versioned contract: [`docs/status-json-contract.md`](docs/status-json-contract.md) (`schema_version` 1, independent of the status-file schema). `recorder.stopped_at` and `warning_at` are `null` for now. The human `onoats status` output is unchanged.
+- `status.parse_warning_branches`, a public wrapper over the warning-grammar parser.
+- `status --json` never prints a credential: the `STT_WS_TOKEN` value is masked in warning and error text, and a URI placed in a socket or host setting is redacted.
+
 ### Changed
 
+- The status file is now read through a bounded, non-blocking, no-follow regular-file read. A FIFO, symlink or oversized file at `.active/onoats.status.json` reads as "no status" instead of blocking `onoats status`, `status --json` and the recorder's shutdown stamp forever. A regular file reads exactly as before.
 - **The recorder and Settings have a more compact layout.** Switch between System, Light, and Dark while the panel is open. During recording, Flush is on the left and Stop Recording is on the right.
 - **Manage Open at Login from Settings.** Onoats shows when macOS needs approval and waits for an in-progress login-item change before quitting.
 - **The menu-bar icon is easier to read at a glance.** A wider ring marks a transition and a larger solid dot marks an active recording. VoiceOver names the current state.

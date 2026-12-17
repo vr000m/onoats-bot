@@ -1207,3 +1207,207 @@ def test_audio_device_monitor_registers_removable_coreaudio_listeners():
     assert "AudioObjectAddPropertyListener(" in code
     assert "AudioObjectRemovePropertyListener(" in code
     assert "PropertyListenerBlock" not in code
+
+
+# ---------------------------------------------------------------------------
+# status --json --app-view: the Python mirror of the app's rules
+# (onoats.app_view / onoats.effective) against the Swift sources.
+# ---------------------------------------------------------------------------
+
+CONFIG_STORE = REPO / "native" / "onoats-menubar" / "Sources" / "ConfigStore.swift"
+MENU_BAR_INFO_PLIST = REPO / "native" / "onoats-menubar" / "Info.plist"
+CONFIG_READ_HARNESS = (
+    REPO / "native" / "onoats-menubar" / "Tests" / "ConfigStoreReadHarness.swift"
+)
+
+
+def test_app_view_bundle_id_matches_menu_bar_info_plist():
+    from onoats.app_view import APP_BUNDLE_ID
+
+    swift = _extract(
+        r"<key>CFBundleIdentifier</key>\s*<string>([^<]+)</string>",
+        MENU_BAR_INFO_PLIST,
+    )
+    assert swift == APP_BUNDLE_ID
+
+
+def test_app_view_cli_path_key_and_default_match_swift():
+    from onoats.app_view import CLI_PATH_KEY, DEFAULT_CLI_RELATIVE
+
+    getter = _extract(r"(?s)var cliPath: String \{(.*?)\n    \}", RECORDER_MODEL)
+    key = re.search(r'defaults\.string\(forKey:\s*"([^"]+)"\)', getter)
+    default = re.search(r'return NSHomeDirectory\(\)\s*\+\s*"/([^"]+)"', getter)
+    assert key and default, "RecorderModel.cliPath no longer has the parsed shape"
+    assert key.group(1) == CLI_PATH_KEY
+    assert default.group(1) == DEFAULT_CLI_RELATIVE
+    # An empty override falls back to the default (app_view treats it as unset).
+    assert "!override.isEmpty" in getter
+    # The override is not trimmed, so app_view keeps surrounding spaces too.
+    assert "trimming" not in getter
+
+
+def test_app_view_pinned_environment_matches_swift():
+    from onoats import app_view
+
+    source = RECORDER_MODEL.read_text(encoding="utf-8")
+    pinned = re.findall(r'environment\["([A-Z_]+)"\]\s*=\s*"([^"]+)"', source)
+    assert (app_view.PINNED_AUDIO_SOURCE, app_view.PINNED_AUDIO_SOURCE_VALUE) in pinned
+    data_dir_env = _extract(
+        r'dataDirEnvironment\s*(?::[^=]+)?=\s*"([^"]+)"', RECORDER_MODEL
+    )
+    assert data_dir_env == app_view.PINNED_DATA_DIR
+    assert "environment[Self.dataDirEnvironment] = pinned.path" in source
+
+
+def test_app_config_path_matches_swift_config_store():
+    from onoats import effective
+
+    suffix = _extract(
+        r"static var configURL: URL \{\s*URL\(fileURLWithPath: NSHomeDirectory\(\)"
+        r'\s*\+\s*"([^"]+)"\)',
+        CONFIG_STORE,
+    )
+    assert effective.app_config_path(home="/h").value == "/h" + suffix
+
+
+def test_app_data_root_default_and_key_match_swift(tmp_path: Path):
+    from onoats import effective
+
+    body = _extract(
+        r"(?s)static func resolveDataDir\(\) -> URL \{(.*?)\n    \}", RECORDER_MODEL
+    )
+    lookup = re.search(
+        r'ConfigStore\.readValue\(section:\s*"([^"]+)",\s*key:\s*"([^"]+)"\)', body
+    )
+    default = re.search(r'NSHomeDirectory\(\)\s*\+\s*"([^"]+)"', body)
+    assert lookup and default, (
+        "RecorderModel.resolveDataDir no longer has the parsed shape"
+    )
+    assert lookup.groups() == ("storage", "data_dir")
+    home = tmp_path / "home"
+    root, note = effective.app_data_root(home=str(home))
+    assert (root.value, root.source, note) == (
+        str(home) + default.group(1),
+        "app-default",
+        None,
+    )
+    cfg = home / ".config" / "onoats" / "config.toml"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text('[storage]\ndata_dir = "~/elsewhere"\n', encoding="utf-8")
+    root, _ = effective.app_data_root(home=str(home))
+    assert root.value == str(home / "elsewhere")
+
+
+def test_swift_whitespace_sets_are_category_zs_plus_tab():
+    import unicodedata
+
+    from onoats import effective
+
+    zs = {chr(c) for c in range(0x10000) if unicodedata.category(chr(c)) == "Zs"}
+    assert set(effective.SWIFT_WHITESPACES) == zs | {"\t"}
+    assert set(effective.SWIFT_WHITESPACES_AND_NEWLINES) == (
+        zs | {"\t"} | set("\n\x0b\x0c\r\x85\u2028\u2029")
+    )
+
+
+# (config text, section, key, value ConfigStore.readValue returns). Shared by the
+# Python mirror (always) and the compiled Swift reader (macOS with swiftc).
+_CONFIG_READ_VECTORS: list[tuple[str, str, str, str | None]] = [
+    ('[storage]\ndata_dir = "~/x"\n', "storage", "data_dir", "~/x"),
+    ('[storage]\r\ndata_dir = "/a"\r\n', "storage", "data_dir", "/a"),
+    ("[ storage ]\ndata_dir=/raw # c\n", "storage", "data_dir", "/raw"),
+    ("[storage]\ndata_dir = '/lit'\n", "storage", "data_dir", "'/lit'"),
+    ('[storage]\ndata_dir = ""\n', "storage", "data_dir", None),
+    ("[storage]\ndata_dir =\n", "storage", "data_dir", None),
+    ('[storage]\ndata_dir = "unterminated\n', "storage", "data_dir", None),
+    ('[storage]\ndata_dir = "esc\\"\n', "storage", "data_dir", None),
+    ('[storage]\ndata_dir = "a\\"b\\\\c"\n', "storage", "data_dir", 'a"b\\c'),
+    ('[storage]\ndata_dir = "trailing\\\\"\n', "storage", "data_dir", "trailing\\"),
+    ('[storage]\ndata_dir = "\\u0041"\n', "storage", "data_dir", "u0041"),
+    ('[storage]\ndata_dir = "/a#b" # c\n', "storage", "data_dir", "/a#b"),
+    ("[storage]\ndata_dir = # only\n", "storage", "data_dir", None),
+    ('[storage]\n# data_dir = "/c"\ndata_dir = "/d"\n', "storage", "data_dir", "/d"),
+    ('[other]\ndata_dir = "/o"\n[storage]\n', "storage", "data_dir", None),
+    ('[storage]\ndata_dir = "/1"\ndata_dir = "/2"\n', "storage", "data_dir", "/1"),
+    ("[storage]\ndata_dir =\ndata_dir = /2\n", "storage", "data_dir", None),
+    ("[storage]\n  data_dir   =   /sp  \n", "storage", "data_dir", "/sp"),
+    ("[storage]\ndata_dir\n", "storage", "data_dir", None),
+    ('[storage]\ndata_dir.sub = "/n"\n', "storage", "data_dir", None),
+    ('[storage.x]\ndata_dir = "/n"\n', "storage", "data_dir", None),
+    ('[storage]\ndata_dir = "/tab"\t\n', "storage", "data_dir", "/tab"),
+    ('[\u00a0storage\u00a0]\ndata_dir = "/h"\n', "storage", "data_dir", "/h"),
+    ('[storage]\n\u00a0data_dir\u00a0= "/k"\n', "storage", "data_dir", "/k"),
+    ('[storage]\ndata_dir =\u00a0"/v"\n', "storage", "data_dir", "/v"),
+    ("[storage]\ndata_dir = /raw\u00a0# c\n", "storage", "data_dir", "/raw"),
+    ('\u3000[storage]\u3000\ndata_dir = "/i"\n', "storage", "data_dir", "/i"),
+    ('[storage]\x1c\ndata_dir = "/fs"\n', "storage", "data_dir", None),
+    ('[storage]\ndata_dir = "/fs"\x1c\n', "storage", "data_dir", "/fs"),
+    ('[storage]\x0b\ndata_dir = "/vt"\n', "storage", "data_dir", "/vt"),
+    ('[storage]\x0c\ndata_dir = "/ff"\n', "storage", "data_dir", "/ff"),
+    ('[storage]\u2028data_dir = "/ls"\n', "storage", "data_dir", None),
+    ('[storage]\ndata_dir = "/x"\u2028\n', "storage", "data_dir", "/x"),
+    ("[storage]\ndata_dir = /x\x85\n", "storage", "data_dir", "/x"),
+    ('\ufeff[storage]\ndata_dir = "/bom"\n', "storage", "data_dir", "/bom"),
+    ('[storage]\ndata_dir = "/x\ufeff"\n', "storage", "data_dir", "/x\ufeff"),
+    ('[stt]\nservice = "websocket"\n', "stt", "service", "websocket"),
+]
+
+
+@pytest.mark.parametrize(("text", "section", "key", "expected"), _CONFIG_READ_VECTORS)
+def test_read_app_config_value_matches_config_store_vectors(
+    text: str, section: str, key: str, expected: str | None
+):
+    from onoats.effective import read_app_config_value
+
+    assert read_app_config_value(text, section, key) == expected
+
+
+def test_config_store_reader_matches_the_shared_vectors(tmp_path: Path):
+    """Run the real ``ConfigStore.readValue`` over the same vector table."""
+    if sys.platform != "darwin" or not shutil.which("swiftc"):
+        pytest.skip("ConfigStore reader harness requires macOS swiftc")
+    binary = tmp_path / "config-store-read"
+    compile_result = subprocess.run(
+        [
+            "swiftc",
+            "-parse-as-library",
+            "-module-cache-path",
+            str(tmp_path / "module-cache"),
+            str(CONFIG_STORE),
+            str(CONFIG_READ_HARNESS),
+            "-o",
+            str(binary),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert compile_result.returncode == 0, compile_result.stderr
+    home = tmp_path / "home"
+    home.mkdir()
+    cases = tmp_path / "cases.json"
+    cases.write_text(
+        json.dumps(
+            [{"text": t, "section": s, "key": k} for t, s, k, _ in _CONFIG_READ_VECTORS]
+        ),
+        encoding="utf-8",
+    )
+    # CFFIXED_USER_HOME redirects NSHomeDirectory(); the harness refuses to write
+    # unless the home it sees is this temp dir.
+    env = {"PATH": "/usr/bin:/bin", "CFFIXED_USER_HOME": str(home)}
+    result = subprocess.run(
+        [str(binary), str(cases), str(home)],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    swift = json.loads(result.stdout)
+    expected = [e for _, _, _, e in _CONFIG_READ_VECTORS]
+    mismatches = [
+        (vector[0], got, want)
+        for vector, got, want in zip(_CONFIG_READ_VECTORS, swift, expected, strict=True)
+        if got != want
+    ]
+    assert mismatches == []

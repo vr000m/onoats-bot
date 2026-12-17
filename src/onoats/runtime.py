@@ -60,6 +60,7 @@ from onoats._vendor.pid import (
     read_pid_file as _read_pid_file,
 )
 from onoats.stt import diarization_model as _diarization_model
+from onoats.stt import endpoint as _endpoint
 
 # termios/tty/fcntl are Unix-only — guard for Windows compatibility
 if sys.platform != "win32":
@@ -415,9 +416,9 @@ def _mlx_available() -> bool:
 # pipecat-local-stt-server >=0.5 installs on loopback TCP. A pre-0.5 agent
 # listens on the legacy socket below instead (0.5 deletes it on reinstall), so a
 # live legacy socket is preferred and the TCP endpoint is the fallback.
-_DEFAULT_STT_WS_HOST = "127.0.0.1"
-_DEFAULT_STT_WS_PORT = 9565
-_LEGACY_STT_WS_SOCKET = "~/Library/Caches/pipecat-stt/stt.sock"
+_DEFAULT_STT_WS_HOST = _endpoint.DEFAULT_HOST
+_DEFAULT_STT_WS_PORT = _endpoint.DEFAULT_PORT
+_LEGACY_STT_WS_SOCKET = _endpoint.DEFAULT_LEGACY_SOCKET
 
 
 def _resolve_stt_ws_target(
@@ -425,9 +426,9 @@ def _resolve_stt_ws_target(
 ) -> dict[str, object]:
     """Resolve STT_WS_* env vars into the kwargs for ``WebSocketSTTService``.
 
-    Delegates precedence handling to ``stt_server.client.resolve_endpoint_from_env``
-    and layers on the onoats default endpoint (loopback TCP, or
-    ``STT_WS_DEFAULT_SOCKET`` when set) plus the ``STT_WS_TOKEN``
+    Delegates endpoint selection and the onoats default (loopback TCP, a live
+    legacy socket, or ``STT_WS_DEFAULT_SOCKET``) to
+    ``onoats.stt.endpoint.select_endpoint`` and adds the ``STT_WS_TOKEN``
     bearer read. When operators point at a cleartext remote host, warn
     before attaching the token so a passive on-path observer cannot
     silently capture it.
@@ -436,31 +437,19 @@ def _resolve_stt_ws_target(
     probe at startup/shutdown) that resolve the same endpoint and would
     otherwise emit the warning repeatedly in a single session.
     """
-    from stt_server.client import (
-        format_host_for_uri,
-        is_cleartext_remote,
-        resolve_endpoint_from_env,
+    from stt_server.client import format_host_for_uri, is_cleartext_remote
+
+    selection = _endpoint.select_endpoint(
+        env,
+        legacy_socket=_LEGACY_STT_WS_SOCKET,
+        default_host=_DEFAULT_STT_WS_HOST,
+        default_port=_DEFAULT_STT_WS_PORT,
     )
-
-    resolved = resolve_endpoint_from_env(env)
-    socket_path = resolved["socket_path"]
-    host = resolved["host"]
-    port = resolved["port"]
-    uri = resolved["uri"]
+    socket_path = selection.socket_path
+    host = selection.host
+    port = selection.port
+    uri = selection.uri
     auth_token = (env.get("STT_WS_TOKEN") or "").strip() or None
-
-    # ``port is None`` matters: a lone port is an incomplete endpoint the
-    # preflight reports, not "nothing configured" to be replaced by the default
-    # (which would silently ignore the user's port).
-    if not (socket_path or host or port is not None or uri):
-        default_socket = env.get("STT_WS_DEFAULT_SOCKET")
-        legacy_socket = os.path.expanduser(_LEGACY_STT_WS_SOCKET)
-        if default_socket:
-            socket_path = os.path.expanduser(default_socket)
-        elif Path(legacy_socket).is_socket():
-            socket_path = legacy_socket
-        else:
-            host, port = _DEFAULT_STT_WS_HOST, _DEFAULT_STT_WS_PORT
 
     # Cleartext-token guard covers *any* cleartext-ws endpoint, not just
     # STT_WS_URI. host+port paths get lowered to ``ws://host:port/`` via
@@ -562,17 +551,13 @@ def _ws_env(cfg) -> dict[str, str]:
     what lets ``onoats init``'s written ``ws_socket`` actually reach the
     recorder — env vars are no longer the only source.
     """
-    env = dict(os.environ)
-    socket = cfg.stt_ws_socket
-    if socket:
-        env["STT_WS_SOCKET"] = os.path.expanduser(str(socket))
-    if cfg.stt_ws_host:
-        env["STT_WS_HOST"] = str(cfg.stt_ws_host)
-    if cfg.stt_ws_port:
-        env["STT_WS_PORT"] = str(cfg.stt_ws_port)
-    if cfg.stt_ws_uri:
-        env["STT_WS_URI"] = str(cfg.stt_ws_uri)
-    return env
+    return _endpoint.layer_ws_env(
+        os.environ,
+        socket=cfg.stt_ws_socket,
+        host=cfg.stt_ws_host,
+        port=cfg.stt_ws_port,
+        uri=cfg.stt_ws_uri,
+    )
 
 
 _PREFLIGHT_TIMEOUT_SEC = 2.0

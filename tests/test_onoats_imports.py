@@ -78,3 +78,55 @@ assert not bad, f'mlx_audio leaked: {bad}'
         [sys.executable, "-c", code], capture_output=True, text=True
     )
     assert result.returncode == 0, result.stderr
+
+
+_HEAVY = ["pipecat", "mlx", "mlx_audio", "stt_server", "websockets"]
+
+
+def test_cli_and_status_json_import_without_heavy_deps():
+    _import_in_subprocess("onoats.cli", _HEAVY)
+    _import_in_subprocess("onoats.status_json", _HEAVY)
+
+
+def test_status_json_command_runs_without_heavy_deps(tmp_path):
+    """The whole ``status --json`` path, not just the import, stays light.
+
+    A non-websocket service never resolves an endpoint, so ``stt_server`` (reached
+    lazily through ``onoats.stt.endpoint``) must not load either.
+    """
+    code = f"""
+import io, contextlib, json, sys
+from onoats import app_view, cli, effective
+app_view.read_app_cli_path = lambda *a, **k: (
+    effective.Resolved("/x/onoats", "app-default"), None
+)
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    rc = cli.main(["status", "--json"])
+assert rc == 0, rc
+json.loads(buf.getvalue())
+heavy = {_HEAVY!r}
+bad = [m for m in sys.modules if any(m == h or m.startswith(h + ".") for h in heavy)]
+assert not bad, f"heavy modules loaded by status --json: {{bad}}"
+"""
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "ONOATS_DATA_DIR": str(tmp_path / "data"),
+        "XDG_CONFIG_HOME": str(tmp_path / "cfg"),
+        "STT_SERVICE": "whisper",
+    }
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, env=env
+    )
+    assert result.returncode == 0, result.stderr
+
+
+# CLI-only modules: ``effective`` swaps the process-wide ``os.environ``, so the
+# recorder path must never load them (AGENTS.md, "Not leaves").
+_CLI_ONLY = ["onoats.effective", "onoats.app_view", "onoats.status_json"]
+
+
+def test_recorder_entrypoints_never_load_cli_only_modules():
+    for module in ("onoats.runtime", "onoats.dual", "onoats.__main__"):
+        _import_in_subprocess(module, _CLI_ONLY)

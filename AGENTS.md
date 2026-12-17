@@ -844,7 +844,9 @@ feature rather than failing a test you'd notice:
 
 - **The kickstart cooldown is process-wide and label-keyed**, not
   per-`WebSocketSTTService`-instance. It lives in `src/onoats/stt/launchd.py`
-  (a leaf module: no `runtime`/`status`/`dual` imports) so both the startup
+  (no `runtime`/`status`/`dual` imports; its one `onoats` import is
+  `onoats.config`, so it is not a true leaf, see "Not leaves" under Leaf modules)
+  so both the startup
   preflight (`runtime._preflight_stt_ws`) and the live reconnect path
   (`websocket_stt_service._ensure_connected`) stamp the *same* registry.
   `dual.py` builds two instances (mic + system) against one physical server,
@@ -1042,6 +1044,55 @@ when unset),
 `tests/test_websocket_stt_stamping.py`, `tests/test_speaker_labels.py`,
 `tests/test_runtime_preflight.py`, `tests/test_dual_socket_source.py`.
 
+## `onoats status --json` (public status surface)
+
+`docs/status-json-contract.md` is the versioned (`v1`) contract for
+`onoats status --json [--app-view]`; `src/onoats/status_json.py` is the source of
+truth (`CONTRACT_KEYS`, `WARNING_BRANCH_KEYS`, `SCHEMA_VERSION`) and
+`tests/test_status_json_contract_parity.py` fails CI if the page drifts. Rules that
+are easy to break:
+
+- **One JSON object, exit 0, errors inside it.** Non-zero only when no JSON can be
+  produced. Every key is always present (`null`, never absent), except the children
+  of an `object|null` key, present exactly when it is an object; additive-only within
+  a version, anything else bumps `SCHEMA_VERSION` (independent of
+  `STATUS_SCHEMA_VERSION`). If `build_status` itself raises, `cli._status_json`
+  prints `status_json.failure_status` (built from `CONTRACT_KEYS`, so the keys
+  cannot drift: arrays and dynamic `*` objects empty, fixed-key objects keep every
+  child key with `null` values, children of an `object|null` key absent) with one
+  `status_json` error, still exit 0.
+- **The human `onoats status` path stays byte-identical.** `--json` is a branch
+  taken before it; `--app-view` without `--json` is an argparse error.
+- **`cli.main()` snapshots `os.environ` before `_apply_config_data_dir()`.** That
+  snapshot is the only source of `data_root.cli.source`; without it a config-only
+  `[storage].data_dir` would read as `env:ONOATS_DATA_DIR`. A well-formed
+  `status --json` argv (`cli._is_status_json`) skips the apply altogether, so an
+  unreadable, non-UTF-8 or FIFO config.toml, or an unknown `~user` in
+  `XDG_CONFIG_HOME`, is reported in `errors` instead of a traceback or a hang.
+- **Two data-root rules and two config-path rules are reported, never unified**
+  (CLI vs Onoats.app). `data_root.cli` is always the CLI rule over the caller's own
+  env, also under `--app-view`; `data_root.used` names the root the runtime blocks
+  were read from.
+- **The package `.env` is a known unmodelled input** (recorder loads it at import,
+  `resolve_effective` does not); the contract page says so.
+- **Paths and sources are reported in one form.** Every reported path (config path,
+  endpoint socket, data roots) goes through `effective.normalize_path` (absolute,
+  lexical, `~` expanded), so `agree` and the `config:<path>` labels never see a raw
+  relative `XDG_CONFIG_HOME` or socket. Under `--app-view` a value that
+  `launchctl getenv` supplied is labelled `launchctl:<NAME>` by
+  `status_json._launchctl_attribution` (from `AppViewProbe.sources`), never
+  `env:<NAME>`. `render` stays ASCII-safe (a lone surrogate in a path must not
+  stop the JSON from printing).
+- **No heavy imports.** `import onoats.cli` and `import onoats.status_json` must not
+  pull in pipecat, mlx, `stt_server` or `websockets`; `stt_server` loads lazily
+  through `stt/endpoint.py` only when a websocket endpoint is resolved.
+- **Secrets never print.** The endpoint URI and every warning message go through
+  `_redact.display_uri`, a tcp host drops everything up to its last `@`
+  (`status_json._display_host`), the app-view env contributes only key names, and
+  `STT_WS_TOKEN` is not on the launchctl allowlist.
+- `status.parse_warning_branches` is the public wrapper over the one warning-grammar
+  parser (`_split_warning_entries`); do not add a second parser.
+
 ## Leaf modules
 
 A recurring pattern in `src/onoats/`: two higher-level modules that must
@@ -1054,9 +1105,14 @@ and third-party only) — that both sides import from as a shared meeting
 point with no cycle. Check a leaf module's own docstring before assuming
 its scope; this list is a pointer, not the contract itself.
 
-- `src/onoats/stt/launchd.py` — `kickstart_stt_server()` (the
-  `launchctl kickstart` shellout) and the shared, process-wide,
-  label-keyed kickstart cooldown/health registry.
+- `src/onoats/stt/endpoint.py` — STT websocket endpoint selection
+  (`select_endpoint`, `layer_ws_env`, `endpoint_kind`) over a caller-supplied env,
+  shared by `runtime` (`_ws_env` layers, `_resolve_stt_ws_target` selects) and
+  the status report: `effective.resolve_effective` runs
+  `layer_ws_env` + `select_endpoint`, and `status_json` uses only
+  `endpoint_kind` and the `ORIGIN_*` constants. No `onoats`
+  imports; the legacy socket path and default host/port are parameters, and
+  `stt_server` is imported lazily inside `select_endpoint`.
 - `src/onoats/_redact.py` — `safe_exc_text()`/`redact_uri()`, stripping
   `user:pass@` userinfo out of a third-party exception's `str()` (or a raw
   connect URI) before it reaches a log line or user-visible error message,
@@ -1128,6 +1184,16 @@ its scope; this list is a pointer, not the contract itself.
   `native/installed_recording_smoke.py` loads the same file by checkout path.
   It must never import `onoats` or any third-party module; Swift mirrors are
   pinned by `tests/test_native_contract_parity.py`.
+
+Not leaves, despite living next to them: `src/onoats/effective.py` imports
+`onoats.config` and evaluates it under a swapped `os.environ`; `src/onoats/app_view.py`
+imports `onoats.effective`; `src/onoats/status_json.py` imports both plus `status`.
+All three are CLI-only (the env swap is process-wide) and must never be imported by
+the recorder path. `src/onoats/stt/launchd.py` — `kickstart_stt_server()` (the
+`launchctl kickstart` shellout) and the shared, process-wide, label-keyed kickstart
+cooldown/health registry — plays the same meeting-point role for `runtime` and
+`websocket_stt_service`, but imports `onoats.config` (and no `runtime`/`status`/`dual`),
+so it is not a true leaf either.
 
 ## Wire-format contract
 
@@ -1305,3 +1371,7 @@ should NOT re-flag go here, one per line:
 - **[Logic] won't-fix**: a comprehension target named like the helper's audio parameter (`[audio for audio in ...]`) after the helper loop makes the probe refuse an otherwise sound class. The binding walk is deliberately conservative: a false refusal blocks diarization loudly at startup, a false acceptance mislabels speakers silently. (2026-11-24)
 - **[Architecture] won't-fix**: the order probe stays in `diarization_timeline.py` (about 40% of that module now) and keeps its detail in the probe docstrings and the Them-channel invariants above. Moving it to its own leaf module, or recording a design that keys spans by segment identity (pipecat 1.17 carries `_transcribing_segment`) in the plan, is a separate change; neither affects behaviour. (2026-11-24)
 - **[Architecture] won't-fix**: `.github/workflows/pipecat-drift.yml` pins `actions/checkout` and `astral-sh/setup-uv` by tag, as `ci.yml` and `release.yml` do. The job has a read-only token, `persist-credentials: false` and no secrets, so SHA-pinning one workflow would only make it inconsistent with the others. (2026-11-24)
+- **[Security] won't-fix**: `status._open_status_file` uses `os.O_NOFOLLOW`, which Windows lacks, so a symlinked status file is followed there. onoats is a macOS product (Windows control requests already fail closed), and the status file is display-only. (2026-12-15)
+- **[Architecture] won't-fix**: `AppViewProbe.notes` is written but `status_json` reads only `sources` and the failure notes. It stays a diagnostic field pinned by `tests/test_app_view.py`. (2026-12-15)
+- **[Architecture] won't-fix**: `status_json` redacts a URI again (`_display_uri`, `_display_host`, `_display_socket_path`) on top of `_redact.display_uri`. The extra layer is deliberate: it cuts at the last `@`, so an `@` inside a path is over-redacted rather than risk a leaked credential. Never edit `_redact.py` to fold the two together. (2026-12-15)
+- **[Logic] won't-fix**: `status --json` does not model the package `.env` that the recorder loads at import, nor resolve a relative `[storage].data_dir` or `cliPath` against anything but the caller's cwd. Both are documented in `docs/status-json-contract.md`. (2026-12-15)

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import tempfile
 import time
 from dataclasses import asdict, dataclass, replace
@@ -37,6 +38,9 @@ from pathlib import Path
 from loguru import logger
 
 STATUS_FILENAME = "onoats.status.json"
+# Read bound for the status file. Far above any record we write, so every real
+# file reads exactly as before; it only stops an unbounded foreign file.
+STATUS_MAX_BYTES = 1 << 20
 # v2 (release-plan Phase 4): adds the OPTIONAL `warning`, `mic_device`, and
 # `system_device` fields (all flat string scalars, default None). One bump
 # defines all three; Phase 5 populates the device fields without another bump.
@@ -221,6 +225,68 @@ def write_status(data_dir: Path, record: StatusRecord) -> Path:
     return path
 
 
+def _open_status_file(path: Path) -> tuple[int, os.stat_result] | None:
+    """The one acceptance rule for the status file: ``(fd, fstat)`` or ``None``.
+
+    Non-blocking, no-follow open of a regular file no larger than
+    ``STATUS_MAX_BYTES``. ``write_status`` only ever ``os.replace``s a regular
+    file into place, so a symlink, FIFO, device or oversized file at the leaf is
+    not ours. A pathname read would follow the symlink or block forever on the
+    FIFO. The caller closes the descriptor. A path ``os.open`` refuses with
+    ``ValueError`` (an embedded NUL from a configured data dir) is unreadable too.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except (OSError, ValueError):
+        return None
+    try:
+        info = os.fstat(fd)
+    except OSError:
+        os.close(fd)
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_size > STATUS_MAX_BYTES:
+        os.close(fd)
+        return None
+    return fd, info
+
+
+def status_file_mtime(data_dir: Path) -> float | None:
+    """mtime of the status file, or ``None`` when ``read_status`` would not read it.
+
+    Same acceptance rule as the reader (``_open_status_file``), so a symlink,
+    FIFO or oversized file reports no mtime, as it reports no status.
+    """
+    opened = _open_status_file(status_path(data_dir))
+    if opened is None:
+        return None
+    fd, info = opened
+    os.close(fd)
+    return info.st_mtime
+
+
+def _read_status_bytes(path: Path) -> bytes | None:
+    """Bounded read of a file ``_open_status_file`` accepts; ``None`` otherwise."""
+    opened = _open_status_file(path)
+    if opened is None:
+        return None
+    fd, _info = opened
+    try:
+        chunks: list[bytes] = []
+        total = 0
+        while chunk := os.read(fd, 65536):
+            total += len(chunk)
+            if total > STATUS_MAX_BYTES:
+                return None
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
 def read_status(data_dir: Path) -> StatusRecord | None:
     """Read the status file. Returns ``None`` if absent, half-written, malformed,
     or written under a different ``schema`` version.
@@ -228,24 +294,16 @@ def read_status(data_dir: Path) -> StatusRecord | None:
     Tolerant by design: a partial/corrupt/drifted file is "no status", never an
     exception — the pid backstop still yields a correct liveness verdict on its own.
     """
-    path = status_path(data_dir)
+    data = _read_status_bytes(status_path(data_dir))
+    if data is None:
+        return None
     try:
-        raw = path.read_text(encoding="utf-8")
-    except (FileNotFoundError, NotADirectoryError):
-        return None
-    except OSError:
-        return None
+        raw = data.decode("utf-8")
     except UnicodeDecodeError:
-        # `read_text` does the I/O and the decode in one call, so the decode
-        # failure lands in a `try` that only ever expected I/O failures — and
-        # `UnicodeDecodeError` is a `ValueError`, not an `OSError`, so it flew
-        # straight past both handlers and out of a function documented as
-        # "never an exception". A status file is written by us as UTF-8, so
-        # reaching here means truncation mid-multibyte-sequence or a foreign
-        # writer: both are exactly the "partial/corrupt/drifted file" the
-        # tolerant contract exists for. Listed separately from the
-        # `json.JSONDecodeError`/`ValueError` catch below because that one
-        # guards a different call.
+        # A status file is written by us as UTF-8, so reaching here means
+        # truncation mid-multibyte-sequence or a foreign writer: both are exactly
+        # the "partial/corrupt/drifted file" the tolerant contract exists for.
+        # (``UnicodeDecodeError`` is a ``ValueError``, not an ``OSError``.)
         return None
     try:
         obj = json.loads(raw)
@@ -296,8 +354,9 @@ def read_status(data_dir: Path) -> StatusRecord | None:
                 else None
             ),
         )
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OverflowError):
         # Missing/typewrong required field → treat as no status, not a crash.
+        # ``OverflowError``: ``int()`` of a JSON ``Infinity``.
         return None
 
 
@@ -459,6 +518,10 @@ def _write_warning_field(
 # so mic's and system's independent warnings cannot clobber each other.
 STT_WARNING_BRANCH = "stt"
 
+# Capture warning branch keys: the capturer's zero-run events name its two
+# ``Resampler`` branches, and the supervisor admits exactly these.
+CAPTURE_WARNING_BRANCHES: tuple[str, ...] = ("mic", "system")
+
 
 def stt_branch(instance: str | None = None) -> str:
     """Status-warning branch key for an STT warning.
@@ -525,6 +588,25 @@ def format_warning_branch(branch: str, message: str) -> str:
     )
 
 
+def _split_warning_entries(warning: str | None) -> tuple[dict[str, str], list[str]]:
+    """Split a merged ``warning`` into ``({branch: message}, unparsed_entries)``.
+
+    The one owner of the entry/field grammar: ``unparsed_entries`` are the
+    ``"; "``-separated parts that carry no ``": "`` separator.
+    """
+    branches: dict[str, str] = {}
+    unparsed: list[str] = []
+    if not warning:
+        return branches, unparsed
+    for part in warning.split(WARNING_ENTRY_DELIMITER):
+        branch, sep, message = part.partition(WARNING_FIELD_DELIMITER)
+        if not sep:
+            unparsed.append(part)
+            continue
+        branches[branch] = message
+    return branches, unparsed
+
+
 def _parse_warning_branches(warning: str | None) -> dict[str, str]:
     """Parse a merged ``warning`` string back into ``{branch: message}``.
 
@@ -536,15 +618,24 @@ def _parse_warning_branches(warning: str | None) -> dict[str, str]:
     attributed to a branch, so it degrades to "no prior warning for that
     slot" instead of corrupting the merge.
     """
-    if not warning:
-        return {}
-    branches: dict[str, str] = {}
-    for part in warning.split(WARNING_ENTRY_DELIMITER):
-        branch, sep, message = part.partition(WARNING_FIELD_DELIMITER)
-        if not sep:
-            continue
-        branches[branch] = message
-    return branches
+    return _split_warning_entries(warning)[0]
+
+
+def parse_warning_branches(warning: str | None) -> dict[str, str]:
+    """Public wrapper over :func:`_parse_warning_branches` (``status --json``)."""
+    return _parse_warning_branches(warning)
+
+
+def unparsed_warning_text(warning: str | None) -> str | None:
+    """The part of ``warning`` that is not branch grammar, or ``None``.
+
+    The free-form note ``write_prestart_waiting`` writes has no ``": "`` entry,
+    so :func:`_parse_warning_branches` drops it; ``status --json`` reports it
+    here so a record with a warning never shows an empty ``warnings`` block.
+    """
+    unparsed = _split_warning_entries(warning)[1]
+    text = WARNING_ENTRY_DELIMITER.join(unparsed)
+    return text or None
 
 
 def _is_well_formed_warning(warning: str) -> bool:

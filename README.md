@@ -71,6 +71,7 @@ platform support, extras, native CLI usage, and the BlackHole fallback.
 onoats init         # configure storage, audio, and speech-to-text
 onoats bot          # record microphone + system audio
 onoats status       # inspect recorder state, devices, and warnings
+onoats status --json [--app-view]  # data roots, config, STT and recorder as JSON
 onoats flush        # rotate the current buffer without stopping
 onoats stop         # drain, rotate, and stop the recorder
 onoats convert      # render pending JSONL sessions as Markdown
@@ -78,6 +79,9 @@ onoats devices      # list PortAudio devices
 ~~~
 
 `onoats bot-single` remains available for legacy microphone-only recording.
+
+`onoats status --json` keys and sources are a versioned contract; see the
+[status JSON contract](https://github.com/vr000m/onoats-bot/blob/main/docs/status-json-contract.md).
 
 ## How it works
 

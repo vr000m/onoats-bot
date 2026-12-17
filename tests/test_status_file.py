@@ -1765,6 +1765,134 @@ def test_read_status_survives_a_non_utf8_status_file(tmp_path: Path):
     assert read_status(tmp_path) is None
 
 
+@pytest.mark.parametrize("value", ["Infinity", "-Infinity", "NaN", "1e999"])
+@pytest.mark.parametrize("field", ["schema", "pid", "supervisor_rc"])
+def test_read_status_treats_a_non_finite_int_field_as_no_status(
+    tmp_path: Path, field: str, value: str
+):
+    """``int()`` of a JSON ``Infinity`` raises ``OverflowError`` (``NaN`` raises
+    ``ValueError``); either must read as "no status", never an exception."""
+    fields = {
+        "schema": "2",
+        "pid": "1",
+        "start_time": "1.0",
+        "audio_source": '"socket"',
+        "stt_label": '"x"',
+        "running": "true",
+        "supervisor_rc": "0",
+        field: value,
+    }
+    body = "{" + ", ".join(f'"{k}": {v}' for k, v in fields.items()) + "}"
+    status_path(tmp_path).parent.mkdir(parents=True, exist_ok=True)
+    status_path(tmp_path).write_text(body)
+    assert read_status(tmp_path) is None
+
+
+def test_read_status_accepts_the_finite_baseline_record(tmp_path: Path):
+    body = (
+        '{"schema": 2, "pid": 1, "start_time": 1.0, "audio_source": "socket", '
+        '"stt_label": "x", "running": true, "supervisor_rc": 0}'
+    )
+    status_path(tmp_path).parent.mkdir(parents=True, exist_ok=True)
+    status_path(tmp_path).write_text(body)
+    record = read_status(tmp_path)
+    assert record is not None and record.supervisor_rc == 0
+
+
+def _read_status_with_deadline(data_dir: Path, fifo: Path | None = None):
+    """``read_status`` in a worker thread, bounded so a hang fails, not freezes.
+
+    A reader blocked opening ``fifo`` is released by opening its write end.
+    """
+    import threading
+
+    result: list = []
+    worker = threading.Thread(
+        target=lambda: result.append(read_status(data_dir)), daemon=True
+    )
+    worker.start()
+    worker.join(timeout=5)
+    hung = worker.is_alive()
+    if hung and fifo is not None:
+        fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+        os.close(fd)
+        worker.join(timeout=5)
+    assert not hung, "read_status blocked"
+    return result[0]
+
+
+def test_read_status_does_not_block_on_a_fifo(tmp_path: Path):
+    """A FIFO at the status leaf made every reader (``onoats status``,
+    ``status --json``, ``write_stopped`` in the shutdown tail) block forever
+    in ``open``. It is not a file we wrote, so it reads as no status."""
+    path = status_path(tmp_path)
+    path.parent.mkdir(parents=True)
+    os.mkfifo(path)
+    assert _read_status_with_deadline(tmp_path, fifo=path) is None
+
+
+def test_read_status_does_not_follow_a_symlink(tmp_path: Path):
+    target = tmp_path / "elsewhere.json"
+    write_status(tmp_path / "other", _record())
+    target.write_bytes(status_path(tmp_path / "other").read_bytes())
+    path = status_path(tmp_path)
+    path.parent.mkdir(parents=True)
+    path.symlink_to(target)
+    assert read_status(tmp_path) is None
+
+
+def test_read_status_refuses_an_oversized_file(tmp_path: Path, monkeypatch):
+    import onoats.status as status_mod
+
+    write_status(tmp_path, _record())
+    size = status_path(tmp_path).stat().st_size
+    monkeypatch.setattr(status_mod, "STATUS_MAX_BYTES", size - 1)
+    assert read_status(tmp_path) is None
+    monkeypatch.setattr(status_mod, "STATUS_MAX_BYTES", size)
+    assert read_status(tmp_path) == _record()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        None,
+        b"",
+        b"{",
+        b"[]",
+        b'{"schema": 2}',
+        b"\xef\xbb\xbf{}",
+        b'{"schema": 2, "pid": 1, "start_time": 1, "audio_source": "s",'
+        b' "stt_label": "x", "running": true}\r\n',
+        b'{"schema": 2, "pid": 1, "start_time": 1, "audio_source": "s",'
+        b' "stt_label": "x\r\ny", "running": true}',
+        b'{"schema": 2, "pid": 1, "start_time": 1, "audio_source": "s",'
+        b' "stt_label": "x\\u00e9", "running": false, "warning": "w"}',
+    ],
+)
+def test_read_status_of_a_regular_file_matches_the_pathname_read(
+    tmp_path: Path, payload, monkeypatch
+):
+    """Regular files read exactly as the old ``Path.read_text`` path did
+    (including its newline translation, which only ever touched JSON
+    whitespace or a string the strict parser rejects either way)."""
+    from onoats import status as status_mod
+
+    path = status_path(tmp_path)
+    if payload is not None:
+        path.parent.mkdir(parents=True)
+        path.write_bytes(payload)
+    new = read_status(tmp_path)
+
+    def pathname_reader(p: Path):
+        try:
+            return p.read_text(encoding="utf-8").encode("utf-8")
+        except OSError:
+            return None
+
+    monkeypatch.setattr(status_mod, "_read_status_bytes", pathname_reader)
+    assert new == read_status(tmp_path)
+
+
 def test_write_running_carries_forward_a_branch_warning(tmp_path: Path):
     """Round-9 finding: `write_running` builds a FRESH record, which is right
     for every field except the one with a second, concurrent, *merging*
