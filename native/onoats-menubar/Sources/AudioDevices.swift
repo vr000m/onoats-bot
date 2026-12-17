@@ -271,7 +271,13 @@ final class AudioDeviceMonitor: @unchecked Sendable {
     /// about the pick; the read that notification queued decides instead.
     private var deviceChanges = 0
     private var resolveWaiters: [UUID: @Sendable () -> Void] = [:]
-    private var listeners: [(address: AudioObjectPropertyAddress, block: AudioObjectPropertyListenerBlock)] = []
+    /// The addresses currently registered with `listenerProc`.
+    private var listeners: [AudioObjectPropertyAddress] = []
+    /// The client data handed to CoreAudio with every registration (one
+    /// `ListenerContext`, created on first use). Touched on `eventQueue` only.
+    /// Retained once and never released: CoreAudio may still be running a
+    /// callback when a removal returns, and the context is a few bytes.
+    private var listenerContext: UnsafeMutableRawPointer?
     private var fallbackTimer: DispatchSourceTimer?
 
     /// `observeSystem: false` skips the CoreAudio listeners and the fallback
@@ -313,13 +319,10 @@ final class AudioDeviceMonitor: @unchecked Sendable {
         fallbackTimer = nil
         lock.unlock()
         timer?.cancel()
-        eventQueue.async { [eventQueue] in
-            for entry in installed {
-                var address = entry.address
-                AudioObjectRemovePropertyListenerBlock(
-                    AudioObjectID(kAudioObjectSystemObject), &address, eventQueue, entry.block)
-            }
-        }
+        // Held strongly: `stop()` runs from the model's `deinit`, and a removal
+        // skipped because the monitor was already gone would leave the
+        // registrations in CoreAudio for good.
+        eventQueue.async { self.removeListeners(installed) }
     }
 
     /// Never blocks: flags a read and returns. Safe from any thread.
@@ -497,27 +500,69 @@ final class AudioDeviceMonitor: @unchecked Sendable {
         return resolveWaiters.count
     }
 
+    /// What CoreAudio hands back to `listenerProc`. A class apart from the monitor
+    /// so a callback still running when the monitor goes away reads a live object.
+    private final class ListenerContext: @unchecked Sendable {
+        weak var monitor: AudioDeviceMonitor?
+        init(_ monitor: AudioDeviceMonitor) { self.monitor = monitor }
+    }
+
+    /// Registered with `AudioObjectAddPropertyListener` (a C function pointer
+    /// plus client data), not the block API: on macOS 27
+    /// `AudioObjectRemovePropertyListenerBlock` returns `noErr` and leaves the
+    /// block registered (measured against a live HAL, with the block kept as one
+    /// object, with and without a queue), so `stop()` and a re-registration
+    /// built on it would stack listeners. Removal by (proc, client data) does
+    /// stop deliveries. Called on a CoreAudio thread; everything it reaches is
+    /// non-blocking.
+    private static let listenerProc: AudioObjectPropertyListenerProc = {
+        _, count, addresses, clientData in
+        guard let clientData,
+              let monitor = Unmanaged<ListenerContext>.fromOpaque(clientData)
+                .takeUnretainedValue().monitor
+        else { return noErr }
+        var restarted = false
+        for index in 0..<Int(count)
+        where addresses[index].mSelector == kAudioHardwarePropertyServiceRestarted {
+            restarted = true
+        }
+        if restarted { monitor.serviceRestarted() } else { monitor.noteDeviceChange() }
+        return noErr
+    }
+
     /// Adds one listener per selector. Runs on `eventQueue` only.
     private func installListeners() {
         let system = AudioObjectID(kAudioObjectSystemObject)
+        let context: UnsafeMutableRawPointer
+        if let existing = listenerContext {
+            context = existing
+        } else {
+            context = Unmanaged.passRetained(ListenerContext(self)).toOpaque()
+            listenerContext = context
+        }
         for selector in Self.selectors {
             var address = AudioObjectPropertyAddress(
                 mSelector: selector,
                 mScope: kAudioObjectPropertyScopeGlobal,
                 mElement: kAudioObjectPropertyElementMain)
-            let restart = selector == kAudioHardwarePropertyServiceRestarted
-            let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-                if restart { self?.serviceRestarted() } else { self?.noteDeviceChange() }
-            }
-            guard AudioObjectAddPropertyListenerBlock(system, &address, eventQueue, block) == noErr
+            guard AudioObjectAddPropertyListener(system, &address, Self.listenerProc, context)
+                == noErr
             else { continue }
             lock.lock()
             let late = stopped
-            if !late { listeners.append((address, block)) }
+            if !late { listeners.append(address) }
             lock.unlock()
-            if late {
-                AudioObjectRemovePropertyListenerBlock(system, &address, eventQueue, block)
-            }
+            if late { removeListeners([address]) }
+        }
+    }
+
+    /// Runs on `eventQueue` only.
+    private func removeListeners(_ addresses: [AudioObjectPropertyAddress]) {
+        guard let context = listenerContext else { return }
+        for entry in addresses {
+            var address = entry
+            AudioObjectRemovePropertyListener(
+                AudioObjectID(kAudioObjectSystemObject), &address, Self.listenerProc, context)
         }
     }
 
@@ -531,7 +576,7 @@ final class AudioDeviceMonitor: @unchecked Sendable {
         eventQueue.async { [weak self] in self?.reinstallListeners() }
     }
 
-    /// Runs on `eventQueue`, after the restart notification's block returned.
+    /// Runs on `eventQueue`, after the restart notification's callback returned.
     private func reinstallListeners() {
         lock.lock()
         let old = listeners
@@ -540,11 +585,7 @@ final class AudioDeviceMonitor: @unchecked Sendable {
         lock.unlock()
         // Best effort: the restarted HAL may already have dropped them, and one
         // it kept must not be registered twice.
-        for entry in old {
-            var address = entry.address
-            AudioObjectRemovePropertyListenerBlock(
-                AudioObjectID(kAudioObjectSystemObject), &address, eventQueue, entry.block)
-        }
+        removeListeners(old)
         guard !done else { return }
         installListeners()
         // A change between the restart and the new registrations went unseen.
@@ -553,6 +594,10 @@ final class AudioDeviceMonitor: @unchecked Sendable {
 
     private func installObservers() {
         installListeners()
+        // `start()` queued its first read before these listeners existed, so a
+        // change in between went unseen; a read queued now (one already queued
+        // serves) covers it.
+        requestRefresh()
         // Create, store and resume under one lock hold, and only if not
         // stopped: libdispatch traps when an inactive (never-resumed) source
         // is released, so a timer must never exist without being resumed.

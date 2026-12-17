@@ -470,10 +470,17 @@ which would hand the abandoned task more turns — and the process hard-exits.
   re-registers every listener, because CoreAudio documents that a client's
   added listeners "must be re-established by the client" after a restart
   (`serviceRestarted()`, `reinstallListeners()`; the harness runs with
-  `observeSystem: false`, so only the real HAL exercises this path). Every
-  CoreAudio device notification goes
-  through `noteDeviceChange()`, which counts it, withdraws what earlier reads
-  saw of the pick (`seen = .withdrawn`) and queues a read (one already queued
+  `observeSystem: false`, so only the real HAL exercises this path). The
+  listeners use `AudioObjectAddPropertyListener` (C proc plus one retained
+  `ListenerContext`), never the block API: on macOS 27
+  `AudioObjectRemovePropertyListenerBlock` returns `noErr` but leaves the block
+  registered (measured against the live HAL, with a plain closure, an
+  `@convention(block)` object and a nil queue), so a `stop()` or a
+  re-registration built on it stacks listeners; the proc form's removal stops
+  deliveries. A callback arrives on a CoreAudio thread, so everything it reaches
+  must stay non-blocking. Every CoreAudio device notification goes through
+  `noteDeviceChange()`, which counts it, withdraws what earlier reads saw of
+  the pick (`seen = .withdrawn`) and queues a read (one already queued
   serves). A confirmation exists only if a settled read after both the pick's
   set and the latest device change shows the target: the notification itself
   takes an earlier confirmation back (the picked mic may be gone), and until a

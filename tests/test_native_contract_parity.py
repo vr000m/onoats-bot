@@ -58,6 +58,7 @@ RECORDING_PANEL = (
 SETTINGS_PANEL = (
     REPO / "native" / "onoats-menubar" / "Sources" / "SettingsPanelView.swift"
 )
+AUDIO_DEVICES = REPO / "native" / "onoats-menubar" / "Sources" / "AudioDevices.swift"
 UI_FIXTURES = REPO / "tests" / "fixtures" / "ui_telemetry"
 
 
@@ -1208,3 +1209,19 @@ def test_sigpipe_is_ignored_before_the_first_stderr_write():
     )
     assert early is None, "a top-level stderr write precedes signal(SIGPIPE, SIG_IGN)"
     assert re.search(r"^StartupClock\.mark\(", main_swift, re.MULTILINE)
+
+
+def test_audio_device_monitor_registers_removable_coreaudio_listeners():
+    """On macOS 27 `AudioObjectRemovePropertyListenerBlock` returns noErr and
+    leaves the block registered (measured against a live HAL), so a `stop()` or
+    a re-registration after a coreaudiod restart built on it stacks listeners.
+    The monitor must use the C-proc API, whose removal does stop deliveries.
+    The Swift harness runs with `observeSystem: false`, so only this pin sees it.
+    """
+    swift = AUDIO_DEVICES.read_text(encoding="utf-8")
+    code = "\n".join(
+        line for line in swift.splitlines() if not line.lstrip().startswith("//")
+    )
+    assert "AudioObjectAddPropertyListener(" in code
+    assert "AudioObjectRemovePropertyListener(" in code
+    assert "PropertyListenerBlock" not in code
