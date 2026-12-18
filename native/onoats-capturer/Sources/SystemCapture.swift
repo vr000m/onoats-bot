@@ -82,21 +82,31 @@ final class SystemCapture {
         desc.muteBehavior = .unmuted
         // AudioHardwareCreateProcessTap is intermittently flaky (observed: an
         // INSTANT return of noErr + kAudioObjectUnknown, where the legit path
-        // takes ~200 ms signed). Retry briefly before declaring it a denial.
+        // takes ~200 ms signed). Retry before declaring it a failure: three
+        // fast attempts, then a bounded backoff while a lock-bound coreaudiod
+        // recovers (see TapCreateRetry).
         var newTapID = AudioObjectID(kAudioObjectUnknown)
         var tapErr: OSStatus = noErr
-        for attempt in 1...3 {
+        let tapBegan = ProcessInfo.processInfo.systemUptime
+        var attempt = 0
+        while true {
+            attempt += 1
             tapErr = AudioHardwareCreateProcessTap(desc, &newTapID)
             if tapErr == noErr && newTapID != kAudioObjectUnknown { break }
             logLine(
                 "system: AudioHardwareCreateProcessTap attempt \(attempt) failed "
                     + "(OSStatus \(fourCC(tapErr)), tapID=\(newTapID))")
             newTapID = AudioObjectID(kAudioObjectUnknown)
-            if attempt < 3 { Thread.sleep(forTimeInterval: 0.5) }
+            let elapsed = ProcessInfo.processInfo.systemUptime - tapBegan
+            guard let wait = TapCreateRetry.delay(afterAttempt: attempt, elapsedSec: elapsed)
+            else { break }
+            Thread.sleep(forTimeInterval: wait)
         }
         guard tapErr == noErr, newTapID != kAudioObjectUnknown else {
+            let total = ProcessInfo.processInfo.systemUptime - tapBegan
             throw CapturerError(
-                "AudioHardwareCreateProcessTap failed after 3 attempts (OSStatus "
+                "AudioHardwareCreateProcessTap failed after \(attempt) attempts over "
+                    + "\(String(format: "%.1f", total))s (OSStatus "
                     + "\(fourCC(tapErr))) — system-audio capture unavailable. Check System "
                     + "Settings ▸ Privacy & Security ▸ Screen & System Audio Recording.")
         }

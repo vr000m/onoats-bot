@@ -31,7 +31,7 @@
 //      dropped by a LateBoundWriter until step 6 attaches the mic writer.
 //
 // Error ordering after the reorder (restated for the supervisor's mapping):
-// rc=10 (mic denied) and rc=11 (tap API failure, AFTER the ×3@500 ms retry)
+// rc=10 (mic denied) and rc=11 (tap API failure, AFTER the TapCreateRetry window)
 // now both fire BEFORE any socket exists; rc=12 (socket/barrier failure) can
 // only fire after a healthy tap. rc=11 is NEVER produced by a TCC denial —
 // a denied tap succeeds and delivers zeros (verified 2026-06-11); denial's
