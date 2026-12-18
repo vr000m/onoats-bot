@@ -215,7 +215,19 @@ internals behind that surface:
   each named resource explicitly; `make verify-resources` equality-checks that
   allowlist before `make sign`. After the gauntlet, run
   `make -C native app-tree-hash`
-  and smoke the already-signed staged bundle before installation:
+  and smoke the already-signed staged bundle before installation.
+  `native/release_install.sh` runs every step below in one command after
+  `make -C native rebuild`: it creates the release identity, points
+  `[storage].data_dir` at a fresh throwaway directory for the smoke, always
+  restores your `data_dir` (also on failure or Ctrl-C, keeping any other edit
+  you make meanwhile) and installs with the receipt. If the smoke does not
+  finish, the throwaway directory is kept, because a recorder may still be
+  using it. You still quit Onoats first and speak when the smoke prompts. Your
+  `config.toml` needs exactly one `[storage].data_dir` line, and the script
+  takes no arguments. It installs with `ONOATS_INSTALL_ROLLBACK_APPROVED=0`, so it
+  publishes no rollback record (and removes a previous one): use the
+  rollback-capable command further down when you need `make -C native rollback`.
+  The manual steps follow:
 
   The smoke watches `--data-dir` but does not tell the app where to record: it
   launches the app with a plain `open`, and the app writes to its configured

@@ -793,6 +793,9 @@ which would hand the abandoned task more turns — and the process hard-exits.
   after success and cleanup; staged installation requires that exact receipt
   before mutation. A static path/signature check is not dynamic running-code
   proof.
+  `native/release_install.sh` runs identity, smoke and `install-staged` in one
+  command and installs with `ONOATS_INSTALL_ROLLBACK_APPROVED=0`; its `pgrep`
+  for a running Onoats is a courtesy, the smoke's `onoats.lock` is the gate.
 - **Smoke cleanup refreshes owned descendants.** The smoke snapshots verified
   descendants when recording starts and again immediately before cleanup, then
   unions exact process generations. The cleanup refresh runs only while the
