@@ -120,6 +120,8 @@ class DiarizationLabeler(FrameProcessor):
         self._started_at: float | None = None
         #: Frame popped by the release task but not yet successfully pushed.
         self._in_flight: _Pending | None = None
+        #: Unlabelled lines by reason code (see ``label_for_reason``).
+        self.unlabelled_reasons: dict[str, int] = {}
 
     # ------------------------------------------------------------- frame entry
 
@@ -152,6 +154,13 @@ class DiarizationLabeler(FrameProcessor):
         await self._stop_task()
         await super().cleanup()
         await self._release_on_cleanup()
+        if self.unlabelled_reasons:
+            logger.info(
+                "DiarizationLabeler: lines left unlabelled by reason: "
+                + ", ".join(
+                    f"{k}={v}" for k, v in sorted(self.unlabelled_reasons.items())
+                )
+            )
 
     # ------------------------------------------------------------ transcription
 
@@ -372,14 +381,23 @@ class DiarizationLabeler(FrameProcessor):
             _strip_labels(entry.frame)
         else:
             try:
-                label = self._timeline.label_for(entry.start, entry.end)
+                label, why = self._timeline.label_for_reason(entry.start, entry.end)
             except Exception as exc:  # never lose a transcript over a label
                 logger.warning(f"DiarizationLabeler: label_for failed: {exc!r}")
-                label = None
+                label, why = None, None
+            if label is None and why is not None:
+                self._note_unlabelled(why, entry.frame)
             if label is not None:
                 entry.frame.onoats_speakers = list(label.speakers)
                 entry.frame.onoats_overlap = bool(label.overlap)
         await self.push_frame(entry.frame, entry.direction)
+
+    def _note_unlabelled(self, why: str, frame: TranscriptionFrame) -> None:
+        """Count and DEBUG-log why a line went out unlabelled (no transcript text)."""
+        code = why.split(":", 1)[0]
+        self.unlabelled_reasons[code] = self.unlabelled_reasons.get(code, 0) + 1
+        words = len((getattr(frame, "text", "") or "").split())
+        logger.debug(f"DiarizationLabeler: unlabelled ({words} word(s)) {why}")
 
     def _has_held(self) -> bool:
         """True while any frame is held (in flight or pending)."""

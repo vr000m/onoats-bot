@@ -292,6 +292,32 @@ def test_evicted_from_ring_released_unlabelled(monkeypatch):
     run(go())
 
 
+def test_unlabelled_line_is_counted_and_logged_without_its_text(monkeypatch):
+    tl = make_timeline(capacity_sec=0.5)
+    for i in range(10):
+        tl.record(i * 10 * FRAME_SAMPLES, rows(10, 0))
+    h, _ = make(monkeypatch, tl, hold_sec=30.0)
+    f = tframe("secret words here", 0, 10 * FRAME_SAMPLES)
+    seen = []
+    hid = logger.add(lambda m: seen.append(m.record["message"]), level="DEBUG")
+
+    async def go():
+        await h.start()
+        await h.send(f)
+        await h.settle()
+        await h.close()
+
+    try:
+        run(go())
+    finally:
+        logger.remove(hid)
+    assert h.labeler.unlabelled_reasons == {"low_coverage": 1}
+    lines = [m for m in seen if "unlabelled (3 word(s)) low_coverage" in m]
+    assert lines, seen
+    assert not any("secret" in m for m in seen)
+    assert any("lines left unlabelled by reason: low_coverage=1" in m for m in seen)
+
+
 def test_vad_frame_reaches_downstream_before_held_transcription(monkeypatch):
     tl = make_timeline()
     h, _ = make(monkeypatch, tl, hold_sec=30.0)
