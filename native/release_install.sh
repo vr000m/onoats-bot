@@ -15,6 +15,9 @@
 # refused), only `[storage].data_dir` is edited and put back (an edit made during
 # the smoke is kept), and the smoke directory is deleted only after the smoke
 # finished: an unfinished one may hold a live recorder's files, so it is kept.
+# If install-staged refuses because stale copies of the app are still registered
+# with LaunchServices, the script unregisters those (never the staged bundle or
+# the install destination; no file is touched) and retries once.
 # `--selftest-config [hold]` runs only the config swap/restore (no
 # app, no git, no smoke; `hold` waits for a signal or EOF on stdin first) and
 # is what tests/test_release_install_script.py drives. The script takes no
@@ -41,9 +44,47 @@ die() { echo "release_install: $*" >&2; exit 1; }
 
 # An unknown argument (--help, --dry-run) must never fall through to a real
 # smoke and install.
-if [ "$#" -gt 0 ] && [ "$1" != "--selftest-config" ]; then
+if [ "$#" -gt 0 ] && [ "$1" != "--selftest-config" ] && [ "$1" != "--selftest-duplicates" ]; then
   die "unknown argument '$1': this script takes no arguments (see the comment at the top)"
 fi
+
+lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+if [ "${1:-}" = "--selftest-duplicates" ]; then lsregister="${ONOATS_LSREGISTER:-$lsregister}"; fi
+install_dir="${ONOATS_INSTALL_DIR:-$HOME/Applications}"
+
+# Stale copies of the app (an old backup, a deleted worktree's build) stay
+# registered with LaunchServices, and install-staged refuses while any other
+# copy is registered. Unregistering only edits the LaunchServices database;
+# no file is touched. Never the staged bundle or the install destination.
+duplicate_paths() {
+  python3 - "$1" "$script_dir/Onoats.app" "$install_dir/Onoats.app" <<'PY'
+import os, sys
+log, keep = sys.argv[1], {os.path.realpath(p) for p in sys.argv[2:]}
+marker = "duplicate LaunchServices bundle registration: "
+for line in open(log, encoding="utf-8", errors="replace"):
+    if marker not in line:
+        continue
+    for part in line.split(marker, 1)[1].strip().split(", /"):
+        path = part if part.startswith("/") else "/" + part
+        if (
+            path.endswith(".app")
+            and "\n" not in path
+            and os.path.realpath(path) not in keep
+        ):
+            print(path)
+PY
+}
+
+unregister_duplicates() {
+  local path found=1
+  while IFS= read -r path; do
+    [ -n "$path" ] || continue
+    echo "unregistering stale LaunchServices copy (files untouched): $path"
+    "$lsregister" -u "$path" || echo "release_install: lsregister -u failed for $path" >&2
+    found=0
+  done < <(duplicate_paths "$1")
+  return "$found"
+}
 
 sum_file() {
   if command -v shasum >/dev/null 2>&1; then shasum -a 256 < "$1" | cut -d' ' -f1
@@ -205,6 +246,11 @@ swap_config() {
   echo "config data_dir -> $smoke_dir (backup: $backup)"
 }
 
+if [ "${1:-}" = "--selftest-duplicates" ]; then
+  unregister_duplicates "${2:?log file}" || echo "NO_DUPLICATES"
+  exit 0
+fi
+
 if [ "${1:-}" = "--selftest-config" ]; then
   swap_config
   grep -q "^data_dir *= *\"$smoke_dir\"" "$config" || die "selftest: data_dir not swapped"
@@ -248,9 +294,22 @@ restore_config
 
 # ---- install ------------------------------------------------------------
 echo "Installing with no rollback record (ONOATS_INSTALL_ROLLBACK_APPROVED=0): a previous record is removed and 'make -C native rollback' will not restore the app this replaces."
-ONOATS_INSTALL_EXPECTED_IDENTITY="$tree_hash" \
-  ONOATS_INSTALL_RELEASE_IDENTITY="$identity" \
-  ONOATS_INSTALL_SMOKE_RECEIPT="$receipt" \
-  ONOATS_INSTALL_ROLLBACK_APPROVED=0 \
-  make -C "$script_dir" install-staged
-echo "installed Onoats $version (build $build). Open ${ONOATS_INSTALL_DIR:-$HOME/Applications}/Onoats.app."
+run_install() {
+  ONOATS_INSTALL_EXPECTED_IDENTITY="$tree_hash" \
+    ONOATS_INSTALL_RELEASE_IDENTITY="$identity" \
+    ONOATS_INSTALL_SMOKE_RECEIPT="$receipt" \
+    ONOATS_INSTALL_ROLLBACK_APPROVED=0 \
+    make -C "$script_dir" install-staged
+}
+install_log=$(mktemp "${TMPDIR:-/tmp}/onoats-install.XXXXXX")
+if ! run_install 2>&1 | tee "$install_log"; then
+  # Retry once, and only for the duplicate-registration refusal.
+  if unregister_duplicates "$install_log"; then
+    run_install
+  else
+    rm -f -- "$install_log"
+    exit 1
+  fi
+fi
+rm -f -- "$install_log"
+echo "installed Onoats $version (build $build). Open $install_dir/Onoats.app."

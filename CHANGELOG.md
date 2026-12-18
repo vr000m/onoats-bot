@@ -21,6 +21,11 @@ Annotated tags exist from `v0.9.0` forward.
   - It makes the release identity, swaps `[storage].data_dir` for a throwaway directory while the smoke records (writing through a symlinked `config.toml`), then runs `install-staged` with the receipt. It refuses an unsigned bundle, a dirty git tree, a running Onoats, or a config without exactly one `data_dir` line. A leftover `config.toml.bak-smoke` from an interrupted run, or any argument, stops it before it touches anything. It edits only `[storage].data_dir`, keeps any other change you make to `config.toml` while the smoke runs, and keeps the throwaway directory if the smoke did not finish (a recorder may still be using it).
   - It installs with `ONOATS_INSTALL_ROLLBACK_APPROVED=0`, so no rollback record is published; use the rollback-capable command in `native/README.md` for that.
 
+### Fixed
+
+- **`native/release_install.sh` no longer stops over stale app copies.** When `install-staged` refuses because an old backup or a deleted build is still registered with LaunchServices, the script unregisters those entries (the files stay) and retries the install once.
+  - It never unregisters the staged bundle or the install destination, and only absolute `.app` paths named in the refusal.
+
 ## [1.8.0] - 2026-12-17
 
 ### Added
