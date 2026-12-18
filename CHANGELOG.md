@@ -62,6 +62,7 @@ Annotated tags exist from `v0.9.0` forward.
   - Every capturer stderr line (log or event) replaces control characters with spaces, so a newline in a device name can no longer forge an event line, and is written with `write(2)`, so a closed stderr pipe drops the line instead of aborting the capturer (SIGPIPE is ignored before the first stderr write).
   - While the supervisor's socket wait is extended, the status note and the timeout error now name a slow `coreaudiod` as well as the system-audio permission prompt.
   - `native/live_run_check.sh run` builds only the capturer, runs `onoats bot` with it and tees a log; `report <log>` lists which startup, rebind and stall paths that log exercised.
+  - A Start no longer dies when `coreaudiod` is slow for the first few seconds. `AudioHardwareCreateProcessTap` is retried three times 0.5 s apart as before, then with a doubling delay (capped at 4 s) until 45 s after the first attempt, instead of giving up after about 1.5 s (rc=11, "system-audio capture unavailable"). A tap that still fails after that fails the Start loudly, and the error now names the attempt count and the time spent (`TapCreateRetry`, pinned by `make -C native test-capturer-watchdog`).
 
 ## [1.7.2] - 2026-12-14
 

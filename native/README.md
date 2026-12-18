@@ -412,7 +412,9 @@ plan `## Findings` for the evidence):
   the deterministic state space and process boundary with
   `make -C native test-capturer-watchdog`.
 - **`AudioHardwareCreateProcessTap` is intermittently flaky** (instant
-  `noErr` + `kAudioObjectUnknown`) even signed — retried ×3, 500 ms apart.
+  `noErr` + `kAudioObjectUnknown`) even signed — retried ×3, 500 ms apart, then with a doubling delay
+  (capped at 4 s) until 45 s after the first attempt, because a lock-bound
+  `coreaudiod` fails every attempt in the first second (`TapCreateRetry`).
 - Full teardown on every exit path: `AudioDeviceStop` → IOProc → aggregate →
   tap; one socket closing (or `EPIPE`) tears down BOTH branches.
 

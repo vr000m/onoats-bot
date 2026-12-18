@@ -87,6 +87,14 @@ PY
 
 echo "PASS: production FrameChunker detects real process suspension"
 
+swiftc \
+  -module-cache-path "$tmp_dir/swift-module-cache" \
+  "$script_dir/onoats-capturer/Sources/TapCreateRetry.swift" \
+  "$script_dir/onoats-capturer/Tests/TapCreateRetryHarness.swift" \
+  -o "$tmp_dir/tap-retry-harness"
+"$tmp_dir/tap-retry-harness"
+echo "PASS: tap-create retry schedule"
+
 make -C "$script_dir" build/onoats-capturer >/dev/null
 python3 - "$script_dir/build/onoats-capturer" <<'PY'
 import subprocess
