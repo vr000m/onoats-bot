@@ -46,7 +46,7 @@ IMAGE_DIR = PUBLIC_DIR / "img"
 HOME_PAGE = PUBLIC_DIR / "index.html"  # shared-chrome reference
 ASSET_COPIES = {
     Path("site/public/favicon.svg"): Path("assets/brand/onoats-mark.svg"),
-    Path("site/public/img/onoats-mark-1.6.0.svg"): Path("assets/brand/onoats-mark.svg"),
+    Path("site/public/img/onoats-mark-1.8.0.svg"): Path("assets/brand/onoats-mark.svg"),
     Path("site/public/img/onoats-1.6.0-2-recording.png"): Path(
         "assets/screenshots/onoats-1.6.0-2-recording.png"
     ),

@@ -7,7 +7,7 @@ let script = URL(fileURLWithPath: #filePath)
 let siteRoot = script.deletingLastPathComponent().deletingLastPathComponent()
 let repoRoot = siteRoot.deletingLastPathComponent()
 let markURL = repoRoot.appendingPathComponent("assets/brand/onoats-mark.svg")
-let outputURL = siteRoot.appendingPathComponent("public/img/onoats-social-1.6.0.png")
+let outputURL = siteRoot.appendingPathComponent("public/img/onoats-social-1.8.0.png")
 let checking = CommandLine.arguments.dropFirst().contains("--check")
 
 let width: CGFloat = 1200

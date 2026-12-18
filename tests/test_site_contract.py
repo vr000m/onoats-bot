@@ -90,7 +90,7 @@ def test_site_errors_name_repo_relative_paths(tmp_path: Path) -> None:
         '<a href="/prompts/">Prompts</a>',
         '<a href="/prompt/">Prompts</a>',
     )
-    (public / "img/onoats-mark-1.6.0.svg").unlink()
+    (public / "img/onoats-mark-1.8.0.svg").unlink()
     (public / "_headers").unlink()
 
     errors = CHECKER.collect_errors(checkout)
@@ -144,12 +144,12 @@ def test_social_card_follows_the_home_page_metadata(tmp_path: Path) -> None:
     checkout = _copy_site_tree(tmp_path)
     home = checkout / "site/public/index.html"
     img = checkout / "site/public/img"
-    shutil.copy(img / "onoats-social-1.6.0.png", img / "onoats-social-1.7.0.png")
+    shutil.copy(img / "onoats-social-1.8.0.png", img / "onoats-social-1.7.0.png")
 
     # One advertised name, a new card file, but a renderer that still writes the old one.
     text = home.read_text(encoding="utf-8")
     home.write_text(
-        text.replace("onoats-social-1.6.0.png", "onoats-social-1.7.0.png"),
+        text.replace("onoats-social-1.8.0.png", "onoats-social-1.7.0.png"),
         encoding="utf-8",
     )
     errors = CHECKER.collect_errors(checkout)
@@ -158,7 +158,7 @@ def test_social_card_follows_the_home_page_metadata(tmp_path: Path) -> None:
     # og:image and twitter:image must name the same card.
     home.write_text(
         text.replace(
-            'name="twitter:image" content="https://onoats.dev/img/onoats-social-1.6.0.png"',
+            'name="twitter:image" content="https://onoats.dev/img/onoats-social-1.8.0.png"',
             'name="twitter:image" content="https://onoats.dev/img/onoats-social-1.7.0.png"',
         ),
         encoding="utf-8",
@@ -167,18 +167,18 @@ def test_social_card_follows_the_home_page_metadata(tmp_path: Path) -> None:
     assert any("must name one social card" in error for error in errors)
 
 
-SOCIAL = "https://onoats.dev/img/onoats-social-1.6.0.png"
+SOCIAL = "https://onoats.dev/img/onoats-social-1.8.0.png"
 SOCIAL_URL_CASES = {
     "committed": (SOCIAL, True),
-    "off-site host": ("https://evil.example/img/onoats-social-1.6.0.png", False),
+    "off-site host": ("https://evil.example/img/onoats-social-1.8.0.png", False),
     "look-alike host": (
-        "https://onoats.dev.evil.example/img/onoats-social-1.6.0.png",
+        "https://onoats.dev.evil.example/img/onoats-social-1.8.0.png",
         False,
     ),
-    "plain http": ("http://onoats.dev/img/onoats-social-1.6.0.png", False),
-    "relative": ("/img/onoats-social-1.6.0.png", False),
+    "plain http": ("http://onoats.dev/img/onoats-social-1.8.0.png", False),
+    "relative": ("/img/onoats-social-1.8.0.png", False),
     "query string": (SOCIAL + "?v=2", False),
-    "outside img": ("https://onoats.dev/onoats-social-1.6.0.png", False),
+    "outside img": ("https://onoats.dev/onoats-social-1.8.0.png", False),
 }
 
 
@@ -373,10 +373,10 @@ def test_png_size_requires_a_whole_png(case: str) -> None:
 
 def test_truncated_social_card_fails(tmp_path: Path) -> None:
     checkout = _copy_site_tree(tmp_path)
-    card = checkout / "site/public/img/onoats-social-1.6.0.png"
+    card = checkout / "site/public/img/onoats-social-1.8.0.png"
     card.write_bytes(card.read_bytes()[:4096])
     errors = CHECKER.collect_errors(checkout)
-    assert "site/public/img/onoats-social-1.6.0.png: must be a 1200x630 PNG" in errors
+    assert "site/public/img/onoats-social-1.8.0.png: must be a 1200x630 PNG" in errors
 
 
 def test_every_published_page_carries_the_shared_chrome(tmp_path: Path) -> None:
@@ -430,7 +430,7 @@ def test_assetsignore_keeps_dotfiles_off_the_site(tmp_path: Path, case: str) -> 
 
 def test_copied_asset_drift_fails(tmp_path: Path) -> None:
     checkout = _copy_site_tree(tmp_path)
-    mark = checkout / "site/public/img/onoats-mark-1.6.0.svg"
+    mark = checkout / "site/public/img/onoats-mark-1.8.0.svg"
     mark.write_text(mark.read_text(encoding="utf-8") + "\n", encoding="utf-8")
     errors = CHECKER.collect_errors(checkout)
     assert any("differs from assets/brand/onoats-mark.svg" in error for error in errors)
@@ -450,7 +450,7 @@ def test_unversioned_public_image_fails_even_when_unreferenced(
 
 def test_cache_overlap_reaches_images_in_subdirectories(tmp_path: Path) -> None:
     checkout = _copy_site_tree(tmp_path)
-    image = checkout / "site/public/img/sub/onoats-mark-1.6.0.svg"
+    image = checkout / "site/public/img/sub/onoats-mark-1.8.0.svg"
     image.parent.mkdir()
     image.write_text("<svg/>", encoding="utf-8")
     headers = checkout / "site/public/_headers"
@@ -458,12 +458,12 @@ def test_cache_overlap_reaches_images_in_subdirectories(tmp_path: Path) -> None:
     errors = CHECKER.collect_errors(checkout)
     assert errors == [
         "site/public/_headers: /img/sub/* also sets Cache-Control on"
-        " /img/sub/onoats-mark-1.6.0.svg"
+        " /img/sub/onoats-mark-1.8.0.svg"
     ]
 
 
 REFERENCE_CASES = {
-    "versioned and present": ("onoats-mark-1.6.0.svg", None),
+    "versioned and present": ("onoats-mark-1.8.0.svg", None),
     "versioned but missing": ("missing-1.0.0.png", "missing /img/missing-1.0.0.png"),
     "unversioned": ("onoats-mark.svg", "unversioned /img/onoats-mark.svg"),
 }
