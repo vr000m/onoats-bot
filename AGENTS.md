@@ -8,6 +8,8 @@ non-obvious parts; the code and `docs/` cover the rest.
 - Package manager is **`uv`**. Install: `uv sync`. Run: `uv run <cmd>`.
 - Tests: `uv run pytest`. Lint/format before every push: `uv run ruff format`
   **and** `uv run ruff check` (a PostToolUse hook formats on edit, but verify).
+  On Apple Silicon, run `uv run --locked --extra macos --extra diarization pytest`
+  to include the Whisper and diarization checks.
 - Prefer the **pipecat-context-hub MCP** tools for Pipecat framework questions
   over reading `.venv` source.
 - **Dev-plan review markers are CI-gated.** `python3 scripts/check_review_markers.py`

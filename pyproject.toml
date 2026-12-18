@@ -39,8 +39,8 @@ dependencies = [
     # and a Kyutai backend. Wire protocol stays "0.1", so the recorder's client
     # code is unchanged. 0.5.0 moves the LaunchAgents to loopback TCP (whisper
     # 9565, kyutai 9665, parakeet 9765, nemotron 9865); the library API is
-    # unchanged. 0.6.0 adds Moonshine on CPU (9965), with the same client API
-    # and commit-oriented wire protocol. Keep upgrades within the 0.6 series.
+    # unchanged. 0.6.0 added Moonshine on CPU (9965). The 0.7 series keeps
+    # the same client API and commit-oriented wire protocol.
     "pipecat-local-stt-server>=0.7.0,<0.8",
     "websockets>=13.0",
     # Imported directly by stt/diarization_timeline.py (and the feeder). It is
