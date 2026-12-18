@@ -122,6 +122,9 @@ class DiarizationLabeler(FrameProcessor):
         self._in_flight: _Pending | None = None
         #: Unlabelled lines by reason code (see ``label_for_reason``).
         self.unlabelled_reasons: dict[str, int] = {}
+        #: Lines labelled, and unlabelled lines of at most two words.
+        self.labelled_lines = 0
+        self.unlabelled_short = 0
 
     # ------------------------------------------------------------- frame entry
 
@@ -155,8 +158,11 @@ class DiarizationLabeler(FrameProcessor):
         await super().cleanup()
         await self._release_on_cleanup()
         if self.unlabelled_reasons:
+            total = sum(self.unlabelled_reasons.values())
             logger.info(
-                "DiarizationLabeler: lines left unlabelled by reason: "
+                f"DiarizationLabeler: {total} line(s) unlabelled "
+                f"({self.unlabelled_short} of them 1-2 words), "
+                f"{self.labelled_lines} labelled; by reason: "
                 + ", ".join(
                     f"{k}={v}" for k, v in sorted(self.unlabelled_reasons.items())
                 )
@@ -386,18 +392,30 @@ class DiarizationLabeler(FrameProcessor):
                 logger.warning(f"DiarizationLabeler: label_for failed: {exc!r}")
                 label, why = None, None
             if label is None and why is not None:
-                self._note_unlabelled(why, entry.frame)
+                self._note_unlabelled(why, entry)
             if label is not None:
+                self.labelled_lines += 1
                 entry.frame.onoats_speakers = list(label.speakers)
                 entry.frame.onoats_overlap = bool(label.overlap)
         await self.push_frame(entry.frame, entry.direction)
 
-    def _note_unlabelled(self, why: str, frame: TranscriptionFrame) -> None:
-        """Count and DEBUG-log why a line went out unlabelled (no transcript text)."""
+    def _note_unlabelled(self, why: str, entry: _Pending) -> None:
+        """Count and DEBUG-log why a line went out unlabelled (no transcript text).
+
+        ``at_deadline`` says the frame was released because its hold ran out
+        (coverage may simply not have arrived yet), not because coverage was
+        complete and the policy declined it.
+        """
         code = why.split(":", 1)[0]
         self.unlabelled_reasons[code] = self.unlabelled_reasons.get(code, 0) + 1
-        words = len((getattr(frame, "text", "") or "").split())
-        logger.debug(f"DiarizationLabeler: unlabelled ({words} word(s)) {why}")
+        words = len((getattr(entry.frame, "text", "") or "").split())
+        if words <= 2:
+            self.unlabelled_short += 1
+        at_deadline = self._now() >= entry.deadline
+        logger.debug(
+            f"DiarizationLabeler: unlabelled ({words} word(s)) {why} "
+            f"at_deadline={at_deadline}"
+        )
 
     def _has_held(self) -> bool:
         """True while any frame is held (in flight or pending)."""

@@ -986,7 +986,7 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
 - **An unlabelled line says why.** `label_for_reason` is the one owner of the policy
   above and returns `(label, why)`; `label_for` is its label half. The labeler logs
   `why` (counts and scores only, never transcript text) at DEBUG per line and a
-  per-code total at INFO in `cleanup()`. Change the policy there, not in a caller.
+  session total at INFO in `cleanup()` (unlabelled, of them 1-2 words, labelled, per code). Change the policy there, not in a caller.
   Pinned by `tests/test_diarization_timeline.py` and `tests/test_diarization_labeler.py`.
 - **The `me` branch is structurally untouched.** Nothing is inserted in
   `mic_arm`; `stamp_segment_samples` is only set on the system STT. Pinned by

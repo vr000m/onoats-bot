@@ -247,6 +247,15 @@ def test_label_for_reason_no_active_frames_and_margin(tl):
     t2.record(0, arr)
     label, why = t2.label_for_reason(0, end)
     assert label is None and why.startswith("margin:") and "lead=" in why
+    assert "active=" in why
+
+
+def test_label_for_reason_bad_rows_when_a_slot_is_beyond_the_model(tl):
+    small = DiarizationTimeline()
+    small.set_slot_count(2)
+    small.record(0, probs(frames(1), s0=ON, s3=ON))  # slot 3 cannot be mapped
+    label, why = small.label_for_reason(0, seconds(1))
+    assert label is None and why == "bad_rows: window=1000ms"
 
 
 def test_label_for_reason_is_none_for_a_labelled_window_and_matches_label_for(tl):

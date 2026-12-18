@@ -315,7 +315,12 @@ def test_unlabelled_line_is_counted_and_logged_without_its_text(monkeypatch):
     lines = [m for m in seen if "unlabelled (3 word(s)) low_coverage" in m]
     assert lines, seen
     assert not any("secret" in m for m in seen)
-    assert any("lines left unlabelled by reason: low_coverage=1" in m for m in seen)
+    assert any("at_deadline=" in m for m in seen)
+    assert any(
+        "1 line(s) unlabelled (0 of them 1-2 words), 0 labelled; by reason: "
+        "low_coverage=1" in m
+        for m in seen
+    )
 
 
 def test_vad_frame_reaches_downstream_before_held_transcription(monkeypatch):

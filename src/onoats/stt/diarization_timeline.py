@@ -1208,7 +1208,10 @@ class DiarizationTimeline:
         if top not in candidates and len(ranked) > 1:
             lead = float(scores[top]) - float(scores[ranked[1]])
             if lead < DOMINANT_MARGIN:
-                return None, f"margin: window={ms}ms lead={lead:.2f}"
+                return None, (
+                    f"margin: window={ms}ms lead={lead:.2f} "
+                    f"active={n_active_frames}/{rows.shape[0]}"
+                )
         return Label([f"S{label_number(top)}"], False), None
 
     # ---------------------------------------------------------------- internal
