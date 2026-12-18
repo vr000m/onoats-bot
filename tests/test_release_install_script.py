@@ -260,3 +260,54 @@ def test_crlf_lines_other_than_data_dir_survive_an_edit_during_the_smoke(short_t
     assert "edits made during the smoke were kept" in out
     assert config.read_bytes() == text + b"[extra]\nkey = 1\n"
     assert not Path(str(config) + ".bak-smoke").exists()
+
+
+def _duplicates(short_tmp: Path, line: str, install_dir: Path) -> list[str]:
+    log = short_tmp / "install.log"
+    log.write_text(line + "\n")
+    stub = short_tmp / "lsregister"
+    calls = short_tmp / "calls"
+    stub.write_text(f'#!/bin/sh\necho "$@" >> "{calls}"\n')
+    stub.chmod(0o755)
+    home = short_tmp / "h"
+    home.mkdir(exist_ok=True)
+    env = {
+        **_env(home, home / "config.toml"),
+        "ONOATS_LSREGISTER": str(stub),
+        "ONOATS_INSTALL_DIR": str(install_dir),
+    }
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "--selftest-duplicates", str(log)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    return calls.read_text().split("\n")[:-1] if calls.exists() else []
+
+
+def test_stale_copies_are_unregistered_but_never_the_destination_or_staged(short_tmp):
+    dest = short_tmp / "Applications"
+    staged = SCRIPT.parent / "Onoats.app"
+    line = (
+        "\u2717 duplicate LaunchServices bundle registration: "
+        f"/old/backup/Onoats-1.7.1.app, {dest}/Onoats.app, {staged}, /gone/wt/Onoats.app"
+    )
+    calls = _duplicates(short_tmp, line, dest)
+    assert calls == ["-u /old/backup/Onoats-1.7.1.app", "-u /gone/wt/Onoats.app"]
+
+
+def test_nothing_is_unregistered_without_the_duplicate_refusal(short_tmp):
+    calls = _duplicates(
+        short_tmp, "\u2717 some other install failure: /x/Onoats.app", short_tmp
+    )
+    assert calls == []
+
+
+def test_only_absolute_app_bundles_are_ever_unregistered(short_tmp):
+    line = (
+        "duplicate LaunchServices bundle registration: /a/not-an-app, /b/Real.app, "
+        "/c/dir.app/../etc"
+    )
+    assert _duplicates(short_tmp, line, short_tmp) == ["-u /b/Real.app"]

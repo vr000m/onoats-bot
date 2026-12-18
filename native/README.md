@@ -222,7 +222,8 @@ internals behind that surface:
   restores your `data_dir` (also on failure or Ctrl-C, keeping any other edit
   you make meanwhile) and installs with the receipt. If the smoke does not
   finish, the throwaway directory is kept, because a recorder may still be
-  using it. You still quit Onoats first and speak when the smoke prompts. Your
+  using it. If `install-staged` refuses over stale registered copies of the app,
+  the script unregisters them (LaunchServices only, no files) and retries once. You still quit Onoats first and speak when the smoke prompts. Your
   `config.toml` needs exactly one `[storage].data_dir` line, and the script
   takes no arguments. It installs with `ONOATS_INSTALL_ROLLBACK_APPROVED=0`, so it
   publishes no rollback record (and removes a previous one): use the
