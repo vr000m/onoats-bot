@@ -152,7 +152,9 @@ def test_a_signal_while_swapped_restores_the_config(short_tmp, sig, rc):
     assert "config restored" in out
     assert config.read_text() == CONFIG
     assert not Path(str(config) + ".bak-smoke").exists()
-    assert not list(home.glob("onoats-smoke.*"))
+    # The smoke was in flight: its directory may hold a live recorder's files.
+    assert len(list(home.glob("onoats-smoke.*"))) == 1
+    assert "smoke directory kept" in err
 
 
 def test_repeated_ctrl_c_cannot_interrupt_the_restore(short_tmp):
@@ -181,4 +183,68 @@ def test_repeated_ctrl_c_cannot_interrupt_the_restore(short_tmp):
             proc.wait()
     assert config.read_text() == CONFIG
     assert not Path(str(config) + ".bak-smoke").exists()
+
+
+def _hold(home: Path, config: Path, *extra: str) -> subprocess.Popen[str]:
+    proc = subprocess.Popen(
+        ["bash", str(SCRIPT), "--selftest-config", "hold", *extra],
+        env=_env(home, config),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        if "SELFTEST_SWAPPED" in line:
+            break
+    return proc
+
+
+def test_a_data_dir_in_another_table_is_not_the_storage_key(short_tmp):
+    original = '[other]\ndata_dir = "/not/storage"\n\n[stt]\nservice = "websocket"\n'
+    home, config = _setup(short_tmp, original)
+    result = _run(home, config)
+    assert result.returncode != 0
+    assert "[storage] data_dir" in result.stderr
+    assert config.read_text() == original
+    assert not Path(str(config) + ".bak-smoke").exists()
     assert not list(home.glob("onoats-smoke.*"))
+
+
+def test_only_the_storage_data_dir_is_swapped_and_restored(short_tmp):
+    text = (
+        '[other]\ndata_dir = "/not/storage"\n\n[storage]\ndata_dir = "/real"  # keep\n'
+    )
+    home, config = _setup(short_tmp, text)
+    proc = _hold(home, config)
+    swapped = config.read_text()
+    out, err = proc.communicate("\n", timeout=30)
+    assert 'data_dir = "/not/storage"' in swapped
+    assert 'data_dir = "/real"' not in swapped
+    assert proc.returncode == 0, err
+    assert config.read_text() == text
+
+
+def test_a_second_concurrent_run_cannot_take_the_backup(short_tmp):
+    home, config = _setup(short_tmp)
+    first = _hold(home, config)
+    swapped = config.read_text()
+    second = _run(home, config)
+    assert second.returncode != 0
+    assert "already exists" in second.stderr
+    assert config.read_text() == swapped  # the loser touched nothing
+    out, err = first.communicate("\n", timeout=30)
+    assert first.returncode == 0, err
+    assert config.read_text() == CONFIG
+    assert not Path(str(config) + ".bak-smoke").exists()
+
+
+def test_an_edit_made_during_the_smoke_is_kept_and_only_data_dir_returns(short_tmp):
+    home, config = _setup(short_tmp)
+    proc = _hold(home, config, "edit")
+    out, err = proc.communicate("\n", timeout=30)
+    assert proc.returncode == 0, err
+    assert "edits made during the smoke were kept" in out
+    assert config.read_text() == CONFIG + "[extra]\nkey = 1\n"
+    assert not Path(str(config) + ".bak-smoke").exists()

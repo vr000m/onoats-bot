@@ -11,7 +11,11 @@
 # You speak when the smoke prompts. Quit Onoats first; the smoke refuses to
 # start while it runs. The install is `ONOATS_INSTALL_ROLLBACK_APPROVED=0`: it
 # publishes no rollback record (see native/README.md for the rollback-capable
-# command). `--selftest-config [hold]` runs only the config swap/restore (no
+# command). The config backup is reserved exclusively (a concurrent run is
+# refused), only `[storage].data_dir` is edited and put back (an edit made during
+# the smoke is kept), and the smoke directory is deleted only after the smoke
+# finished: an unfinished one may hold a live recorder's files, so it is kept.
+# `--selftest-config [hold]` runs only the config swap/restore (no
 # app, no git, no smoke; `hold` waits for a signal or EOF on stdin first) and
 # is what tests/test_release_install_script.py drives. The script takes no
 # other arguments.
@@ -28,6 +32,10 @@ identity="${TMPDIR:-/tmp}/onoats-release-identity.json"
 receipt="${TMPDIR:-/tmp}/onoats-smoke-receipt.json"
 smoke_dir=""
 config_swapped=0
+backup_reserved=0
+swapped_sum=""
+smoke_started=0
+smoke_ok=0
 
 die() { echo "release_install: $*" >&2; exit 1; }
 
@@ -37,13 +45,108 @@ if [ "$#" -gt 0 ] && [ "$1" != "--selftest-config" ]; then
   die "unknown argument '$1': this script takes no arguments (see the comment at the top)"
 fi
 
+sum_file() {
+  if command -v shasum >/dev/null 2>&1; then shasum -a 256 < "$1" | cut -d' ' -f1
+  else sha256sum < "$1" | cut -d' ' -f1; fi
+}
+
+# Section-aware edits of [storage].data_dir. The app reads that one key, so a
+# data_dir line in another table must neither count nor be touched.
+#   swap   PATH NEW            point [storage].data_dir at NEW
+#   unswap PATH BACKUP NEW     put BACKUP's [storage].data_dir line back, only
+#                              if the config still holds NEW there
+# Both re-read the result (tomllib too where Python has it) and fail if the
+# effective value is not the intended one.
+edit_data_dir() {
+  python3 - "$@" <<'PY'
+import os, re, sys, tempfile
+
+HEADER = re.compile(r'^\s*(\[\[?)\s*([A-Za-z0-9_."\' -]+?)\s*\]\]?\s*(#.*)?$')
+KEY = re.compile(r'^(\s*data_dir\s*=\s*)')
+
+
+def storage_lines(lines):
+    section, hits = None, []
+    for i, line in enumerate(lines):
+        m = HEADER.match(line.rstrip("\r\n"))
+        if m:
+            section = m.group(2).replace(" ", "") if m.group(1) == "[" else None
+        elif section == "storage" and KEY.match(line):
+            hits.append(i)
+    return hits
+
+
+def one(lines, path):
+    hits = storage_lines(lines)
+    if len(hits) != 1:
+        sys.exit("expected exactly one [storage] data_dir line in " + path)
+    return hits[0]
+
+
+def quoted(value):
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def eol(line):
+    return line[len(line.rstrip("\r\n")):]
+
+
+def effective(text):
+    try:
+        import tomllib
+    except ImportError:
+        return None
+    return tomllib.loads(text).get("storage", {}).get("data_dir")
+
+
+mode = sys.argv[1]
+path = os.path.realpath(sys.argv[2])
+lines = open(path, encoding="utf-8").read().splitlines(keepends=True)
+idx = one(lines, path)
+if mode == "swap":
+    new = sys.argv[3]
+    lines[idx] = KEY.match(lines[idx]).group(1) + quoted(new) + eol(lines[idx])
+    want = new
+elif mode == "unswap":
+    backup, smoke = os.path.realpath(sys.argv[3]), sys.argv[4]
+    if quoted(smoke) not in lines[idx]:
+        sys.exit("[storage] data_dir no longer names the smoke directory")
+    blines = open(backup, encoding="utf-8").read().splitlines(keepends=True)
+    orig = blines[one(blines, backup)]
+    lines[idx] = orig if eol(orig) else orig + eol(lines[idx])
+    want = effective("".join(blines))
+else:
+    sys.exit("bad mode " + mode)
+out = "".join(lines)
+got = effective(out)
+if got is not None and got != want:
+    sys.exit("effective [storage].data_dir is %r, expected %r" % (got, want))
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    fh.write(out)
+os.chmod(tmp, os.stat(path).st_mode & 0o777)
+os.replace(tmp, path)
+PY
+}
+
 restore_config() {
   [ "$config_swapped" = 1 ] || return 0
-  cp -p "$backup" "$config" || { echo "release_install: FAILED to restore $config; backup kept at $backup" >&2; return 1; }
-  cmp -s "$backup" "$config" || { echo "release_install: restored config differs from backup $backup" >&2; return 1; }
+  if [ "$(sum_file "$config")" = "$swapped_sum" ]; then
+    cp -p "$backup" "$config" || { echo "release_install: FAILED to restore $config; backup kept at $backup" >&2; return 1; }
+    cmp -s "$backup" "$config" || { echo "release_install: restored config differs from backup $backup" >&2; return 1; }
+    echo "config restored: $config"
+  else
+    # Settings or an editor changed the file while the smoke ran: keep that
+    # edit and put back only the one line this script changed.
+    if edit_data_dir unswap "$config" "$backup" "$smoke_dir"; then
+      echo "config restored: $config (edits made during the smoke were kept; only data_dir was put back)"
+    else
+      echo "release_install: $config changed during the smoke and data_dir could not be put back. Your original is kept at $backup; fix data_dir by hand." >&2
+      return 1
+    fi
+  fi
   rm -f -- "$backup"
   config_swapped=0
-  echo "config restored: $config"
 }
 
 cleanup() {
@@ -52,8 +155,16 @@ cleanup() {
   trap - EXIT
   trap '' INT TERM HUP
   restore_config || rc=1
+  # We own the backup file from reservation to restore; drop an unused one.
+  if [ "$backup_reserved" = 1 ] && [ "$config_swapped" = 0 ] && [ ! -s "$backup" ]; then rm -f -- "$backup"; fi
   if [ -n "$smoke_dir" ] && [ -d "$smoke_dir" ]; then
-    case "$smoke_dir" in "$HOME"/onoats-smoke.*) rm -rf -- "$smoke_dir" ;; esac
+    if [ "$smoke_started" = 1 ] && [ "$smoke_ok" != 1 ]; then
+      # An unfinished smoke can leave a recorder running here (its transcript,
+      # control socket, pid and lock): never delete a live recorder's files.
+      echo "release_install: smoke directory kept: $smoke_dir (the smoke did not finish; delete it once no Onoats is running)" >&2
+    else
+      case "$smoke_dir" in "$HOME"/onoats-smoke.*) rm -rf -- "$smoke_dir" ;; esac
+    fi
   fi
   exit "$rc"
 }
@@ -63,29 +174,21 @@ trap 'exit 143' TERM HUP
 
 swap_config() {
   [ -f "$config" ] || die "no config at $config"
-  [ ! -e "$backup" ] || die "$backup already exists: a previous run did not restore your config. Compare it with $config, restore it by hand, delete the backup, then retry."
   case "$HOME" in /*) ;; *) die "HOME must be absolute" ;; esac
+  # Reserve the backup exclusively (noclobber) BEFORE anything else: of two
+  # concurrent runs exactly one gets it, and it is held until the restore.
+  if ! ( set -C; : > "$backup" ) 2>/dev/null; then
+    die "$backup already exists: a previous or concurrent run owns it. Compare it with $config, restore by hand, delete the backup, then retry."
+  fi
+  backup_reserved=1
   smoke_dir=$(mktemp -d "$HOME/onoats-smoke.XXXXXX")
   [ "$(( $(printf %s "$smoke_dir" | wc -c) ))" -le 75 ] || die "smoke directory path longer than 75 bytes (control socket limit): $smoke_dir"
   cp -p "$config" "$backup"
+  cmp -s "$config" "$backup" || die "backup copy of $config does not match it"
   config_swapped=1
-  python3 - "$config" "$smoke_dir" <<'PY'
-import os, re, sys, tempfile
-# A dotfile manager often links config.toml: replace the file behind the link,
-# never the link itself, or the restore (cp, which writes through) cannot put
-# the link back.
-path, new = os.path.realpath(sys.argv[1]), sys.argv[2]
-text = open(path, encoding="utf-8").read()
-pattern = re.compile(r'(?m)^(data_dir\s*=\s*).*$')
-if len(pattern.findall(text)) != 1:
-    sys.exit("expected exactly one data_dir line in " + path)
-out = pattern.sub(lambda m: m.group(1) + '"' + new.replace("\\", "\\\\").replace('"', '\\"') + '"', text)
-fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
-with os.fdopen(fd, "w", encoding="utf-8") as fh:
-    fh.write(out)
-os.chmod(tmp, os.stat(path).st_mode & 0o777)
-os.replace(tmp, path)
-PY
+  swapped_sum=$(sum_file "$config")
+  edit_data_dir swap "$config" "$smoke_dir"
+  swapped_sum=$(sum_file "$config")
   echo "config data_dir -> $smoke_dir (backup: $backup)"
 }
 
@@ -93,7 +196,13 @@ if [ "${1:-}" = "--selftest-config" ]; then
   swap_config
   grep -q "^data_dir *= *\"$smoke_dir\"" "$config" || die "selftest: data_dir not swapped"
   echo "SELFTEST_SWAPPED"
-  if [ "${2:-}" = "hold" ]; then read -r _ || true; fi
+  if [ "${2:-}" = "hold" ]; then
+    smoke_started=1
+    read -r _ || true
+    # SELFTEST_EDIT: simulate Settings editing another key mid-smoke
+    if [ "${3:-}" = "edit" ]; then printf '[extra]\nkey = 1\n' >> "$config"; fi
+    smoke_ok=1
+  fi
   exit 0
 fi
 
@@ -117,9 +226,11 @@ python3 "$script_dir/install_staged.py" release-identity "$app" --cli-git-identi
 # ---- smoke (config swapped only for this block) -------------------------
 swap_config
 echo "Speak when the smoke prompts."
+smoke_started=1
 python3 "$script_dir/installed_recording_smoke.py" \
   --app "$app" --data-dir "$smoke_dir" \
   --release-identity "$identity" --smoke-receipt "$receipt"
+smoke_ok=1
 restore_config
 
 # ---- install ------------------------------------------------------------
