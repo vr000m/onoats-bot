@@ -99,9 +99,16 @@ def effective(text):
     return tomllib.loads(text).get("storage", {}).get("data_dir")
 
 
+def read_lines(name):
+    # newline="" keeps CRLF as written, and TOML ends a line at LF only (not at
+    # str.splitlines' extra separators), so every other line stays byte-identical.
+    with open(name, encoding="utf-8", newline="") as fh:
+        return re.findall(r"[^\n]*\n|[^\n]+", fh.read())
+
+
 mode = sys.argv[1]
 path = os.path.realpath(sys.argv[2])
-lines = open(path, encoding="utf-8").read().splitlines(keepends=True)
+lines = read_lines(path)
 idx = one(lines, path)
 if mode == "swap":
     new = sys.argv[3]
@@ -111,7 +118,7 @@ elif mode == "unswap":
     backup, smoke = os.path.realpath(sys.argv[3]), sys.argv[4]
     if quoted(smoke) not in lines[idx]:
         sys.exit("[storage] data_dir no longer names the smoke directory")
-    blines = open(backup, encoding="utf-8").read().splitlines(keepends=True)
+    blines = read_lines(backup)
     orig = blines[one(blines, backup)]
     lines[idx] = orig if eol(orig) else orig + eol(lines[idx])
     want = effective("".join(blines))
@@ -122,7 +129,7 @@ got = effective(out)
 if got is not None and got != want:
     sys.exit("effective [storage].data_dir is %r, expected %r" % (got, want))
 fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
-with os.fdopen(fd, "w", encoding="utf-8") as fh:
+with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
     fh.write(out)
 os.chmod(tmp, os.stat(path).st_mode & 0o777)
 os.replace(tmp, path)
@@ -152,11 +159,17 @@ restore_config() {
 cleanup() {
   local rc=$?
   # Ignore, not reset: a second Ctrl-C during the restore must not kill it.
-  trap - EXIT
+  # Ignore BEFORE dropping the EXIT trap: a signal in between would re-run
+  # `exit` with no EXIT trap left and skip the restore.
   trap '' INT TERM HUP
+  trap - EXIT
   restore_config || rc=1
-  # We own the backup file from reservation to restore; drop an unused one.
-  if [ "$backup_reserved" = 1 ] && [ "$config_swapped" = 0 ] && [ ! -s "$backup" ]; then rm -f -- "$backup"; fi
+  # We own the backup file from reservation to restore. config_swapped is set
+  # before the first edit and cleared only by a finished restore, so 0 here
+  # means the config was never edited (or is already put back): drop the
+  # backup, including a partial or just-copied one a signal or a failed copy
+  # left behind, which would otherwise refuse every later run.
+  if [ "$backup_reserved" = 1 ] && [ "$config_swapped" = 0 ]; then rm -f -- "$backup"; fi
   if [ -n "$smoke_dir" ] && [ -d "$smoke_dir" ]; then
     if [ "$smoke_started" = 1 ] && [ "$smoke_ok" != 1 ]; then
       # An unfinished smoke can leave a recorder running here (its transcript,
@@ -177,7 +190,7 @@ swap_config() {
   case "$HOME" in /*) ;; *) die "HOME must be absolute" ;; esac
   # Reserve the backup exclusively (noclobber) BEFORE anything else: of two
   # concurrent runs exactly one gets it, and it is held until the restore.
-  if ! ( set -C; : > "$backup" ) 2>/dev/null; then
+  if ! ( umask 077; set -C; : > "$backup" ) 2>/dev/null; then
     die "$backup already exists: a previous or concurrent run owns it. Compare it with $config, restore by hand, delete the backup, then retry."
   fi
   backup_reserved=1
@@ -240,4 +253,4 @@ ONOATS_INSTALL_EXPECTED_IDENTITY="$tree_hash" \
   ONOATS_INSTALL_SMOKE_RECEIPT="$receipt" \
   ONOATS_INSTALL_ROLLBACK_APPROVED=0 \
   make -C "$script_dir" install-staged
-echo "installed Onoats $version (build $build). Open ~/Applications/Onoats.app."
+echo "installed Onoats $version (build $build). Open ${ONOATS_INSTALL_DIR:-$HOME/Applications}/Onoats.app."

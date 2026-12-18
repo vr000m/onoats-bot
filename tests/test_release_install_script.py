@@ -248,3 +248,15 @@ def test_an_edit_made_during_the_smoke_is_kept_and_only_data_dir_returns(short_t
     assert "edits made during the smoke were kept" in out
     assert config.read_text() == CONFIG + "[extra]\nkey = 1\n"
     assert not Path(str(config) + ".bak-smoke").exists()
+
+
+def test_crlf_lines_other_than_data_dir_survive_an_edit_during_the_smoke(short_tmp):
+    text = b'[storage]\r\ndata_dir = "/real"  # keep\r\n\r\n[stt]\r\nservice = "websocket"\r\n'
+    home, config = _setup(short_tmp)
+    config.write_bytes(text)
+    proc = _hold(home, config, "edit")
+    out, err = proc.communicate("\n", timeout=30)
+    assert proc.returncode == 0, err
+    assert "edits made during the smoke were kept" in out
+    assert config.read_bytes() == text + b"[extra]\nkey = 1\n"
+    assert not Path(str(config) + ".bak-smoke").exists()
