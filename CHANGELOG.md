@@ -15,20 +15,13 @@ Annotated tags exist from `v0.9.0` forward.
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-17
+
 ### Added
 
 - **`onoats status --json [--app-view]`**: one machine-readable object with the effective data root (CLI rule and Onoats.app rule, with sources and `agree`), config path, category set, STT service and endpoint, recorder liveness, status-file and newest-session mtimes, warning branches, onoats version and `commit_id`. Exits 0 with problems listed in `errors`. `--app-view` resolves values as Onoats.app launched by launchd would, from an empty environment plus a fixed `launchctl getenv` allowlist. Versioned contract: [`docs/status-json-contract.md`](docs/status-json-contract.md) (`schema_version` 1, independent of the status-file schema). `recorder.stopped_at` and each branch's `warning_at` carry the times below (`null` when the status file has none). The human `onoats status` output is unchanged.
 - `status.parse_warning_branches`, a public wrapper over the warning-grammar parser.
 - `status --json` never prints a credential: the `STT_WS_TOKEN` value is masked in warning and error text, and a URI placed in a socket or host setting is redacted.
-
-### Fixed
-
-- A warning left in the status file by a stopped run can now be told apart from a live one. The status file gains two optional fields, with no schema bump: `warning_at` (per branch, when its message was set or last changed; an unchanged re-set keeps the original time) and `stopped_at` (when the run first stopped; a supervisor verdict stamped later does not move it). `warning` still survives a stop. Older readers ignore the new keys, and a record without them reads as empty.
-- `[tuning].audio_heartbeat_sec` and `ONOATS_AUDIO_HEARTBEAT_SEC` now set the audio-heartbeat threshold. Before, only the bare `AUDIO_HEARTBEAT_SEC` was read, so the config key had no effect and warnings fired at 120 s whatever it said. Precedence is `ONOATS_AUDIO_HEARTBEAT_SEC` > `AUDIO_HEARTBEAT_SEC` > config > 120 s. `0` (what `onoats init` writes) still means "use 120 s" and does not disable the heartbeat; a bare `AUDIO_HEARTBEAT_SEC` of `<= 0` no longer logs a warning.
-- **`[tuning].silence_timeout_sec` and `[tuning].segment_hint_threshold` now work.** The recorder used to ignore both keys and read only the `SILENCE_TIMEOUT_SEC` and `SEGMENT_HINT_THRESHOLD` environment variables, so editing them in `config.toml` changed nothing. They now apply, and the environment variables still win.
-  - `segment_hint_threshold` is the gap that writes a `silence_gap` hint into the transcript. It follows the silence timeout's rules: environment, then config, then 120 s, with `runtime.resolve_segment_hint_threshold` and both entrypoints reading the `RecorderSessionConfig` snapshot. `audio_heartbeat_sec` was wired earlier, so no `[tuning]` key is inert now.
-  - Order is `SILENCE_TIMEOUT_SEC`, then `[tuning].silence_timeout_sec`, then 300 s, read once at Start through `RecorderSessionConfig` by both recorder entrypoints (`runtime.resolve_silence_timeout_sec`). A number that is not finite or not above zero logs one warning and the default applies; text that is not a number, a boolean, or a `[tuning]` that is not a table uses the default without a warning.
-  - A config written by an older `onoats init` holds `silence_timeout_sec = 300.0` and `segment_hint_threshold = 120.0`, the same as the defaults, so existing installs see no change unless they edited a key or ran `onoats init` with one of the variables exported (an older rerun copied the environment's value into the file; it no longer does, `init._file_silence_timeout_sec`).
 
 ### Changed
 
@@ -39,6 +32,13 @@ Annotated tags exist from `v0.9.0` forward.
 - **Refreshed the speech-to-text dependencies.** The repository lockfile now uses Pipecat 1.18.0 and the local STT client from pipecat-local-stt-server 0.7.2.
 
 ### Fixed
+
+- A warning left in the status file by a stopped run can now be told apart from a live one. The status file gains two optional fields, with no schema bump: `warning_at` (per branch, when its message was set or last changed; an unchanged re-set keeps the original time) and `stopped_at` (when the run first stopped; a supervisor verdict stamped later does not move it). `warning` still survives a stop. Older readers ignore the new keys, and a record without them reads as empty.
+- `[tuning].audio_heartbeat_sec` and `ONOATS_AUDIO_HEARTBEAT_SEC` now set the audio-heartbeat threshold. Before, only the bare `AUDIO_HEARTBEAT_SEC` was read, so the config key had no effect and warnings fired at 120 s whatever it said. Precedence is `ONOATS_AUDIO_HEARTBEAT_SEC` > `AUDIO_HEARTBEAT_SEC` > config > 120 s. `0` (what `onoats init` writes) still means "use 120 s" and does not disable the heartbeat; a bare `AUDIO_HEARTBEAT_SEC` of `<= 0` no longer logs a warning.
+- **`[tuning].silence_timeout_sec` and `[tuning].segment_hint_threshold` now work.** The recorder used to ignore both keys and read only the `SILENCE_TIMEOUT_SEC` and `SEGMENT_HINT_THRESHOLD` environment variables, so editing them in `config.toml` changed nothing. They now apply, and the environment variables still win.
+  - `segment_hint_threshold` is the gap that writes a `silence_gap` hint into the transcript. It follows the silence timeout's rules: environment, then config, then 120 s, with `runtime.resolve_segment_hint_threshold` and both entrypoints reading the `RecorderSessionConfig` snapshot. `audio_heartbeat_sec` was wired earlier, so no `[tuning]` key is inert now.
+  - Order is `SILENCE_TIMEOUT_SEC`, then `[tuning].silence_timeout_sec`, then 300 s, read once at Start through `RecorderSessionConfig` by both recorder entrypoints (`runtime.resolve_silence_timeout_sec`). A number that is not finite or not above zero logs one warning and the default applies; text that is not a number, a boolean, or a `[tuning]` that is not a table uses the default without a warning.
+  - A config written by an older `onoats init` holds `silence_timeout_sec = 300.0` and `segment_hint_threshold = 120.0`, the same as the defaults, so existing installs see no change unless they edited a key or ran `onoats init` with one of the variables exported (an older rerun copied the environment's value into the file; it no longer does, `init._file_silence_timeout_sec`).
 
 - **The menu bar no longer freezes when macOS audio is slow.** Picking a microphone now takes effect before a recording starts, and Settings warns when macOS microphone access is off for Onoats.
   - `RecorderModel` read the default input, default output and the full input-device list on the main actor every second, so one slow `coreaudiod` reply (3-8 s observed on macOS 27) stalled the menu click, and the polling added load while the capturer was starting.

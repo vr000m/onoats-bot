@@ -99,6 +99,9 @@ tag time by `scripts/release_check.sh vX.Y.Z <commit>` (run before pushing
 any release tag). That pre-tag gate also runs the macOS-only capturer heartbeat
 suite, including real STOP/CONT against the production `FrameChunker`; it fails
 on non-macOS rather than silently skipping the native contract.
+Increment the numeric `CFBundleVersion` in the same release commit for each
+distributed macOS build. Settings shows this build number alongside the release
+version.
 
 Releasing to PyPI (v1.1.0+): pushing a `v*` tag triggers
 `.github/workflows/release.yml` — full suite + two guards (tag must equal
