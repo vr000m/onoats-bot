@@ -9,14 +9,20 @@
 # points [storage].data_dir at one for the run and ALWAYS puts the config back
 # (EXIT/INT/TERM/HUP trap), then installs the same bundle with the receipt.
 # You speak when the smoke prompts. Quit Onoats first; the smoke refuses to
-# start while it runs. `--selftest-config` runs only the config swap/restore
-# (no app, no git, no smoke) and is what tests/test_release_install_script.py
-# drives.
+# start while it runs. The install is `ONOATS_INSTALL_ROLLBACK_APPROVED=0`: it
+# publishes no rollback record (see native/README.md for the rollback-capable
+# command). `--selftest-config [hold]` runs only the config swap/restore (no
+# app, no git, no smoke; `hold` waits for a signal or EOF on stdin first) and
+# is what tests/test_release_install_script.py drives. The script takes no
+# other arguments.
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
 repo_root=$(cd "$script_dir/.." && pwd)
-config="${ONOATS_CONFIG_PATH:-$HOME/.config/onoats/config.toml}"
+# The app reads ~/.config/onoats/config.toml and nothing else, so only the
+# self-test may point the swap at another file.
+config="$HOME/.config/onoats/config.toml"
+if [ "${1:-}" = "--selftest-config" ]; then config="${ONOATS_CONFIG_PATH:-$config}"; fi
 backup="$config.bak-smoke"
 identity="${TMPDIR:-/tmp}/onoats-release-identity.json"
 receipt="${TMPDIR:-/tmp}/onoats-smoke-receipt.json"
@@ -24,6 +30,12 @@ smoke_dir=""
 config_swapped=0
 
 die() { echo "release_install: $*" >&2; exit 1; }
+
+# An unknown argument (--help, --dry-run) must never fall through to a real
+# smoke and install.
+if [ "$#" -gt 0 ] && [ "$1" != "--selftest-config" ]; then
+  die "unknown argument '$1': this script takes no arguments (see the comment at the top)"
+fi
 
 restore_config() {
   [ "$config_swapped" = 1 ] || return 0
@@ -36,7 +48,9 @@ restore_config() {
 
 cleanup() {
   local rc=$?
-  trap - EXIT INT TERM HUP
+  # Ignore, not reset: a second Ctrl-C during the restore must not kill it.
+  trap - EXIT
+  trap '' INT TERM HUP
   restore_config || rc=1
   if [ -n "$smoke_dir" ] && [ -d "$smoke_dir" ]; then
     case "$smoke_dir" in "$HOME"/onoats-smoke.*) rm -rf -- "$smoke_dir" ;; esac
@@ -52,12 +66,15 @@ swap_config() {
   [ ! -e "$backup" ] || die "$backup already exists: a previous run did not restore your config. Compare it with $config, restore it by hand, delete the backup, then retry."
   case "$HOME" in /*) ;; *) die "HOME must be absolute" ;; esac
   smoke_dir=$(mktemp -d "$HOME/onoats-smoke.XXXXXX")
-  [ "${#smoke_dir}" -le 75 ] || die "smoke directory path longer than 75 bytes (control socket limit): $smoke_dir"
+  [ "$(( $(printf %s "$smoke_dir" | wc -c) ))" -le 75 ] || die "smoke directory path longer than 75 bytes (control socket limit): $smoke_dir"
   cp -p "$config" "$backup"
   config_swapped=1
   python3 - "$config" "$smoke_dir" <<'PY'
 import os, re, sys, tempfile
-path, new = sys.argv[1], sys.argv[2]
+# A dotfile manager often links config.toml: replace the file behind the link,
+# never the link itself, or the restore (cp, which writes through) cannot put
+# the link back.
+path, new = os.path.realpath(sys.argv[1]), sys.argv[2]
 text = open(path, encoding="utf-8").read()
 pattern = re.compile(r'(?m)^(data_dir\s*=\s*).*$')
 if len(pattern.findall(text)) != 1:
@@ -76,6 +93,7 @@ if [ "${1:-}" = "--selftest-config" ]; then
   swap_config
   grep -q "^data_dir *= *\"$smoke_dir\"" "$config" || die "selftest: data_dir not swapped"
   echo "SELFTEST_SWAPPED"
+  if [ "${2:-}" = "hold" ]; then read -r _ || true; fi
   exit 0
 fi
 
@@ -105,6 +123,7 @@ python3 "$script_dir/installed_recording_smoke.py" \
 restore_config
 
 # ---- install ------------------------------------------------------------
+echo "Installing with no rollback record (ONOATS_INSTALL_ROLLBACK_APPROVED=0): a previous record is removed and 'make -C native rollback' will not restore the app this replaces."
 ONOATS_INSTALL_EXPECTED_IDENTITY="$tree_hash" \
   ONOATS_INSTALL_RELEASE_IDENTITY="$identity" \
   ONOATS_INSTALL_SMOKE_RECEIPT="$receipt" \

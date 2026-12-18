@@ -17,7 +17,9 @@ Annotated tags exist from `v0.9.0` forward.
 
 ### Added
 
-- `native/release_install.sh` smoke-tests and installs the signed `native/Onoats.app` in one command after `make -C native rebuild`. It makes the release identity, swaps `[storage].data_dir` for a throwaway directory while the smoke records, restores `config.toml` on every exit (failure and Ctrl-C included) and runs `install-staged` with the receipt. A leftover `config.toml.bak-smoke` from an interrupted run stops it before it touches anything.
+- **One command to smoke-test and install a signed build.** After `make -C native rebuild`, `native/release_install.sh` records the smoke and installs the same bundle, and puts your `config.toml` back after a failure or Ctrl-C.
+  - It makes the release identity, swaps `[storage].data_dir` for a throwaway directory while the smoke records (writing through a symlinked `config.toml`), then runs `install-staged` with the receipt. A leftover `config.toml.bak-smoke` from an interrupted run, or any argument, stops it before it touches anything.
+  - It installs with `ONOATS_INSTALL_ROLLBACK_APPROVED=0`, so no rollback record is published; use the rollback-capable command in `native/README.md` for that.
 
 ## [1.8.0] - 2026-12-17
 

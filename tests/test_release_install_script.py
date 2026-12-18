@@ -3,8 +3,10 @@ always put the user's config back. `--selftest-config` runs only that part."""
 
 from __future__ import annotations
 
+import signal
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -17,15 +19,18 @@ CONFIG = (
 pytestmark = pytest.mark.skipif(not SCRIPT.exists(), reason="native tree not present")
 
 
-def _run(home: Path, config: Path) -> subprocess.CompletedProcess[str]:
-    env = {
+def _env(home: Path, config: Path) -> dict[str, str]:
+    return {
         "HOME": str(home),
         "PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
         "ONOATS_CONFIG_PATH": str(config),
     }
+
+
+def _run(home: Path, config: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["bash", str(SCRIPT), "--selftest-config"],
-        env=env,
+        ["bash", str(SCRIPT), *(args or ("--selftest-config",))],
+        env=_env(home, config),
         capture_output=True,
         text=True,
         timeout=60,
@@ -86,10 +91,94 @@ def test_a_config_without_data_dir_fails_and_is_restored(short_tmp):
 
 
 def test_a_home_too_long_for_the_control_socket_is_refused_and_restored(tmp_path):
-    home, config = _setup(tmp_path)
+    long_root = tmp_path / ("long-" * 16)  # 80 bytes alone, whatever --basetemp is
+    long_root.mkdir()
+    home, config = _setup(long_root)
     result = _run(home, config)
     assert result.returncode != 0
     assert "75 bytes" in result.stderr
+    assert config.read_text() == CONFIG
+    assert not Path(str(config) + ".bak-smoke").exists()
+    assert not list(home.glob("onoats-smoke.*"))
+
+
+def test_a_symlinked_config_stays_a_symlink(short_tmp):
+    home, link = _setup(short_tmp)
+    real = short_tmp / "dotfiles.toml"
+    link.rename(real)
+    link.symlink_to(real)
+    result = _run(home, link)
+    assert result.returncode == 0, result.stderr
+    assert link.is_symlink()
+    assert real.read_text() == CONFIG
+    assert not Path(str(link) + ".bak-smoke").exists()
+
+
+def test_an_unknown_argument_never_starts_a_release_run(short_tmp):
+    home, config = _setup(short_tmp)
+    result = _run(home, config, "--help")
+    assert result.returncode != 0
+    assert "unknown argument" in result.stderr
+    assert config.read_text() == CONFIG
+    assert not Path(str(config) + ".bak-smoke").exists()
+    assert not list(home.glob("onoats-smoke.*"))
+
+
+@pytest.mark.parametrize(
+    ("sig", "rc"), [(signal.SIGINT, 130), (signal.SIGTERM, 143), (signal.SIGHUP, 143)]
+)
+def test_a_signal_while_swapped_restores_the_config(short_tmp, sig, rc):
+    home, config = _setup(short_tmp)
+    proc = subprocess.Popen(
+        ["bash", str(SCRIPT), "--selftest-config", "hold"],
+        env=_env(home, config),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        for line in proc.stdout:
+            if "SELFTEST_SWAPPED" in line:
+                break
+        assert config.read_text() != CONFIG
+        proc.send_signal(sig)
+        out, err = proc.communicate(timeout=30)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    assert proc.returncode == rc, err
+    assert "config restored" in out
+    assert config.read_text() == CONFIG
+    assert not Path(str(config) + ".bak-smoke").exists()
+    assert not list(home.glob("onoats-smoke.*"))
+
+
+def test_repeated_ctrl_c_cannot_interrupt_the_restore(short_tmp):
+    """Mashing Ctrl-C must not kill the restore half way (signals are ignored,
+    not reset, while the trap runs). Spaced signals reach the cleanup window."""
+    home, config = _setup(short_tmp)
+    proc = subprocess.Popen(
+        ["bash", str(SCRIPT), "--selftest-config", "hold"],
+        env=_env(home, config),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        for line in proc.stdout:
+            if "SELFTEST_SWAPPED" in line:
+                break
+        for gap in range(8):
+            time.sleep(0.003 * gap)
+            proc.send_signal(signal.SIGINT)
+        proc.communicate(timeout=30)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
     assert config.read_text() == CONFIG
     assert not Path(str(config) + ".bak-smoke").exists()
     assert not list(home.glob("onoats-smoke.*"))
