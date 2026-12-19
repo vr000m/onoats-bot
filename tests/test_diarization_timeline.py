@@ -221,6 +221,52 @@ def test_sole_candidate_on_top_needs_no_margin(tl):
     assert label.overlap is False
 
 
+def test_label_for_reason_names_the_rule_that_left_a_line_unlabelled(tl):
+    # Not ready: slot count never set.
+    cold = DiarizationTimeline()
+    cold.record(0, probs(frames(1), s0=ON))
+    label, why = cold.label_for_reason(0, seconds(1))
+    assert label is None and why.startswith("not_ready")
+    # Empty window.
+    assert tl.label_for_reason(5, 5)[1] == "empty_window: window=0 samples"
+    # A reversed window reports its real (negative) length, not 0.
+    assert tl.label_for_reason(10, 4)[1] == "empty_window: window=-6 samples"
+    # Too little recorded coverage: 1 s recorded, 3 s asked for.
+    tl.record(0, probs(frames(1), s0=ON))
+    label, why = tl.label_for_reason(0, seconds(3))
+    assert label is None and why.startswith("low_coverage")
+    assert "window=3000ms" in why and "covered=0.33" in why
+
+
+def test_label_for_reason_no_active_frames_and_margin(tl):
+    tl.record(0, probs(frames(1)))  # recorded, nobody above threshold
+    label, why = tl.label_for_reason(0, seconds(1))
+    assert label is None and why.startswith("no_active_frames")
+    assert "rows=100" in why and "peak=0.00" in why
+    arr, end = _sole_candidate_window(0.51, 0.0, 1.0, 0.0)
+    t2 = DiarizationTimeline()
+    t2.set_slot_count(8)
+    t2.record(0, arr)
+    label, why = t2.label_for_reason(0, end)
+    assert label is None and why.startswith("margin:") and "lead=" in why
+    assert "active=" in why
+
+
+def test_label_for_reason_bad_rows_when_a_slot_is_beyond_the_model(tl):
+    small = DiarizationTimeline()
+    small.set_slot_count(2)
+    small.record(0, probs(frames(1), s0=ON, s3=ON))  # slot 3 cannot be mapped
+    label, why = small.label_for_reason(0, seconds(1))
+    assert label is None and why == "bad_rows: window=1000ms"
+
+
+def test_label_for_reason_is_none_for_a_labelled_window_and_matches_label_for(tl):
+    tl.record(0, probs(frames(2), s0=ON))
+    label, why = tl.label_for_reason(0, seconds(2))
+    assert why is None
+    assert label == tl.label_for(0, seconds(2))
+
+
 def test_slot_mapping_by_first_activity(tl):
     # Slot 3 speaks first -> S1; slot 0 later -> S2.
     tl.record(0, probs(frames(2), s3=ON))
@@ -1840,3 +1886,14 @@ def test_one_run_stt_site_for_both_reader_shapes(
     else:
         _patch_helper_shape(monkeypatch, stop_handler=stop_handler)
     assert dt.segmented_stt_orders_spans() is expected
+
+
+def test_label_for_reason_survives_a_recording_with_no_slot_columns():
+    # ``record`` accepts any 2-D array; a reason must not raise where
+    # ``label_for`` used to return ``None``.
+    t = DiarizationTimeline()
+    t.set_slot_count(2)
+    t.record(0, np.zeros((100, 0), dtype=np.float32))
+    label, why = t.label_for_reason(0, seconds(1))
+    assert label is None and why.startswith("no_active_frames")
+    assert "peak=0.00" in why

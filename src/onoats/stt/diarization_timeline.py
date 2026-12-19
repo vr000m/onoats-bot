@@ -16,14 +16,15 @@ It is the **single owner** of:
 * **:class:`DiarizationTimeline`** - a session-scoped, thread-safe,
   ring-bounded record of per-frame speaker probabilities. The **worker is
   the sole coverage writer** (``record``, ``record_gap``, ``set_slot_count``,
-  ``mark_flushed``); the event loop otherwise only reads (``label_for``,
-  ``coverage_high_water``, ``is_ready``, ``is_degraded``, ``is_flushed``,
-  ``add_progress_listener``). ``mark_degraded`` is the one idempotent,
+  ``mark_flushed``); the event loop otherwise only reads (``label_for_reason``
+  and its label half ``label_for``, ``coverage_high_water``, ``is_ready``,
+  ``is_degraded``, ``is_flushed``, ``add_progress_listener``).
+  ``mark_degraded`` is the one idempotent,
   thread-safe flag either thread may set: the worker on its own failures, the
   loop from the labeler (stall guard, release-task fail-open) and the feeder
   (worker start failure, worker join timeout).
-* **The label policy** (:meth:`DiarizationTimeline.label_for`) and its named
-  constants.
+* **The label policy** (:meth:`DiarizationTimeline.label_for_reason`, whose
+  label half is :meth:`DiarizationTimeline.label_for`) and its named constants.
 
 Slot -> ``S{n}`` mapping happens in ``record`` (worker thread), in the order
 each model slot first crosses ``ACTIVITY_THRESHOLD`` in the session, so the
@@ -1103,6 +1104,21 @@ class DiarizationTimeline:
     def label_for(self, start_sample: int, end_sample: int) -> Label | None:
         """Label ``[start_sample, end_sample)``, or ``None`` if unlabelable.
 
+        The policy and its reasons live in :meth:`label_for_reason`.
+        """
+        return self.label_for_reason(start_sample, end_sample)[0]
+
+    def label_for_reason(
+        self, start_sample: int, end_sample: int
+    ) -> tuple[Label | None, str | None]:
+        """``(label, None)``, or ``(None, why)`` when the window is unlabelable.
+
+        ``why`` is ``<code>: <numbers>`` (codes: ``not_ready``, ``empty_window``,
+        ``low_coverage``, ``bad_rows``, ``no_active_frames``, ``no_mapped_slot``,
+        ``margin``) so a log line says WHICH rule left a line unlabelled. It
+        carries only counts and scores, never transcript text. The label
+        decision is identical to what ``label_for`` always returned.
+
         A *candidate* is a mapped slot active for ``>= OVERLAP_MIN_FRACTION``
         of the covered rows. Two+ candidates => overlap (top two by
         activity-weighted score). Otherwise the top-scored mapped slot is
@@ -1115,11 +1131,12 @@ class DiarizationTimeline:
         start_sample = int(start_sample)
         window = end_sample - start_sample
         if window <= 0:
-            return None
+            return None, f"empty_window: window={window} samples"
+        ms = window * 1000 // SAMPLE_RATE_HZ
         # Snapshot under the lock; compute outside it.
         with self._lock:
             if self._slot_count is None:
-                return None
+                return None, "not_ready: slot count not set"
             gens = {s: list(g) for s, g in self._gens.items()}
             parts: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
             covered = 0
@@ -1140,18 +1157,23 @@ class DiarizationTimeline:
                 pos = seg.start + (i0 + np.arange(i1 - i0)) * FRAME_SAMPLES
                 parts.append((seg.probs[i0:i1], seg.bad[i0:i1], pos))
         if covered <= 0 or covered / window < MIN_COVERAGE_FRACTION:
-            return None
+            return None, f"low_coverage: window={ms}ms covered={covered / window:.2f}"
         if any(bad.any() for _, bad, _ in parts):
-            return None
+            return None, f"bad_rows: window={ms}ms"
         rows = np.concatenate([p for p, _, _ in parts], axis=0)
         positions = np.concatenate([pos for _, _, pos in parts])
         if rows.shape[0] == 0:
-            return None
+            return None, f"empty_window: window={ms}ms no rows"
         active = rows >= ACTIVITY_THRESHOLD  # (n, slots)
         frame_active = active.any(axis=1)
         n_active_frames = int(frame_active.sum())
         if n_active_frames == 0:
-            return None
+            # ``rows.max()`` raises on zero columns; a reason must never raise
+            # where ``label_for`` used to return ``None``.
+            peak = float(rows.max()) if rows.size else 0.0
+            return None, (
+                f"no_active_frames: window={ms}ms rows={rows.shape[0]} peak={peak:.2f}"
+            )
         # Activity-weighted: only frames with some active speaker contribute.
         scores = rows[frame_active].mean(axis=0)
         fractions = active.sum(axis=0) / rows.shape[0]
@@ -1176,10 +1198,10 @@ class DiarizationTimeline:
 
         if len(candidates) >= 2:
             top2 = sorted(candidates, key=key)[:2]
-            return Label([f"S{label_number(s)}" for s in top2], True)
+            return Label([f"S{label_number(s)}" for s in top2], True), None
         mapped = [s for s in range(rows.shape[1]) if s in gens and active[:, s].any()]
         if not mapped:
-            return None
+            return None, f"no_mapped_slot: window={ms}ms"
         ranked = sorted(mapped, key=key)
         top = ranked[0]
         # The margin guard keys on "top is not a candidate", not on "no
@@ -1187,9 +1209,13 @@ class DiarizationTimeline:
         # still clear DOMINANT_MARGIN, or the sole candidate's presence would
         # be overruled with no check at all.
         if top not in candidates and len(ranked) > 1:
-            if float(scores[top]) - float(scores[ranked[1]]) < DOMINANT_MARGIN:
-                return None
-        return Label([f"S{label_number(top)}"], False)
+            lead = float(scores[top]) - float(scores[ranked[1]])
+            if lead < DOMINANT_MARGIN:
+                return None, (
+                    f"margin: window={ms}ms lead={lead:.2f} "
+                    f"active={n_active_frames}/{rows.shape[0]}"
+                )
+        return Label([f"S{label_number(top)}"], False), None
 
     # ---------------------------------------------------------------- internal
 
