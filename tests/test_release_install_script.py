@@ -3,6 +3,7 @@ always put the user's config back. `--selftest-config` runs only that part."""
 
 from __future__ import annotations
 
+import plistlib
 import signal
 import subprocess
 import tempfile
@@ -262,12 +263,16 @@ def test_crlf_lines_other_than_data_dir_survive_an_edit_during_the_smoke(short_t
     assert not Path(str(config) + ".bak-smoke").exists()
 
 
-def _duplicates(short_tmp: Path, line: str, install_dir: Path) -> list[str]:
+def _duplicates(
+    short_tmp: Path, line: str, install_dir: Path, stderr: list[str] | None = None
+) -> list[str]:
     log = short_tmp / "install.log"
     log.write_text(line + "\n")
     stub = short_tmp / "lsregister"
     calls = short_tmp / "calls"
-    stub.write_text(f'#!/bin/sh\necho "$@" >> "{calls}"\n')
+    # `cat` stands in for any tool that reads stdin: the loop's own stdin is the
+    # path list, so a call that inherits it would swallow the paths after it.
+    stub.write_text(f'#!/bin/sh\necho "$@" >> "{calls}"\ncat >/dev/null\n')
     stub.chmod(0o755)
     home = short_tmp / "h"
     home.mkdir(exist_ok=True)
@@ -284,6 +289,8 @@ def _duplicates(short_tmp: Path, line: str, install_dir: Path) -> list[str]:
         timeout=60,
     )
     assert result.returncode == 0, result.stderr
+    if stderr is not None:
+        stderr.append(result.stderr)
     return calls.read_text().split("\n")[:-1] if calls.exists() else []
 
 
@@ -311,3 +318,71 @@ def test_only_absolute_app_bundles_are_ever_unregistered(short_tmp):
         "/c/dir.app/../etc"
     )
     assert _duplicates(short_tmp, line, short_tmp) == ["-u /b/Real.app"]
+
+
+def _bundle(path: Path, bundle_id: str) -> str:
+    (path / "Contents").mkdir(parents=True)
+    with open(path / "Contents" / "Info.plist", "wb") as fh:
+        plistlib.dump({"CFBundleIdentifier": bundle_id}, fh)
+    return str(path)
+
+
+def test_an_existing_bundle_is_unregistered_only_if_it_is_onoats(short_tmp):
+    ours = _bundle(short_tmp / "Old Onoats.app", "net.varunsingh.onoats")
+    other = _bundle(short_tmp / "Other.app", "com.example.other")
+    (short_tmp / "Empty.app").mkdir()
+    line = (
+        "duplicate LaunchServices bundle registration: "
+        f"{other}, {short_tmp}/Empty.app, {ours}"
+    )
+    assert _duplicates(short_tmp, line, short_tmp) == [f"-u {ours}"]
+
+
+def test_a_directory_name_holding_a_separator_cannot_name_another_app(short_tmp):
+    # "<dir>/evil, /<abs>/Other.app" splits into a second token that is a real
+    # app of another bundle id: it must survive.
+    other = _bundle(short_tmp / "Other.app", "com.example.other")
+    line = f"duplicate LaunchServices bundle registration: {short_tmp}/evil, {other}"
+    assert _duplicates(short_tmp, line, short_tmp) == []
+
+
+def test_unnormalised_nested_and_control_character_paths_are_skipped(short_tmp):
+    dest = short_tmp / "Applications"
+    staged = SCRIPT.parent / "Onoats.app"
+    line = (
+        "duplicate LaunchServices bundle registration: "
+        "/c/dir.app/../x.app, /c/./y.app, /c/z.app/, "
+        f"{dest}/Onoats.app/Contents/Library/Helper.app, "
+        f"{staged}/Contents/Helper.app, /c/\x1b[2Jw.app, /ok/Old.app"
+    )
+    assert _duplicates(short_tmp, line, dest) == ["-u /ok/Old.app"]
+
+
+def test_a_nul_in_a_token_is_skipped_without_losing_the_paths_after_it(short_tmp):
+    # os.path.realpath raises ValueError on a NUL: the control-character check
+    # must run first, or the parser dies and every later path is dropped.
+    line = (
+        "duplicate LaunchServices bundle registration: "
+        "/c/a\x00b.app, /ok/Old.app, /ok/Older.app"
+    )
+    assert _duplicates(short_tmp, line, short_tmp) == [
+        "-u /ok/Old.app",
+        "-u /ok/Older.app",
+    ]
+
+
+def test_a_refused_bundle_is_named_on_stderr_with_the_reason(short_tmp):
+    other = _bundle(short_tmp / "Other.app", "com.example.other")
+    dest = short_tmp / "Applications"
+    line = (
+        "duplicate LaunchServices bundle registration: "
+        f"{other}, {dest}/Onoats.app, /c/./y.app"
+    )
+    seen: list[str] = []
+    assert _duplicates(short_tmp, line, dest, seen) == []
+    assert (
+        f"not unregistering '{other}': it is an existing bundle that is not Onoats"
+        in seen[0]
+    )
+    assert "it is the staged bundle or the install destination" in seen[0]
+    assert "the path is not normalised" in seen[0]
