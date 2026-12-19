@@ -20,8 +20,9 @@
 # the install destination; no file is touched) and retries once.
 # `--selftest-config [hold]` runs only the config swap/restore (no
 # app, no git, no smoke; `hold` waits for a signal or EOF on stdin first) and
-# is what tests/test_release_install_script.py drives. The script takes no
-# other arguments.
+# `--selftest-duplicates LOG` only the stale-copy parse and unregister for an
+# install log; tests/test_release_install_script.py drives both. The script takes
+# no other arguments.
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
@@ -39,6 +40,7 @@ backup_reserved=0
 swapped_sum=""
 smoke_started=0
 smoke_ok=0
+install_log=""
 
 die() { echo "release_install: $*" >&2; exit 1; }
 
@@ -57,21 +59,50 @@ install_dir="${ONOATS_INSTALL_DIR:-$HOME/Applications}"
 # copy is registered. Unregistering only edits the LaunchServices database;
 # no file is touched. Never the staged bundle or the install destination.
 duplicate_paths() {
-  python3 - "$1" "$script_dir/Onoats.app" "$install_dir/Onoats.app" <<'PY'
-import os, sys
-log, keep = sys.argv[1], {os.path.realpath(p) for p in sys.argv[2:]}
+  python3 - "$script_dir" "$1" "$script_dir/Onoats.app" "$install_dir/Onoats.app" <<'PY'
+import os, plistlib, sys
+
+native, log = sys.argv[1], sys.argv[2]
+sys.path.insert(0, native)
+from release_identity import BUNDLE_ID
+
+keep = {os.path.realpath(p) for p in sys.argv[3:]}
 marker = "duplicate LaunchServices bundle registration: "
-for line in open(log, encoding="utf-8", errors="replace"):
-    if marker not in line:
-        continue
-    for part in line.split(marker, 1)[1].strip().split(", /"):
-        path = part if part.startswith("/") else "/" + part
-        if (
-            path.endswith(".app")
-            and "\n" not in path
-            and os.path.realpath(path) not in keep
-        ):
-            print(path)
+
+
+def ours(path):
+    # A deleted build has no Info.plist to read and is the usual stale entry. A
+    # path that still exists must be an Onoats bundle: the refusal is free text
+    # and a directory name can contain ", /", so a token can be any path.
+    if not os.path.lexists(path):
+        return True
+    try:
+        with open(os.path.join(path, "Contents", "Info.plist"), "rb") as fh:
+            return plistlib.load(fh).get("CFBundleIdentifier") == BUNDLE_ID
+    except Exception:
+        return False
+
+
+def wanted(path):
+    real = os.path.realpath(path)
+    return (
+        path.endswith(".app")
+        and os.path.normpath(path) == path
+        and not any(ord(c) < 32 or ord(c) == 127 for c in path)
+        # Neither the staged bundle, the install destination, nor anything in them.
+        and not any(real == k or real.startswith(k + "/") for k in keep)
+        and ours(path)
+    )
+
+
+with open(log, encoding="utf-8", errors="replace") as fh:
+    for line in fh:
+        if marker not in line:
+            continue
+        for part in line.split(marker, 1)[1].strip().split(", /"):
+            path = part if part.startswith("/") else "/" + part
+            if wanted(path):
+                print(path)
 PY
 }
 
@@ -80,7 +111,8 @@ unregister_duplicates() {
   while IFS= read -r path; do
     [ -n "$path" ] || continue
     echo "unregistering stale LaunchServices copy (files untouched): $path"
-    "$lsregister" -u "$path" || echo "release_install: lsregister -u failed for $path" >&2
+    # </dev/null: the loop's stdin is the path list, which no tool may consume.
+    "$lsregister" -u "$path" </dev/null || echo "release_install: lsregister -u failed for $path" >&2
     found=0
   done < <(duplicate_paths "$1")
   return "$found"
@@ -205,6 +237,7 @@ cleanup() {
   trap '' INT TERM HUP
   trap - EXIT
   restore_config || rc=1
+  [ -z "$install_log" ] || rm -f -- "$install_log"
   # We own the backup file from reservation to restore. config_swapped is set
   # before the first edit and cleared only by a finished restore, so 0 here
   # means the config was never edited (or is already put back): drop the
@@ -302,14 +335,12 @@ run_install() {
     make -C "$script_dir" install-staged
 }
 install_log=$(mktemp "${TMPDIR:-/tmp}/onoats-install.XXXXXX")
-if ! run_install 2>&1 | tee "$install_log"; then
-  # Retry once, and only for the duplicate-registration refusal.
-  if unregister_duplicates "$install_log"; then
-    run_install
-  else
-    rm -f -- "$install_log"
-    exit 1
-  fi
+install_rc=0
+run_install 2>&1 | tee "$install_log" || install_rc=$?
+if [ "$install_rc" -ne 0 ]; then
+  # Retry once, and only for the duplicate-registration refusal; any other
+  # failure ends here with the installer's own status.
+  unregister_duplicates "$install_log" || exit "$install_rc"
+  run_install
 fi
-rm -f -- "$install_log"
 echo "installed Onoats $version (build $build). Open $install_dir/Onoats.app."

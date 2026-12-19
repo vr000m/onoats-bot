@@ -3,6 +3,7 @@ always put the user's config back. `--selftest-config` runs only that part."""
 
 from __future__ import annotations
 
+import plistlib
 import signal
 import subprocess
 import tempfile
@@ -267,7 +268,9 @@ def _duplicates(short_tmp: Path, line: str, install_dir: Path) -> list[str]:
     log.write_text(line + "\n")
     stub = short_tmp / "lsregister"
     calls = short_tmp / "calls"
-    stub.write_text(f'#!/bin/sh\necho "$@" >> "{calls}"\n')
+    # `cat` stands in for any tool that reads stdin: the loop's own stdin is the
+    # path list, so a call that inherits it would swallow the paths after it.
+    stub.write_text(f'#!/bin/sh\necho "$@" >> "{calls}"\ncat >/dev/null\n')
     stub.chmod(0o755)
     home = short_tmp / "h"
     home.mkdir(exist_ok=True)
@@ -311,3 +314,41 @@ def test_only_absolute_app_bundles_are_ever_unregistered(short_tmp):
         "/c/dir.app/../etc"
     )
     assert _duplicates(short_tmp, line, short_tmp) == ["-u /b/Real.app"]
+
+
+def _bundle(path: Path, bundle_id: str) -> str:
+    (path / "Contents").mkdir(parents=True)
+    with open(path / "Contents" / "Info.plist", "wb") as fh:
+        plistlib.dump({"CFBundleIdentifier": bundle_id}, fh)
+    return str(path)
+
+
+def test_an_existing_bundle_is_unregistered_only_if_it_is_onoats(short_tmp):
+    ours = _bundle(short_tmp / "Old Onoats.app", "net.varunsingh.onoats")
+    other = _bundle(short_tmp / "Other.app", "com.example.other")
+    (short_tmp / "Empty.app").mkdir()
+    line = (
+        "duplicate LaunchServices bundle registration: "
+        f"{other}, {short_tmp}/Empty.app, {ours}"
+    )
+    assert _duplicates(short_tmp, line, short_tmp) == [f"-u {ours}"]
+
+
+def test_a_directory_name_holding_a_separator_cannot_name_another_app(short_tmp):
+    # "<dir>/evil, /<abs>/Other.app" splits into a second token that is a real
+    # app of another bundle id: it must survive.
+    other = _bundle(short_tmp / "Other.app", "com.example.other")
+    line = f"duplicate LaunchServices bundle registration: {short_tmp}/evil, {other}"
+    assert _duplicates(short_tmp, line, short_tmp) == []
+
+
+def test_unnormalised_nested_and_control_character_paths_are_skipped(short_tmp):
+    dest = short_tmp / "Applications"
+    staged = SCRIPT.parent / "Onoats.app"
+    line = (
+        "duplicate LaunchServices bundle registration: "
+        "/c/dir.app/../x.app, /c/./y.app, /c/z.app/, "
+        f"{dest}/Onoats.app/Contents/Library/Helper.app, "
+        f"{staged}/Contents/Helper.app, /c/\x1b[2Jw.app, /ok/Old.app"
+    )
+    assert _duplicates(short_tmp, line, dest) == ["-u /ok/Old.app"]
