@@ -1884,3 +1884,14 @@ def test_one_run_stt_site_for_both_reader_shapes(
     else:
         _patch_helper_shape(monkeypatch, stop_handler=stop_handler)
     assert dt.segmented_stt_orders_spans() is expected
+
+
+def test_label_for_reason_survives_a_recording_with_no_slot_columns():
+    # ``record`` accepts any 2-D array; a reason must not raise where
+    # ``label_for`` used to return ``None``.
+    t = DiarizationTimeline()
+    t.set_slot_count(2)
+    t.record(0, np.zeros((100, 0), dtype=np.float32))
+    label, why = t.label_for_reason(0, seconds(1))
+    assert label is None and why.startswith("no_active_frames")
+    assert "peak=0.00" in why

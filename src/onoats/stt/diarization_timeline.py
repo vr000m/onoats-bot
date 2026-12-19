@@ -16,14 +16,14 @@ It is the **single owner** of:
 * **:class:`DiarizationTimeline`** - a session-scoped, thread-safe,
   ring-bounded record of per-frame speaker probabilities. The **worker is
   the sole coverage writer** (``record``, ``record_gap``, ``set_slot_count``,
-  ``mark_flushed``); the event loop otherwise only reads (``label_for``,
-  ``coverage_high_water``, ``is_ready``, ``is_degraded``, ``is_flushed``,
+  ``mark_flushed``); the event loop otherwise only reads (``label_for_reason``
+  and its label half ``label_for``, ``coverage_high_water``, ``is_ready``, ``is_degraded``, ``is_flushed``,
   ``add_progress_listener``). ``mark_degraded`` is the one idempotent,
   thread-safe flag either thread may set: the worker on its own failures, the
   loop from the labeler (stall guard, release-task fail-open) and the feeder
   (worker start failure, worker join timeout).
-* **The label policy** (:meth:`DiarizationTimeline.label_for`) and its named
-  constants.
+* **The label policy** (:meth:`DiarizationTimeline.label_for_reason`, whose
+  label half is :meth:`DiarizationTimeline.label_for`) and its named constants.
 
 Slot -> ``S{n}`` mapping happens in ``record`` (worker thread), in the order
 each model slot first crosses ``ACTIVITY_THRESHOLD`` in the session, so the
@@ -1131,7 +1131,7 @@ class DiarizationTimeline:
         window = end_sample - start_sample
         if window <= 0:
             return None, "empty_window: window=0"
-        ms = window * 1000 // 16000
+        ms = window * 1000 // SAMPLE_RATE_HZ
         # Snapshot under the lock; compute outside it.
         with self._lock:
             if self._slot_count is None:
@@ -1167,9 +1167,11 @@ class DiarizationTimeline:
         frame_active = active.any(axis=1)
         n_active_frames = int(frame_active.sum())
         if n_active_frames == 0:
+            # ``rows.max()`` raises on zero columns; a reason must never raise
+            # where ``label_for`` used to return ``None``.
+            peak = float(rows.max()) if rows.size else 0.0
             return None, (
-                f"no_active_frames: window={ms}ms rows={rows.shape[0]} "
-                f"peak={float(rows.max()):.2f}"
+                f"no_active_frames: window={ms}ms rows={rows.shape[0]} peak={peak:.2f}"
             )
         # Activity-weighted: only frames with some active speaker contribute.
         scores = rows[frame_active].mean(axis=0)

@@ -985,8 +985,13 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   candidate is labelled with no margin check.
 - **An unlabelled line says why.** `label_for_reason` is the one owner of the policy
   above and returns `(label, why)`; `label_for` is its label half. The labeler logs
-  `why` (counts and scores only, never transcript text) at DEBUG per line and a
-  session total at INFO in `cleanup()` (unlabelled, of them 1-2 words, labelled, per code). Change the policy there, not in a caller.
+  `why` (counts and scores only, never transcript text) at DEBUG per line, with
+  `caught_up` (coverage had reached the line's end) and `at_deadline`, and a session
+  total at INFO in `cleanup()` (unlabelled, of them 1-2 words, labelled, per code).
+  Change the policy there, not in a caller. A delivered line is counted once, after
+  its push returned (a retried in-flight frame is one line), and every line that goes
+  out without a label is counted: the policy's codes, plus the labeler's own
+  `degraded`, `unstamped`, `closed` and `label_error`.
   Pinned by `tests/test_diarization_timeline.py` and `tests/test_diarization_labeler.py`.
 - **The `me` branch is structurally untouched.** Nothing is inserted in
   `mic_arm`; `stamp_segment_samples` is only set on the system STT. Pinned by
