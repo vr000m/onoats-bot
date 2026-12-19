@@ -263,7 +263,9 @@ def test_crlf_lines_other_than_data_dir_survive_an_edit_during_the_smoke(short_t
     assert not Path(str(config) + ".bak-smoke").exists()
 
 
-def _duplicates(short_tmp: Path, line: str, install_dir: Path) -> list[str]:
+def _duplicates(
+    short_tmp: Path, line: str, install_dir: Path, stderr: list[str] | None = None
+) -> list[str]:
     log = short_tmp / "install.log"
     log.write_text(line + "\n")
     stub = short_tmp / "lsregister"
@@ -287,6 +289,8 @@ def _duplicates(short_tmp: Path, line: str, install_dir: Path) -> list[str]:
         timeout=60,
     )
     assert result.returncode == 0, result.stderr
+    if stderr is not None:
+        stderr.append(result.stderr)
     return calls.read_text().split("\n")[:-1] if calls.exists() else []
 
 
@@ -352,3 +356,33 @@ def test_unnormalised_nested_and_control_character_paths_are_skipped(short_tmp):
         f"{staged}/Contents/Helper.app, /c/\x1b[2Jw.app, /ok/Old.app"
     )
     assert _duplicates(short_tmp, line, dest) == ["-u /ok/Old.app"]
+
+
+def test_a_nul_in_a_token_is_skipped_without_losing_the_paths_after_it(short_tmp):
+    # os.path.realpath raises ValueError on a NUL: the control-character check
+    # must run first, or the parser dies and every later path is dropped.
+    line = (
+        "duplicate LaunchServices bundle registration: "
+        "/c/a\x00b.app, /ok/Old.app, /ok/Older.app"
+    )
+    assert _duplicates(short_tmp, line, short_tmp) == [
+        "-u /ok/Old.app",
+        "-u /ok/Older.app",
+    ]
+
+
+def test_a_refused_bundle_is_named_on_stderr_with_the_reason(short_tmp):
+    other = _bundle(short_tmp / "Other.app", "com.example.other")
+    dest = short_tmp / "Applications"
+    line = (
+        "duplicate LaunchServices bundle registration: "
+        f"{other}, {dest}/Onoats.app, /c/./y.app"
+    )
+    seen: list[str] = []
+    assert _duplicates(short_tmp, line, dest, seen) == []
+    assert (
+        f"not unregistering '{other}': it is an existing bundle that is not Onoats"
+        in seen[0]
+    )
+    assert "it is the staged bundle or the install destination" in seen[0]
+    assert "the path is not normalised" in seen[0]

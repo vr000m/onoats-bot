@@ -800,8 +800,10 @@ which would hand the abandoned task more turns — and the process hard-exits.
   (LaunchServices only) and retries the install once. The refusal is free text,
   so each named path must be normalised, outside the staged bundle and the
   install destination, and either gone or an existing bundle with the Onoats
-  bundle id; the install log is removed by the `cleanup` trap on every exit and
-  a failed install keeps the installer's own status.
+  bundle id (a bundle-shaped token it refuses is named on stderr with the
+  reason); the install log is removed by the `cleanup` trap on every exit and a
+  failed install exits with `make`'s own status (2 for any failed recipe), not
+  a flat 1.
 - **Smoke cleanup refreshes owned descendants.** The smoke snapshots verified
   descendants when recording starts and again immediately before cleanup, then
   unions exact process generations. The cleanup refresh runs only while the

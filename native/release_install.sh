@@ -16,8 +16,9 @@
 # the smoke is kept), and the smoke directory is deleted only after the smoke
 # finished: an unfinished one may hold a live recorder's files, so it is kept.
 # If install-staged refuses because stale copies of the app are still registered
-# with LaunchServices, the script unregisters those (never the staged bundle or
-# the install destination; no file is touched) and retries once.
+# with LaunchServices, the script unregisters those (only Onoats bundles that are
+# gone or still exist, never the staged bundle or the install destination; no file
+# is touched) and retries once. A failed install exits with make's own status.
 # `--selftest-config [hold]` runs only the config swap/restore (no
 # app, no git, no smoke; `hold` waits for a signal or EOF on stdin first) and
 # `--selftest-duplicates LOG` only the stale-copy parse and unregister for an
@@ -83,16 +84,35 @@ def ours(path):
         return False
 
 
-def wanted(path):
+def skip_reason(path):
+    """Why `path` must not be unregistered, or None when it may be."""
+    # Cheap string checks first: realpath() on a path holding a NUL raises.
+    if os.path.normpath(path) != path:
+        return "the path is not normalised"
+    if any(ord(c) < 32 or ord(c) == 127 for c in path):
+        return "the path holds a control character"
     real = os.path.realpath(path)
-    return (
-        path.endswith(".app")
-        and os.path.normpath(path) == path
-        and not any(ord(c) < 32 or ord(c) == 127 for c in path)
-        # Neither the staged bundle, the install destination, nor anything in them.
-        and not any(real == k or real.startswith(k + "/") for k in keep)
-        and ours(path)
-    )
+    # Neither the staged bundle, the install destination, nor anything in them.
+    if any(real == k or real.startswith(k + "/") for k in keep):
+        return "it is the staged bundle or the install destination"
+    if not ours(path):
+        return "it is an existing bundle that is not Onoats"
+    return None
+
+
+def wanted(path):
+    # A token that is not an .app is a parse artifact of the free text: ignore it
+    # quietly. A bundle-shaped one that is refused says why, so a retry that
+    # never happens is not a silent one.
+    if not path.endswith(".app"):
+        return False
+    why = skip_reason(path)
+    if why is not None:
+        print(
+            "release_install: not unregistering %s: %s" % (ascii(path), why),
+            file=sys.stderr,
+        )
+    return why is None
 
 
 with open(log, encoding="utf-8", errors="replace") as fh:
@@ -339,7 +359,7 @@ install_rc=0
 run_install 2>&1 | tee "$install_log" || install_rc=$?
 if [ "$install_rc" -ne 0 ]; then
   # Retry once, and only for the duplicate-registration refusal; any other
-  # failure ends here with the installer's own status.
+  # failure ends here with make's own status (2 for any failed recipe).
   unregister_duplicates "$install_log" || exit "$install_rc"
   run_install
 fi
