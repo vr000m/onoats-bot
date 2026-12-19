@@ -122,7 +122,7 @@ class DiarizationLabeler(FrameProcessor):
         self._in_flight: _Pending | None = None
         #: Unlabelled lines by reason code (see ``label_for_reason``).
         self.unlabelled_reasons: dict[str, int] = {}
-        #: Lines labelled, and unlabelled lines of at most two words.
+        #: Lines labelled, and unlabelled lines of one or two words.
         self.labelled_lines = 0
         self.unlabelled_short = 0
 
@@ -163,15 +163,18 @@ class DiarizationLabeler(FrameProcessor):
             self._log_summary()
 
     def _log_summary(self) -> None:
-        """One INFO line: how many lines went out unlabelled, and why."""
-        if not self.unlabelled_reasons:
+        """One INFO line: lines unlabelled (and why) and labelled, if any went out."""
+        if not self.unlabelled_reasons and not self.labelled_lines:
             return
         total = sum(self.unlabelled_reasons.values())
+        tail = "; by reason: " + ", ".join(
+            f"{k}={v}" for k, v in sorted(self.unlabelled_reasons.items())
+        )
         logger.info(
             f"DiarizationLabeler: {total} line(s) unlabelled "
             f"({self.unlabelled_short} of them 1-2 words), "
-            f"{self.labelled_lines} labelled; by reason: "
-            + ", ".join(f"{k}={v}" for k, v in sorted(self.unlabelled_reasons.items()))
+            f"{self.labelled_lines} labelled"
+            + (tail if self.unlabelled_reasons else "")
         )
 
     # ------------------------------------------------------------ transcription
@@ -401,6 +404,12 @@ class DiarizationLabeler(FrameProcessor):
         """
         labelled = False
         why: str | None = None
+        # Read BEFORE the lookup and the push: both flags explain the decision,
+        # so they must describe the moment it was made. The worker thread keeps
+        # recording while the push runs, so a later read can say "caught up"
+        # about a line the lookup saw uncovered.
+        caught_up = self._timeline.coverage_high_water() >= entry.end
+        at_deadline = self._now() >= entry.deadline
         if self._timeline.is_degraded:
             _strip_labels(entry.frame)
             why = "degraded: labels disabled"
@@ -414,35 +423,47 @@ class DiarizationLabeler(FrameProcessor):
                 labelled = True
                 entry.frame.onoats_speakers = list(label.speakers)
                 entry.frame.onoats_overlap = bool(label.overlap)
+            else:
+                # An in-flight frame retried after a failed push may carry the
+                # label of the earlier attempt; this decision is "unlabelled".
+                _strip_labels(entry.frame)
         await self.push_frame(entry.frame, entry.direction)
         # Count only after the push returned: an in-flight frame whose push was
         # cancelled or raised is pushed again by the next release, and it is one
-        # line however many attempts it took.
-        if labelled:
-            self.labelled_lines += 1
-        elif why is not None:
-            self._note_unlabelled(why, entry)
+        # line however many attempts it took. The frame is delivered by now and
+        # ``_push_next`` clears ``_in_flight`` only when this returns, so the
+        # bookkeeping must never raise: it would get a delivered line pushed again.
+        try:
+            if labelled:
+                self.labelled_lines += 1
+            elif why is not None:
+                self._note_unlabelled(why, entry, caught_up, at_deadline)
+        except Exception as exc:
+            logger.warning(
+                f"DiarizationLabeler: unlabelled-line bookkeeping failed: {exc!r}"
+            )
 
     def _count_unlabelled(self, code: str, frame: TranscriptionFrame) -> int:
         """Count one delivered unlabelled line under ``code``; return its word count."""
         self.unlabelled_reasons[code] = self.unlabelled_reasons.get(code, 0) + 1
         words = len((getattr(frame, "text", "") or "").split())
-        if words <= 2:
+        if 1 <= words <= 2:
             self.unlabelled_short += 1
         return words
 
-    def _note_unlabelled(self, why: str, entry: _Pending) -> None:
+    def _note_unlabelled(
+        self, why: str, entry: _Pending, caught_up: bool, at_deadline: bool
+    ) -> None:
         """Count and DEBUG-log why a held line went out unlabelled (no transcript text).
 
         ``caught_up`` says whether coverage had reached the end of the line's
-        segment, and ``at_deadline`` whether its hold had run out. A line with
+        segment, and ``at_deadline`` whether its hold had run out, both as read
+        when ``_push_labelled`` decided (not after the push). A line with
         ``caught_up=False`` was released early (End/Cancel/cleanup, or its hold
         ran out), so the diarizer may simply not have caught up; with
         ``caught_up=True`` the policy itself declined it.
         """
         words = self._count_unlabelled(why.split(":", 1)[0], entry.frame)
-        caught_up = self._timeline.coverage_high_water() >= entry.end
-        at_deadline = self._now() >= entry.deadline
         logger.debug(
             f"DiarizationLabeler: unlabelled ({words} word(s)) {why} "
             f"caught_up={caught_up} at_deadline={at_deadline}"

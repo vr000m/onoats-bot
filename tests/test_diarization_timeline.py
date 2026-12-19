@@ -228,7 +228,9 @@ def test_label_for_reason_names_the_rule_that_left_a_line_unlabelled(tl):
     label, why = cold.label_for_reason(0, seconds(1))
     assert label is None and why.startswith("not_ready")
     # Empty window.
-    assert tl.label_for_reason(5, 5)[1].startswith("empty_window")
+    assert tl.label_for_reason(5, 5)[1] == "empty_window: window=0 samples"
+    # A reversed window reports its real (negative) length, not 0.
+    assert tl.label_for_reason(10, 4)[1] == "empty_window: window=-6 samples"
     # Too little recorded coverage: 1 s recorded, 3 s asked for.
     tl.record(0, probs(frames(1), s0=ON))
     label, why = tl.label_for_reason(0, seconds(3))

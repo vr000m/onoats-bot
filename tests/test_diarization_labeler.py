@@ -353,6 +353,32 @@ def test_line_released_by_its_hold_is_marked_and_short_lines_are_counted(monkeyp
     assert any("(1 of them 1-2 words)" in m for m in seen)
 
 
+def test_a_fully_labelled_run_still_logs_its_total(monkeypatch):
+    """A clean run reports 0 unlabelled / N labelled, so the rate can be read."""
+    tl = make_timeline()
+    tl.record(0, rows(20, 0))
+    h, _ = make(monkeypatch, tl, hold_sec=30.0)
+    f = tframe("hello there friend", 0, 10 * FRAME_SAMPLES)
+    seen = []
+    hid = logger.add(lambda m: seen.append(m.record["message"]), level="INFO")
+
+    async def go():
+        await h.start()
+        await h.send(f)
+        await h.settle()
+        await h.close()
+
+    try:
+        run(go())
+    finally:
+        logger.remove(hid)
+    assert h.labeler.labelled_lines == 1 and h.labeler.unlabelled_reasons == {}
+    assert any(
+        m.endswith("0 line(s) unlabelled (0 of them 1-2 words), 1 labelled")
+        for m in seen
+    ), seen
+
+
 def test_retried_in_flight_frame_is_counted_once(monkeypatch):
     """A push the teardown cancelled is pushed again by cleanup: one line, one count."""
     tl = make_timeline()
@@ -422,6 +448,134 @@ def test_lines_without_a_label_are_counted_whatever_the_reason(monkeypatch):
         "degraded=1, label_error=1, unstamped=1" in m
         for m in seen
     ), seen
+
+
+def test_flags_describe_the_moment_the_label_was_decided(monkeypatch):
+    # The worker keeps recording while the push runs. A line the lookup saw
+    # uncovered must not be reported as caught up because coverage landed after.
+    tl = make_timeline()
+    h, clock = make(monkeypatch, tl)
+    f = tframe("hello there friend", 0, 20 * FRAME_SAMPLES)
+    real_push = h.labeler.push_frame
+
+    async def push(frame, direction=FrameDirection.DOWNSTREAM):
+        await real_push(frame, direction)
+        if frame is f:
+            tl.record(0, rows(20, 0))
+
+    h.labeler.push_frame = push  # type: ignore[method-assign]
+    seen = []
+    hid = logger.add(lambda m: seen.append(m.record["message"]), level="DEBUG")
+
+    async def go():
+        await h.start()
+        await h.send(f)
+        clock.advance(HOLD + 0.01)
+        await h.settle()
+        await h.close()
+
+    try:
+        run(go())
+    finally:
+        logger.remove(hid)
+    assert any(
+        "low_coverage" in m and "caught_up=False at_deadline=True" in m for m in seen
+    ), seen
+
+
+def test_line_after_end_is_counted_as_closed(monkeypatch):
+    tl = make_timeline()
+    h, _ = make(monkeypatch, tl, hold_sec=30.0)
+
+    async def go():
+        await h.start()
+        await h.send(EndFrame())
+        await h.send(tframe("late line", 0, 10 * FRAME_SAMPLES))
+        await h.close()
+
+    run(go())
+    assert h.labeler.unlabelled_reasons == {"closed": 1}
+    assert h.labeler.labelled_lines == 0
+
+
+def test_an_empty_line_is_not_a_one_or_two_word_line(monkeypatch):
+    tl = make_timeline()
+    h, _ = make(monkeypatch, tl, hold_sec=30.0)
+
+    async def go():
+        await h.start()
+        await h.send(tframe(""))
+        await h.close()
+
+    run(go())
+    assert h.labeler.unlabelled_reasons == {"unstamped": 1}
+    assert h.labeler.unlabelled_short == 0
+
+
+def test_bookkeeping_failure_does_not_push_a_delivered_line_again(monkeypatch):
+    tl = make_timeline()
+    h, clock = make(monkeypatch, tl)
+    f = tframe("Yeah.", 0, 20 * FRAME_SAMPLES)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("bookkeeping bug")
+
+    monkeypatch.setattr(h.labeler, "_note_unlabelled", boom)
+
+    async def go():
+        await h.start()
+        await h.send(f)
+        clock.advance(HOLD + 0.01)
+        await h.settle()
+        await h.close()
+
+    run(go())
+    assert h.out == [f]  # delivered once, not retried by fail-open or cleanup
+    assert not tl.is_degraded
+
+
+def test_retried_frame_that_is_now_unlabelled_carries_no_old_label(monkeypatch):
+    tl = make_timeline()
+    h, _ = make(monkeypatch, tl, hold_sec=30.0)
+    a = tframe("a", 0, 10 * FRAME_SAMPLES)
+    b = tframe("b", 10 * FRAME_SAMPLES, 10**9)
+    real_push = h.labeler.push_frame
+    entered = asyncio.Event()
+    hang = [True]
+
+    async def hung_push(frame, direction=FrameDirection.DOWNSTREAM):
+        if frame is a and hang[0]:
+            hang[0] = False
+            entered.set()
+            await asyncio.Event().wait()  # cancelled by cleanup
+        await real_push(frame, direction)
+
+    h.labeler.push_frame = hung_push  # type: ignore[method-assign]
+    real_label = tl.label_for_reason
+    calls = [0]
+
+    def label_once(start, end):
+        calls[0] += 1
+        if calls[0] == 1:
+            return real_label(start, end)
+        return None, "low_coverage: window=100ms covered=0.00"
+
+    monkeypatch.setattr(tl, "label_for_reason", label_once)
+
+    async def go():
+        await h.start()
+        await h.send(a)
+        await h.send(b)
+        tl.record(0, rows(10, 0))
+        await asyncio.wait_for(entered.wait(), 2.0)
+        assert label_of(a) == (["S1"], False)  # the first, interrupted attempt
+        await asyncio.wait_for(h.close(), 2.0)
+
+    run(go())
+    assert h.out == [a, b]
+    assert label_of(a) == (None, None)
+    assert h.labeler.labelled_lines == 0
+    assert h.labeler.unlabelled_reasons == {"low_coverage": 2}
 
 
 def test_vad_frame_reaches_downstream_before_held_transcription(monkeypatch):

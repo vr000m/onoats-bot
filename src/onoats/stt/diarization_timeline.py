@@ -17,8 +17,9 @@ It is the **single owner** of:
   ring-bounded record of per-frame speaker probabilities. The **worker is
   the sole coverage writer** (``record``, ``record_gap``, ``set_slot_count``,
   ``mark_flushed``); the event loop otherwise only reads (``label_for_reason``
-  and its label half ``label_for``, ``coverage_high_water``, ``is_ready``, ``is_degraded``, ``is_flushed``,
-  ``add_progress_listener``). ``mark_degraded`` is the one idempotent,
+  and its label half ``label_for``, ``coverage_high_water``, ``is_ready``,
+  ``is_degraded``, ``is_flushed``, ``add_progress_listener``).
+  ``mark_degraded`` is the one idempotent,
   thread-safe flag either thread may set: the worker on its own failures, the
   loop from the labeler (stall guard, release-task fail-open) and the feeder
   (worker start failure, worker join timeout).
@@ -1130,7 +1131,7 @@ class DiarizationTimeline:
         start_sample = int(start_sample)
         window = end_sample - start_sample
         if window <= 0:
-            return None, "empty_window: window=0"
+            return None, f"empty_window: window={window} samples"
         ms = window * 1000 // SAMPLE_RATE_HZ
         # Snapshot under the lock; compute outside it.
         with self._lock:
