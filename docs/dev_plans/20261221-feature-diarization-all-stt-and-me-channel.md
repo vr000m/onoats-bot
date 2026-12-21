@@ -42,7 +42,7 @@ Assumption, not verified: MLX Whisper and the MLX diarizer can run at the same t
 6. **Off means absent, and `me` stays untouched.** The flag-off pipeline, the utterance JSONL and the `me` arm are byte-identical to today. The class choice depends on the per-arm `stamp_segment_samples` argument, never on the config flag, so the mic arm and `bot-single` keep today's classes when diarization is on.
 7. **Overlap contract unchanged.** Labels stay per frame (`speakers`, `overlap`). This plan does not split a segment by speaker within a frame. Deepgram's own `diarize` setting stays off, so one segment yields at most one transcript frame.
 8. **Word-timestamp matrix (record only).** Record, for each local-stt-server backend the toolbar exposes (`cohere`, `kyutai`, `mlx_whisper`, `moonshine`, `nemotron`, `parakeet`), whether the protocol or backend can return word timings. No implementation; the result decides whether a later plan is worth writing.
-9. **Pipecat floor.** `pipecat-ai>=1.17.0,<2.0.0` for everyone, because `DeepgramSegmentedSTTService` first appears in 1.17.0.
+9. **Pipecat floor.** `pipecat-ai>=1.17.0,<2.0.0` for everyone, because `DeepgramSegmentedSTTService` first appears in 1.17.0. The 1.9.0 plan's Phase 2 makes this change, since it already edits `pyproject.toml` and `uv.lock`; this branch edits neither file.
 10. **No new dependencies.** The diarizer is already in the 1.9.0 default runtime layer; the Whisper add-on is expected to need nothing extra (checked in Phase 4). The runtime dependency groups are created by the 1.9.0 plan and do not exist in `pyproject.toml` until that work merges. Once they exist, `uv export --only-group` output for them does not change because of this plan.
 11. **Drift watch.** `.github/workflows/pipecat-drift.yml` and its probe cover each newly stamped class, and its `paths:` filter covers each new module.
 12. **Docs move with the PR.** `AGENTS.md`, `CHANGELOG.md` (user-first, per the repo rule), `README.md`, `docs/configuration.md` and the decision record are updated in Phase 4, before the PR merges.
@@ -62,7 +62,7 @@ Order and gates:
 | Phase | May start when |
 |-------|----------------|
 | 1 | now |
-| 2 | the Whisper order check and the MLX soak pass (Phase 0), and the 1.9.0 plan's Phase 2 is on `main` with this branch rebased onto it and green (both edit the Whisper branch of `_create_stt_service`) |
+| 2 | the Whisper order check and the MLX soak pass (Phase 0), and the 1.9.0 plan's Phase 2 (including the pipecat floor) is on `main` with this branch rebased onto it and green (both edit the Whisper branch of `_create_stt_service`) |
 | 3 | the owner has approved D1 (Phase 0) and the Deepgram bugfix PR is on `main` |
 | 4 | Phases 2 and 3 are done or recorded as refused, and the word-timestamp matrix is recorded |
 
@@ -95,9 +95,9 @@ Phase 0 is hand-run research (not `/conduct`-driven). Each item blocks only the 
 
 ### Phase 2: Whisper stamping and a service-aware preflight
 
-**Impl files:** `src/onoats/stt/diarization_timeline.py, src/onoats/stt/whisper_stamped.py, src/onoats/runtime.py, src/onoats/dual.py, pyproject.toml, uv.lock`
+**Impl files:** `src/onoats/stt/diarization_timeline.py, src/onoats/stt/whisper_stamped.py, src/onoats/runtime.py, src/onoats/dual.py`
 **Test files:** `tests/test_whisper_stamping.py, tests/test_runtime_preflight.py, tests/test_stt_config_wiring.py, tests/test_dual_socket_source.py, tests/test_diarization_timeline.py, tests/test_onoats_imports.py, tests/test_diarization_integration.py`
-**Test command:** `uv run pytest tests/test_whisper_stamping.py tests/test_runtime_preflight.py tests/test_stt_config_wiring.py tests/test_dual_socket_source.py tests/test_diarization_timeline.py tests/test_onoats_imports.py tests/test_release_meta.py -q`
+**Test command:** `uv run pytest tests/test_whisper_stamping.py tests/test_runtime_preflight.py tests/test_stt_config_wiring.py tests/test_dual_socket_source.py tests/test_diarization_timeline.py tests/test_onoats_imports.py -q`
 **Goal:** Whisper users get labels, and preflight refuses only services it cannot prove ordered.
 
 - First step: give `segmented_stt_orders_spans` a class argument, with the meaning fixed in the Integration Seams table.
@@ -108,7 +108,7 @@ Phase 0 is hand-run research (not `/conduct`-driven). Each item blocks only the 
 - Tests: a missing Whisper package gives the named refusal; the preflight never loads `mlx_audio`; a Whisper class that overrides a queue method fails closed; the mic arm and `bot-single` get today's class and arguments with the flag on; a segment that yields nothing, yields an `ErrorFrame` or raises is followed by a segment that carries its own span and leaves the queue empty.
 - Import tests: add `faster_whisper` to `_FORBIDDEN` and cover `onoats.stt.whisper_stamped`.
 - Add a local-only integration case (`-m diarization_integration`, `ONOATS_DIARIZATION_FIXTURE`) that runs Silero VAD, the feeder, the real stamped Whisper class and the labeler. It asserts that every transcript carries a span, that spans are in order and that at least two labels appear. Record the run in `### Test Results`.
-- Raise the floor to `pipecat-ai>=1.17.0`, run `uv lock`, and update the comment in `pyproject.toml`. The locked version stays 1.18.0. The order probe's older inline shape is left alone.
+- The order probe's older inline shape (pipecat below 1.9) is left alone, although the 1.17.0 floor makes it unreachable.
 
 ### Phase 3: Deepgram, if D1 is approved
 
@@ -131,9 +131,9 @@ Phase 0 is hand-run research (not `/conduct`-driven). Each item blocks only the 
 **Test command:** `uv run pytest tests/test_release_meta.py tests/test_diarization_timeline.py tests/test_runtime_preflight.py -q`
 **Goal:** The invariants, user docs, changelog and decision record describe what the code now does.
 
-- `AGENTS.md`: rewrite the "Them-channel diarization invariants" bullets that say `websocket`-only (the stamping flag, the one-flag-two-consumers bullet) to the per-class rule. Narrow "Preflight is hoisted, import-free and non-downloading" to Requirement 4. Update the review-checklist entry about the pipecat floor. Add `segment_spans.py` to "Leaf modules".
+- `AGENTS.md`: rewrite the "Them-channel diarization invariants" bullets that say `websocket`-only (the stamping flag, the one-flag-two-consumers bullet) to the per-class rule. Narrow "Preflight is hoisted, import-free and non-downloading" to Requirement 4. Update the review-checklist entry about the pipecat floor if the 1.9.0 plan's Phase 2 has not. Add `segment_spans.py` to "Leaf modules".
 - `docs/configuration.md` ("Diarization requires websocket STT") and `README.md` (the same statement): state the supported services, what is refused, and that Whisper with diarization was measured only on an M4 Max.
-- `CHANGELOG.md`: one user-first bullet naming the services that shipped, one for the pipecat floor, and for Deepgram the change from streaming to one request per segment on the `them` channel. Maintainer detail in sub-bullets, no hard-wrap.
+- `CHANGELOG.md`: one user-first bullet naming the services that shipped, and for Deepgram the change from streaming to one request per segment on the `them` channel. Maintainer detail in sub-bullets, no hard-wrap.
 - Drift workflow: run the check against each real stamped class on Linux without loading a model, add the new modules and their tests to `paths:`, and add the same per-class loop as a normal test so CI runs it. Record one `workflow_dispatch` run.
 - The coverage ring is sized from websocket limits. State at `RING_CAPACITY_SEC` that for other services a transcript later than the ring goes out unlabelled by design, compare it with the queue delay from the soak, and add one test of an evicted span.
 - Decision record: replace "until it lands the startup preflight keeps refusing diarization for other services" with the shipped state; link this plan; record the word-timestamp matrix result and whether a follow-up plan is warranted.
@@ -149,7 +149,6 @@ Phase 0 is hand-run research (not `/conduct`-driven). Each item blocks only the 
 - `src/onoats/processors/diarization_labeler.py` - import the frame attribute names.
 - `src/onoats/runtime.py` - class resolver, `_create_stt_service` (whisper, deepgram branches), `_preflight_diarization`.
 - `src/onoats/dual.py` - stamping flag for the system STT.
-- `pyproject.toml`, `uv.lock` - pipecat floor.
 - `tests/` files listed per phase; `AGENTS.md`, `CHANGELOG.md`, `README.md`, `docs/configuration.md`, `.github/workflows/pipecat-drift.yml`, decision record and them-channel plan.
 
 ### New Files to Create
@@ -166,7 +165,7 @@ Phase 0 is hand-run research (not `/conduct`-driven). Each item blocks only the 
 - Decision (grilled): one resolver picks the class for preflight and construction, and a flag-on preflight may import the selected service's module. The recorder runs in the same process and imports that module moments later; a check after that point would come after the capturer has started.
 - Decision (grilled), D1 (Deepgram): segmented Deepgram on the `them` arm only, if the owner approves the Phase 0 numbers. One correlation mechanism (VAD-stop order) then serves all three services. No word-time fallback in this plan: the streaming class cannot pass the order check, and a second mechanism would need its own correctness check. Deepgram's own `.speaker` is rejected because the owner wants one diarizer everywhere.
 - Decision (grilled): the stamped Deepgram class owns its HTTP session and closes it after the parent drain, matching the `WebSocketSTTService.stop()` rule. Closing earlier would drop the final transcripts.
-- Decision (grilled): the pipecat floor rises to 1.17.0 for everyone, instead of a per-service refusal on older versions.
+- Decision (grilled): the pipecat floor rises to 1.17.0 for everyone, instead of a per-service refusal on older versions. The change lands in the 1.9.0 plan's Phase 2.
 - Decision (grilled): Phase 0 items gate only the phase that needs them, so the Phase 1 refactor is not held up.
 - Decision (grilled): docs change in Phase 4, before the PR merges. The branch ships as one PR, so `main` never carries stale docs.
 - Decision (grilled): Requirement 10 is about the runtime dependency groups, not the published extras, because the groups are what the app installs.
@@ -180,7 +179,7 @@ No new dependencies. Versions in use: `pipecat-ai` 1.18.0 (range becomes `>=1.17
 Prerequisite PRs, not part of this branch:
 
 - Decision (grilled): a separate bugfix PR to `main` fixes the `LiveOptions` import, passes the configured language, puts model, language and vocabulary in one settings mapping, and adds a test that constructs the service with all three. It blocks Phase 3.
-- The 1.9.0 plan's Phase 2 blocks Phase 2 here.
+- The 1.9.0 plan's Phase 2, which also raises the pipecat floor (range, `uv lock`, the `pyproject.toml` comment and its changelog bullet), blocks Phase 2 here.
 
 ### Integration Seams
 
@@ -265,7 +264,7 @@ Context lifecycle:
 - `AGENTS.md`, `CHANGELOG.md`, `README.md`, `docs/configuration.md` and the decision record match the code.
 - Full local suite, `ruff format` and `ruff check` clean; code reviewed.
 
-<!-- reviewed: 2026-12-21 @ 1be74e54bdf9c88e095f7ae279207215d0d7bb13 -->
+<!-- reviewed: 2026-12-21 @ 46ceb420c07c37c4515099312d8d26be62f4564d -->
 
 <!-- /review-plan writes the marker line above. Everything below is the workspace: edits here do NOT invalidate the marker. -->
 
@@ -281,6 +280,7 @@ Context lifecycle:
 
 - 2026-12-21 `/review-plan` (run 20261221T150335, five lenses plus the Contradiction Pass): 42 findings, 2 Critical, 30 Important, 10 Minor, all accepted and folded into the contract; none waived. The reconciler also merged two sequencing findings on one line and kept only the first; the second (`/conduct` would walk from Part A into Part B) led to the split into `docs/dev_plans/20261221-feature-diarization-me-channel.md`. The finding that the them-channel plan has no follow-up note was wrong (the note exists without this plan's path); Phase 4 adds the path.
 - 2026-12-21 checked by hand: `from deepgram import LiveOptions` raises `ImportError` on the locked `deepgram-sdk` 7.3.1, so today's Deepgram branch cannot start with a model or vocabulary set.
+- 2026-12-21 Decision (owner): the pipecat floor change moves to the 1.9.0 plan's Phase 2, so this branch does not touch `pyproject.toml` or `uv.lock`. Contract edited and re-signed with the owner's approval, without a new review.
 
 ## Promoted Decisions
 
