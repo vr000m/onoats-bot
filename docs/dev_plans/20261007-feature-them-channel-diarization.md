@@ -1213,3 +1213,12 @@ reader is now matched as one exact loop body whose other statements must be
 inert in the reader's own frame (`_reader_hand_off`), the helper's prefix is a
 whitelist with `audio` never rebound, and the one-`run_stt`-site scan covers
 both reader shapes.
+
+### Follow-up: diarization for Whisper and Deepgram (owner decision 2026-12-21)
+
+The owner wants diarization to work with every STT service; the non-goal "Labels for non-`websocket` STT backends" above no longer holds. Not part of 1.9.0, which only installs the diarizer by default. Not investigated; the points below are the author's reading of the code, not verified.
+
+- Whisper: `WhisperSTTServiceMLX` is a `SegmentedSTTService`, so it likely needs the same VAD-span stamping the `WebSocketSTTService` subclass has (`stamp_segment_samples`, the ordered `_span_queue`), and `segmented_stt_orders_spans` must read its shape.
+- Deepgram: it streams and returns its own word timings, with no segment boundaries, so mapping its transcripts onto the diarizer timeline needs a different mechanism. A design question.
+- Guards to change: `runtime._preflight_diarization` (fatal for any service but `websocket`), the single `diarization_on` flag that `dual` hands to both the STT stamping and the pipeline builder, and the docs and CHANGELOG wording.
+- Packaging is done separately: the diarizer is in the default managed runtime (1.9.0 plan Findings, 2026-12-21).
