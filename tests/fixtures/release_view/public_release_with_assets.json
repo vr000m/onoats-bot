@@ -1,0 +1,33 @@
+{
+  "isDraft": false,
+  "assets": [
+    {
+      "apiUrl": "https://api.github.com/repos/cli/cli/releases/assets/201497615",
+      "contentType": "text/plain; charset=utf-8",
+      "createdAt": "2024-10-24T17:36:11Z",
+      "digest": null,
+      "downloadCount": 330652,
+      "id": "RA_kwDODKw3uc4MApwP",
+      "label": "GitHub CLI 2.60.0 checksums",
+      "name": "gh_2.60.0_checksums.txt",
+      "size": 1856,
+      "state": "uploaded",
+      "updatedAt": "2024-10-24T17:36:11Z",
+      "url": "https://github.com/cli/cli/releases/download/v2.60.0/gh_2.60.0_checksums.txt"
+    },
+    {
+      "apiUrl": "https://api.github.com/repos/cli/cli/releases/assets/201497614",
+      "contentType": "application/x-debian-package",
+      "createdAt": "2024-10-24T17:36:11Z",
+      "digest": null,
+      "downloadCount": 82,
+      "id": "RA_kwDODKw3uc4MApwO",
+      "label": "GitHub CLI 2.60.0 linux 386 deb",
+      "name": "gh_2.60.0_linux_386.deb",
+      "size": 12556108,
+      "state": "uploaded",
+      "updatedAt": "2024-10-24T17:36:12Z",
+      "url": "https://github.com/cli/cli/releases/download/v2.60.0/gh_2.60.0_linux_386.deb"
+    }
+  ]
+}

@@ -743,6 +743,7 @@ _ASSET = {
     "apiUrl": "https://api.github.com/repos/o/r/releases/assets/1",
     "contentType": "application/zip",
     "createdAt": "2026-12-20T10:00:00Z",
+    "digest": None,
     "downloadCount": 0,
     "id": "RA_kwDO",
     "label": "",
@@ -778,6 +779,36 @@ def test_filter_prints_asset_names_of_a_valid_draft(need_jq):
     res = _jq(_doc(isDraft=True, assets=_assets("a.zip", "b.sha256")))
     assert res.returncode == 0, res.stderr
     assert res.stdout.split() == ["a.zip", "b.sha256"]
+
+
+REAL_RELEASE = (
+    ROOT / "tests" / "fixtures" / "release_view" / "public_release_with_assets.json"
+)
+
+
+def test_the_synthetic_asset_has_the_real_asset_shape():
+    import json
+
+    real = json.loads(REAL_RELEASE.read_text())
+    assert real["isDraft"] is False
+    assert real["assets"]
+    for asset in real["assets"]:
+        assert set(asset) == set(_ASSET) | {"name"}
+
+
+def test_the_filter_rejects_a_real_published_release(need_jq):
+    res = _jq(REAL_RELEASE.read_text())
+    assert res.returncode != 0
+    assert "expected a draft release with assets metadata" in res.stderr
+
+
+def test_the_filter_prints_the_names_of_a_real_release_flipped_to_draft(need_jq):
+    import json
+
+    real = json.loads(REAL_RELEASE.read_text())
+    res = _jq(json.dumps({**real, "isDraft": True}))
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.split() == [a["name"] for a in real["assets"]]
 
 
 def test_filter_accepts_a_valid_empty_draft(need_jq):
