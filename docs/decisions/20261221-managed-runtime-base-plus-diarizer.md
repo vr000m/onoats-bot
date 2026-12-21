@@ -9,7 +9,7 @@
 
 ## Decision
 
-The runtime that the menu-bar app installs has three layers. The default layer is the pipeline, Silero VAD, smart-turn, the WebSocket STT client and the Nemotron diarizer (`mlx`, `mlx-audio`, `huggingface-hub`, `transformers`). Whisper (`faster-whisper` plus `mlx-whisper`) and Deepgram install on demand, when the user picks that service in first run or in Settings. The base no longer carries `pipecat-ai[webrtc]`, `[google]`, `[runner]` or `[soundfile]`, because nothing in `src/onoats` imports them. Diarization should work with every STT service, not only `websocket`; that is a separate plan after 1.9.0, and until it lands the startup preflight keeps refusing diarization for other services.
+The runtime that the menu-bar app installs has three layers. The default layer is the pipeline, Silero VAD, smart-turn, the WebSocket STT client and the Nemotron diarizer (`mlx`, `mlx-audio`, `huggingface-hub`, `transformers`). Whisper (`faster-whisper` plus `mlx-whisper`) and Deepgram install on demand, when the user picks that service in first run or in Settings. The managed runtime's base does not carry `pipecat-ai[webrtc]`, `[google]`, `[runner]` or `[soundfile]`, because nothing in `src/onoats` imports them. Diarization should work with every STT service, not only `websocket`, and later for the `me` channel too; that is a separate plan after 1.9.0, and until it lands the startup preflight keeps refusing diarization for other services.
 
 ## Why
 
@@ -24,6 +24,6 @@ Measured in scratch venvs with pipecat 1.18.0: the base is 185 MB, base plus dia
 ## Consequences
 
 - Plan requirements 3, 5, 7, 8 and 14 and the spike numbers still describe one `macos` closure and need a `/review-plan` edit before Phase 2 and the Native step.
-- `pyproject.toml` needs minimal base dependencies plus `whisper`, `deepgram`, `diarization` and `portaudio` extras. A plain `uv tool install onoats` stops pulling the dropped extras, which belongs in the CHANGELOG.
+- The layers are `pyproject.toml` dependency groups (`runtime-base`, `runtime-diarization`, `runtime-whisper`, `runtime-deepgram`), which are not published in the wheel, and the app's hashed requirements files are exported from them. The published package, its extras and a plain `uv tool install onoats` do not change. Verified with `uv export --only-group` against the pinned `uv`: the base group exports 51 packages.
 - Not verified: the diarizer's full `feed()` run in a base-plus-diarizer venv (only its contract tests pass), and the Whisper add-on's behaviour when installed after the version directory is published.
 - Diarization for Whisper and Deepgram needs its own plan. The Deepgram path in particular needs a different way to map its word timings onto the diarizer timeline.
