@@ -390,6 +390,35 @@ only that quoted repository-local path before assembly.
 Release CI runs the full suite on Python 3.12 and a separate recorder-contract
 lane on Python 3.13. PyPI publication depends on both jobs.
 
+### Publishing the signed build
+
+The GitHub runners cannot sign, so the zip is built and uploaded from the Mac that holds the "Code Signing" certificate. Build in a clean clone detached at the release tag, then run the script: `--dry-run` runs every gate and builds and verifies the zip without uploading.
+
+```sh
+git fetch --tags && git switch --detach vX.Y.Z
+make -C native rebuild
+native/release_upload.sh vX.Y.Z --dry-run
+native/release_upload.sh vX.Y.Z
+```
+
+`native/release_upload.sh` refuses, before anything is uploaded, unless: the tag is `vX.Y.Z`; every tool resolves; `native/Onoats.app` is the tag's version; the tag exists, `HEAD` is its commit and the tree is clean; `codesign --verify --deep --strict` passes; the app's designated requirement equals `native/release-requirement.txt`; and `gh` is logged in and the release is a draft that holds neither asset. It then zips with `ditto`, unpacks the zip and re-verifies the copy (same cdhash, nothing outside `Onoats.app`, no `._*` or `__MACOSX` entry), writes `Onoats-X.Y.Z.zip.sha256`, checks the draft again and uploads both files. It never overwrites an existing asset or deletes a remote one; the output directory is kept on success, on `--dry-run` and after an interrupted or failed upload (inspect the draft before retrying). Create the draft first with `gh release create vX.Y.Z --repo github.com/vr000m/onoats-bot --verify-tag --draft`; a release that is already public is refused, so the app ships with the next version.
+
+`native/release-requirement.txt` is the one `designated => …` line that `codesign -dr -` prints for the first Mac's installed app. Microphone and system-audio grants key on it, so a build signed with another certificate is refused. To accept a new signing identity, edit that file in a commit before the tag; once the tag exists, use the hand-typed commands below.
+
+Fallback, when the script cannot run against a tag: make the same checks by hand (the draft query is the one the script runs), then build and upload with the same flags, never overwriting an existing asset.
+
+```sh
+gh release view vX.Y.Z --repo github.com/vr000m/onoats-bot --json isDraft,assets --jq 'if .isDraft == true and (.assets | type == "array") and all(.assets[]; (.name | type) == "string") then .assets[].name else error("expected a draft release with assets metadata") end'
+out=$(mktemp -d)
+ditto -c -k --keepParent --norsrc --noextattr --noqtn native/Onoats.app "$out/Onoats-X.Y.Z.zip"
+(cd "$out" && shasum -a 256 Onoats-X.Y.Z.zip > Onoats-X.Y.Z.zip.sha256 && shasum -a 256 -c Onoats-X.Y.Z.zip.sha256)
+ditto -x -k "$out/Onoats-X.Y.Z.zip" "$out/unpacked" && codesign --verify --deep --strict "$out/unpacked/Onoats.app"
+gh release view vX.Y.Z --repo github.com/vr000m/onoats-bot --json isDraft,assets --jq 'if .isDraft == true and (.assets | type == "array") and all(.assets[]; (.name | type) == "string") then .assets[].name else error("expected a draft release with assets metadata") end'
+gh release upload vX.Y.Z "$out/Onoats-X.Y.Z.zip" "$out/Onoats-X.Y.Z.zip.sha256" --repo github.com/vr000m/onoats-bot
+```
+
+Both draft queries must print neither asset name, and the unpacked copy must verify, before the upload line.
+
 ## Phase 4: production capturer (`onoats-capturer/`)
 
 Build + sign from `native/`:
