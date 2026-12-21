@@ -1068,12 +1068,15 @@ Spec: the "Phase 8" block under `## Files to Modify` and the Requirements it cit
       `>=0.5.8,<0.6`; `test_release_meta.py` asserts `release_check.sh` references the contract
       test file and the env var, and
       a subprocess test proves hard-fail-not-skip
-- [ ] Integration (local-only, `-m diarization_integration`): flag on,
+- [x] Integration (local-only, `-m diarization_integration`): flag on,
       committed/env fixture → label assertions (Phase 9); flag off → no
-      `mlx_audio` import
-- [ ] Manual smoke: numeric bounded latency criterion and no loop-stall /
+      `mlx_audio` import (ran 2026-10-09, see Findings "Phase 9 integration
+      test")
+- [x] Manual smoke: numeric bounded latency criterion and no loop-stall /
       staging-drop regressions (Phase 9); speaker-ID stability over a longer
-      real multi-speaker call
+      real multi-speaker call (47-minute live call 2026-10-12, see Findings
+      "Phase 9 live call"; the label splits it found are the idle re-mint,
+      addressed by `20261010-feature-run-id-and-unique-speaker-labels.md`)
 
 ## Acceptance Criteria
 
@@ -1095,7 +1098,7 @@ Spec: the "Phase 8" block under `## Files to Modify` and the Requirements it cit
   `tests/test_diarization_*.py`; the env-path fixture fallback skips by
   design when unset).
 
-<!-- reviewed: 2026-10-09 @ 6db2153b908d5e002acb8fa8bcfd15d4bf72369c -->
+<!-- reviewed: 2026-10-09 @ fdc0d188d9f17dd4fcdbae230f1f348e8236fee0 -->
 
 <!-- /review-plan writes the marker line above. Everything below is the workspace: edits here do NOT invalidate the marker. -->
 
@@ -1223,4 +1226,5 @@ The owner wants diarization to work with every STT service, and later for the `m
 - Guards to change: `runtime._preflight_diarization` (fatal for any service but `websocket`), the single `diarization_on` flag that `dual` hands to both the STT stamping and the pipeline builder, and the docs and CHANGELOG wording.
 - `me` channel (owner, 2026-12-21, later): the `me` branch is structurally untouched today (no processor in `mic_arm`, and `stamp_segment_samples` is set only on the system STT), so this reverses that invariant and the "me branch" tests that pin it. Only worth doing once the multi-service work lands. Not investigated.
 - Packaging is done separately: the diarizer is in the default managed runtime (1.9.0 plan Findings, 2026-12-21).
+- The work is planned in `docs/dev_plans/20261221-feature-diarization-all-stt-and-me-channel.md` (Part A: every STT service; Part B: the `me` channel).
 - Overlapping speech (owner, 2026-12-21, revised the same day): the persisted overlap contract stays as it is. An overlapped window keeps one utterance with `speakers: ["S1","S2"]` and `overlap: true`, rendered `Them (S1 / S2, overlapping)`. Do not change `label_for`'s overlap rule, the JSONL shape or the render. What the owner wants first is word timestamps: the models change regularly, so find out, for every model the `local-stt-server` exposes through the menu bar, whether it returns per-word timings and in what shape. Those timings are what would later let the diarizer timeline attribute words within a segment, and they decide how Whisper and Deepgram map onto it. Not investigated. Open: the model list the menu bar offers, which of them emit word timestamps, and what the server protocol would need to carry them.
