@@ -154,8 +154,8 @@ Order: the first-Mac requirement capture (by hand, committed on the Phase 1 bran
   cp native/release_upload.sh native/release-requirement.txt "$d/native/"
   printf '#!/bin/bash\nprintf "%%s\\n" "$*" >> "%s/gh.log"\nexit 0\n' "$d" > "$d/fake-gh"; chmod +x "$d/fake-gh"
   git -C "$d" init -q && git -C "$d" add -A
-  git -C "$d" -c user.name=rehearsal -c user.email=rehearsal@example.invalid commit -qm rehearsal
-  git -C "$d" -c user.name=rehearsal -c user.email=rehearsal@example.invalid tag -a v1.8.0 -m rehearsal
+  git -C "$d" -c commit.gpgsign=false -c tag.gpgsign=false -c user.name=rehearsal -c user.email=rehearsal@example.invalid commit -qm rehearsal
+  git -C "$d" -c commit.gpgsign=false -c tag.gpgsign=false -c user.name=rehearsal -c user.email=rehearsal@example.invalid tag -a v1.8.0 -m rehearsal
   env -i HOME="$d/home" GH_CONFIG_DIR="$d/gh-config" PATH=/usr/bin:/bin ONOATS_UPLOAD_CODESIGN=/usr/bin/codesign ONOATS_UPLOAD_DITTO=/usr/bin/ditto \
   ONOATS_UPLOAD_SHASUM=/usr/bin/shasum ONOATS_UPLOAD_GIT=/usr/bin/git ONOATS_UPLOAD_PLISTBUDDY=/usr/libexec/PlistBuddy \
   ONOATS_UPLOAD_ZIPINFO=/usr/bin/zipinfo ONOATS_UPLOAD_APP="$PWD/native/Onoats.app" ONOATS_UPLOAD_OUT="$d/out" \
@@ -415,7 +415,7 @@ Not a `/conduct` phase. Runs after the Phase 3 PR is merged, on a new branch `do
 - The `chore/release-1.9.0` PR (version on three surfaces, `CFBundleVersion`, regenerated requirements, CHANGELOG) merged with CI green, and `scripts/release_check.sh` passed on its merge commit before the tag.
 - Code reviewed and approved.
 
-<!-- reviewed: 2026-12-21 @ 72fca08c82a45a8f526c95d22b03c90c25a72a00 -->
+<!-- reviewed: 2026-12-21 @ d233c73630c4884b02443bd966edc9f4083970ca -->
 
 <!-- /review-plan writes the marker line above. Everything below is the workspace: edits here do NOT invalidate the marker. -->
 
