@@ -1515,8 +1515,9 @@ _DEEPGRAM_MULTI_MODELS = frozenset(
     {"nova-2", "nova-2-general", "nova-3", "nova-3-general", "nova-3-medical"}
 )
 # Deepgram rejects the connection above 500 keyterm tokens, and allows 100
-# keywords. It does not publish its tokeniser, so tokens are estimated at one
-# per two UTF-8 bytes, which should overcount ordinary words.
+# keywords. It does not publish its tokeniser, so every UTF-8 byte counts as one
+# token. Live checks (2026-12-21) put unusual names at about 1.7 bytes per token
+# and letter-digit codes at 1.1, so a looser estimate gets the Start rejected.
 _DEEPGRAM_KEYTERM_TOKEN_LIMIT = 500
 _DEEPGRAM_KEYWORD_LIMIT = 100
 
@@ -1550,7 +1551,7 @@ def _deepgram_settings(
         if effective_model.startswith("nova-3"):
             field, terms, tokens = "keyterm", [], 0
             for term in vocabulary:
-                tokens += (len(term.encode()) + 1) // 2
+                tokens += len(term.encode())
                 if tokens > _DEEPGRAM_KEYTERM_TOKEN_LIMIT:
                     break
                 terms.append(term)

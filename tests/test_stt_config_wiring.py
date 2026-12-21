@@ -898,8 +898,8 @@ def test_deepgram_auto_language(monkeypatch, model, expected):
 
 @pytest.mark.parametrize(
     ("model", "field", "sent_count"),
-    # 10-byte terms are estimated at 5 tokens each: 500 / 5 = 100.
-    [("nova-3", "keyterm", 100), ("nova-2", "keywords", 100)],
+    # Each byte counts as a token, so 10-byte terms: 500 / 10 = 50.
+    [("nova-3", "keyterm", 50), ("nova-2", "keywords", 100)],
 )
 def test_deepgram_vocabulary_is_capped_in_order(model, field, sent_count):
     from loguru import logger
@@ -912,7 +912,8 @@ def test_deepgram_vocabulary_is_capped_in_order(model, field, sent_count):
             runtime._deepgram_settings(model, "en", terms)[field] == terms[:sent_count]
         )
         assert (
-            runtime._deepgram_settings(model, "en", terms[:100])[field] == (terms[:100])
+            runtime._deepgram_settings(model, "en", terms[:sent_count])[field]
+            == terms[:sent_count]
         )
     finally:
         logger.remove(sink)
