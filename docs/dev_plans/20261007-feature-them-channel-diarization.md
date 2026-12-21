@@ -1213,3 +1213,14 @@ reader is now matched as one exact loop body whose other statements must be
 inert in the reader's own frame (`_reader_hand_off`), the helper's prefix is a
 whitelist with `audio` never rebound, and the one-`run_stt`-site scan covers
 both reader shapes.
+
+### Follow-up: diarization for Whisper and Deepgram (owner decision 2026-12-21)
+
+The owner wants diarization to work with every STT service, and later for the `me` channel as well; the non-goals "Labels for non-`websocket` STT backends" and "Diarizing the `me` channel" above no longer hold. Not part of 1.9.0, which only installs the diarizer by default. Not investigated; the points below are the author's reading of the code, not verified.
+
+- Whisper: `WhisperSTTServiceMLX` is a `SegmentedSTTService`, so it likely needs the same VAD-span stamping the `WebSocketSTTService` subclass has (`stamp_segment_samples`, the ordered `_span_queue`), and `segmented_stt_orders_spans` must read its shape.
+- Deepgram: it streams and returns its own word timings, with no segment boundaries, so mapping its transcripts onto the diarizer timeline needs a different mechanism. A design question.
+- Guards to change: `runtime._preflight_diarization` (fatal for any service but `websocket`), the single `diarization_on` flag that `dual` hands to both the STT stamping and the pipeline builder, and the docs and CHANGELOG wording.
+- `me` channel (owner, 2026-12-21, later): the `me` branch is structurally untouched today (no processor in `mic_arm`, and `stamp_segment_samples` is set only on the system STT), so this reverses that invariant and the "me branch" tests that pin it. Only worth doing once the multi-service work lands. Not investigated.
+- Packaging is done separately: the diarizer is in the default managed runtime (1.9.0 plan Findings, 2026-12-21).
+- Overlapping speech (owner, 2026-12-21, revised the same day): the persisted overlap contract stays as it is. An overlapped window keeps one utterance with `speakers: ["S1","S2"]` and `overlap: true`, rendered `Them (S1 / S2, overlapping)`. Do not change `label_for`'s overlap rule, the JSONL shape or the render. What the owner wants first is word timestamps: the models change regularly, so find out, for every model the `local-stt-server` exposes through the menu bar, whether it returns per-word timings and in what shape. Those timings are what would later let the diarizer timeline attribute words within a segment, and they decide how Whisper and Deepgram map onto it. Not investigated. Open: the model list the menu bar offers, which of them emit word timestamps, and what the server protocol would need to carry them.
