@@ -346,7 +346,7 @@ class OnoatsConfig:
 
     @property
     def stt_language(self) -> str:
-        """Decode language for the whisper/websocket backends.
+        """Decode language for every STT backend.
 
         env ``STT_LANGUAGE`` > env ``STT_WS_LANGUAGE`` (legacy alias) >
         config.toml ``[stt].language`` > ``"en"``. The bare name matches the
@@ -355,7 +355,8 @@ class OnoatsConfig:
         websocket backend and is kept for backward compatibility.
         ``"auto"`` (any case) means auto-detect — the runtime maps it to
         ``None`` for the backend, never the literal string (whisper rejects
-        a literal "auto"). Not consumed by the Deepgram backend.
+        a literal "auto"). Deepgram streaming cannot detect a language, so
+        there the runtime sends ``multi`` on models that support it.
         """
         # strip-then-default: a whitespace-only file value must fall back to
         # "en", not reach the backend as language="" (env values are already

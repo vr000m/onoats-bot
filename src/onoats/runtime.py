@@ -1480,7 +1480,7 @@ async def _preflight_stt_ws(
 def _vocabulary_bias() -> list[str]:
     """Return the dictionary's vocabulary terms for STT recognition bias.
 
-    These feed Deepgram ``keywords`` and the Whisper ``initial_prompt`` so the
+    These feed Deepgram ``keyterm`` / ``keywords`` and the Whisper ``initial_prompt`` so the
     backend is biased toward the user's domain terms. The dictionary ships
     empty (seeds stripped); an empty list is the common case. Best-effort — a
     read failure must not block STT creation.
@@ -1507,6 +1507,63 @@ def _resolve_stt_language(cfg) -> str | None:
     """
     raw = cfg.stt_language
     return None if raw.lower() == "auto" else raw
+
+
+# The Deepgram models that take ``language=multi``. Deepgram has no language
+# detection for streaming, so this is the only meaning ``auto`` can have there.
+_DEEPGRAM_MULTI_MODELS = frozenset(
+    {"nova-2", "nova-2-general", "nova-3", "nova-3-general", "nova-3-medical"}
+)
+# Deepgram rejects the connection above 500 keyterm tokens, and allows 100
+# keywords. It does not publish its tokeniser, so tokens are estimated at one
+# per two UTF-8 bytes, which should overcount ordinary words.
+_DEEPGRAM_KEYTERM_TOKEN_LIMIT = 500
+_DEEPGRAM_KEYWORD_LIMIT = 100
+
+
+def _deepgram_settings(
+    model: str | None, language: str | None, vocabulary: list[str]
+) -> dict:
+    """Map onoats's STT settings to Deepgram ``Settings`` keyword arguments.
+
+    An omitted ``model`` leaves pipecat's default, a Nova-3 model. Vocabulary
+    goes to ``keyterm`` on Nova-3 and to ``keywords`` on older models: each
+    model family supports only its own field. ``language=None`` (``auto``) is
+    ``multi`` where the model supports it, else pipecat's English default.
+    """
+    settings: dict = {}
+    if model:
+        settings["model"] = model
+    effective_model = (model or "nova-3").lower()
+
+    if language:
+        settings["language"] = language
+    elif effective_model in _DEEPGRAM_MULTI_MODELS:
+        settings["language"] = "multi"
+    else:
+        logger.warning(
+            f"STT: Deepgram model {model!r} cannot detect the language; using "
+            "English. Set [stt].language, or use a nova-3 model."
+        )
+
+    if vocabulary:
+        if effective_model.startswith("nova-3"):
+            field, terms, tokens = "keyterm", [], 0
+            for term in vocabulary:
+                tokens += (len(term.encode()) + 1) // 2
+                if tokens > _DEEPGRAM_KEYTERM_TOKEN_LIMIT:
+                    break
+                terms.append(term)
+        else:
+            field, terms = "keywords", list(vocabulary[:_DEEPGRAM_KEYWORD_LIMIT])
+        if len(terms) < len(vocabulary):
+            logger.warning(
+                f"STT: Deepgram limits vocabulary hints; sending the first "
+                f"{len(terms)} of {len(vocabulary)} dictionary terms."
+            )
+        if terms:
+            settings[field] = terms
+    return settings
 
 
 # Canonical set of STT_SERVICE values dispatched by _create_stt_service below
@@ -1554,7 +1611,7 @@ async def _create_stt_service(
     Deepgram when the captured service is ``deepgram``.
 
     Dictionary vocabulary terms (if any) are fed to the backend as recognition
-    bias (Deepgram ``keywords`` / Whisper ``initial_prompt``).
+    bias (Deepgram ``keyterm`` or ``keywords`` / Whisper ``initial_prompt``).
 
     Async because the websocket preflight now does a real handshake
     (rather than a raw TCP probe), which must be awaited from inside the
@@ -1767,34 +1824,30 @@ async def _create_stt_service(
 
         from onoats.config import looks_like_bearer_token
 
-        dg_kwargs: dict = {
-            "api_key": cfg.require_secret(
-                "DEEPGRAM_API_KEY",
-                validate=looks_like_bearer_token,
-                hint="Get one at https://console.deepgram.com",
-            )
-        }
-        live_opts: dict = {}
-        if model_name:
-            live_opts["model"] = model_name
-        if vocabulary:
-            # Deepgram keyword boosting: bias recognition toward dictionary terms.
-            live_opts["keywords"] = list(vocabulary)
-        if live_opts:
-            from deepgram import LiveOptions
-
-            dg_kwargs["live_options"] = LiveOptions(**live_opts)
+        api_key = cfg.require_secret(
+            "DEEPGRAM_API_KEY",
+            validate=looks_like_bearer_token,
+            hint="Get one at https://console.deepgram.com",
+        )
+        dg_settings = _deepgram_settings(model_name, language, vocabulary)
+        bias = dg_settings.get("keyterm") or dg_settings.get("keywords") or []
         logger.info(
             f"STT: deepgram (model={model_name or 'default'}, "
-            f"vocabulary_bias={len(vocabulary)} term(s))"
+            f"language={dg_settings.get('language', 'en')}, "
+            f"vocabulary_bias={len(bias)} term(s))"
         )
-        return SttServiceResult(DeepgramSTTService(**dg_kwargs))
+        return SttServiceResult(
+            DeepgramSTTService(
+                api_key=api_key,
+                settings=DeepgramSTTService.Settings(**dg_settings),
+            )
+        )
 
     # Whisper recognition bias would be supplied via an initial_prompt seed,
     # but pipecat 1.3.0's Whisper wrapper exposes no such field (Settings =
     # model/language/extra/no_speech_prob[/temperature,engine for MLX]); passing
     # it crashes. Log-and-skip when the dictionary has terms. Only Deepgram
-    # honours vocabulary bias (keywords). The websocket/stt_server path does
+    # honours vocabulary bias. The websocket/stt_server path does
     # NOT: the runtime never forwards `vocabulary` to WebSocketSTTService, and
     # the wire protocol's `update_session` carries no hotwords field — so the
     # dictionary is silently ignored there too, same as Whisper.

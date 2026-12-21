@@ -205,8 +205,7 @@ def _configure_stt_interactive(existing: dict) -> tuple[dict, dict]:
             )
             if model:
                 stt["model"] = model
-        # Consumed by both local backends (whisper + websocket); Deepgram
-        # ignores it, so the prompt lives in the `local` branch only.
+        # Every backend uses the language, but only the `local` branch prompts.
         lang = _prompt(
             "STT language (blank = en, 'auto' = detect)",
             existing.get("language"),
@@ -223,8 +222,8 @@ def _configure_stt_interactive(existing: dict) -> tuple[dict, dict]:
         key = _prompt("Deepgram API key (stored 0600 in secrets.env)")
         if key:
             secrets["DEEPGRAM_API_KEY"] = key
-        # Deepgram doesn't consume the language, but carry an existing value
-        # forward so switching backends and back doesn't silently drop it.
+        # Not prompted for here: carry an existing value forward so a rerun or
+        # a backend switch doesn't silently drop it.
         if existing.get("language"):
             stt["language"] = existing["language"]
     return stt, secrets

@@ -28,6 +28,13 @@ Annotated tags exist from `v0.9.0` forward.
   - Gates, in order: tag shape, tools resolve, app version equals the tag, `HEAD` is the tag and the tree is clean, `codesign --verify --deep --strict`, the designated requirement equals the tracked `native/release-requirement.txt`, and `gh` is logged in with a draft release holding neither asset. The zip is unpacked and re-verified (same cdhash, nothing outside `Onoats.app`, no `._*` or `__MACOSX` entry) before the checksum is written, and the draft is checked again right before upload.
   - It ignores the caller's `PATH`, calls tools by absolute path, never overwrites or deletes an asset. `--selftest` (first argument only) is the one way to swap tools, and `gh` then comes only from a recording `fake-gh` fixture. `native/README.md` ("Publishing the signed build") holds the hand-typed fallback commands.
 
+### Fixed
+
+- **Deepgram works again with a chosen model or a custom dictionary.** Setting either one made recording fail at Start. Your dictionary terms now also reach Deepgram's current models, and `[stt].language` applies to Deepgram.
+  - `runtime.py` imported `LiveOptions` from `deepgram`, which deepgram-sdk removed in v6. The service now gets `settings=DeepgramSTTService.Settings(...)`, built by `_deepgram_settings`; this works on every pipecat in the declared range.
+  - Vocabulary goes to `keyterm` on Nova-3 (the default) and `keywords` on older models. It is capped below Deepgram's limits (an estimated 500 keyterm tokens, 100 keywords) because an over-limit request is rejected; a WARNING gives the count sent.
+  - `language = "auto"` sends `multi` on Nova-2 and Nova-3 general models and Nova-3 medical. Other models get English and a WARNING.
+
 ## [1.8.0] - 2026-12-17
 
 ### Added

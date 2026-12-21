@@ -843,3 +843,78 @@ def test_dual_passes_stamp_false_on_both_arms_when_flag_off(monkeypatch, tmp_pat
     by_branch = dict(calls)
     assert not by_branch["system"]
     assert not by_branch["mic"]
+
+
+# --- Deepgram: model, language and vocabulary reach the service -------------
+
+
+def _build_deepgram(monkeypatch, *, vocabulary=(), **stt):
+    """Build the real Deepgram service and return its connect parameters."""
+    import asyncio
+
+    for name in ("STT_SERVICE", "STT_MODEL", "STT_LANGUAGE", "STT_WS_LANGUAGE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("DEEPGRAM_API_KEY", "k" * 40)
+    monkeypatch.setattr(runtime, "_vocabulary_bias", lambda: list(vocabulary))
+    cfg = OnoatsConfig(raw={"stt": {"service": "deepgram", **stt}})
+    result = asyncio.run(runtime._create_stt_service(config=cfg))
+    return result.service._build_connect_kwargs()
+
+
+def test_deepgram_builds_with_model_language_and_vocabulary(monkeypatch):
+    """Regression: `from deepgram import LiveOptions` failed on the locked SDK
+    whenever a model or a vocabulary term was set."""
+    sent = _build_deepgram(
+        monkeypatch, vocabulary=["onoats", "Pipecat"], model="nova-3", language="hi"
+    )
+    assert sent["model"] == "nova-3"
+    assert sent["language"] == "hi"
+    assert sent["keyterm"] == ["onoats", "Pipecat"]
+    assert "keywords" not in sent
+
+
+def test_deepgram_default_model_is_nova_3_and_takes_keyterm(monkeypatch):
+    """`_deepgram_settings` assumes pipecat's default model is a Nova-3 one."""
+    sent = _build_deepgram(monkeypatch, vocabulary=["onoats"])
+    assert sent["model"].startswith("nova-3")
+    assert sent["language"] == "en"
+    assert sent["keyterm"] == ["onoats"]
+
+
+def test_deepgram_older_model_takes_keywords(monkeypatch):
+    sent = _build_deepgram(monkeypatch, vocabulary=["onoats"], model="nova-2")
+    assert sent["keywords"] == ["onoats"]
+    assert "keyterm" not in sent
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [(None, "multi"), ("nova-2", "multi"), ("nova-2-meeting", "en"), ("base", "en")],
+)
+def test_deepgram_auto_language(monkeypatch, model, expected):
+    stt = {"language": "auto"} | ({"model": model} if model else {})
+    assert _build_deepgram(monkeypatch, **stt)["language"] == expected
+
+
+@pytest.mark.parametrize(
+    ("model", "field", "sent_count"),
+    # 10-byte terms are estimated at 5 tokens each: 500 / 5 = 100.
+    [("nova-3", "keyterm", 100), ("nova-2", "keywords", 100)],
+)
+def test_deepgram_vocabulary_is_capped_in_order(model, field, sent_count):
+    from loguru import logger
+
+    terms = [f"term{i:06d}" for i in range(150)]
+    messages: list[str] = []
+    sink = logger.add(lambda m: messages.append(str(m)), level="WARNING")
+    try:
+        assert (
+            runtime._deepgram_settings(model, "en", terms)[field] == terms[:sent_count]
+        )
+        assert (
+            runtime._deepgram_settings(model, "en", terms[:100])[field] == (terms[:100])
+        )
+    finally:
+        logger.remove(sink)
+    assert len(messages) == 1
+    assert f"first {sent_count} of 150" in messages[0]
