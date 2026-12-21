@@ -453,3 +453,7 @@ Not a `/conduct` phase. Runs after the Phase 3 PR is merged, on a new branch `do
 
 ### Summary
 (fill when complete)
+
+## Promoted Decisions
+
+- `docs/decisions/20261221-managed-runtime-base-plus-diarizer.md`: The managed runtime ships base plus diarizer; Whisper and Deepgram are on-demand add-ons
