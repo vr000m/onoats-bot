@@ -138,3 +138,18 @@ _CLI_ONLY = ["onoats.effective", "onoats.app_view", "onoats.status_json"]
 def test_recorder_entrypoints_never_load_cli_only_modules():
     for module in ("onoats.runtime", "onoats.dual", "onoats.__main__"):
         _import_in_subprocess(module, _CLI_ONLY)
+
+
+def test_segment_spans_import_loads_no_stt_backend():
+    _import_in_subprocess(
+        "onoats.stt.segment_spans",
+        [
+            "pipecat.services.whisper",
+            "pipecat.services.deepgram",
+            "faster_whisper",
+            "mlx_whisper",
+            "deepgram",
+            "mlx",
+            "mlx_audio",
+        ],
+    )

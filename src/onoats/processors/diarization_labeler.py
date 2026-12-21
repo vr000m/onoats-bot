@@ -1,7 +1,7 @@
 """Them-channel diarization: downstream labeler (``system_arm``, after ``SourceTagger``).
 
 A stamped ``TranscriptionFrame`` (``onoats_segment_start_sample`` /
-``onoats_segment_end_sample`` set by ``WebSocketSTTService``) is parked in an
+``onoats_segment_end_sample`` set by ``SegmentSpanMixin``) is parked in an
 ordered pending deque - ``process_frame`` never awaits on it, so VAD / audio
 frames behind it keep flowing. A **labeler-owned asyncio task** releases the
 deque head-first once ``timeline.coverage_high_water()`` reaches the head's
@@ -68,6 +68,7 @@ from onoats.stt.diarization_timeline import (
     MODEL_LOAD_GRACE_SEC,
     DiarizationTimeline,
 )
+from onoats.stt.segment_spans import SEGMENT_END_ATTR, SEGMENT_START_ATTR
 
 #: Consecutive ``HOLD_SEC`` expiries with no ``coverage_high_water()`` progress
 #: after which the labeler declares the diarizer stalled (a Metal hang rather
@@ -182,8 +183,8 @@ class DiarizationLabeler(FrameProcessor):
     async def _on_transcription(
         self, frame: TranscriptionFrame, direction: FrameDirection
     ) -> None:
-        start = getattr(frame, "onoats_segment_start_sample", None)
-        end = getattr(frame, "onoats_segment_end_sample", None)
+        start = getattr(frame, SEGMENT_START_ATTR, None)
+        end = getattr(frame, SEGMENT_END_ATTR, None)
         if start is None or end is None or self._timeline.is_degraded or self._closed:
             # Unstamped (fail-loud upstream), degraded, or already closed (End /
             # Cancel / cleanup stopped the release task, and ``_ensure_started``

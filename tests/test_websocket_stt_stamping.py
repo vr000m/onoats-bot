@@ -414,6 +414,19 @@ def test_run_stt_with_empty_slot_is_unstamped_without_crash():
     assert not hasattr(texts[0], START_ATTR)
 
 
+def test_empty_audio_still_consumes_its_span():
+    """The span is taken before the empty-audio early return, so the next
+    segment does not inherit it."""
+    svc = _svc()
+    svc._span_queue.extend([(0, 10), (20, 30)])
+
+    async def _go():
+        return [f async for f in svc.run_stt(b"")]
+
+    assert asyncio.run(_go()) == []
+    assert list(svc._span_queue) == [(20, 30)]
+
+
 def test_vad_stop_without_vad_start_is_unstamped_not_guessed():
     svc = _svc()
     errors: list[str] = []

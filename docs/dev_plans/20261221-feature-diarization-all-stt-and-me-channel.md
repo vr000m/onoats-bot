@@ -271,7 +271,7 @@ Context lifecycle:
 ## Progress
 
 - [ ] Phase 0: Resolve open facts (by hand)
-- [ ] Phase 1: Extract segment-span stamping into a leaf mixin
+- [x] Phase 1: Extract segment-span stamping into a leaf mixin
 - [ ] Phase 2: Whisper stamping and a service-aware preflight
 - [ ] Phase 3: Deepgram, if D1 is approved
 - [ ] Phase 4: Docs, drift watch and close
@@ -281,6 +281,7 @@ Context lifecycle:
 - 2026-12-21 `/review-plan` (run 20261221T150335, five lenses plus the Contradiction Pass): 42 findings, 2 Critical, 30 Important, 10 Minor, all accepted and folded into the contract; none waived. The reconciler also merged two sequencing findings on one line and kept only the first; the second (`/conduct` would walk from Part A into Part B) led to the split into `docs/dev_plans/20261221-feature-diarization-me-channel.md`. The finding that the them-channel plan has no follow-up note was wrong (the note exists without this plan's path); Phase 4 adds the path.
 - 2026-12-21 checked by hand: `from deepgram import LiveOptions` raises `ImportError` on the locked `deepgram-sdk` 7.3.1, so today's Deepgram branch cannot start with a model or vocabulary set.
 - 2026-12-21 Decision (owner): the pipecat floor change moves to the 1.9.0 plan's Phase 2, so this branch does not touch `pyproject.toml` or `uv.lock`. Contract edited and re-signed with the owner's approval, without a new review.
+- 2026-12-21 Phase 1 done: `SegmentSpanMixin` in `src/onoats/stt/segment_spans.py` owns the span rules; the review found no behaviour change in `WebSocketSTTService`. For Phase 2: the `_is_empty_segment_guard` docstring in `diarization_timeline.py` still names `WebSocketSTTService._drop_span_of_empty_segment`; point it at `SegmentSpanMixin`.
 
 ## Promoted Decisions
 

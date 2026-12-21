@@ -52,22 +52,17 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections import deque
 from collections.abc import AsyncGenerator, Callable
 
 from loguru import logger
 from pipecat.frames.frames import (
-    AudioRawFrame,
     CancelFrame,
     EndFrame,
     ErrorFrame,
     Frame,
     StartFrame,
     TranscriptionFrame,
-    VADUserStartedSpeakingFrame,
-    VADUserStoppedSpeakingFrame,
 )
-from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.settings import STTSettings
 from pipecat.services.stt_service import SegmentedSTTService
 from pipecat.utils.time import time_now_iso8601
@@ -94,7 +89,8 @@ from onoats import _closing
 from onoats._redact import display_uri, safe_exc_text
 from onoats.stt import launchd
 from onoats.stt.connection_events import SttConnectionEvent, SttConnectionState
-from onoats.stt.diarization_timeline import DECODE_TIMEOUT_RATIO, SampleCounter
+from onoats.stt.diarization_timeline import DECODE_TIMEOUT_RATIO
+from onoats.stt.segment_spans import SegmentSpanMixin
 
 # Wait at most this long for a decode round trip before surfacing an
 # error frame and giving up on the segment. Covers the 16 kHz / 60 s
@@ -141,7 +137,7 @@ _CONNECT_TIMEOUT_SECONDS = 5.0
 _RECONNECT_BACKOFF_SECONDS: tuple[float, ...] = (0.5, 1.0, 2.0, 4.0, 8.0)
 
 
-class WebSocketSTTService(SegmentedSTTService):
+class WebSocketSTTService(SegmentSpanMixin, SegmentedSTTService):
     """STTService that forwards VAD-delimited audio to the stt_server.
 
     Audio is PCM16LE mono at ``stt_server.protocol.AUDIO_SAMPLE_RATE_HZ``
@@ -180,6 +176,7 @@ class WebSocketSTTService(SegmentedSTTService):
         super().__init__(
             sample_rate=P.AUDIO_SAMPLE_RATE_HZ,
             settings=settings,
+            stamp_segment_samples=stamp_segment_samples,
             **kwargs,
         )
         self._connect_kwargs = dict(
@@ -278,22 +275,6 @@ class WebSocketSTTService(SegmentedSTTService):
         # instance-scoped ``stt-mic``/``stt-system`` branch.
         self._on_preflight_confirmed = on_preflight_confirmed
         self._preflight_confirm_pending = on_preflight_confirmed is not None
-        # Segment-sample stamping (them-channel diarization; system arm only).
-        # ``_sample_counter`` is the same helper the upstream feeder uses, so
-        # both count the 16 kHz sample clock identically. ``_span_queue`` holds
-        # one entry per segment pipecat will hand to ``run_stt``, in VAD-stop
-        # order: pipecat 1.3.0-1.8.x run ``run_stt`` INLINE inside
-        # ``process_frame(VADUserStoppedSpeakingFrame)`` (so the queue never
-        # holds more than one), 1.9+ queue the segment and ONE task drains the
-        # queue in order. Either way segments reach ``run_stt`` in the order
-        # their VAD-stops were seen, so the entry is appended BEFORE delegating
-        # the frame to ``super()`` and popped at the head of ``run_stt``. An
-        # entry is ``None`` when the segment must go unstamped; it is kept so
-        # later segments stay aligned.
-        self._stamp_segment_samples = stamp_segment_samples
-        self._sample_counter = SampleCounter()
-        self._vad_start_sample: int | None = None
-        self._span_queue: deque[tuple[int, int] | None] = deque()
 
     # ------------------------------------------------------------------
     # Backend identity (populated on connect from server.hello)
@@ -391,97 +372,13 @@ class WebSocketSTTService(SegmentedSTTService):
             await super().cleanup()
 
     # ------------------------------------------------------------------
-    # Segment-sample stamping
-    # ------------------------------------------------------------------
-
-    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
-        count_before: int | None = None
-        if self._stamp_segment_samples:
-            count_before = self._track_segment_span(frame)
-        await super().process_frame(frame, direction)
-        if count_before is not None:
-            self._drop_span_of_empty_segment(count_before)
-
-    def _drop_span_of_empty_segment(self, count_before: int) -> None:
-        """Undo this stop's span when pipecat 1.18+ queued no segment for it.
-
-        A stop with no audio kept (a turn spoken while muted) returns early
-        after decrementing ``_segment_count``, so no ``run_stt`` call will pop
-        the span appended for it and every later span would pair with the
-        wrong segment. ``segmented_stt_orders_spans`` accepts only that exact
-        two-statement guard, so the decrement is the signal. The span is the
-        queue's tail: it was appended last, and a consumer only pops the head,
-        so it is still there unless its own segment ran. Older pipecat never
-        decrements, so this is a no-op there.
-        """
-        if getattr(self, "_segment_count", count_before) < count_before:
-            if self._span_queue:
-                self._span_queue.pop()
-
-    def _track_segment_span(self, frame: Frame) -> int | None:
-        """Count samples and queue the VAD span BEFORE ``super()`` runs.
-
-        The entry must be appended here, ahead of ``super().process_frame``:
-        on pipecat <= 1.8 that call runs ``run_stt`` inline for a VAD-stop
-        frame, so an entry appended afterwards would be missing when
-        ``run_stt`` pops it.
-
-        Returns pipecat's segment count when this call appended a span for a
-        VAD stop (so ``process_frame`` can undo it, see
-        :meth:`_drop_span_of_empty_segment`), else ``None``.
-        """
-        counter = self._sample_counter
-        if isinstance(frame, StartFrame):
-            counter.reset()
-            self._vad_start_sample = None
-            self._span_queue.clear()
-        elif isinstance(frame, AudioRawFrame):
-            counter.add_pcm16_bytes(len(frame.audio))
-        elif isinstance(frame, VADUserStartedSpeakingFrame):
-            if self._vad_start_sample is not None:
-                # pipecat keeps decoding from the FIRST start while the user is
-                # still "speaking"; keep that start so the stamp is not narrower
-                # than the decoded audio.
-                logger.error(
-                    f"{self.name}: VAD start while a span is already open; "
-                    "keeping the first start"
-                )
-            else:
-                self._vad_start_sample = counter.samples
-        elif isinstance(frame, VADUserStoppedSpeakingFrame):
-            start, self._vad_start_sample = self._vad_start_sample, None
-            end = counter.samples
-            if not getattr(self, "is_usable", True):
-                # pipecat 1.9+ drops the segment of a service that can no
-                # longer work: no run_stt call will pop an entry.
-                return None
-            if start is None:
-                logger.error(
-                    f"{self.name}: VAD stop without a recorded VAD start; "
-                    "leaving this segment unstamped"
-                )
-                self._span_queue.append(None)
-            else:
-                self._span_queue.append((start, end))
-            return getattr(self, "_segment_count", None)
-        return None
-
-    # ------------------------------------------------------------------
     # STTService contract
     # ------------------------------------------------------------------
 
     async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame, None]:
         # Pop this segment's span first, before any early return, so a stale
         # span can never be attributed to a later segment.
-        span: tuple[int, int] | None = None
-        if self._stamp_segment_samples:
-            if self._span_queue:
-                span = self._span_queue.popleft()
-            else:
-                logger.error(
-                    f"{self.name}: run_stt found no pending VAD span; "
-                    "transcription will be unstamped"
-                )
+        span = self._take_segment_span()
         if not audio:
             return
 
@@ -563,9 +460,7 @@ class WebSocketSTTService(SegmentedSTTService):
                 time_now_iso8601(),
                 self._language,
             )
-            if span is not None:
-                out.onoats_segment_start_sample = span[0]
-                out.onoats_segment_end_sample = span[1]
+            self._stamp_segment_span(out, span)
             yield out
 
     # ------------------------------------------------------------------
