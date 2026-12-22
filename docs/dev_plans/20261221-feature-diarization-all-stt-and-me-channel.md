@@ -301,6 +301,7 @@ Context lifecycle:
   | peak RSS | 2.63 GB | 2.79 GB |
 
   By the contract, Whisper with diarization stays refused and Phase 2 keeps only the resolver, order check and refusal, unless the owner changes the lock scope and the pass rule and re-reviews the plan.
+- 2026-12-21 The Whisper crash is confirmed in the real recorder on `main` at `9d0ab09` (stand-in capturer, different synthetic speech on each side, starting together): 1 of 3 runs crashed and the other 2 wrote "you" for every line. Mic only was correct. The trigger is both sides making the first MLX Whisper call together; after a warm-up call, concurrent decodes were correct in the short runs tried. Fixed on `bug/whisper-mlx-concurrency` with a process-wide lock around `mlx_whisper.transcribe` (4 of 4 runs correct). Phase 2 should build on that lock.
 
 ## Promoted Decisions
 
