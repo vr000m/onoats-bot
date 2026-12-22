@@ -49,8 +49,6 @@ from onoats.config import (
     parse_diarization_value,
     parse_idle_remint_sec,
     secrets_env_path,
-    stt_model_name,
-    stt_model_owner,
 )
 
 # --- STT backend identifiers written into config.toml [stt].service ---------
@@ -177,26 +175,6 @@ def _pick_devices_interactive(
         )
         system = _pick("Them (system/loopback) — pick a DIFFERENT device", None)
     return mic, system
-
-
-def _carried_stt_models(existing: dict, runs: str) -> dict[str, str]:
-    """Each service's model from the config FILE, keyed by service.
-
-    A shared `[stt].model` goes to one service only: the one its name clearly
-    belongs to, else ``runs``, the service that runs now (Whisper when that one
-    takes no model). So rerunning init never changes the running service's model.
-    """
-    shared = stt_model_name(existing)
-    if runs not in STT_MODEL_SERVICES:
-        runs = _LOCAL_WHISPER
-    own_only = {k: v for k, v in existing.items() if k != "model"}
-    models = {}
-    for name in STT_MODEL_SERVICES:
-        takes_shared = (stt_model_owner(shared) or runs) == name
-        model = file_stt_model(existing if takes_shared else own_only, name)
-        if model:
-            models[name] = model
-    return models
 
 
 def _configure_stt_interactive(
@@ -834,7 +812,12 @@ def main(argv: list[str] | None = None) -> int:
 
     # ---- 2. STT (local vs hosted FIRST) ----
     existing_stt = existing.raw.get("stt", {})
-    models = _carried_stt_models(existing_stt, existing.stt_service)
+    # The model each service reads from the file today, the older shared key included.
+    models = {
+        name: model
+        for name in STT_MODEL_SERVICES
+        if (model := file_stt_model(existing_stt, name))
+    }
     secrets: dict = {}
     if interactive:
         stt, secrets = _configure_stt_interactive(existing_stt, models)
@@ -866,8 +849,8 @@ def main(argv: list[str] | None = None) -> int:
             secrets["DEEPGRAM_API_KEY"] = args.deepgram_key
 
     # Keep every service's model, not only the selected one's, so switching
-    # service and back loses nothing. This is also what moves the older shared
-    # `[stt].model` into a service's table.
+    # service and back loses nothing. This also replaces the older shared
+    # `[stt].model`, which is never written back.
     for name, model in models.items():
         stt.setdefault(name, {"model": model})
 

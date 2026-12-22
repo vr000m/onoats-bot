@@ -377,14 +377,14 @@ def test_stt_model_is_resolved_per_service(monkeypatch, stt, env, expected):
         ("base.en", "nova-3-general", "base.en"),
         ("./base-ct2", "nova-3-general", "./base-ct2"),
         ("nova-lab/whisper-ct2", "nova-3-general", "nova-lab/whisper-ct2"),
-        # Deepgram's future versions and Flux.
-        ("nova-4-general", "nova-4-general", ""),
+        # Flux.
         ("flux-general-en", "flux-general-en", ""),
         # Unclear: `base` is both services'; the others can be a local Whisper
         # model directory or a custom Deepgram model.
         ("base", "base", "base"),
         ("base-ct2", "base-ct2", "base-ct2"),
         ("nova-whisper-ct2", "nova-whisper-ct2", "nova-whisper-ct2"),
+        ("nova-3-ct2", "nova-3-ct2", "nova-3-ct2"),
         ("medium-calls", "medium-calls", "medium-calls"),
         # Not a string: unset, never its Python spelling.
         (["nova-3"], "nova-3-general", ""),
@@ -414,10 +414,16 @@ def test_shared_stt_model_reaches_only_a_service_it_fits(
     [
         (
             "deepgram",
-            """nova nova-general nova-phonecall nova-medical nova-2 nova-2-atc nova-3
-            nova-3-pharma nova-4 nova-10-general enhanced enhanced-general
-            enhanced-meeting enhanced-phonecall enhanced-finance base-general
-            flux-general-en flux-general-multi NOVA-3-Medical""",
+            """nova nova-general nova-phonecall nova-medical nova-2 nova-2-general
+            nova-2-meeting nova-2-phonecall nova-2-voicemail nova-2-finance
+            nova-2-conversationalai nova-2-video nova-2-medical nova-2-drivethru
+            nova-2-automotive nova-2-atc nova-3 nova-3-general nova-3-medical
+            nova-3-pharma enhanced enhanced-general enhanced-meeting
+            enhanced-phonecall enhanced-finance base-general base-meeting
+            base-phonecall base-voicemail base-finance base-conversationalai
+            base-video flux-general-en flux-general-en-v1.0 flux-general-en-v1.5
+            flux-general-multi flux-general-multi-v1.0 flux-general-multi-v1.5
+            NOVA-3-Medical""",
         ),
         (
             "whisper",
@@ -429,7 +435,8 @@ def test_shared_stt_model_reaches_only_a_service_it_fits(
         (
             None,
             """base base-ct2 base-medical nova-whisper-ct2 nova-meeting nova-lab nova2
-            nova- nova-2- enhanced-ct2 enhanced-video flux flux-ct2 flux-general
+            nova- nova-2- nova-2-ct2 nova-3-ct2 nova-3-meeting nova-4 enhanced-ct2
+            enhanced-video flux flux-ct2 flux-general flux-general-ct2
             tiny-ct2 small-calls medium-calls large-calls largest turbo-calls
             distil-calls base.english whisper-1 meeting-transcriber-ct2""",
         ),

@@ -1175,7 +1175,7 @@ def test_init_rerun_does_not_copy_the_hint_threshold_from_the_environment(monkey
 @pytest.mark.parametrize(
     ("before", "argv", "expected"),
     [
-        # The older shared key moves to its service's table.
+        # The older shared key becomes its service's own.
         (
             {"service": "deepgram", "model": "nova-2"},
             [],
@@ -1187,12 +1187,24 @@ def test_init_rerun_does_not_copy_the_hint_threshold_from_the_environment(monkey
             [],
             {"whisper": {"model": "large-v3"}},
         ),
-        # A name both services have goes only to the selected one.
-        ({"service": "whisper", "model": "base"}, [], {"whisper": {"model": "base"}}),
+        # Both services read an unclear name today, so both keep it.
+        *(
+            (
+                {"service": service, "model": "base"},
+                [],
+                {"deepgram": {"model": "base"}, "whisper": {"model": "base"}},
+            )
+            for service in ("whisper", "deepgram", "websocket")
+        ),
+        # One service's own table does not lose the other one the shared name.
         (
-            {"service": "websocket", "model": "base"},
+            {
+                "service": "deepgram",
+                "model": "meeting-ct2",
+                "deepgram": {"model": "nova-2"},
+            },
             [],
-            {"whisper": {"model": "base"}},
+            {"deepgram": {"model": "nova-2"}, "whisper": {"model": "meeting-ct2"}},
         ),
         # Changing service or one model keeps the other service's model.
         (
@@ -1235,38 +1247,45 @@ def test_init_keeps_one_model_per_service(
         assert {k: v for k, v in stt.items() if isinstance(v, dict)} == expected
 
 
-_SHARED_STT_MODELS = {
-    # TOML value: (table it moves to, or None for the running service's)
-    '"nova-2"': "deepgram",
-    '"base-meeting"': "deepgram",
-    '"large-v3"': "whisper",
-    '"nova-lab/whisper-ct2"': "whisper",
-    '"base"': None,
-    '"nova-whisper-ct2"': None,
-    '["nova-3"]': "",  # malformed: unset, so it moves nowhere
-    "3": "",
-    "true": "",
-}
-
-
 @pytest.mark.parametrize("interactive", [False, True])
-@pytest.mark.parametrize("chosen", ["deepgram", "whisper"])
+@pytest.mark.parametrize("chosen", ["deepgram", "whisper", "websocket"])
 @pytest.mark.parametrize("before", ["deepgram", "whisper", "websocket"])
 @pytest.mark.parametrize("env", [None, "Deepgram", "whisper", "websocket"])
-@pytest.mark.parametrize("shared", _SHARED_STT_MODELS)
-def test_init_moves_a_shared_model_to_exactly_one_table(
-    monkeypatch, shared, env, before, chosen, interactive
+@pytest.mark.parametrize("own", [(), ("deepgram",), ("whisper",)], ids=str)
+@pytest.mark.parametrize(
+    "shared",
+    [
+        '"nova-2"',
+        '"large-v3"',
+        '"nova-lab/whisper-ct2"',
+        '"base"',
+        '"nova-3-ct2"',
+        '["nova-3"]',  # malformed: unset
+    ],
+)
+def test_init_changes_no_services_model(
+    monkeypatch, shared, own, env, before, chosen, interactive
 ):
-    """Same result whether the service is picked by flag or by accepting every
-    prompt's default, and rerunning never changes the running service's model."""
-    from onoats.config import config_toml_path, load_config
+    """Whatever the file holds, the environment says or the user picks, each
+    service reads the same model after `onoats init` as before it."""
+    from onoats.config import (
+        STT_MODEL_SERVICES,
+        config_toml_path,
+        file_stt_model,
+        load_config,
+    )
+
+    def models():
+        stt = load_config().raw["stt"]
+        return {name: file_stt_model(stt, name) for name in STT_MODEL_SERVICES}
 
     path = config_toml_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(f'[stt]\nservice = "{before}"\nmodel = {shared}\n')
+    tables = "".join(f'[stt.{name}]\nmodel = "own-{name}"\n' for name in own)
+    path.write_text(f'[stt]\nservice = "{before}"\nmodel = {shared}\n{tables}')
     if env:
         monkeypatch.setenv("STT_SERVICE", env)
-    running, model_before = load_config().stt_service, load_config().stt_model
+    models_before = models()
 
     _force_tty(monkeypatch, value=interactive)
     if interactive:
@@ -1275,8 +1294,8 @@ def test_init_moves_a_shared_model_to_exactly_one_table(
             init_mod, "_pick_devices_interactive", lambda *a: (None, None)
         )
         answers = {
-            "Use LOCAL": "y" if chosen == "whisper" else "n",
-            "Use the local": "n",
+            "Use LOCAL": "n" if chosen == "deepgram" else "y",
+            "Use the local": "y" if chosen == "websocket" else "n",
         }
         monkeypatch.setattr(
             "builtins.input",
@@ -1287,17 +1306,10 @@ def test_init_moves_a_shared_model_to_exactly_one_table(
         argv = ["--stt", chosen]
     assert init_mod.main(["--no-preflight", *argv]) == 0
 
-    owner = _SHARED_STT_MODELS[shared]
-    if owner is None:
-        owner = running if running != "websocket" else "whisper"
     stt = _load_toml(path)["stt"]
     assert stt["service"] == chosen
     assert "model" not in stt
-    tables = {k: v for k, v in stt.items() if isinstance(v, dict)}
-    assert tables == ({owner: {"model": shared.strip('"')}} if owner else {})
-    # The websocket server picks its own model, so its value is never used.
-    if load_config().stt_service == running != "websocket":
-        assert load_config().stt_model == model_before
+    assert models() == models_before
 
 
 @pytest.mark.parametrize(

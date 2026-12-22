@@ -83,12 +83,14 @@ overrides the selected service's model. The websocket server picks its own model
 
 An older `[stt].model` still works for a service without its own table. It is
 ignored when the name clearly belongs to the other service, such as `nova-3` with
-Whisper selected. Rerunning `onoats init` moves it into the right table. A name
-that is not clearly one service's, such as `base` or a custom name, goes to the
-service that runs now (`STT_SERVICE`, else the one in the file), or to Whisper
-when that is the websocket server. `onoats init --stt-model` sets the model of the
-service that will run: `--stt`, else `STT_SERVICE`, else the one in the file. It
-is ignored for the websocket server.
+Whisper selected. A name with a `/`, such as `./my-model`, is always Whisper's. A
+name that is not clearly one service's, such as `base` or a custom name, applies to
+both. Rerunning `onoats init` replaces the key with the two tables, giving each
+service the model it already uses, so an unclear name is written to both.
+
+`onoats init --stt-model` sets the model of the service that will run: `--stt`,
+else `STT_SERVICE`, else the one in the file. It is ignored for the websocket
+server.
 
 `[stt].language` defaults to `"en"` and applies to every backend. Use `"auto"`
 for detection on Whisper and websocket backends. Deepgram cannot detect the

@@ -236,9 +236,10 @@ STT_MODEL_SERVICES = ("deepgram", "whisper")
 #: Sent explicitly so a pipecat update cannot change the model.
 DEEPGRAM_DEFAULT_MODEL = "nova-3-general"
 
-# Each service's published names, in the shapes its versions take. A prefix alone is
-# not enough: a local Whisper directory or a custom Deepgram model can have any
-# name. ``base`` is left out because both services have it.
+# Each service's published names. Deepgram's are exact, from its documentation
+# (2026-12-21): a local Whisper directory can have any name, ``nova-3-ct2``
+# included, and so can a custom Deepgram model (``nova-2-<custom>``). ``base`` is
+# left out because both services have it.
 _STT_MODEL_NAMES = {
     "whisper": re.compile(
         r"(tiny|small|medium)(\.en)?|base\.en|large(-v\d.*)?|turbo"
@@ -246,7 +247,10 @@ _STT_MODEL_NAMES = {
         re.IGNORECASE,
     ),
     "deepgram": re.compile(
-        r"nova(-general|-phonecall|-medical|-\d+(-.+)?)?|flux-general-.+"
+        r"nova(-general|-phonecall|-medical)?|nova-3(-general|-medical|-pharma)?"
+        r"|nova-2(-general|-meeting|-phonecall|-voicemail|-finance|-conversationalai"
+        r"|-video|-medical|-drivethru|-automotive|-atc)?"
+        r"|flux-general-(en|multi)(-v\d+\.\d+)?"
         r"|enhanced(-general|-meeting|-phonecall|-finance)?"
         r"|base-(general|meeting|phonecall|finance|conversationalai|voicemail|video)",
         re.IGNORECASE,
@@ -278,8 +282,8 @@ def file_stt_model(stt: dict[str, Any], service: str) -> str:
 
     ``[stt.<service>].model`` wins. The older ``[stt].model`` is shared by every
     service, and the menu bar changes only ``service``, so it is skipped when its
-    name belongs to a different one. ``onoats init`` uses this too, to move the
-    shared key into its service's table.
+    name belongs to a different one. ``onoats init`` writes what this returns to
+    each service's table, so replacing the shared key changes no service's model.
     """
     own = stt_model_name(stt.get(service))
     if own:

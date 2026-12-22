@@ -498,11 +498,10 @@ which would hand the abandoned task more turns — and the process hard-exits.
   (`DEEPGRAM_DEFAULT_MODEL` for Deepgram). The menu bar writes only
   `[stt].service`, so `onoats.config.file_stt_model` skips a shared name that
   belongs to another service (`onoats.config.stt_model_owner`). Only published
-  names have an owner; a custom name or local directory has none, however it
-  starts. `onoats init` uses the same helpers to move the shared key into one
-  table: its owner's, else that of the service that runs now
-  (`OnoatsConfig.stt_service`: `STT_SERVICE`, else the file), or Whisper's when
-  that is websocket. So a rerun never changes the running service's model. A model
+  names have an owner, plus any name with a `/`, which is Whisper's; a custom name
+  or a bare directory name has none, however it starts (`nova-3-ct2`), and every
+  service reads it. `onoats init` replaces the shared key by writing each service's
+  `file_stt_model` to its own table, so a rerun changes no service's model. A model
   that is not a string is unset. Do not read `[stt].model` directly. Pinned by
   `tests/test_config.py` and `tests/test_init.py`.
 - **Deepgram's languages depend on the model.** `runtime._DEEPGRAM_LANGUAGES` is
