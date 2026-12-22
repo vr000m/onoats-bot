@@ -64,6 +64,10 @@ from onoats._vendor.pid import (
 )
 from onoats.stt import diarization_model as _diarization_model
 from onoats.stt import endpoint as _endpoint
+from onoats.stt.deepgram_models import (
+    DEEPGRAM_ANY_LANGUAGE,
+    deepgram_model_languages,
+)
 
 # termios/tty/fcntl are Unix-only — guard for Windows compatibility
 if sys.platform != "win32":
@@ -1543,8 +1547,12 @@ _WHISPER_LANGUAGES = {
 }
 
 
-def _whisper_language(language: str | None) -> str | None:
-    """``language`` as a code local Whisper has, or ``None`` to detect it.
+# Whisper models with 99 languages: Cantonese (``yue``) came with large-v3.
+_WHISPER_WITHOUT_CANTONESE = re.compile(r"\b(tiny|base|small|medium|large-v[12])\b")
+
+
+def _whisper_language(language: str | None, model: str) -> str | None:
+    """``language`` as a code Whisper's ``model`` has, or ``None`` to detect it.
 
     Whisper fails every segment in anything else, and the services share one
     ``[stt].language``, so a value it does not have is detected, with a WARNING.
@@ -1556,51 +1564,17 @@ def _whisper_language(language: str | None) -> str | None:
     code = _WHISPER_LANGUAGES.get(text) or _WHISPER_LANGUAGES.get(
         re.split("[-_]", text)[0]
     )
+    name = model.rstrip("/").rpartition("/")[2].lower()
+    if code == "yue" and _WHISPER_WITHOUT_CANTONESE.search(name):
+        code = None
     if code is None:
         logger.warning(
-            "STT: Whisper does not have the configured language; detecting it "
-            "instead. Set STT_LANGUAGE or [stt].language to one it has."
+            "STT: this Whisper model does not have the configured language; "
+            "detecting it instead. Set STT_LANGUAGE or [stt].language to one it has."
         )
     return code
 
 
-# The languages Deepgram lists for each streaming model, without regions, from
-# https://developers.deepgram.com/docs/models-languages-overview (2026-12-21).
-# ``<family>-general`` is the family itself. ``multi`` is the closest thing to
-# language detection that Deepgram has for a live stream.
-_DEEPGRAM_LANGUAGES: dict[str, frozenset[str]] = {
-    model: frozenset(codes.split())
-    for model, codes in {
-        "nova-3": (
-            "multi af ar be bn bs bg ca zh hr cs da nl en et fi fr gl de el gu he hi "
-            "hu id it ja kn ko lv lt mk ms mr no fa pl pt ro ru sr sk sl es sv tl ta "
-            "te th tr uk vi xh zu ab ady ak sq am hy as az eu brx ckb dv mhr ka ha is "
-            "kbd kab kln ks kk rw kok ky lg luo ml mn ne kmr or ps sd si nr sw dav tn "
-            "ur ug uz ve cy fy yo"
-        ),
-        "nova-3-medical": "multi en",
-        "nova-2": (
-            "multi bg ca zh cs da nl en et fi fr de el hi hu id it ja ko lv lt ms no "
-            "pl pt ro ru sk es sv th tr uk vi"
-        ),
-        "nova": "en es hi",
-        "enhanced": "da nl en fr de hi it ja ko no pl pt es sv taq ta",
-        "base": "zh da nl en fr de hi id it ja ko no pl pt ru es sv taq tr uk",
-        **dict.fromkeys(
-            (
-                "nova-3-pharma nova-2-meeting nova-2-phonecall nova-2-finance "
-                "nova-2-conversationalai nova-2-voicemail nova-2-video nova-2-medical "
-                "nova-2-drivethru nova-2-automotive nova-2-atc nova-phonecall "
-                "nova-medical enhanced-meeting enhanced-phonecall enhanced-finance "
-                "base-meeting base-phonecall base-finance base-conversationalai "
-                "base-voicemail base-video"
-            ).split(),
-            "en",
-        ),
-    }.items()
-}
-# For a custom or newer model, whose own list is not known here.
-_DEEPGRAM_ANY_LANGUAGE = frozenset().union(*_DEEPGRAM_LANGUAGES.values())
 # Deepgram rejects the connection above 500 keyterm tokens, and allows 100
 # keywords. It does not publish its tokeniser, so every UTF-8 byte counts as one
 # token. Live checks (2026-12-21) put unusual names at about 1.7 bytes per token
@@ -1626,12 +1600,12 @@ def _deepgram_settings(model: str, language: str | None, vocabulary: list[str]) 
     """
     settings: dict = {"model": model, "language": "en"}
     effective_model = model.lower()
-    listed = _DEEPGRAM_LANGUAGES.get(effective_model.removesuffix("-general"))
+    listed = deepgram_model_languages(model)
 
     if language:
         primary, dash, region = language.partition("-")
         if _DEEPGRAM_LANGUAGE_CODE.fullmatch(language) and primary.lower() in (
-            listed or _DEEPGRAM_ANY_LANGUAGE
+            listed or DEEPGRAM_ANY_LANGUAGE
         ):
             settings["language"] = primary.lower() + dash + region
         else:
@@ -2037,8 +2011,6 @@ async def _create_stt_service(
             "not supported by this pipecat Whisper wrapper; ignoring."
         )
 
-    language = _whisper_language(language)
-
     # Default: Whisper (MLX on Apple Silicon, CPU otherwise). The MLX import
     # lives inside this branch so the off-mac baseline never imports it.
     if _mlx_available():
@@ -2053,6 +2025,7 @@ async def _create_stt_service(
                 f"Unknown MLX model name '{model_name}', falling back to large-v3-turbo"
             )
             mlx_model = MLXModel.LARGE_V3_TURBO
+        language = _whisper_language(language, mlx_model.value)
         logger.info(
             f"STT: whisper-mlx (model={mlx_model.name}, device=Apple Silicon, "
             f"language={language or 'auto'})"
@@ -2070,6 +2043,7 @@ async def _create_stt_service(
         from pipecat.services.whisper.stt import WhisperSTTService
 
         model = model_name or "base"
+        language = _whisper_language(language, model)
         logger.info(f"STT: whisper-cpu (model={model}, language={language or 'auto'})")
         # device/compute_type are WhisperSTTService constructor kwargs, NOT
         # Settings fields — passing device into Settings raises TypeError.

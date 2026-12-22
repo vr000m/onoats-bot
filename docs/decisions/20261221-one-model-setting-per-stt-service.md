@@ -27,6 +27,6 @@ The menu bar changes only `[stt].service`. With one shared `[stt].model`, switch
 ## Consequences
 
 - Code that needs the model reads `OnoatsConfig.stt_model`, or `onoats.config.file_stt_model` for the file's value alone. It does not read `[stt].model`. The 1.9.0 plan still describes `model status` as reading `[stt].model`; built that way, it could report a different Whisper model from the one the recorder uses.
-- A new service that picks its own model is added to `STT_MODEL_SERVICES`, and its published model names to the ones `onoats.config.stt_model_owner` recognises.
+- A new service that picks its own model is added to `STT_MODEL_SERVICES`, and its published model names to the ones `onoats.config.stt_model_owner` recognises (Deepgram's are the keys of `onoats.stt.deepgram_models.DEEPGRAM_LANGUAGES`).
 - A model picker in the menu bar would write `[stt.<service>].model`.
 - `base` is a model name in both Deepgram and Whisper, so a shared `model = "base"` applies to whichever is selected, and `onoats init` writes it to both tables. Custom names work the same way. So does a Deepgram model published after onoats's list was last updated: until then, a shared key naming it also reaches Whisper. `[stt.deepgram].model` is not affected.

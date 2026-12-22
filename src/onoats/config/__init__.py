@@ -43,6 +43,8 @@ from typing import Any
 from dotenv import dotenv_values
 from loguru import logger
 
+from onoats.stt.deepgram_models import is_published_deepgram_model
+
 # ---------------------------------------------------------------------------
 # Secret validators / helpers (vendored from koda shared/config.py)
 # ---------------------------------------------------------------------------
@@ -239,26 +241,16 @@ STT_MODEL_SERVICES = ("deepgram", "whisper")
 #: Sent explicitly so a pipecat update cannot change the model.
 DEEPGRAM_DEFAULT_MODEL = "nova-3-general"
 
-# Each service's published names. Deepgram's are exact, from its documentation
-# (2026-12-21): a local Whisper directory can have any name, ``nova-3-ct2``
-# included, and so can a custom Deepgram model (``nova-2-<custom>``). ``base`` is
-# left out because both services have it.
-_STT_MODEL_NAMES = {
-    "whisper": re.compile(
-        r"(tiny|small|medium)(\.en)?|base\.en|large(-v\d.*)?|turbo"
-        r"|distil-(small|medium|large)\b.*",
-        re.IGNORECASE,
-    ),
-    "deepgram": re.compile(
-        r"nova(-general|-phonecall|-medical)?|nova-3(-general|-medical|-pharma)?"
-        r"|nova-2(-general|-meeting|-phonecall|-voicemail|-finance|-conversationalai"
-        r"|-video|-medical|-drivethru|-automotive|-atc)?"
-        r"|flux-general-(en|multi)(-v\d+\.\d+)?"
-        r"|enhanced(-general|-meeting|-phonecall|-finance)?"
-        r"|base-(general|meeting|phonecall|finance|conversationalai|voicemail|video)",
-        re.IGNORECASE,
-    ),
-}
+# Whisper's published names, exactly: a local directory or a custom Deepgram model
+# can have any other name, ``nova-3-ct2`` and ``large-v3-support`` included. ``base``
+# is left out because both services have it.
+_WHISPER_MODEL_NAMES = frozenset(
+    (
+        "tiny tiny.en base.en small small.en medium medium.en large large-v1 large-v2 "
+        "large-v3 large-v3-turbo large-v3-turbo-q4 turbo distil-small.en "
+        "distil-medium.en distil-large-v2 distil-large-v3 distil-large-v3.5"
+    ).split()
+)
 
 
 def stt_model_owner(name: str) -> str | None:
@@ -266,12 +258,11 @@ def stt_model_owner(name: str) -> str | None:
 
     A path or Hugging Face id is always Whisper's: Deepgram names have no ``/``.
     """
-    if "/" in name:
+    if name.lower() == "base":
+        return None
+    if "/" in name or name.lower() in _WHISPER_MODEL_NAMES:
         return "whisper"
-    for service, names in _STT_MODEL_NAMES.items():
-        if names.fullmatch(name):
-            return service
-    return None
+    return "deepgram" if is_published_deepgram_model(name) else None
 
 
 def stt_model_name(table: Any) -> str:

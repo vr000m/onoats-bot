@@ -14,8 +14,6 @@ from __future__ import annotations
 
 import os
 
-import re
-
 import pytest
 
 from onoats import runtime
@@ -959,7 +957,8 @@ _DG_LANGUAGE_COUNTS = {
 
 def test_deepgram_language_support_state_space():
     """Every model x every language anyone lists (and none) x spelling."""
-    table = runtime._DEEPGRAM_LANGUAGES
+    from onoats.stt.deepgram_models import DEEPGRAM_LANGUAGES as table
+
     assert {m: len(table[m]) for m in _DG_LANGUAGE_COUNTS} == _DG_LANGUAGE_COUNTS
     assert all("en" in codes for codes in table.values())  # the fallback
     everything = frozenset().union(*table.values())
@@ -1019,7 +1018,7 @@ def test_deepgram_gets_only_a_language_its_model_lists(
     assert len(messages) == (sent is None)
 
 
-def _build_whisper(monkeypatch, *, mlx, language):
+def _build_whisper(monkeypatch, *, mlx, language, model="large-v3"):
     """The language the real local Whisper service gets, and the WARNINGs."""
     import asyncio
 
@@ -1036,7 +1035,8 @@ def _build_whisper(monkeypatch, *, mlx, language):
     messages: list[str] = []
     sink = logger.add(lambda m: messages.append(m.record["message"]), level="WARNING")
     try:
-        cfg = OnoatsConfig(raw={"stt": {"service": "whisper", "language": language}})
+        stt = {"service": "whisper", "language": language, "whisper": {"model": model}}
+        cfg = OnoatsConfig(raw={"stt": stt})
         service = asyncio.run(runtime._create_stt_service(config=cfg)).service
     finally:
         logger.remove(sink)
@@ -1102,31 +1102,48 @@ def test_deepgram_key_that_could_not_be_masked_is_refused(monkeypatch, extra):
     assert "0123456789" not in str(refused.value)
 
 
-def test_every_model_with_known_languages_is_recognised_as_deepgrams():
-    """`config` recognises names and `runtime` holds their languages."""
+def test_every_deepgram_model_with_languages_is_recognised():
     from onoats.config import stt_model_owner
+    from onoats.stt.deepgram_models import DEEPGRAM_LANGUAGES
 
-    owners = {name: stt_model_owner(name) for name in runtime._DEEPGRAM_LANGUAGES}
+    owners = {name: stt_model_owner(name) for name in DEEPGRAM_LANGUAGES}
     assert owners.pop("base") is None  # also a Whisper model
     assert set(owners.values()) == {"deepgram"}
 
 
-def test_every_recognised_deepgram_model_has_its_languages():
-    """The other direction, over every name the ownership pattern can spell."""
-    from onoats.config import _STT_MODEL_NAMES
+def test_whisper_model_names_match_the_installed_backends():
+    from onoats.config import _WHISPER_MODEL_NAMES
 
-    families = ["nova", "nova-2", "nova-3", "enhanced", "base"]
-    pattern = _STT_MODEL_NAMES["deepgram"].pattern
-    options = {w for w in re.findall(r"[a-z]{2,}", pattern) if w not in families}
-    names = {f"{family}-{option}" for family in families for option in options}
-    names = {
-        n for n in names | set(families) if _STT_MODEL_NAMES["deepgram"].fullmatch(n)
-    }
-    assert len(names) == 32
-    listed = {n.removesuffix("-general") for n in names}
-    assert listed <= set(runtime._DEEPGRAM_LANGUAGES)
-    # Flux is deliberately absent: it takes the unknown-model path.
-    assert "flux-general-en" not in runtime._DEEPGRAM_LANGUAGES
+    utils = pytest.importorskip("faster_whisper.utils")
+    installed = set(utils.available_models()) | set(runtime._MLX_MODEL_MAP)
+    assert _WHISPER_MODEL_NAMES == installed - {"base"}
+
+
+@pytest.mark.parametrize(
+    ("mlx", "model", "sent"),
+    [
+        (True, "", "yue"),
+        (True, "large-v3", "yue"),
+        (True, "distil-large-v3", "yue"),
+        (True, "unknown-name", "yue"),  # falls back to large-v3-turbo
+        (True, "medium", None),
+        (True, "tiny", None),
+        (False, "", None),  # the CPU default is base
+        (False, "large-v2", None),
+        (False, "small.en", None),
+        (False, "openai/whisper-small", None),
+        (False, "large-v3", "yue"),
+        (False, "turbo", "yue"),
+        (False, "large", "yue"),
+        (False, "/models/small/cantonese-ct2", "yue"),
+    ],
+)
+def test_cantonese_only_reaches_a_whisper_model_that_has_it(
+    monkeypatch, mlx, model, sent
+):
+    got, messages = _build_whisper(monkeypatch, mlx=mlx, language="yue", model=model)
+    assert got == sent
+    assert len(messages) == (sent is None)
 
 
 @pytest.fixture(autouse=True)

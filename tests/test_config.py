@@ -441,7 +441,7 @@ def test_shared_stt_model_reaches_only_a_service_it_fits(
             nova- nova-2- nova-2-ct2 nova-3-ct2 nova-3-meeting nova-4 enhanced-ct2
             enhanced-video flux flux-ct2 flux-general flux-general-ct2
             tiny-ct2 small-calls medium-calls large-calls largest turbo-calls
-            distil-calls base.english whisper-1 meeting-transcriber-ct2""",
+            distil-calls large-v3-customer large-v4 distil-large-v9 base.english whisper-1 meeting-transcriber-ct2""",
         ),
     ],
 )
