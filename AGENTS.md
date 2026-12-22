@@ -508,7 +508,10 @@ which would hand the abandoned task more turns — and the process hard-exits.
   the one table, `multi` included, and `runtime._deepgram_settings` its only
   reader. A language the model does not list gets English and a WARNING without the
   value; a model that is not in the table takes any language in it. pipecat's
-  `Language` enum is not a check: it lacks languages Deepgram has. Pinned by
+  `Language` enum is not a check: it lacks languages Deepgram has. The services share
+  one `[stt].language`, so a value only Deepgram takes must not reach the others:
+  `_resolve_stt_language` turns `multi` into detection for them, and
+  `_whisper_language` keeps local Whisper to `_WHISPER_LANGUAGES`. Pinned by
   `tests/test_stt_config_wiring.py`.
 - **The Deepgram key is masked in every log sink.** The SDK puts the request
   headers, key included, in its connection errors, and pipecat logs those errors.
@@ -517,7 +520,8 @@ which would hand the abandoned task more turns — and the process hard-exits.
   the message and `record["extra"]` (keyword arguments, `bind()`,
   `contextualize()`) in a copy, never the caller's objects, and renders tracebacks
   itself, without loguru's local variable values. loguru does not catch a patcher's
-  exception, so it must never raise. Pinned by `tests/test_stt_config_wiring.py`.
+  exception, so it must never raise. `config.looks_like_bearer_token`
+  refuses a key holding characters that are escaped when printed. Pinned by `tests/test_stt_config_wiring.py`.
 - **One immutable recorder configuration per Start.** Both entrypoints capture
   `RecorderSessionConfig` once after the instance lock and initial config read.
   STT construction for both arms, banner/display text, telemetry, diarization

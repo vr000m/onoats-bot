@@ -1506,9 +1506,43 @@ def _resolve_stt_language(cfg) -> str | None:
     client-``None`` to its own "auto" language-ID. onoats is backend-agnostic
     over the socket, so it cannot branch per backend. Resolved in one place so
     the websocket and local whisper branches cannot drift.
+
+    ``multi`` is Deepgram's word for the same thing. The menu bar changes only the
+    service, so it can reach the other backends, which would reject every segment.
     """
     raw = cfg.stt_language
-    return None if raw.lower() == "auto" else raw
+    detect = ("auto",) if cfg.stt_service == "deepgram" else ("auto", "multi")
+    return None if raw.lower() in detect else raw
+
+
+# Every language Whisper has, plus "lao", the one name that looks like a code.
+_WHISPER_LANGUAGES = frozenset(
+    (
+        "af am ar as az ba be bg bn bo br bs ca cs cy da de el en es et eu fa fi fo fr "
+        "gl gu ha haw he hi hr ht hu hy id is it ja jw ka kk km kn ko la lb ln lo lt lv "
+        "mg mi mk ml mn mr ms mt my ne nl nn no oc pa pl ps pt ro ru sa sd si sk sl sn "
+        "so sq sr su sv sw ta te tg th tk tl tr tt uk ur uz vi yi yo yue zh lao"
+    ).split()
+)
+
+
+def _whisper_language(language: str | None) -> str | None:
+    """``language`` as local Whisper takes it, which has no regions or scripts.
+
+    Whisper fails every segment in a language it does not have, and the services
+    share one ``[stt].language``, so a code only Deepgram has is detected instead,
+    with a WARNING. Names such as "German" pass through.
+    """
+    if language is None or not _LANGUAGE_CODE.fullmatch(language):
+        return language
+    code = language.lower().partition("-")[0]
+    if code in _WHISPER_LANGUAGES:
+        return code
+    logger.warning(
+        "STT: Whisper does not have the configured language; detecting it "
+        "instead. Set STT_LANGUAGE or [stt].language to one it has."
+    )
+    return None
 
 
 # The languages Deepgram lists for each streaming model, without regions, from
@@ -1556,7 +1590,7 @@ _DEEPGRAM_KEYTERM_TOKEN_LIMIT = 500
 _DEEPGRAM_KEYWORD_LIMIT = 100
 # Deepgram takes codes ("de", "pt-BR", "multi"). Whisper also takes names
 # ("German"), and the services share one ``[stt].language``.
-_DEEPGRAM_LANGUAGE_CODE = re.compile(r"multi|[a-z]{2,3}(-[a-z0-9]+)*", re.IGNORECASE)
+_LANGUAGE_CODE = re.compile(r"multi|[a-z]{2,3}(-[a-z0-9]+)*", re.IGNORECASE)
 
 
 def _deepgram_settings(model: str, language: str | None, vocabulary: list[str]) -> dict:
@@ -1565,17 +1599,17 @@ def _deepgram_settings(model: str, language: str | None, vocabulary: list[str]) 
     ``model`` is always set: ``OnoatsConfig.stt_model`` owns the default. Vocabulary
     goes to ``keyterm`` on Nova-3 and to ``keywords`` on older models: each
     model family supports only its own field. ``language=None`` (``auto``) is
-    ``multi`` where Deepgram lists it for the model, else pipecat's English
-    default. A language not listed for the model also gets English. Both fallbacks
-    log a WARNING. Regions are passed on unchecked.
+    ``multi`` where Deepgram lists it for the model, else English. A language not
+    listed for the model also gets English. Both fallbacks log a WARNING. Regions
+    are passed on unchecked.
     """
-    settings: dict = {"model": model}
+    settings: dict = {"model": model, "language": "en"}
     effective_model = model.lower()
     listed = _DEEPGRAM_LANGUAGES.get(effective_model.removesuffix("-general"))
 
     if language:
         primary, dash, region = language.partition("-")
-        if _DEEPGRAM_LANGUAGE_CODE.fullmatch(language) and primary.lower() in (
+        if _LANGUAGE_CODE.fullmatch(language) and primary.lower() in (
             listed or _DEEPGRAM_ANY_LANGUAGE
         ):
             settings["language"] = primary.lower() + dash + region
@@ -1958,7 +1992,7 @@ async def _create_stt_service(
         bias = dg_settings.get("keyterm") or dg_settings.get("keywords") or []
         logger.info(
             f"STT: deepgram (model={model_name}, "
-            f"language={dg_settings.get('language', 'en')}, "
+            f"language={dg_settings['language']}, "
             f"vocabulary_bias={len(bias)} term(s))"
         )
         return SttServiceResult(
@@ -1981,6 +2015,8 @@ async def _create_stt_service(
             f"Whisper: dictionary vocabulary bias ({len(vocabulary)} term(s)) is "
             "not supported by this pipecat Whisper wrapper; ignoring."
         )
+
+    language = _whisper_language(language)
 
     # Default: Whisper (MLX on Apple Silicon, CPU otherwise). The MLX import
     # lives inside this branch so the off-mac baseline never imports it.

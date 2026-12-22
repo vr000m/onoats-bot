@@ -971,11 +971,11 @@ def test_deepgram_language_support_state_space():
                     if code == "multi" and "-" in text:
                         continue
                     got = runtime._deepgram_settings(spelled, text, []).get("language")
-                    want = code + text[len(code) :] if code in codes else None
+                    want = code + text[len(code) :] if code in codes else "en"
                     assert got == want, (spelled, text)
             auto = runtime._deepgram_settings(spelled, None, []).get("language")
             multi = listed_as is not None and "multi" in codes
-            assert auto == ("multi" if multi else None), spelled
+            assert auto == ("multi" if multi else "en"), spelled
 
 
 @pytest.mark.parametrize(
@@ -1014,6 +1014,87 @@ def test_deepgram_gets_only_a_language_its_model_lists(
         logger.remove(sink)
     assert params["language"] == (sent or "en")
     assert len(messages) == (sent is None)
+
+
+def _build_whisper(monkeypatch, *, mlx, language):
+    """The language the real local Whisper service gets, and the WARNINGs."""
+    import asyncio
+
+    from loguru import logger
+
+    for name in ("STT_SERVICE", "STT_MODEL", "STT_LANGUAGE", "STT_WS_LANGUAGE"):
+        monkeypatch.delenv(name, raising=False)
+    pytest.importorskip("mlx_whisper" if mlx else "faster_whisper")
+    from pipecat.services.whisper.stt import WhisperSTTService
+
+    monkeypatch.setattr(WhisperSTTService, "_load", lambda self: None)
+    monkeypatch.setattr(runtime, "_mlx_available", lambda: mlx)
+    monkeypatch.setattr(runtime, "_vocabulary_bias", lambda: [])
+    messages: list[str] = []
+    sink = logger.add(lambda m: messages.append(m.record["message"]), level="WARNING")
+    try:
+        cfg = OnoatsConfig(raw={"stt": {"service": "whisper", "language": language}})
+        service = asyncio.run(runtime._create_stt_service(config=cfg)).service
+    finally:
+        logger.remove(sink)
+    return service._settings.language, messages
+
+
+@pytest.mark.parametrize("mlx", [True, False])
+@pytest.mark.parametrize(
+    ("language", "sent", "warned"),
+    [
+        ("en", "en", False),
+        ("DE", "de", False),
+        ("pt-BR", "pt", False),
+        ("zh-Hant", "zh", False),
+        ("auto", None, False),
+        ("multi", None, False),
+        ("Multi", None, False),
+        ("German", "German", False),
+        ("lao", "lao", False),
+        ("taq", None, True),
+        ("kbd", None, True),
+        ("zz-US", None, True),
+    ],
+)
+def test_whisper_gets_a_language_it_has(monkeypatch, mlx, language, sent, warned):
+    """A value set for Deepgram must not fail every segment after a switch."""
+    got, messages = _build_whisper(monkeypatch, mlx=mlx, language=language)
+    assert got == sent
+    assert len(messages) == warned
+    assert not [m for m in messages if language in m]
+
+
+def test_whisper_languages_match_the_installed_whisper():
+    tokenizer = pytest.importorskip("mlx_whisper.tokenizer")
+    assert runtime._WHISPER_LANGUAGES == {*tokenizer.LANGUAGES, "lao"}
+    assert "lao" in tokenizer.TO_LANGUAGE_CODE
+    names = [
+        n for n in tokenizer.TO_LANGUAGE_CODE if runtime._LANGUAGE_CODE.fullmatch(n)
+    ]
+    assert names == ["lao"]
+
+
+@pytest.mark.parametrize(
+    ("service", "expected"),
+    [("deepgram", "multi"), ("whisper", None), ("websocket", None)],
+)
+def test_multi_means_detect_except_on_deepgram(monkeypatch, service, expected):
+    for name in ("STT_SERVICE", "STT_LANGUAGE", "STT_WS_LANGUAGE"):
+        monkeypatch.delenv(name, raising=False)
+    cfg = OnoatsConfig(raw={"stt": {"service": service, "language": "multi"}})
+    assert runtime._resolve_stt_language(cfg) == expected
+
+
+@pytest.mark.parametrize(
+    "extra", ["\u200b", "\ufeff", "\u00ad", "\\", "'", " x", "\x7f"]
+)
+def test_deepgram_key_that_could_not_be_masked_is_refused(monkeypatch, extra):
+    """Printing the request headers escapes these, so masking would miss the key."""
+    with pytest.raises(RuntimeError, match="looks invalid") as refused:
+        _build_deepgram_service(monkeypatch, api_key="0123456789abcdef" * 2 + extra)
+    assert "0123456789" not in str(refused.value)
 
 
 def test_every_model_with_known_languages_is_recognised_as_deepgrams():

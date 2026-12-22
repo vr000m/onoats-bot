@@ -333,18 +333,23 @@ def test_rerun_preserves_the_app_section_byte_for_byte(_isolate_env, monkeypatch
     assert cfg["app"]["some_future_swift_only_key"] == 42
 
 
-def test_extract_raw_section_rejects_a_boundary_it_cannot_trust():
-    """Round-2 review-gauntlet finding: `_extract_raw_section` is a lexical
-    line-scanner, not a real TOML parser — it ends a section at the first
-    line that merely looks like `[...]`. A multi-line value's continuation
-    line that happens to match that shape would end the section early,
-    splicing a truncated fragment into the regenerated file. The extracted
-    block must now be validated as standalone TOML before being trusted;
-    when it isn't (as here, since the scanner cuts the triple-quoted string
-    off mid-value, leaving it unterminated), the section reports as absent
-    rather than corrupt."""
-    text = '[app]\nlaunch_at_login = true\nweird = """\n[oops]\n"""\n'
-    assert init_mod._extract_raw_section(text, "app") is None
+@pytest.mark.parametrize(
+    "value", ['"""\n[oops]\n"""', "[\n[1, 2],\n[3]\n]", '[\n["a"]\n]  # note']
+)
+@pytest.mark.parametrize(
+    "after",
+    ["", "[stt]", "[stt.deepgram] # note", "[ stt . deepgram ]", '["stt"]', "[[x]]"],
+)
+def test_extract_raw_section_ends_at_the_next_real_header(value, after):
+    """A line inside a multi-line value is not a header, and a header is one
+    however it is spelled: a table copied by mistake would be defined twice."""
+    block = f"[app] # mine\nlaunch_at_login = true\nweird = {value}"
+    text = f"{block}\n\n{after}\n" + ('model = "m"\n' if after else "")
+    assert init_mod._extract_raw_section(text, "app") == block
+
+
+def test_extract_raw_section_of_a_broken_section_is_absent():
+    assert init_mod._extract_raw_section("[app]\nx = \n[stt]\ny = 1\n", "app") is None
 
 
 def test_extract_raw_section_accepts_a_normal_single_line_section():
@@ -764,6 +769,27 @@ def test_secrets_env_mode_0600_interactive(_isolate_env, monkeypatch):
 
     mode = stat.S_IMODE(secrets_env_path().stat().st_mode)
     assert mode == 0o600
+
+
+@pytest.mark.parametrize(
+    "header", ["[stt.deepgram] # note", '[stt."deepgram"]', "[ stt . deepgram ]"]
+)
+def test_rerun_never_writes_a_model_table_twice(_isolate_env, monkeypatch, header):
+    from onoats.config import config_toml_path
+
+    path = config_toml_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        '[stt]\nservice = "deepgram"\n[app]\nlaunch_at_login = true\n'
+        f'{header}\nmodel = "nova-2"\n[speakers] # note\nme = "Ann"\n'
+    )
+    _force_tty(monkeypatch, value=False)
+    for _ in range(2):
+        assert init_mod.main(["--no-preflight"]) == 0
+        cfg = _load_toml(path)  # raises when a table is defined twice
+        assert cfg["app"] == {"launch_at_login": True}
+        assert cfg["stt"]["deepgram"] == {"model": "nova-2"}
+        assert cfg["speakers"]["me"] == "Ann"
 
 
 def test_section_header_grammar_is_shared_by_start_and_end_scans():

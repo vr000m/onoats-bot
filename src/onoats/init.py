@@ -338,26 +338,18 @@ def _toml_escape(value: str) -> str:
 # here disagreed with both and silently treated such a file as having no
 # `[app]` section at all, dropping the block (including `launch_at_login`)
 # on the next `onoats init` regeneration.
-_SECTION_HEADER_NAME_RE = re.compile(r"^\[\s*([^\]]*?)\s*\]\s*$")
+_SECTION_HEADER_NAME_RE = re.compile(r"^\[\s*([^\]]*?)\s*\]\s*(#.*)?$")
 
 
 def _section_header_name(line: str) -> str | None:
     """Return a stripped line's section name if it is a ``[...]`` header.
 
     Whitespace-tolerant around the name (``[ app ]`` -> ``"app"``), matching
-    ``ConfigStore``'s own header parsing. Returns ``None`` for a non-header
-    line.
+    ``ConfigStore``'s own header parsing. A trailing comment is allowed, as in
+    TOML. Returns ``None`` for a non-header line.
     """
     m = _SECTION_HEADER_NAME_RE.match(line)
     return m.group(1) if m else None
-
-
-# One grammar for "this line is a `[...]` header", used by both the
-# start-of-section lookup and `_extract_raw_section`'s end-of-section scan.
-# They used to be two regexes that disagreed on the degenerate `[]`: the
-# end-of-section one required a non-empty interior, the start-of-section one
-# did not. Unreachable today (`[]` never names a section onoats writes), but
-# two grammars for one rule is how a reachable disagreement gets born.
 
 
 def _extract_raw_section(text: str, section: str) -> str | None:
@@ -375,18 +367,12 @@ def _extract_raw_section(text: str, section: str) -> str | None:
     for byte (including any key besides ``launch_at_login`` a future Swift
     version adds), survives every ``onoats init`` regeneration.
 
-    This is a lexical approximation of TOML (it ends the section at the
-    first line that merely *looks* like ``[...]``), not a real TOML parser —
-    only valid for a section holding single-line scalar assignments, which
-    is the only shape ``ConfigStore`` (the section's sole writer) ever
-    produces. A multi-line value (an array or triple-quoted string) whose
-    continuation line happens to look like a section header would end the
-    block early and splice a truncated fragment into the regenerated file.
-    Bounded here rather than left as a silent trap: the extracted block is
-    validated as a standalone TOML document before being returned, so a
-    future value shape this scanner can't handle degrades to "treat the
-    section as absent" (the caller re-renders `[app]` from the parsed dict
-    instead, or omits it) rather than silently corrupting `config.toml`.
+    The section ends at the first line starting with ``[`` where the text so far
+    is complete TOML. Such a line can only be a header, however it is spelled
+    (``[stt.deepgram] # note``, ``[[x]]``), so no other table is ever included:
+    the renderer writes those itself, and a table defined twice makes the whole
+    file unreadable. A line inside a multi-line value leaves the text incomplete,
+    so it does not end the section.
     """
     lines = text.splitlines()
     start = next(
@@ -399,27 +385,17 @@ def _extract_raw_section(text: str, section: str) -> str | None:
     )
     if start is None:
         return None
-    end = len(lines)
-    for j in range(start + 1, len(lines)):
-        if _section_header_name(lines[j].strip()) is not None:
-            end = j
-            break
-    # Trailing blank lines are re-added by the caller's own section spacing
-    # convention (one `lines.append("")` after every section) — stripping
-    # them here avoids doubling up.
-    while end > start + 1 and not lines[end - 1].strip():
-        end -= 1
-    block = "\n".join(lines[start:end])
-    try:
-        tomllib.loads(block)
-    except tomllib.TOMLDecodeError:
-        # The line-scan's section boundary doesn't line up with a real TOML
-        # section boundary (e.g. a multi-line value's continuation line was
-        # mistaken for the next header) — the extracted text is not
-        # trustworthy to splice verbatim. Report absence; the caller falls
-        # back to its own handling of a missing `[app]` section.
-        return None
-    return block
+    ends = [j for j in range(start + 1, len(lines)) if lines[j].lstrip()[:1] == "["]
+    for end in [*ends, len(lines)]:
+        # The caller adds its own blank line after every section.
+        block = "\n".join(lines[start:end]).rstrip()
+        try:
+            tomllib.loads(block)
+        except tomllib.TOMLDecodeError:
+            continue
+        return block
+    # Not TOML that can be copied: treat the section as absent.
+    return None
 
 
 def _render_config_toml(

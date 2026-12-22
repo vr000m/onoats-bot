@@ -49,9 +49,12 @@ from loguru import logger
 
 
 def looks_like_bearer_token(v: str) -> bool:
-    """Validator: value looks like an API key (20+ chars)."""
-    # vendored from koda shared/config.py
-    return len(v.strip()) >= 20
+    """Validator: 20+ characters, all legal in a bearer token (RFC 6750).
+
+    The characters matter to log masking: an invisible one pasted with the key
+    is printed as an escape, and the masked text would no longer match.
+    """
+    return re.fullmatch(r"[A-Za-z0-9._~+/-]{20,}=*", v.strip()) is not None
 
 
 # launchd labels are reverse-DNS-ish identifiers. Validate against an explicit
