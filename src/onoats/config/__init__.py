@@ -15,8 +15,9 @@ anything. A missing ``config.toml`` is not an error — sensible defaults apply.
 
     [storage]   data_dir = "..."                       # recorder data root (else XDG)
     [devices]   mic = "...", system = "..."           # by stable device name
-    [stt]       service = "...", model = "...", language = "en"|"auto"|<code>,
+    [stt]       service = "...", language = "en"|"auto"|<code>,
                 ws_socket/ws_host/ws_port/ws_uri = "..."
+    [stt.deepgram] / [stt.whisper]   model = "..."     # one model per service
     [speakers]  me = "Me", them = "Them"               # RENDER-ONLY display labels
     [categories] set = ["uncategorized", ...]
     [tuning]    silence_timeout_sec / segment_hint_threshold / audio_heartbeat_sec
@@ -42,15 +43,20 @@ from typing import Any
 from dotenv import dotenv_values
 from loguru import logger
 
+from onoats.stt.deepgram_models import is_published_deepgram_model
+
 # ---------------------------------------------------------------------------
 # Secret validators / helpers (vendored from koda shared/config.py)
 # ---------------------------------------------------------------------------
 
 
 def looks_like_bearer_token(v: str) -> bool:
-    """Validator: value looks like an API key (20+ chars)."""
-    # vendored from koda shared/config.py
-    return len(v.strip()) >= 20
+    """Validator: 20+ characters, all legal in a bearer token (RFC 6750).
+
+    The characters matter to log masking: an invisible one pasted with the key
+    is printed as an escape, and the masked text would no longer match.
+    """
+    return re.fullmatch(r"[A-Za-z0-9._~+/-]{20,}=*", v.strip()) is not None
 
 
 # launchd labels are reverse-DNS-ish identifiers. Validate against an explicit
@@ -191,7 +197,7 @@ def secrets_env_path() -> Path:
 
 _DEFAULTS: dict[str, dict[str, Any]] = {
     "audio": {"source": "portaudio"},
-    "stt": {"service": "whisper", "model": "", "language": "en"},
+    "stt": {"service": "whisper", "language": "en"},
     "speakers": {"me": "Me", "them": "Them"},
     "categories": {"set": ["uncategorized"]},
     "tuning": {
@@ -227,6 +233,57 @@ def _env_or(env_name: str, file_value: Any) -> Any:
 def _source_of(env_name: str, file_value: Any) -> str:
     """Provenance label for the value :func:`_env_or` would return."""
     return _env_or_with_source(env_name, file_value)[1]
+
+
+#: The services that pick their own model. The websocket server pins its own.
+STT_MODEL_SERVICES = ("deepgram", "whisper")
+
+#: Sent explicitly so a pipecat update cannot change the model.
+DEEPGRAM_DEFAULT_MODEL = "nova-3-general"
+
+# Whisper's published names, exactly: a local directory or a custom Deepgram model
+# can have any other name, ``nova-3-ct2`` and ``large-v3-support`` included. ``base``
+# is left out because both services have it.
+_WHISPER_MODEL_NAMES = frozenset(
+    (
+        "tiny tiny.en base.en small small.en medium medium.en large large-v1 large-v2 "
+        "large-v3 large-v3-turbo large-v3-turbo-q4 turbo distil-small.en "
+        "distil-medium.en distil-large-v2 distil-large-v3 distil-large-v3.5"
+    ).split()
+)
+
+
+def stt_model_owner(name: str) -> str | None:
+    """The service a model name clearly belongs to, or ``None`` if unclear.
+
+    A path or Hugging Face id is always Whisper's: Deepgram names have no ``/``.
+    """
+    if name.lower() == "base":
+        return None
+    if "/" in name or name.lower() in _WHISPER_MODEL_NAMES:
+        return "whisper"
+    return "deepgram" if is_published_deepgram_model(name) else None
+
+
+def stt_model_name(table: Any) -> str:
+    """``table["model"]`` from config.toml, or ``""`` unless it is a string."""
+    value = table.get("model") if isinstance(table, dict) else None
+    return value.strip() if isinstance(value, str) else ""
+
+
+def file_stt_model(stt: dict[str, Any], service: str) -> str:
+    """``service``'s model in a config.toml ``[stt]`` table, or ``""``.
+
+    ``[stt.<service>].model`` wins. The older ``[stt].model`` is shared by every
+    service, and the menu bar changes only ``service``, so it is skipped when its
+    name belongs to a different one. ``onoats init`` writes what this returns to
+    each service's table, so replacing the shared key changes no service's model.
+    """
+    own = stt_model_name(stt.get(service))
+    if own:
+        return own
+    shared = stt_model_name(stt)
+    return shared if stt_model_owner(shared) in (None, service) else ""
 
 
 #: Unrecognised ``diarization`` values already warned about (warn-once dedupe).
@@ -339,14 +396,24 @@ class OnoatsConfig:
 
     @property
     def stt_model(self) -> str:
-        return str(
-            _env_or("STT_MODEL", self.raw.get("stt", {}).get("model"))
-            or _DEFAULTS["stt"]["model"]
-        ).strip()
+        """Model for the selected service; ``""`` means that backend's default.
+
+        Always ``""`` for the websocket service, whose server picks the model.
+
+        env ``STT_MODEL`` > ``[stt.<service>].model`` > ``[stt].model`` (shared,
+        see :func:`file_stt_model`) > built-in default.
+        """
+        service = self.stt_service
+        if service not in STT_MODEL_SERVICES:
+            return ""
+        model = _env_or("STT_MODEL", file_stt_model(self.raw.get("stt", {}), service))
+        if not model and service == "deepgram":
+            return DEEPGRAM_DEFAULT_MODEL
+        return str(model or "").strip()
 
     @property
     def stt_language(self) -> str:
-        """Decode language for the whisper/websocket backends.
+        """Decode language for every STT backend.
 
         env ``STT_LANGUAGE`` > env ``STT_WS_LANGUAGE`` (legacy alias) >
         config.toml ``[stt].language`` > ``"en"``. The bare name matches the
@@ -355,7 +422,8 @@ class OnoatsConfig:
         websocket backend and is kept for backward compatibility.
         ``"auto"`` (any case) means auto-detect — the runtime maps it to
         ``None`` for the backend, never the literal string (whisper rejects
-        a literal "auto"). Not consumed by the Deepgram backend.
+        a literal "auto"). Deepgram streaming cannot detect a language, so
+        there the runtime sends ``multi`` on models that support it.
         """
         # strip-then-default: a whitespace-only file value must fall back to
         # "en", not reach the backend as language="" (env values are already

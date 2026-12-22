@@ -20,6 +20,7 @@ def _isolate_env(tmp_path, monkeypatch):
         "ONOATS_SPEAKER_THEM",
         "ONOATS_CATEGORIES",
         "STT_SERVICE",
+        "STT_MODEL",
         "DEEPGRAM_API_KEY",
     ):
         monkeypatch.delenv(var, raising=False)
@@ -332,18 +333,23 @@ def test_rerun_preserves_the_app_section_byte_for_byte(_isolate_env, monkeypatch
     assert cfg["app"]["some_future_swift_only_key"] == 42
 
 
-def test_extract_raw_section_rejects_a_boundary_it_cannot_trust():
-    """Round-2 review-gauntlet finding: `_extract_raw_section` is a lexical
-    line-scanner, not a real TOML parser — it ends a section at the first
-    line that merely looks like `[...]`. A multi-line value's continuation
-    line that happens to match that shape would end the section early,
-    splicing a truncated fragment into the regenerated file. The extracted
-    block must now be validated as standalone TOML before being trusted;
-    when it isn't (as here, since the scanner cuts the triple-quoted string
-    off mid-value, leaving it unterminated), the section reports as absent
-    rather than corrupt."""
-    text = '[app]\nlaunch_at_login = true\nweird = """\n[oops]\n"""\n'
-    assert init_mod._extract_raw_section(text, "app") is None
+@pytest.mark.parametrize(
+    "value", ['"""\n[oops]\n"""', "[\n[1, 2],\n[3]\n]", '[\n["a"]\n]  # note']
+)
+@pytest.mark.parametrize(
+    "after",
+    ["", "[stt]", "[stt.deepgram] # note", "[ stt . deepgram ]", '["stt"]', "[[x]]"],
+)
+def test_extract_raw_section_ends_at_the_next_real_header(value, after):
+    """A line inside a multi-line value is not a header, and a header is one
+    however it is spelled: a table copied by mistake would be defined twice."""
+    block = f"[app] # mine\nlaunch_at_login = true\nweird = {value}"
+    text = f"{block}\n\n{after}\n" + ('model = "m"\n' if after else "")
+    assert init_mod._extract_raw_section(text, "app") == block
+
+
+def test_extract_raw_section_of_a_broken_section_is_absent():
+    assert init_mod._extract_raw_section("[app]\nx = \n[stt]\ny = 1\n", "app") is None
 
 
 def test_extract_raw_section_accepts_a_normal_single_line_section():
@@ -765,16 +771,50 @@ def test_secrets_env_mode_0600_interactive(_isolate_env, monkeypatch):
     assert mode == 0o600
 
 
-def test_section_header_grammar_is_shared_by_start_and_end_scans():
-    """Round-5 finding 14: `_extract_raw_section`'s end-of-section scan and
-    `_section_header_name`'s start-of-section lookup used two regexes that
-    disagreed on the degenerate `[]` — the former required a non-empty
-    interior, the latter did not. One grammar now serves both."""
-    text = "[app]\nx = 1\n[]\n[stt]\ny = 2\n"
-    # The `[]` line ends the `[app]` section under both readings now.
-    assert init_mod._extract_raw_section(text, "app") == "[app]\nx = 1"
-    assert init_mod._section_header_name("[]") == ""
-    assert not hasattr(init_mod, "_SECTION_HEADER_RE")
+@pytest.mark.parametrize(
+    "header", ["[stt.deepgram] # note", '[stt."deepgram"]', "[ stt . deepgram ]"]
+)
+def test_rerun_never_writes_a_model_table_twice(_isolate_env, monkeypatch, header):
+    from onoats.config import config_toml_path
+
+    path = config_toml_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        '[stt]\nservice = "deepgram"\n[app]\nlaunch_at_login = true\n'
+        f'{header}\nmodel = "nova-2"\n[speakers] # note\nme = "Ann"\n'
+    )
+    _force_tty(monkeypatch, value=False)
+    for _ in range(2):
+        assert init_mod.main(["--no-preflight"]) == 0
+        cfg = _load_toml(path)  # raises when a table is defined twice
+        assert cfg["app"] == {"launch_at_login": True}
+        assert cfg["stt"]["deepgram"] == {"model": "nova-2"}
+        assert cfg["speakers"]["me"] == "Ann"
+
+
+def test_extract_raw_section_skips_a_look_alike_inside_a_value():
+    example = '[notes]\nx = """\n[app] # example\nlaunch_at_login = false\n[y]\n"""\n'
+    real = "[app]\nlaunch_at_login = true"
+    got = init_mod._extract_raw_section(f"{example}{real}\n[stt]\n", "app")
+    assert got == real
+    # With no real section, the example is not made into one.
+    assert init_mod._extract_raw_section(f"{example}[stt]\n", "app") is None
+    # A file that is broken earlier still keeps its section.
+    assert init_mod._extract_raw_section(f"x =\n{real}\n[stt]\n", "app") == real
+
+
+def test_init_replaces_a_blank_service_with_whisper(_isolate_env, monkeypatch):
+    from onoats.config import config_toml_path
+
+    path = config_toml_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('[stt]\nservice = "   "\n')
+    argv = ["--non-interactive", "--no-preflight", "--stt-model", "tiny"]
+    assert init_mod.main(argv) == 0
+    assert _load_toml(path)["stt"] == {
+        "service": "whisper",
+        "whisper": {"model": "tiny"},
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1169,3 +1209,181 @@ def test_init_rerun_does_not_copy_the_hint_threshold_from_the_environment(monkey
     monkeypatch.setenv("SEGMENT_HINT_THRESHOLD", "5")
     existing = OnoatsConfig(raw={"tuning": {"segment_hint_threshold": 45}})
     assert init_mod._file_segment_hint_threshold(existing) == 45.0
+
+
+@pytest.mark.parametrize(
+    ("before", "argv", "expected"),
+    [
+        # The older shared key becomes its service's own.
+        (
+            {"service": "deepgram", "model": "nova-2"},
+            [],
+            {"deepgram": {"model": "nova-2"}},
+        ),
+        # Even when the menu bar has since switched service.
+        (
+            {"service": "deepgram", "model": "large-v3"},
+            [],
+            {"whisper": {"model": "large-v3"}},
+        ),
+        # Both services read an unclear name today, so both keep it.
+        *(
+            (
+                {"service": service, "model": "base"},
+                [],
+                {"deepgram": {"model": "base"}, "whisper": {"model": "base"}},
+            )
+            for service in ("whisper", "deepgram", "websocket")
+        ),
+        # One service's own table does not lose the other one the shared name.
+        (
+            {
+                "service": "deepgram",
+                "model": "meeting-ct2",
+                "deepgram": {"model": "nova-2"},
+            },
+            [],
+            {"deepgram": {"model": "nova-2"}, "whisper": {"model": "meeting-ct2"}},
+        ),
+        # Changing service or one model keeps the other service's model.
+        (
+            {
+                "service": "whisper",
+                "deepgram": {"model": "nova-2"},
+                "whisper": {"model": "large-v3"},
+            },
+            ["--stt", "deepgram", "--stt-model", "nova-3-medical"],
+            {"deepgram": {"model": "nova-3-medical"}, "whisper": {"model": "large-v3"}},
+        ),
+        # The runtime accepts any case for the service, so init must too.
+        (
+            {"service": "Deepgram", "model": "nova-2"},
+            ["--stt-model", "nova-3-medical"],
+            {"deepgram": {"model": "nova-3-medical"}},
+        ),
+        # The websocket server picks its own model.
+        ({"service": "websocket"}, ["--stt-model", "x"], {}),
+    ],
+)
+def test_init_keeps_one_model_per_service(
+    _isolate_env, monkeypatch, before, argv, expected
+):
+    from onoats.config import config_toml_path
+
+    path = config_toml_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = ["[stt]"] + [f'{k} = "{v}"' for k, v in before.items() if type(v) is str]
+    for k, v in before.items():
+        if isinstance(v, dict):
+            lines += [f"[stt.{k}]", f'model = "{v["model"]}"']
+    path.write_text("\n".join(lines) + "\n")
+    _force_tty(monkeypatch, value=False)
+
+    for _ in range(2):  # a second rerun changes nothing
+        assert init_mod.main(["--no-preflight", *argv]) == 0
+        stt = _load_toml(path)["stt"]
+        assert "model" not in stt
+        assert {k: v for k, v in stt.items() if isinstance(v, dict)} == expected
+
+
+@pytest.mark.parametrize("interactive", [False, True])
+@pytest.mark.parametrize("chosen", ["deepgram", "whisper", "websocket"])
+@pytest.mark.parametrize("before", ["deepgram", "whisper", "websocket"])
+@pytest.mark.parametrize("env", [None, "Deepgram", "whisper", "websocket"])
+@pytest.mark.parametrize("own", [(), ("deepgram",), ("whisper",)], ids=str)
+@pytest.mark.parametrize(
+    "shared",
+    [
+        '"nova-2"',
+        '"large-v3"',
+        '"nova-lab/whisper-ct2"',
+        '"base"',
+        '"nova-3-ct2"',
+        '["nova-3"]',  # malformed: unset
+    ],
+)
+def test_init_changes_no_services_model(
+    monkeypatch, shared, own, env, before, chosen, interactive
+):
+    """Whatever the file holds, the environment says or the user picks, each
+    service reads the same model after `onoats init` as before it."""
+    from onoats.config import (
+        STT_MODEL_SERVICES,
+        config_toml_path,
+        file_stt_model,
+        load_config,
+    )
+
+    def models():
+        stt = load_config().raw["stt"]
+        return {name: file_stt_model(stt, name) for name in STT_MODEL_SERVICES}
+
+    path = config_toml_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tables = "".join(f'[stt.{name}]\nmodel = "own-{name}"\n' for name in own)
+    path.write_text(f'[stt]\nservice = "{before}"\nmodel = {shared}\n{tables}')
+    if env:
+        monkeypatch.setenv("STT_SERVICE", env)
+    models_before = models()
+
+    _force_tty(monkeypatch, value=interactive)
+    if interactive:
+        _patch_devices(monkeypatch, [])
+        monkeypatch.setattr(
+            init_mod, "_pick_devices_interactive", lambda *a: (None, None)
+        )
+        answers = {
+            "Use LOCAL": "n" if chosen == "deepgram" else "y",
+            "Use the local": "y" if chosen == "websocket" else "n",
+        }
+        monkeypatch.setattr(
+            "builtins.input",
+            lambda p="": next((v for k, v in answers.items() if p.startswith(k)), ""),
+        )
+        argv = []
+    else:
+        argv = ["--stt", chosen]
+    assert init_mod.main(["--no-preflight", *argv]) == 0
+
+    stt = _load_toml(path)["stt"]
+    assert stt["service"] == chosen
+    assert "model" not in stt
+    assert models() == models_before
+
+
+@pytest.mark.parametrize(
+    ("flag", "env", "file", "target"),
+    [
+        # --stt, else STT_SERVICE, else the file, else Whisper.
+        (None, None, None, "whisper"),
+        (None, None, "deepgram", "deepgram"),
+        (None, "deepgram", "whisper", "deepgram"),
+        (None, "Whisper", "deepgram", "whisper"),
+        (None, "deepgram", None, "deepgram"),
+        ("whisper", "deepgram", "deepgram", "whisper"),
+        ("hosted", "whisper", "whisper", "deepgram"),
+        (None, "websocket", "whisper", None),
+        ("websocket", "deepgram", "whisper", None),
+    ],
+)
+def test_init_stt_model_goes_to_the_service_that_will_run(
+    monkeypatch, capsys, flag, env, file, target
+):
+    from onoats.config import config_toml_path
+
+    path = config_toml_path()
+    if file:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f'[stt]\nservice = "{file}"\n')
+    if env:
+        monkeypatch.setenv("STT_SERVICE", env)
+    argv = ["--non-interactive", "--no-preflight", "--stt-model", "m"]
+    assert init_mod.main([*argv, *(["--stt", flag] if flag else [])]) == 0
+
+    stt = _load_toml(path)["stt"]
+    tables = {k: v for k, v in stt.items() if isinstance(v, dict)}
+    assert tables == ({target: {"model": "m"}} if target else {})
+    assert ("ignoring --stt-model" in capsys.readouterr().out) == (target is None)
+    # The environment's service is never written to the file.
+    flag_service = {"hosted": "deepgram"}.get(flag, flag)
+    assert stt["service"] == (flag_service or file or "whisper")

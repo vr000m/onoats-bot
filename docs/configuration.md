@@ -14,8 +14,9 @@ The main configuration contains:
 - `[storage]`: `data_dir`;
 - `[devices]`: PortAudio device names;
 - `[audio]`: capture source and manual socket paths;
-- `[stt]`: service, model, language, websocket endpoint, launchd label, and
+- `[stt]`: service, language, websocket endpoint, launchd label, and
   diarization;
+- `[stt.deepgram]` and `[stt.whisper]`: the model for each service;
 - `[speakers]`: render-time display labels;
 - `[categories]`: allowed and default categories;
 - `[tuning]`: recorder timing and buffering values; and
@@ -37,7 +38,9 @@ Onoats does not need or store LLM keys.
 Each `wrong: correct` line defines a conversion substitution applied when
 rendering transcripts, regardless of STT backend. Other terms become live
 recognition hints only with the Deepgram backend; Whisper and websocket STT
-currently ignore vocabulary-only entries.
+currently ignore vocabulary-only entries. Deepgram limits how many hints it
+accepts, so with a long dictionary only the first terms are sent and the run log
+says how many.
 
 ## Precedence
 
@@ -60,8 +63,46 @@ behaviour.
 - `deepgram`: hosted Deepgram; and
 - `whisper`: local Whisper-MLX on Apple Silicon.
 
-`[stt].language` defaults to `"en"`. Use `"auto"` for detection on
-Whisper and websocket backends.
+The menu bar's speech-to-text picker changes only the service. Deepgram and
+Whisper each keep their own model, so switching between them is safe:
+
+~~~toml
+[stt]
+service = "deepgram"
+
+[stt.deepgram]
+model = "nova-3-general"
+
+[stt.whisper]
+model = "large-v3-turbo"
+~~~
+
+Both tables are optional. The values above are the defaults on Apple Silicon,
+where Whisper runs on MLX; Whisper on a CPU defaults to `base`. `STT_MODEL`
+overrides the selected service's model. The websocket server picks its own model.
+
+An older `[stt].model` still works for a service without its own table. It is
+ignored when the name clearly belongs to the other service, such as `nova-3` with
+Whisper selected. A name with a `/`, such as `./my-model`, is always Whisper's. A
+name that is not clearly one service's, such as `base` or a custom name, applies to
+both. Rerunning `onoats init` replaces the key with the two tables, giving each
+service the model it already uses, so an unclear name is written to both.
+
+`onoats init --stt-model` sets the model of the service named by `--stt`, else by
+`STT_SERVICE`, else in the file. It is ignored for the websocket server.
+
+`[stt].language` defaults to `"en"` and applies to every backend. Use `"auto"`
+for detection on Whisper and websocket backends. Deepgram cannot detect the
+language of a live stream: there `"auto"` selects its multilingual mode on
+the general Nova-2 and Nova-3 models and Nova-3 medical, and English on others
+such as `nova-2-meeting`. Use a code such as `"de"`: Whisper also accepts names
+such as `"German"`, but Deepgram does not. Each Deepgram model has its own
+[list of languages](https://developers.deepgram.com/docs/models-languages-overview).
+With a name, or a language that the chosen model does not support, Deepgram gets
+English and the run log has a warning. The other way round, `"multi"` on Whisper or
+the websocket server means detection, and local Whisper detects the language, with a
+warning, when it does not have the one you set. For a model onoats does not know, such as a
+custom one, any language that some Deepgram model supports is sent.
 
 ### Websocket endpoint
 

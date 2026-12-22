@@ -149,10 +149,28 @@ SWIFT_WHITESPACES = (
 SWIFT_WHITESPACES_AND_NEWLINES = SWIFT_WHITESPACES + "\n\x0b\x0c\r\x85\u2028\u2029"
 
 
+def _swift_key_path(text: str) -> list[str]:
+    """Mirror of ``ConfigStore.keyPath`` (Swift)."""
+    return [part.strip(SWIFT_WHITESPACES) for part in text.split(".")]
+
+
+def _swift_header_path(line: str) -> list[str] | None:
+    """Mirror of ``ConfigStore.headerPath`` (Swift)."""
+    if not line.startswith("["):
+        return None
+    is_array = line.startswith("[[")
+    name, close, rest = line.partition("]]" if is_array else "]")
+    rest = rest.strip(SWIFT_WHITESPACES)
+    if not close or (rest and not rest.startswith("#")):
+        return None
+    return ["[["] if is_array else _swift_key_path(name[1:])
+
+
 def read_app_config_value(text: str, section: str, key: str) -> str | None:
     """Mirror of ``ConfigStore.readValuePresence``/``readValue`` (Swift).
 
-    Not TOML: plain ``[section]`` headers, first matching ``key = value`` line,
+    Not TOML: plain ``[section]`` headers, first matching ``key = value`` line
+    (or ``section.key = value`` before any header),
     a double-quoted value with ``\\`` escapes, otherwise the raw text up to a
     ``#``. A single-quoted literal is NOT understood, so ``'x'`` is returned
     with its quotes. An empty or unterminated value returns ``None``, as an
@@ -164,18 +182,17 @@ def read_app_config_value(text: str, section: str, key: str) -> str | None:
     and not here. ``tests/test_native_contract_parity.py`` runs the Swift
     reader over a shared vector table.
     """
-    current = ""
+    current: list[str] = []
     for raw_line in text.removeprefix("\ufeff").split("\n"):
         line = raw_line.strip(SWIFT_WHITESPACES_AND_NEWLINES)
-        if line.startswith("[") and line.endswith("]"):
-            current = line[1:-1].strip(SWIFT_WHITESPACES)
-            continue
-        if current != section or line.startswith("#"):
+        header = _swift_header_path(line)
+        if header is not None:
+            current = header
             continue
         eq = line.find("=")
-        if eq < 0:
+        if line.startswith("#") or eq < 0:
             continue
-        if line[:eq].strip(SWIFT_WHITESPACES) != key:
+        if current + _swift_key_path(line[:eq]) != [section, key]:
             continue
         value = line[eq + 1 :].strip(SWIFT_WHITESPACES)
         if value.startswith('"'):

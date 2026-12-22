@@ -321,7 +321,7 @@ def test_configstore_escaping_round_trips_through_tomllib(value: str):
     assert parsed["storage"]["data_dir"] == value
 
 
-def _swift_write_value(text: str, section: str, key: str, value: str) -> str:
+def _swift_write_value(text: str, section: str, key: str, value: str) -> str | None:
     """Line-by-line Python model of ConfigStore.writeValue (Swift).
 
     Mirrors the Swift writer exactly — same line split (components on "\\n",
@@ -330,38 +330,53 @@ def _swift_write_value(text: str, section: str, key: str, value: str) -> str:
     replace/insert/append placement, same "\\n" join. Structural drift between
     this model and the Swift source is caught by
     test_configstore_writer_structure_matches_python_model below; behavioural
-    drift is caught by the round-trip tests that use this model.
+    drift by test_config_store_matches_the_shared_vectors, which runs the Swift
+    writer. ``None`` means the writer refuses.
     """
+    from onoats.effective import _swift_header_path, _swift_key_path
+
     # Swift: escape() — backslash first, then double-quote.
     escaped = _swift_escape(value)
     # Swift: text.components(separatedBy: "\n") — \r stays on the line.
     lines = text.split("\n")
     new_line = f'{key} = "{escaped}"'
 
-    current = ""
+    current: list[str] = []
     section_header_idx: int | None = None
+    dotted_idx: int | None = None
     key_idx: int | None = None
     for i, raw_line in enumerate(lines):
         # Swift: trimmingCharacters(in: .whitespacesAndNewlines) — the
         # CRLF-tolerant scan (a bare .whitespaces would leave "\r" on the
         # line and miss every "[section]\r" header).
         line = raw_line.strip()
-        if line.startswith("[") and line.endswith("]"):
-            current = line[1:-1].strip()  # tolerate hand-edited [ stt ]
-            if current == section:
+        header = _swift_header_path(line)
+        if header is not None:
+            current = header
+            if current == [section]:
                 section_header_idx = i
             continue
-        if current != section or line.startswith("#"):
-            continue
         eq = line.find("=")
-        if eq != -1 and line[:eq].strip() == key:
+        if line.startswith("#") or eq == -1:
+            continue
+        path = current + _swift_key_path(line[:eq])
+        if not current and path[0] == section:
+            if len(path) == 1:
+                return None
+            if dotted_idx is None:
+                dotted_idx = i
+        if path == [section, key]:
             key_idx = i
             break  # Swift breaks on the FIRST in-section match
+    if section_header_idx is None and dotted_idx is not None:
+        new_line = f"{section}.{new_line}"
 
     if key_idx is not None:
         lines[key_idx] = new_line
     elif section_header_idx is not None:
         lines.insert(section_header_idx + 1, new_line)
+    elif dotted_idx is not None:
+        lines.insert(dotted_idx, new_line)
     else:
         if text and lines[-1] != "":
             lines.append("")
@@ -473,6 +488,19 @@ def test_configstore_write_absent_section_appends_at_end():
     assert out.startswith(doc), "original bytes must be an untouched prefix"
     # The writer pads a blank separator line before the appended section.
     assert out == doc + '\n\n[storage]\ndata_dir = "/new"\n'
+
+
+@pytest.mark.parametrize("header", ["[stt]\n", '[stt]\nservice = "whisper"\n', ""])
+def test_configstore_service_write_leaves_the_model_tables_alone(header: str):
+    """The menu bar's service picker edits `[stt]` in a file that also has the
+    per-service model tables, whether or not `[stt]` and its key exist yet."""
+    tables = '[stt.deepgram]\nmodel = "nova-2"\n\n[stt.whisper]\nmodel = "small"\n'
+    out = _swift_write_value(header + tables, "stt", "service", "deepgram")
+    assert tomllib.loads(out)["stt"] == {
+        "service": "deepgram",
+        "deepgram": {"model": "nova-2"},
+        "whisper": {"model": "small"},
+    }
 
 
 def test_configstore_write_absent_key_inserts_after_header():
@@ -1350,7 +1378,44 @@ _CONFIG_READ_VECTORS: list[tuple[str, str, str, str | None]] = [
     ('\ufeff[storage]\ndata_dir = "/bom"\n', "storage", "data_dir", "/bom"),
     ('[storage]\ndata_dir = "/x\ufeff"\n', "storage", "data_dir", "/x\ufeff"),
     ('[stt]\nservice = "websocket"\n', "stt", "service", "websocket"),
+    ('[stt] # mine\nservice = "deepgram"\n', "stt", "service", "deepgram"),
+    ('stt.service = "deepgram"\n', "stt", "service", "deepgram"),
+    (' stt . service="deepgram" # c\n[x]\n', "stt", "service", "deepgram"),
+    ('stt.language = "de"\n', "stt", "service", None),
+    ('[x]\nstt.service = "deepgram"\n', "stt", "service", None),
+    ('stt.deepgram.service = "x"\n', "stt", "service", None),
+    ('[stt]\na = 1\n[[x]] # c\nservice = "no"\n', "stt", "service", None),
+    ('[stt]\na = [\n  [1], # c\n]\nservice = "w"\n', "stt", "service", "w"),
 ]
+
+# (config text, the line the service edit adds or replaces). ``None``: refused.
+_SERVICE_WRITE_VECTORS: list[tuple[str, str | None]] = [
+    ("", 'service = "deepgram"'),
+    ('[stt]\nservice = "whisper"\n', 'service = "deepgram"'),
+    ('[stt] # mine\nlanguage = "de"\n', 'service = "deepgram"'),
+    ('[stt] # mine\nservice = "whisper"\n', 'service = "deepgram"'),
+    ('stt.language = "de"\n', 'stt.service = "deepgram"'),
+    ('stt.service = "whisper"\nstt.language = "de"\n', 'stt.service = "deepgram"'),
+    ('a = 1\r\nstt.language = "de"\r\n[x]\r\nb = 2\r\n', 'stt.service = "deepgram"'),
+    ('stt.deepgram.model = "nova-2"\n[x]\n', 'stt.service = "deepgram"'),
+    ('stt.words = [\n  "a",\n]\n', 'stt.service = "deepgram"'),
+    ('[stt.deepgram]\nmodel = "nova-2"\n', 'service = "deepgram"'),
+    ('[x]\nstt.language = "de"\n', 'service = "deepgram"'),
+    ('[[x]]\nservice = "no"\n', 'service = "deepgram"'),
+    ('stt = { service = "whisper" }\n', None),
+]
+
+
+@pytest.mark.parametrize(("text", "line"), _SERVICE_WRITE_VECTORS)
+def test_service_edit_keeps_the_config_valid_and_changes_nothing_else(text, line):
+    out = _swift_write_value(text, "stt", "service", "deepgram")
+    if line is None:
+        assert out is None
+        return
+    assert out is not None and line in out.split("\n")
+    want = tomllib.loads(text)
+    want.setdefault("stt", {})["service"] = "deepgram"
+    assert tomllib.loads(out) == want
 
 
 @pytest.mark.parametrize(("text", "section", "key", "expected"), _CONFIG_READ_VECTORS)
@@ -1362,8 +1427,8 @@ def test_read_app_config_value_matches_config_store_vectors(
     assert read_app_config_value(text, section, key) == expected
 
 
-def test_config_store_reader_matches_the_shared_vectors(tmp_path: Path):
-    """Run the real ``ConfigStore.readValue`` over the same vector table."""
+def test_config_store_matches_the_shared_vectors(tmp_path: Path):
+    """Run the real ``ConfigStore`` over the reader and writer vector tables."""
     if sys.platform != "darwin" or not shutil.which("swiftc"):
         pytest.skip("ConfigStore reader harness requires macOS swiftc")
     binary = tmp_path / "config-store-read"
@@ -1389,6 +1454,10 @@ def test_config_store_reader_matches_the_shared_vectors(tmp_path: Path):
     cases.write_text(
         json.dumps(
             [{"text": t, "section": s, "key": k} for t, s, k, _ in _CONFIG_READ_VECTORS]
+            + [
+                {"text": t, "section": "stt", "key": "service", "value": "deepgram"}
+                for t, _ in _SERVICE_WRITE_VECTORS
+            ]
         ),
         encoding="utf-8",
     )
@@ -1404,10 +1473,14 @@ def test_config_store_reader_matches_the_shared_vectors(tmp_path: Path):
     )
     assert result.returncode == 0, result.stderr
     swift = json.loads(result.stdout)
-    expected = [e for _, _, _, e in _CONFIG_READ_VECTORS]
+    expected = [e for _, _, _, e in _CONFIG_READ_VECTORS] + [
+        _swift_write_value(t, "stt", "service", "deepgram")
+        for t, _ in _SERVICE_WRITE_VECTORS
+    ]
+    texts = [v[0] for v in (*_CONFIG_READ_VECTORS, *_SERVICE_WRITE_VECTORS)]
     mismatches = [
-        (vector[0], got, want)
-        for vector, got, want in zip(_CONFIG_READ_VECTORS, swift, expected, strict=True)
+        (text, got, want)
+        for text, got, want in zip(texts, swift, expected, strict=True)
         if got != want
     ]
     assert mismatches == []

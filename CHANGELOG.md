@@ -28,6 +28,20 @@ Annotated tags exist from `v0.9.0` forward.
   - Gates, in order: tag shape, tools resolve, app version equals the tag, `HEAD` is the tag and the tree is clean, `codesign --verify --deep --strict`, the designated requirement equals the tracked `native/release-requirement.txt`, and `gh` is logged in with a draft release holding neither asset. The zip is unpacked and re-verified (same cdhash, nothing outside `Onoats.app`, no `._*` or `__MACOSX` entry) before the checksum is written, and the draft is checked again right before upload.
   - It ignores the caller's `PATH`, calls tools by absolute path, never overwrites or deletes an asset. `--selftest` (first argument only) is the one way to swap tools, and `gh` then comes only from a recording `fake-gh` fixture. `native/README.md` ("Publishing the signed build") holds the hand-typed fallback commands.
 
+### Fixed
+
+- **Deepgram works again with a chosen model or a custom dictionary.** Setting either one made recording fail at Start. Your dictionary terms now also reach Deepgram's current models, and `[stt].language` applies to Deepgram.
+  - deepgram-sdk v6 removed `LiveOptions`; `_deepgram_settings` now builds `DeepgramSTTService.Settings`.
+  - Vocabulary goes to `keyterm` on Nova-3 and `keywords` on older models, capped below Deepgram's limits, with a WARNING when terms are dropped.
+  - `auto` sends `multi` where the model supports it. A language the chosen model does not list gets English and a WARNING.
+- **A language set for one speech-to-text service no longer breaks another.** Whisper detects the language, with a WARNING, when the model you use does not have the one you set (Cantonese needs a large-v3 model). Names such as `German` now work on CPU Whisper too.
+- **Your Deepgram API key no longer appears in the run log.** When Deepgram refused a connection, for example because of a wrong model name, the error in the log could include the key.
+  - `runtime._keep_out_of_logs` masks it in every loguru sink. Tracebacks in a Deepgram session no longer show local variable values.
+- **Deepgram and Whisper each remember their own model.** Set them in `[stt.deepgram]` and `[stt.whisper]` in `config.toml`; switching service in the menu bar no longer hands one service the other's model. Deepgram uses Nova-3 unless you choose another.
+  - The older shared `[stt].model` still works, and `onoats init` replaces it without changing either service's model. `docs/configuration.md` has the full order.
+- **Choosing a speech-to-text service or data folder in the menu bar no longer breaks a hand-edited `config.toml`.** This happened when the file used dotted keys such as `stt.language = "de"`, or had a comment after a `[stt]` or `[storage]` header.
+- **Rerunning `onoats init` can no longer write a `config.toml` that does not load.** This happened when a section header after `[app]` had a comment on its line.
+
 ## [1.8.0] - 2026-12-17
 
 ### Added

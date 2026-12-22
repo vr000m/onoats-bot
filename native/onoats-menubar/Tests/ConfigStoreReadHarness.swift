@@ -1,11 +1,12 @@
 import Foundation
 
-// Runs ConfigStore.readValue over a JSON vector table so
-// tests/test_native_contract_parity.py can compare it with the Python mirror
-// (onoats.effective.read_app_config_value).
+// Runs ConfigStore over a JSON vector table so
+// tests/test_native_contract_parity.py can compare it with the Python mirrors.
+// A case without "value" is a readValue; one with it is a writeValue, whose
+// result is the new file text, or null when the writer refused.
 //
 // Usage: CFFIXED_USER_HOME=<dir> harness <cases.json> <dir>
-// cases.json: [{"text": ..., "section": ..., "key": ...}, ...]
+// cases.json: [{"text": ..., "section": ..., "key": ..., "value"?: ...}, ...]
 // stdout: JSON array, one value (string or null) per case.
 //
 // Each case is written to ConfigStore.configURL, which is under
@@ -36,7 +37,14 @@ struct ConfigStoreReadHarness {
             guard let text = item["text"], let section = item["section"], let key = item["key"]
             else { exit(2) }
             try Data(text.utf8).write(to: url, options: .atomic)
-            values.append(ConfigStore.readValue(section: section, key: key) ?? NSNull())
+            guard let value = item["value"] else {
+                values.append(ConfigStore.readValue(section: section, key: key) ?? NSNull())
+                continue
+            }
+            do {
+                try ConfigStore.writeValue(section: section, key: key, value: value)
+                values.append(try String(contentsOf: url, encoding: .utf8))
+            } catch { values.append(NSNull()) }
         }
         FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: values))
     }

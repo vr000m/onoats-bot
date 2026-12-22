@@ -5,7 +5,12 @@ from __future__ import annotations
 import textwrap
 
 import pytest
-from onoats.config import OnoatsConfig, load_config, normalize_launchd_label
+from onoats.config import (
+    OnoatsConfig,
+    load_config,
+    normalize_launchd_label,
+    stt_model_owner,
+)
 
 _CONFIG = textwrap.dedent(
     """
@@ -304,3 +309,144 @@ def test_parse_diarization_value_distinguishes_absent_off_and_garbage():
     for garbage in ("maybe", "ture", 2, 1.0):
         with pytest.raises(ValueError):
             parse_diarization_value(garbage)
+
+
+@pytest.mark.parametrize(
+    ("stt", "env", "expected"),
+    [
+        # Each service has its own model, and a default when it has none.
+        ({"service": "deepgram"}, None, "nova-3-general"),
+        ({"service": "whisper"}, None, ""),
+        ({"service": "deepgram", "deepgram": {"model": "nova-2"}}, None, "nova-2"),
+        ({"service": "whisper", "deepgram": {"model": "nova-2"}}, None, ""),
+        # Its own table beats the older shared key; STT_MODEL beats both.
+        (
+            {"service": "deepgram", "model": "base", "deepgram": {"model": "nova-2"}},
+            None,
+            "nova-2",
+        ),
+        (
+            {"service": "deepgram", "deepgram": {"model": "nova-2"}},
+            "nova-3-medical",
+            "nova-3-medical",
+        ),
+        # The shared key still works, unless it names the other service's model.
+        ({"service": "deepgram", "model": "nova-2"}, None, "nova-2"),
+        ({"service": "deepgram", "model": "base"}, None, "base"),
+        ({"service": "deepgram", "model": "large-v3-turbo"}, None, "nova-3-general"),
+        ({"service": "whisper", "model": "nova-3"}, None, ""),
+        ({"service": "whisper", "model": "large-v3"}, None, "large-v3"),
+        ({"service": "deepgram", "model": "base.en"}, None, "nova-3-general"),
+        ({"service": "deepgram", "model": "turbo"}, None, "nova-3-general"),
+        ({"service": "whisper", "model": "base-meeting"}, None, ""),
+        # The websocket server picks its own model.
+        ({"service": "websocket", "model": "base"}, None, ""),
+        ({"service": "websocket", "websocket": {"model": "x"}}, "nova-3", ""),
+        # Malformed tables read as unset.
+        ({"service": "deepgram", "deepgram": "nova-2"}, None, "nova-3-general"),
+        (
+            {"service": "deepgram", "deepgram": {"model": 3}, "model": " "},
+            None,
+            "nova-3-general",
+        ),
+    ],
+)
+def test_stt_model_is_resolved_per_service(monkeypatch, stt, env, expected):
+    for var in ("STT_SERVICE", "STT_MODEL"):
+        monkeypatch.delenv(var, raising=False)
+    if env:
+        monkeypatch.setenv("STT_MODEL", env)
+    assert OnoatsConfig(raw={"stt": stt}).stt_model == expected
+
+
+@pytest.mark.parametrize(
+    ("shared", "deepgram", "whisper"),
+    [
+        # Each service's model when only the older shared key is set.
+        (None, "nova-3-general", ""),
+        ("  ", "nova-3-general", ""),
+        # Deepgram's names, any case.
+        ("nova-2", "nova-2", ""),
+        ("Enhanced-Phonecall", "Enhanced-Phonecall", ""),
+        ("base-general", "base-general", ""),
+        ("base-meeting", "base-meeting", ""),
+        ("base-phonecall", "base-phonecall", ""),
+        ("base-finance", "base-finance", ""),
+        ("base-conversationalai", "base-conversationalai", ""),
+        ("base-voicemail", "base-voicemail", ""),
+        ("base-video", "base-video", ""),
+        # Whisper's names and any path, even one that starts like Deepgram's.
+        ("large-v3", "nova-3-general", "large-v3"),
+        ("base.en", "nova-3-general", "base.en"),
+        ("./base-ct2", "nova-3-general", "./base-ct2"),
+        ("nova-lab/whisper-ct2", "nova-3-general", "nova-lab/whisper-ct2"),
+        # Flux.
+        ("flux-general-en", "flux-general-en", ""),
+        # Unclear: `base` is both services'; the others can be a local Whisper
+        # model directory or a custom Deepgram model.
+        ("base", "base", "base"),
+        ("base-ct2", "base-ct2", "base-ct2"),
+        ("nova-whisper-ct2", "nova-whisper-ct2", "nova-whisper-ct2"),
+        ("nova-3-ct2", "nova-3-ct2", "nova-3-ct2"),
+        ("medium-calls", "medium-calls", "medium-calls"),
+        # Not a string: unset, never its Python spelling.
+        (["nova-3"], "nova-3-general", ""),
+        ({"a": "nova-3"}, "nova-3-general", ""),
+        (3, "nova-3-general", ""),
+        (True, "nova-3-general", ""),
+    ],
+    ids=repr,
+)
+def test_shared_stt_model_reaches_only_a_service_it_fits(
+    monkeypatch, shared, deepgram, whisper
+):
+    for var in ("STT_SERVICE", "STT_MODEL"):
+        monkeypatch.delenv(var, raising=False)
+    for service, expected in (("deepgram", deepgram), ("whisper", whisper)):
+        stt = {"service": service} | ({} if shared is None else {"model": shared})
+        assert OnoatsConfig(raw={"stt": stt}).stt_model == expected, service
+        # A malformed own table changes nothing; a good one always wins.
+        malformed = stt | {service: {"model": ["x"]}}
+        assert OnoatsConfig(raw={"stt": malformed}).stt_model == expected, service
+        own = stt | {service: {"model": "own"}}
+        assert OnoatsConfig(raw={"stt": own}).stt_model == "own", service
+
+
+@pytest.mark.parametrize(
+    ("owner", "names"),
+    [
+        (
+            "deepgram",
+            """nova nova-general nova-phonecall nova-medical nova-2 nova-2-general
+            nova-2-meeting nova-2-phonecall nova-2-voicemail nova-2-finance
+            nova-2-conversationalai nova-2-video nova-2-medical nova-2-drivethru
+            nova-2-automotive nova-2-atc nova-3 nova-3-general nova-3-medical
+            nova-3-pharma enhanced enhanced-general enhanced-meeting
+            enhanced-phonecall enhanced-finance base-general base-meeting
+            base-phonecall base-voicemail base-finance base-conversationalai
+            base-video flux-general-en flux-general-en-v1.0 flux-general-en-v1.5
+            flux-general-multi flux-general-multi-v1.0 flux-general-multi-v1.5
+            NOVA-3-Medical""",
+        ),
+        (
+            "whisper",
+            """tiny tiny.en base.en small small.en medium medium.en large large-v1
+            large-v2 large-v3 large-v3-turbo large-v3-turbo-q4 turbo distil-small.en
+            distil-medium.en distil-large-v2 distil-large-v3.5 Large-V3
+            ./nova-3 ~/m/nova-3 openai/whisper-small""",
+        ),
+        (
+            None,
+            """base base-ct2 base-medical nova-whisper-ct2 nova-meeting nova-lab nova2
+            nova- nova-2- nova-2-ct2 nova-3-ct2 nova-3-meeting nova-4 enhanced-ct2
+            enhanced-video flux flux-ct2 flux-general flux-general-ct2
+            tiny-ct2 small-calls medium-calls large-calls largest turbo-calls
+            distil-calls large-v3-customer large-v4 distil-large-v9 base.english whisper-1 meeting-transcriber-ct2""",
+        ),
+    ],
+)
+def test_stt_model_owner_recognises_only_published_names(owner, names):
+    """A loose match would make a service silently ignore its own custom model."""
+    assert {n: stt_model_owner(n) for n in names.split()} == dict.fromkeys(
+        names.split(), owner
+    )

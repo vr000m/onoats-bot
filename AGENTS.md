@@ -459,6 +459,12 @@ which would hand the abandoned task more turns — and the process hard-exits.
   its own label, including external Stop while the recorder drains. Keep the
   description on the native `NSImage` and the template treatment. The
   [brand guide](assets/brand/README.md) documents the badge exports.
+- **The menu bar edits `config.toml` by line, not as TOML.** `ConfigStore` knows
+  `[section]` headers (a trailing comment allowed) and bare dotted keys at the top
+  of the file: it adds `stt.service = ...` beside `stt.language = ...`, because a
+  `[stt]` header there is invalid TOML. It refuses `stt = { ... }`.
+  `effective.read_app_config_value` mirrors the reader; `tests/test_native_contract_parity.py`
+  runs both Swift directions over shared vectors.
 - **Status stamps are additive and first-terminal-wins.** `StatusRecord.warning_at`
   (branch -> epoch of the last set or change) and `stopped_at` ride the existing
   schema 2: no bump, `read_status` parses both tolerantly (a malformed value reads
@@ -493,6 +499,36 @@ which would hand the abandoned task more turns — and the process hard-exits.
   heartbeat). Pinned by `tests/test_tuning_config.py` and
   `tests/test_init.py`.
 
+- **Each STT service has its own model.** `OnoatsConfig.stt_model` resolves
+  `STT_MODEL` > `[stt.<service>].model` > the older shared `[stt].model` > default
+  (`DEEPGRAM_DEFAULT_MODEL` for Deepgram). The menu bar writes only
+  `[stt].service`, so `onoats.config.file_stt_model` skips a shared name that
+  belongs to another service (`onoats.config.stt_model_owner`). Only published
+  names have an owner, plus any name with a `/`, which is Whisper's; a custom name
+  or a bare directory name has none, however it starts (`nova-3-ct2`), and every
+  service reads it. `onoats init` replaces the shared key by writing each service's
+  `file_stt_model` to its own table, so a rerun changes no service's model. A model
+  that is not a string is unset. Do not read `[stt].model` directly. Pinned by
+  `tests/test_config.py` and `tests/test_init.py`.
+- **Deepgram's languages depend on the model.** `DEEPGRAM_LANGUAGES`
+  in `onoats.stt.deepgram_models` is the one table, `multi` included. Its keys are
+  also the names `stt_model_owner` recognises, so a new model is added once. A language the model does not list gets English and a WARNING without the
+  value; a model that is not in the table takes any language in it. pipecat's
+  `Language` enum is not a check: it lacks languages Deepgram has. The services share
+  one `[stt].language`, so a value only Deepgram takes must not reach the others:
+  `_resolve_stt_language` turns `multi` into detection for them, and
+  `_whisper_language` gives local Whisper a code from `_WHISPER_LANGUAGES` or none
+  (none for Cantonese on a model older than large-v3). Pinned by
+  `tests/test_stt_config_wiring.py`.
+- **The Deepgram key is masked in every log sink.** The SDK puts the request
+  headers, key included, in its connection errors, and pipecat logs those errors.
+  `runtime._keep_out_of_logs` sets loguru's one global patcher before the service
+  is built. `logger.configure(patcher=...)` anywhere else would replace it. It masks
+  the message and `record["extra"]` (keyword arguments, `bind()`,
+  `contextualize()`) in a copy, never the caller's objects, and renders tracebacks
+  itself, without loguru's local variable values. loguru does not catch a patcher's
+  exception, so it must never raise. `config.looks_like_bearer_token`
+  refuses a key holding characters that are escaped when printed. Pinned by `tests/test_stt_config_wiring.py`.
 - **One immutable recorder configuration per Start.** Both entrypoints capture
   `RecorderSessionConfig` once after the instance lock and initial config read.
   STT construction for both arms, banner/display text, telemetry, diarization
@@ -1173,6 +1209,8 @@ its scope; this list is a pointer, not the contract itself.
   `endpoint_kind`, the `ORIGIN_*` constants and `DEFAULT_LEGACY_SOCKET`. No `onoats`
   imports; the legacy socket path and default host/port are parameters, and
   `stt_server` is imported lazily inside `select_endpoint`.
+- `src/onoats/stt/deepgram_models.py` — Deepgram's published model names and each
+  one's languages, shared by `config` (whose model a name is) and `runtime`.
 - `src/onoats/_redact.py` — `safe_exc_text()`/`redact_uri()`, stripping
   `user:pass@` userinfo out of a third-party exception's `str()` (or a raw
   connect URI) before it reaches a log line or user-visible error message,

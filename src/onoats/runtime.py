@@ -22,12 +22,14 @@ import enum
 import math
 import os
 import platform
+import re
 import signal
 import stat
 import sys
 import tempfile
 import threading
 import time
+import traceback
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -62,6 +64,10 @@ from onoats._vendor.pid import (
 )
 from onoats.stt import diarization_model as _diarization_model
 from onoats.stt import endpoint as _endpoint
+from onoats.stt.deepgram_models import (
+    DEEPGRAM_ANY_LANGUAGE,
+    deepgram_model_languages,
+)
 
 # termios/tty/fcntl are Unix-only — guard for Windows compatibility
 if sys.platform != "win32":
@@ -1480,7 +1486,7 @@ async def _preflight_stt_ws(
 def _vocabulary_bias() -> list[str]:
     """Return the dictionary's vocabulary terms for STT recognition bias.
 
-    These feed Deepgram ``keywords`` and the Whisper ``initial_prompt`` so the
+    These feed Deepgram ``keyterm`` / ``keywords`` and the Whisper ``initial_prompt`` so the
     backend is biased toward the user's domain terms. The dictionary ships
     empty (seeds stripped); an empty list is the common case. Best-effort — a
     read failure must not block STT creation.
@@ -1504,9 +1510,213 @@ def _resolve_stt_language(cfg) -> str | None:
     client-``None`` to its own "auto" language-ID. onoats is backend-agnostic
     over the socket, so it cannot branch per backend. Resolved in one place so
     the websocket and local whisper branches cannot drift.
+
+    ``multi`` is Deepgram's word for the same thing. The menu bar changes only the
+    service, so it can reach the other backends, which would reject every segment.
     """
     raw = cfg.stt_language
-    return None if raw.lower() == "auto" else raw
+    detect = ("auto",) if cfg.stt_service == "deepgram" else ("auto", "multi")
+    return None if raw.lower() in detect else raw
+
+
+# Every language Whisper has: its code, then the names Whisper also uses for it.
+_WHISPER_LANGUAGES = {
+    spelling: entry.split(" ", 1)[0]
+    for entry in (
+        "af afrikaans; am amharic; ar arabic; as assamese; az azerbaijani; ba "
+        "bashkir; be belarusian; bg bulgarian; bn bengali; bo tibetan; br breton; bs "
+        "bosnian; ca catalan, valencian; cs czech; cy welsh; da danish; de german; el "
+        "greek; en english; es spanish, castilian; et estonian; eu basque; fa "
+        "persian; fi finnish; fo faroese; fr french; gl galician; gu gujarati; ha "
+        "hausa; haw hawaiian; he hebrew; hi hindi; hr croatian; ht haitian creole, "
+        "haitian; hu hungarian; hy armenian; id indonesian; is icelandic; it italian; "
+        "ja japanese; jw javanese; ka georgian; kk kazakh; km khmer; kn kannada; ko "
+        "korean; la latin; lb luxembourgish, letzeburgesch; ln lingala; lo lao; lt "
+        "lithuanian; lv latvian; mg malagasy; mi maori; mk macedonian; ml malayalam; "
+        "mn mongolian; mr marathi; ms malay; mt maltese; my myanmar, burmese; ne "
+        "nepali; nl dutch, flemish; nn nynorsk; no norwegian; oc occitan; pa punjabi, "
+        "panjabi; pl polish; ps pashto, pushto; pt portuguese; ro romanian, "
+        "moldavian, moldovan; ru russian; sa sanskrit; sd sindhi; si sinhala, "
+        "sinhalese; sk slovak; sl slovenian; sn shona; so somali; sq albanian; sr "
+        "serbian; su sundanese; sv swedish; sw swahili; ta tamil; te telugu; tg "
+        "tajik; th thai; tk turkmen; tl tagalog; tr turkish; tt tatar; uk ukrainian; "
+        "ur urdu; uz uzbek; vi vietnamese; yi yiddish; yo yoruba; yue cantonese; zh "
+        "chinese, mandarin"
+    ).split("; ")
+    for spelling in (entry.split(" ", 1)[0], *entry.split(" ", 1)[1].split(", "))
+}
+
+
+# Whisper models with 99 languages: Cantonese (``yue``) came with large-v3.
+_WHISPER_WITHOUT_CANTONESE = re.compile(r"\b(tiny|base|small|medium|large-v[12])\b")
+
+
+def _whisper_language(language: str | None, model: str) -> str | None:
+    """``language`` as a code Whisper's ``model`` has, or ``None`` to detect it.
+
+    Whisper fails every segment in anything else, and the services share one
+    ``[stt].language``, so a value it does not have is detected, with a WARNING.
+    Whisper has no regions or scripts: ``zh-Hant`` is ``zh``.
+    """
+    if language is None:
+        return None
+    text = language.lower()
+    code = _WHISPER_LANGUAGES.get(text) or _WHISPER_LANGUAGES.get(
+        re.split("[-_]", text)[0]
+    )
+    name = model.rstrip("/").rpartition("/")[2].lower()
+    if code == "yue" and _WHISPER_WITHOUT_CANTONESE.search(name):
+        code = None
+    if code is None:
+        logger.warning(
+            "STT: this Whisper model does not have the configured language; "
+            "detecting it instead. Set STT_LANGUAGE or [stt].language to one it has."
+        )
+    return code
+
+
+# Deepgram rejects the connection above 500 keyterm tokens, and allows 100
+# keywords. It does not publish its tokeniser, so every UTF-8 byte counts as one
+# token. Live checks (2026-12-21) put unusual names at about 1.7 bytes per token
+# and letter-digit codes at 1.1, so a looser estimate gets the Start rejected.
+_DEEPGRAM_KEYTERM_TOKEN_LIMIT = 500
+_DEEPGRAM_KEYWORD_LIMIT = 100
+# Deepgram takes codes ("de", "pt-BR", "multi"). Whisper also takes names
+# ("German"), and the services share one ``[stt].language``.
+_DEEPGRAM_LANGUAGE_CODE = re.compile(
+    r"multi|[a-z]{2,3}(-[a-z0-9]{1,8})*", re.IGNORECASE
+)
+
+
+def _deepgram_settings(model: str, language: str | None, vocabulary: list[str]) -> dict:
+    """Map onoats's STT settings to Deepgram ``Settings`` keyword arguments.
+
+    ``model`` is always set: ``OnoatsConfig.stt_model`` owns the default. Vocabulary
+    goes to ``keyterm`` on Nova-3 and to ``keywords`` on older models: each
+    model family supports only its own field. ``language=None`` (``auto``) is
+    ``multi`` where Deepgram lists it for the model, else English. A language not
+    listed for the model also gets English. Both fallbacks log a WARNING. Regions
+    are passed on unchecked.
+    """
+    settings: dict = {"model": model, "language": "en"}
+    effective_model = model.lower()
+    listed = deepgram_model_languages(model)
+
+    if language:
+        primary, dash, region = language.partition("-")
+        if _DEEPGRAM_LANGUAGE_CODE.fullmatch(language) and primary.lower() in (
+            listed or DEEPGRAM_ANY_LANGUAGE
+        ):
+            settings["language"] = primary.lower() + dash + region
+        else:
+            # Not the value: it can be a secret pasted into the wrong setting.
+            logger.warning(
+                "STT: the configured language is not a language code that Deepgram "
+                f"lists for model {model!r}; using English. Set STT_LANGUAGE or "
+                "[stt].language to one it lists."
+            )
+    elif listed and "multi" in listed:
+        settings["language"] = "multi"
+    else:
+        logger.warning(
+            f"STT: Deepgram model {model!r} cannot detect the language; using "
+            "English. Set [stt].language, or use a nova-3 model."
+        )
+
+    if vocabulary:
+        if effective_model.startswith("nova-3"):
+            field, terms, tokens = "keyterm", [], 0
+            for term in vocabulary:
+                tokens += len(term.encode())
+                if tokens > _DEEPGRAM_KEYTERM_TOKEN_LIMIT:
+                    break
+                terms.append(term)
+        else:
+            field, terms = "keywords", list(vocabulary[:_DEEPGRAM_KEYWORD_LIMIT])
+        if len(terms) < len(vocabulary):
+            logger.warning(
+                f"STT: Deepgram limits vocabulary hints; sending the first "
+                f"{len(terms)} of {len(vocabulary)} dictionary terms."
+            )
+        if terms:
+            settings[field] = terms
+    return settings
+
+
+_log_secrets: set[str] = set()
+
+
+def _mask_log_text(text: str) -> str:
+    for secret in _log_secrets:
+        text = text.replace(secret, "[REDACTED]")
+    return text
+
+
+def _mask_log_value(value):
+    """``value`` without ``_log_secrets``: itself if it holds none, else a copy.
+
+    Dicts, lists and tuples are walked because ``json.dumps`` prints what is in
+    them with ``str()``, and their own text uses ``repr()``. Anything else prints
+    as its own text, which replaces it if that holds a secret.
+    """
+    if isinstance(value, dict):
+        old = [part for item in value.items() for part in item]
+    elif isinstance(value, (list, tuple)):
+        old = list(value)
+    else:
+        old = []
+    new = [_mask_log_value(part) for part in old]
+    if any(a is not b for a, b in zip(old, new, strict=True)):
+        if isinstance(value, dict):
+            return dict(zip(new[::2], new[1::2], strict=True))
+        return new if isinstance(value, list) else tuple(new)
+    text = str(value)
+    if any(secret in text or secret in repr(value) for secret in _log_secrets):
+        return _mask_log_text(text)
+    return value
+
+
+def _mask_log_extra(value):
+    """:func:`_mask_log_value` that never raises: loguru does not catch a patcher."""
+    try:
+        return _mask_log_value(value)
+    except Exception:  # a cycle, or an object that cannot be printed
+        try:
+            return _mask_log_text(repr(value))
+        except Exception:
+            return "[unprintable]"
+
+
+def _mask_log_secrets(record: dict) -> None:
+    """Loguru patcher: remove ``_log_secrets`` from a record, for every sink.
+
+    ``message``, ``exception`` and ``extra`` are the fields that hold run-time
+    values. The others name the code, level, thread, process and time.
+    """
+    if record["exception"] is not None:
+        # Rendered here because sinks format it later, out of the patcher's
+        # reach, and loguru's own format prints local variables such as headers.
+        try:
+            trace = "".join(traceback.format_exception(*record["exception"]))
+        except Exception:
+            trace = f"{record['exception'][0]} (traceback cannot be formatted)"
+        record["message"] += "\n" + trace.rstrip()
+        record["exception"] = None
+    record["message"] = _mask_log_text(record["message"])
+    record["extra"] = {
+        _mask_log_extra(key): _mask_log_extra(value)
+        for key, value in record["extra"].items()
+    }
+
+
+def _keep_out_of_logs(secret: str) -> None:
+    """Mask ``secret`` in everything logged from now on, by any library.
+
+    When Deepgram refuses a connection, its SDK's error holds the request headers,
+    API key included, and pipecat logs that error.
+    """
+    _log_secrets.add(secret)
+    logger.configure(patcher=_mask_log_secrets)
 
 
 # Canonical set of STT_SERVICE values dispatched by _create_stt_service below
@@ -1554,7 +1764,7 @@ async def _create_stt_service(
     Deepgram when the captured service is ``deepgram``.
 
     Dictionary vocabulary terms (if any) are fed to the backend as recognition
-    bias (Deepgram ``keywords`` / Whisper ``initial_prompt``).
+    bias (Deepgram ``keyterm`` or ``keywords`` / Whisper ``initial_prompt``).
 
     Async because the websocket preflight now does a real handshake
     (rather than a raw TCP probe), which must be awaited from inside the
@@ -1767,34 +1977,31 @@ async def _create_stt_service(
 
         from onoats.config import looks_like_bearer_token
 
-        dg_kwargs: dict = {
-            "api_key": cfg.require_secret(
-                "DEEPGRAM_API_KEY",
-                validate=looks_like_bearer_token,
-                hint="Get one at https://console.deepgram.com",
-            )
-        }
-        live_opts: dict = {}
-        if model_name:
-            live_opts["model"] = model_name
-        if vocabulary:
-            # Deepgram keyword boosting: bias recognition toward dictionary terms.
-            live_opts["keywords"] = list(vocabulary)
-        if live_opts:
-            from deepgram import LiveOptions
-
-            dg_kwargs["live_options"] = LiveOptions(**live_opts)
-        logger.info(
-            f"STT: deepgram (model={model_name or 'default'}, "
-            f"vocabulary_bias={len(vocabulary)} term(s))"
+        api_key = cfg.require_secret(
+            "DEEPGRAM_API_KEY",
+            validate=looks_like_bearer_token,
+            hint="Get one at https://console.deepgram.com",
         )
-        return SttServiceResult(DeepgramSTTService(**dg_kwargs))
+        _keep_out_of_logs(api_key)
+        dg_settings = _deepgram_settings(model_name, language, vocabulary)
+        bias = dg_settings.get("keyterm") or dg_settings.get("keywords") or []
+        logger.info(
+            f"STT: deepgram (model={model_name}, "
+            f"language={dg_settings['language']}, "
+            f"vocabulary_bias={len(bias)} term(s))"
+        )
+        return SttServiceResult(
+            DeepgramSTTService(
+                api_key=api_key,
+                settings=DeepgramSTTService.Settings(**dg_settings),
+            )
+        )
 
     # Whisper recognition bias would be supplied via an initial_prompt seed,
     # but pipecat 1.3.0's Whisper wrapper exposes no such field (Settings =
     # model/language/extra/no_speech_prob[/temperature,engine for MLX]); passing
     # it crashes. Log-and-skip when the dictionary has terms. Only Deepgram
-    # honours vocabulary bias (keywords). The websocket/stt_server path does
+    # honours vocabulary bias. The websocket/stt_server path does
     # NOT: the runtime never forwards `vocabulary` to WebSocketSTTService, and
     # the wire protocol's `update_session` carries no hotwords field — so the
     # dictionary is silently ignored there too, same as Whisper.
@@ -1818,6 +2025,7 @@ async def _create_stt_service(
                 f"Unknown MLX model name '{model_name}', falling back to large-v3-turbo"
             )
             mlx_model = MLXModel.LARGE_V3_TURBO
+        language = _whisper_language(language, mlx_model.value)
         logger.info(
             f"STT: whisper-mlx (model={mlx_model.name}, device=Apple Silicon, "
             f"language={language or 'auto'})"
@@ -1835,6 +2043,7 @@ async def _create_stt_service(
         from pipecat.services.whisper.stt import WhisperSTTService
 
         model = model_name or "base"
+        language = _whisper_language(language, model)
         logger.info(f"STT: whisper-cpu (model={model}, language={language or 'auto'})")
         # device/compute_type are WhisperSTTService constructor kwargs, NOT
         # Settings fields — passing device into Settings raises TypeError.

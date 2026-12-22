@@ -40,7 +40,10 @@ from pathlib import Path
 
 from onoats.config import (
     _DEFAULTS,
+    DEEPGRAM_DEFAULT_MODEL,
+    STT_MODEL_SERVICES,
     config_toml_path,
+    file_stt_model,
     load_config,
     normalize_launchd_label,
     parse_diarization_value,
@@ -174,7 +177,9 @@ def _pick_devices_interactive(
     return mic, system
 
 
-def _configure_stt_interactive(existing: dict) -> tuple[dict, dict]:
+def _configure_stt_interactive(
+    existing: dict, models: dict[str, str]
+) -> tuple[dict, dict]:
     """Interactive STT setup. Returns (stt_table, secrets_to_write)."""
     print("\n--- Speech-to-text ---")
     local = _confirm(
@@ -201,12 +206,11 @@ def _configure_stt_interactive(existing: dict) -> tuple[dict, dict]:
             stt["service"] = _LOCAL_WHISPER
             model = _prompt(
                 "Whisper model (blank = large-v3-turbo on MLX / base on CPU)",
-                existing.get("model"),
+                models.get(_LOCAL_WHISPER),
             )
             if model:
-                stt["model"] = model
-        # Consumed by both local backends (whisper + websocket); Deepgram
-        # ignores it, so the prompt lives in the `local` branch only.
+                stt[_LOCAL_WHISPER] = {"model": model}
+        # Every backend uses the language, but only the `local` branch prompts.
         lang = _prompt(
             "STT language (blank = en, 'auto' = detect)",
             existing.get("language"),
@@ -216,15 +220,16 @@ def _configure_stt_interactive(existing: dict) -> tuple[dict, dict]:
     else:
         stt["service"] = _HOSTED_DEEPGRAM
         model = _prompt(
-            "Deepgram model (blank = Deepgram default)", existing.get("model")
+            f"Deepgram model (blank = {DEEPGRAM_DEFAULT_MODEL})",
+            models.get(_HOSTED_DEEPGRAM),
         )
         if model:
-            stt["model"] = model
+            stt[_HOSTED_DEEPGRAM] = {"model": model}
         key = _prompt("Deepgram API key (stored 0600 in secrets.env)")
         if key:
             secrets["DEEPGRAM_API_KEY"] = key
-        # Deepgram doesn't consume the language, but carry an existing value
-        # forward so switching backends and back doesn't silently drop it.
+        # Not prompted for here: carry an existing value forward so a rerun or
+        # a backend switch doesn't silently drop it.
         if existing.get("language"):
             stt["language"] = existing["language"]
     return stt, secrets
@@ -333,26 +338,18 @@ def _toml_escape(value: str) -> str:
 # here disagreed with both and silently treated such a file as having no
 # `[app]` section at all, dropping the block (including `launch_at_login`)
 # on the next `onoats init` regeneration.
-_SECTION_HEADER_NAME_RE = re.compile(r"^\[\s*([^\]]*?)\s*\]\s*$")
+_SECTION_HEADER_NAME_RE = re.compile(r"^\[\s*([^\]]*?)\s*\]\s*(#.*)?$")
 
 
 def _section_header_name(line: str) -> str | None:
     """Return a stripped line's section name if it is a ``[...]`` header.
 
     Whitespace-tolerant around the name (``[ app ]`` -> ``"app"``), matching
-    ``ConfigStore``'s own header parsing. Returns ``None`` for a non-header
-    line.
+    ``ConfigStore``'s own header parsing. A trailing comment is allowed, as in
+    TOML. Returns ``None`` for a non-header line.
     """
     m = _SECTION_HEADER_NAME_RE.match(line)
     return m.group(1) if m else None
-
-
-# One grammar for "this line is a `[...]` header", used by both the
-# start-of-section lookup and `_extract_raw_section`'s end-of-section scan.
-# They used to be two regexes that disagreed on the degenerate `[]`: the
-# end-of-section one required a non-empty interior, the start-of-section one
-# did not. Unreachable today (`[]` never names a section onoats writes), but
-# two grammars for one rule is how a reachable disagreement gets born.
 
 
 def _extract_raw_section(text: str, section: str) -> str | None:
@@ -370,51 +367,41 @@ def _extract_raw_section(text: str, section: str) -> str | None:
     for byte (including any key besides ``launch_at_login`` a future Swift
     version adds), survives every ``onoats init`` regeneration.
 
-    This is a lexical approximation of TOML (it ends the section at the
-    first line that merely *looks* like ``[...]``), not a real TOML parser —
-    only valid for a section holding single-line scalar assignments, which
-    is the only shape ``ConfigStore`` (the section's sole writer) ever
-    produces. A multi-line value (an array or triple-quoted string) whose
-    continuation line happens to look like a section header would end the
-    block early and splice a truncated fragment into the regenerated file.
-    Bounded here rather than left as a silent trap: the extracted block is
-    validated as a standalone TOML document before being returned, so a
-    future value shape this scanner can't handle degrades to "treat the
-    section as absent" (the caller re-renders `[app]` from the parsed dict
-    instead, or omits it) rather than silently corrupting `config.toml`.
+    The section ends at the first line starting with ``[`` where the text so far
+    is complete TOML. Such a line can only be a header, however it is spelled
+    (``[stt.deepgram] # note``, ``[[x]]``), so no other table is ever included:
+    the renderer writes those itself, and a table defined twice makes the whole
+    file unreadable. A line inside a multi-line value leaves the text incomplete,
+    so it does not end the section.
     """
-    lines = text.splitlines()
-    start = next(
-        (
-            i
-            for i, line in enumerate(lines)
-            if _section_header_name(line.strip()) == section
-        ),
-        None,
-    )
+
+    def is_toml(part: list[str]) -> bool:
+        try:
+            tomllib.loads("\n".join(part))
+        except tomllib.TOMLDecodeError:
+            return False
+        return True
+
+    lines = text.split("\n")
+    starts = [
+        i for i, x in enumerate(lines) if _section_header_name(x.strip()) == section
+    ]
+    if not starts:
+        return None
+    # A look-alike inside a multi-line value is not the section.
+    start = next((i for i in starts if is_toml(lines[:i])), None)
     if start is None:
-        return None
-    end = len(lines)
-    for j in range(start + 1, len(lines)):
-        if _section_header_name(lines[j].strip()) is not None:
-            end = j
-            break
-    # Trailing blank lines are re-added by the caller's own section spacing
-    # convention (one `lines.append("")` after every section) — stripping
-    # them here avoids doubling up.
-    while end > start + 1 and not lines[end - 1].strip():
-        end -= 1
-    block = "\n".join(lines[start:end])
-    try:
-        tomllib.loads(block)
-    except tomllib.TOMLDecodeError:
-        # The line-scan's section boundary doesn't line up with a real TOML
-        # section boundary (e.g. a multi-line value's continuation line was
-        # mistaken for the next header) — the extracted text is not
-        # trustworthy to splice verbatim. Report absence; the caller falls
-        # back to its own handling of a missing `[app]` section.
-        return None
-    return block
+        if is_toml(lines):
+            return None
+        # The file is broken before the section: take the first.
+        start = starts[0]
+    ends = [j for j in range(start + 1, len(lines)) if lines[j].lstrip()[:1] == "["]
+    for end in [*ends, len(lines)]:
+        if is_toml(lines[start:end]):
+            # The caller adds its own blank line after every section.
+            return "\n".join(lines[start:end]).rstrip()
+    # Not TOML that can be copied: treat the section as absent.
+    return None
 
 
 def _render_config_toml(
@@ -443,8 +430,6 @@ def _render_config_toml(
     lines.append("")
     lines.append("[stt]")
     lines.append(f'service = "{_toml_escape(stt.get("service", "whisper"))}"')
-    if stt.get("model"):
-        lines.append(f'model = "{_toml_escape(stt["model"])}"')
     if stt.get("ws_socket"):
         lines.append(f'ws_socket = "{_toml_escape(stt["ws_socket"])}"')
     if stt.get("ws_host") and stt.get("ws_port"):
@@ -461,6 +446,11 @@ def _render_config_toml(
             f"diarization_idle_remint_sec = {stt['diarization_idle_remint_sec']!r}"
         )
     lines.append("")
+    for name in STT_MODEL_SERVICES:
+        if stt.get(name):
+            lines.append(f"[stt.{name}]")
+            lines.append(f'model = "{_toml_escape(stt[name]["model"])}"')
+            lines.append("")
     # `[app]` is Swift-only (the Python config reader never reads it), but it
     # still has to survive a regeneration — see the carry-over in `main()`,
     # which extracts it via `_extract_raw_section`. Preserved as the
@@ -679,7 +669,13 @@ def _build_parser() -> argparse.ArgumentParser:
         help="STT backend (non-interactive). local|whisper, websocket, hosted|deepgram.",
     )
     parser.add_argument(
-        "--stt-model", default=None, help="STT model override (non-interactive)."
+        "--stt-model",
+        default=None,
+        help=(
+            "Model to set (non-interactive), for the service named by --stt, else "
+            "by STT_SERVICE, else in the file. Ignored for websocket, whose "
+            "server picks its own model."
+        ),
     )
     parser.add_argument(
         "--ws-socket", default=None, help="stt_server websocket socket path."
@@ -798,17 +794,33 @@ def main(argv: list[str] | None = None) -> int:
 
     # ---- 2. STT (local vs hosted FIRST) ----
     existing_stt = existing.raw.get("stt", {})
+    # The model each service reads from the file today, the older shared key included.
+    models = {
+        name: model
+        for name in STT_MODEL_SERVICES
+        if (model := file_stt_model(existing_stt, name))
+    }
     secrets: dict = {}
     if interactive:
-        stt, secrets = _configure_stt_interactive(existing_stt)
+        stt, secrets = _configure_stt_interactive(existing_stt, models)
     else:
-        service = _normalize_stt_flag(args.stt) or (
-            existing_stt.get("service") or _LOCAL_WHISPER
+        # Normalised like `OnoatsConfig.stt_service`, which accepts "Deepgram".
+        flag_service = _normalize_stt_flag(args.stt)
+        service = flag_service or (
+            str(existing_stt.get("service") or "").strip().lower() or _LOCAL_WHISPER
         )
         stt = {"service": service}
-        model = args.stt_model or existing_stt.get("model")
-        if model:
-            stt["model"] = model
+        if args.stt_model:
+            # STT_SERVICE can make another service run than the file names. The
+            # model follows it; the service written to the file does not.
+            runs = flag_service or existing.stt_service or _LOCAL_WHISPER
+            if runs in STT_MODEL_SERVICES:
+                stt[runs] = {"model": args.stt_model}
+            else:
+                print(
+                    f"  note: ignoring --stt-model: the {runs} server picks "
+                    "its own model."
+                )
         ws_socket = args.ws_socket or existing_stt.get("ws_socket")
         if ws_socket:
             stt["ws_socket"] = ws_socket
@@ -817,6 +829,12 @@ def main(argv: list[str] | None = None) -> int:
             stt["language"] = language
         if args.deepgram_key:
             secrets["DEEPGRAM_API_KEY"] = args.deepgram_key
+
+    # Keep every service's model, not only the selected one's, so switching
+    # service and back loses nothing. This also replaces the older shared
+    # `[stt].model`, which is never written back.
+    for name, model in models.items():
+        stt.setdefault(name, {"model": model})
 
     # Carry over config.toml keys `onoats init` never prompts for. The
     # renderer rebuilds the file from scratch out of the prompted field set
