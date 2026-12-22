@@ -282,6 +282,7 @@ Context lifecycle:
 - 2026-12-21 checked by hand: `from deepgram import LiveOptions` raises `ImportError` on the locked `deepgram-sdk` 7.3.1, so today's Deepgram branch cannot start with a model or vocabulary set.
 - 2026-12-21 Decision (owner): the pipecat floor change moves to the 1.9.0 plan's Phase 2, so this branch does not touch `pyproject.toml` or `uv.lock`. Contract edited and re-signed with the owner's approval, without a new review.
 - 2026-12-21 Phase 1 done: `SegmentSpanMixin` in `src/onoats/stt/segment_spans.py` owns the span rules; the review found no behaviour change in `WebSocketSTTService`. For Phase 2: the `_is_empty_segment_guard` docstring in `diarization_timeline.py` still names `WebSocketSTTService._drop_span_of_empty_segment`; point it at `SegmentSpanMixin`.
+- 2026-12-21 Phase 0 order check (Whisper): passes on pipecat 1.18.0. The classes between `WhisperSTTServiceMLX` and `SegmentedSTTService` (`WhisperSTTServiceMLX`, `WhisperSTTService`) define only `__init__` and `run_stt` of the methods checked, and neither mentions `_segment_queue`. Linux: with the platform reported as Linux and the MLX packages blocked, the module imports and the class source is readable (simulated on macOS, not run on Linux). For Phase 2: on Apple Silicon, importing `pipecat.services.whisper.stt` loads `mlx`, `mlx_whisper` and `faster_whisper`, and raises `ImportError` when `mlx_whisper` is missing, so `whisper_stamped.py` must import it lazily and preflight must turn that error into the named one.
 
 ## Promoted Decisions
 
