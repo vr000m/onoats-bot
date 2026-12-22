@@ -348,10 +348,11 @@ def _env_float(
 #      pipecat then waits up to ``cancel_timeout_secs`` for that frame to reach
 #      the pipeline end; the local-audio transport tends to block it, so this is
 #      capped at SHUTDOWN_CANCEL_TIMEOUT_SEC instead of pipecat's 20s default to
-#      avoid a hung-feeling exit. pipecat holds a CancelFrame behind an EndFrame
-#      that is still draining, so segments already queued may still be transcribed;
-#      with no EndFrame ahead (a fatal ErrorFrame) it aborts in-flight STT. Either
-#      way this is best-effort teardown, not a transcript-preserving path.
+#      avoid a hung-feeling exit. That cap starts only once pipecat handles the
+#      CancelFrame. An EndFrame that is still draining comes first, with no time
+#      limit in pipecat, so queued segments may still be transcribed; with no
+#      EndFrame ahead (a fatal ErrorFrame) the CancelFrame aborts in-flight STT.
+#      Either way this is best-effort teardown, not a transcript-preserving path.
 #
 # Both are env-only operator escape hatches (no config.toml [tuning] key), read
 # raw from the environment without loading config. (The silence timeout and the
@@ -443,10 +444,10 @@ async def stop_pipeline_for_shutdown(
     pending) returns promptly.
 
     Phase 2 (fallback): if the drain stalls past its timeout or is force-exited,
-    hard-cancel with ``task.cancel()`` (a CancelFrame, internally capped at the
-    task's ``cancel_timeout_secs`` = SHUTDOWN_CANCEL_TIMEOUT_SEC). It waits behind
-    the unfinished EndFrame, so queued segments may still be transcribed, but
-    nothing guarantees it: best-effort teardown only.
+    hard-cancel with ``task.cancel()``. The CancelFrame waits behind the unfinished
+    EndFrame, and the task's ``cancel_timeout_secs`` (SHUTDOWN_CANCEL_TIMEOUT_SEC)
+    does not bound that wait. Queued segments may still be transcribed, but nothing
+    guarantees it: best-effort teardown only.
 
     The caller flushes (rotates the buffer into pending/) AFTER this returns —
     in the drained case that flush captures the final segment.
