@@ -331,6 +331,9 @@ def test_parse_diarization_value_distinguishes_absent_off_and_garbage():
         ({"service": "deepgram", "model": "large-v3-turbo"}, None, "nova-3-general"),
         ({"service": "whisper", "model": "nova-3"}, None, ""),
         ({"service": "whisper", "model": "large-v3"}, None, "large-v3"),
+        ({"service": "deepgram", "model": "base.en"}, None, "nova-3-general"),
+        ({"service": "deepgram", "model": "turbo"}, None, "nova-3-general"),
+        ({"service": "whisper", "model": "base-meeting"}, None, ""),
         # Malformed tables read as unset.
         ({"service": "deepgram", "deepgram": "nova-2"}, None, "nova-3-general"),
         (

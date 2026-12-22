@@ -829,8 +829,9 @@ def main(argv: list[str] | None = None) -> int:
     if interactive:
         stt, secrets = _configure_stt_interactive(existing_stt)
     else:
+        # Normalised like `OnoatsConfig.stt_service`, which accepts "Deepgram".
         service = _normalize_stt_flag(args.stt) or (
-            existing_stt.get("service") or _LOCAL_WHISPER
+            str(existing_stt.get("service") or _LOCAL_WHISPER).strip().lower()
         )
         stt = {"service": service}
         if args.stt_model:

@@ -241,12 +241,13 @@ def stt_model_owner(name: str) -> str | None:
     """The service a model name clearly belongs to, or ``None`` if unclear.
 
     ``base`` is unclear: Deepgram and Whisper both have a model of that name.
+    ``base.en`` is Whisper's, and ``base-meeting`` and the like are Deepgram's.
     """
     lowered = name.lower()
-    if lowered.startswith(("nova", "flux", "enhanced")):
+    if lowered.startswith(("nova", "flux", "enhanced", "base-")):
         return "deepgram"
     if "/" in lowered or lowered.startswith(
-        ("tiny", "small", "medium", "large", "distil")
+        ("tiny", "base.", "small", "medium", "large", "distil", "turbo")
     ):
         return "whisper"
     return None

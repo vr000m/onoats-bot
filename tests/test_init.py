@@ -1203,6 +1203,12 @@ def test_init_rerun_does_not_copy_the_hint_threshold_from_the_environment(monkey
             ["--stt", "deepgram", "--stt-model", "nova-3-medical"],
             {"deepgram": {"model": "nova-3-medical"}, "whisper": {"model": "large-v3"}},
         ),
+        # The runtime accepts any case for the service, so init must too.
+        (
+            {"service": "Deepgram", "model": "nova-2"},
+            ["--stt-model", "nova-3-medical"],
+            {"deepgram": {"model": "nova-3-medical"}},
+        ),
         # The websocket server picks its own model.
         ({"service": "websocket"}, ["--stt-model", "x"], {}),
     ],

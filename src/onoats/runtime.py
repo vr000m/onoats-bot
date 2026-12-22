@@ -22,6 +22,7 @@ import enum
 import math
 import os
 import platform
+import re
 import signal
 import stat
 import sys
@@ -1520,6 +1521,9 @@ _DEEPGRAM_MULTI_MODELS = frozenset(
 # and letter-digit codes at 1.1, so a looser estimate gets the Start rejected.
 _DEEPGRAM_KEYTERM_TOKEN_LIMIT = 500
 _DEEPGRAM_KEYWORD_LIMIT = 100
+# Deepgram takes codes ("de", "pt-BR", "multi"). Whisper also takes names
+# ("German"), and the services share one ``[stt].language``.
+_DEEPGRAM_LANGUAGE_CODE = re.compile(r"multi|[a-z]{2,3}(-[a-z0-9]+)*", re.IGNORECASE)
 
 
 def _deepgram_settings(model: str, language: str | None, vocabulary: list[str]) -> dict:
@@ -1528,13 +1532,20 @@ def _deepgram_settings(model: str, language: str | None, vocabulary: list[str]) 
     ``model`` is always set: ``OnoatsConfig.stt_model`` owns the default. Vocabulary
     goes to ``keyterm`` on Nova-3 and to ``keywords`` on older models: each
     model family supports only its own field. ``language=None`` (``auto``) is
-    ``multi`` where the model supports it, else pipecat's English default.
+    ``multi`` where the model supports it, else pipecat's English default. A
+    language that is not a code also gets English, with a WARNING.
     """
     settings: dict = {"model": model}
     effective_model = model.lower()
 
-    if language:
-        settings["language"] = language
+    if language and _DEEPGRAM_LANGUAGE_CODE.fullmatch(language):
+        primary, dash, region = language.partition("-")
+        settings["language"] = primary.lower() + dash + region
+    elif language:
+        logger.warning(
+            f"STT: Deepgram needs a language code such as 'de', not {language!r}; "
+            "using English. Set [stt].language to a code."
+        )
     elif effective_model in _DEEPGRAM_MULTI_MODELS:
         settings["language"] = "multi"
     else:

@@ -897,6 +897,21 @@ def test_deepgram_auto_language(monkeypatch, model, expected):
 
 
 @pytest.mark.parametrize(
+    ("language", "expected"),
+    [
+        ("de", "de"),
+        ("EN", "en"),
+        ("pt-BR", "pt-BR"),
+        ("multi", "multi"),
+        # Whisper accepts names; Deepgram does not, so it keeps English.
+        ("German", "en"),
+    ],
+)
+def test_deepgram_language_is_a_code(monkeypatch, language, expected):
+    assert _build_deepgram(monkeypatch, language=language)["language"] == expected
+
+
+@pytest.mark.parametrize(
     ("model", "field", "sent_count"),
     # Each byte counts as a token, so 10-byte terms: 500 / 10 = 50.
     [("nova-3", "keyterm", 50), ("nova-2", "keywords", 100)],
