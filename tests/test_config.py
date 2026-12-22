@@ -339,6 +339,9 @@ def test_parse_diarization_value_distinguishes_absent_off_and_garbage():
         ({"service": "deepgram", "model": "base.en"}, None, "nova-3-general"),
         ({"service": "deepgram", "model": "turbo"}, None, "nova-3-general"),
         ({"service": "whisper", "model": "base-meeting"}, None, ""),
+        # The websocket server picks its own model.
+        ({"service": "websocket", "model": "base"}, None, ""),
+        ({"service": "websocket", "websocket": {"model": "x"}}, "nova-3", ""),
         # Malformed tables read as unset.
         ({"service": "deepgram", "deepgram": "nova-2"}, None, "nova-3-general"),
         (

@@ -31,19 +31,15 @@ Annotated tags exist from `v0.9.0` forward.
 ### Fixed
 
 - **Deepgram works again with a chosen model or a custom dictionary.** Setting either one made recording fail at Start. Your dictionary terms now also reach Deepgram's current models, and `[stt].language` applies to Deepgram.
-  - `runtime.py` imported `LiveOptions` from `deepgram`, which deepgram-sdk removed in v6. The service now gets `settings=DeepgramSTTService.Settings(...)`, built by `_deepgram_settings`; this works on every pipecat in the declared range.
-  - Vocabulary goes to `keyterm` on Nova-3 (the default) and `keywords` on older models. It is capped below Deepgram's limits (500 keyterm tokens, counting each byte as one; 100 keywords) because an over-limit request is rejected; a WARNING gives the count sent.
-  - `language = "auto"` sends `multi` on Nova-2 and Nova-3 general models and Nova-3 medical. Other models get English and a WARNING.
-  - Deepgram takes language codes such as `de`, and each model has its own list (`runtime._DEEPGRAM_LANGUAGES`, from Deepgram's documentation). A name such as `German`, which Whisper accepts, or a language the chosen model does not list, such as `de` or `multi` on `nova-2-meeting`, gets English and a WARNING that leaves the value out. A model that is not in the table takes any language in it.
-  - A language set for Deepgram no longer makes every Whisper segment fail after switching service: `multi` means detection on the other services, local Whisper ignores regions and scripts (`zh-Hant`), and anything Whisper does not have is detected, with a WARNING. Names such as `German` now work on CPU Whisper too.
+  - deepgram-sdk v6 removed `LiveOptions`; `_deepgram_settings` now builds `DeepgramSTTService.Settings`.
+  - Vocabulary goes to `keyterm` on Nova-3 and `keywords` on older models, capped below Deepgram's limits, with a WARNING when terms are dropped.
+  - `auto` sends `multi` where the model supports it. A language the chosen model does not list gets English and a WARNING.
+- **A language set for one speech-to-text service no longer breaks another.** Whisper detects the language, with a WARNING, when it does not have the one you set. Names such as `German` now work on CPU Whisper too.
 - **Your Deepgram API key no longer appears in the run log.** When Deepgram refused a connection, for example because of a wrong model name, the error in the log could include the key.
-  - Building the Deepgram service installs a loguru patcher (`runtime._keep_out_of_logs`) that masks the key for every sink, in the message, the traceback and the values attached to a record (keyword arguments, `bind()`, `contextualize()`), on every pipecat in the declared range. In a Deepgram session, tracebacks are logged without loguru's local variable values, which can hold the key.
+  - `runtime._keep_out_of_logs` masks it in every loguru sink. Tracebacks in a Deepgram session no longer show local variable values.
 - **Deepgram and Whisper each remember their own model.** Set them in `[stt.deepgram]` and `[stt.whisper]` in `config.toml`; switching service in the menu bar no longer hands one service the other's model. Deepgram uses Nova-3 unless you choose another.
-  - Order: `STT_MODEL`, then `[stt.<service>].model`, then the older shared `[stt].model`, then the default. `onoats.config.file_stt_model` owns the file part and skips a shared name that belongs to the other service (`onoats.config.stt_model_owner`). Only published model names, and any name with a `/` (Whisper's), belong to a service; any other name goes to whichever service is selected. A model that is not a string counts as unset.
-  - `onoats init` replaces a shared `[stt].model` with each service's own table, holding the model that service already uses, so a rerun changes neither. A name that is not clearly one service's, such as `base`, is written to both. `--stt-model` sets the model of the service named by `--stt`, else by `STT_SERVICE`, else in the file. With the websocket service it prints a note and is ignored, because the server picks its own model.
-
+  - The older shared `[stt].model` still works, and `onoats init` replaces it without changing either service's model. `docs/configuration.md` has the full order.
 - **Rerunning `onoats init` can no longer write a `config.toml` that does not load.** This happened when a section header after `[app]` had a comment on its line.
-  - `init._extract_raw_section` copied such a table along with `[app]`, and the renderer wrote it again. Both ends of the section are now checked with the TOML parser, so text inside a multi-line value is not taken for a header.
 
 ## [1.8.0] - 2026-12-17
 

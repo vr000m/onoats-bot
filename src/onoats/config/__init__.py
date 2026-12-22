@@ -407,10 +407,14 @@ class OnoatsConfig:
     def stt_model(self) -> str:
         """Model for the selected service; ``""`` means that backend's default.
 
+        Always ``""`` for the websocket service, whose server picks the model.
+
         env ``STT_MODEL`` > ``[stt.<service>].model`` > ``[stt].model`` (shared,
         see :func:`file_stt_model`) > built-in default.
         """
         service = self.stt_service
+        if service not in STT_MODEL_SERVICES:
+            return ""
         model = _env_or("STT_MODEL", file_stt_model(self.raw.get("stt", {}), service))
         if not model and service == "deepgram":
             return DEEPGRAM_DEFAULT_MODEL

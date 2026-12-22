@@ -797,6 +797,8 @@ def test_extract_raw_section_skips_a_look_alike_inside_a_value():
     real = "[app]\nlaunch_at_login = true"
     got = init_mod._extract_raw_section(f"{example}{real}\n[stt]\n", "app")
     assert got == real
+    # With no real section, the example is not made into one.
+    assert init_mod._extract_raw_section(f"{example}[stt]\n", "app") is None
     # A file that is broken earlier still keeps its section.
     assert init_mod._extract_raw_section(f"x =\n{real}\n[stt]\n", "app") == real
 

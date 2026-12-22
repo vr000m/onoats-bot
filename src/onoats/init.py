@@ -388,9 +388,13 @@ def _extract_raw_section(text: str, section: str) -> str | None:
     ]
     if not starts:
         return None
-    # A look-alike inside an earlier multi-line value is not the section. When
-    # nothing fits, the file is broken before the section: take the first.
-    start = next((i for i in starts if is_toml(lines[:i])), starts[0])
+    # A look-alike inside a multi-line value is not the section.
+    start = next((i for i in starts if is_toml(lines[:i])), None)
+    if start is None:
+        if is_toml(lines):
+            return None
+        # The file is broken before the section: take the first.
+        start = starts[0]
     ends = [j for j in range(start + 1, len(lines)) if lines[j].lstrip()[:1] == "["]
     for end in [*ends, len(lines)]:
         if is_toml(lines[start:end]):
