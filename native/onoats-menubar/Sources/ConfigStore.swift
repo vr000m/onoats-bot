@@ -10,10 +10,13 @@
 //
 // TOML SUBSET CONTRACT (deliberately narrower than tomllib — no TOML library
 // ships with a plain-swiftc build). This editor only reads/writes:
-//   - `[section]` headers (whitespace-tolerant) and `key = "basic string"`
-//     pairs with `\\` / `\"` escapes; `#` comments (whole-line and trailing).
-// It does NOT understand literal strings ('…'), multi-line strings, dotted
-// keys, inline tables, arrays, or non-string scalars — keys it manages must
+//   - `[section]` headers (whitespace-tolerant), `key = "basic string"` pairs
+//     with `\\` / `\"` escapes, the same pair as a bare dotted key at the top
+//     of the file (`section.key = "…"`), and `#` comments (whole-line and
+//     trailing, after a header too).
+// It does NOT understand literal strings ('…'), multi-line strings, quoted
+// keys, arrays, or non-string scalars, and it refuses to edit a section
+// written as an inline table (`section = { … }`). Keys it manages must
 // stay plain basic strings. tomllib accepts a superset, so a hand-edited
 // fancy value for a GUI-managed key reads back wrong here (readValue returns
 // the raw right-hand side) while the Python side parses it fine — keep
@@ -101,6 +104,23 @@ enum ConfigStore {
         return out
     }
 
+    /// `stt.service` as its parts. A quoted part keeps its quotes, so it never
+    /// matches a managed key.
+    private static func keyPath(_ text: String) -> [String] {
+        text.components(separatedBy: ".").map { $0.trimmingCharacters(in: .whitespaces) }
+    }
+
+    /// The table a trimmed `[section]` line opens, or nil for any other line. A
+    /// comment may follow the header. `[[section]]` opens no table managed here.
+    private static func headerPath(_ line: String) -> [String]? {
+        guard line.hasPrefix("[") else { return nil }
+        let isArray = line.hasPrefix("[[")
+        guard let close = line.range(of: isArray ? "]]" : "]") else { return nil }
+        let rest = line[close.upperBound...].trimmingCharacters(in: .whitespaces)
+        guard rest.isEmpty || rest.hasPrefix("#") else { return nil }
+        return isArray ? ["[["] : keyPath(String(line[..<close.lowerBound].dropFirst()))
+    }
+
     /// Presence-aware read result — distinguishes "key not present at all"
     /// from "key present but its value is empty or its quoted string never
     /// closed" (both of which `readValue` collapses into a bare `nil`,
@@ -121,7 +141,7 @@ enum ConfigStore {
         guard case .text(let text) = readConfigText() else {
             return .absent
         }
-        var current = ""
+        var current: [String] = []
         for rawLine in text.components(separatedBy: "\n") {
             // .whitespacesAndNewlines (NOT .whitespaces, which excludes \r):
             // a CRLF file's "[section]\r" must still register as a header,
@@ -129,15 +149,12 @@ enum ConfigStore {
             // section that tomllib rejects. Parity-pinned by
             // tests/test_native_contract_parity.py.
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            if line.hasPrefix("["), line.hasSuffix("]") {
-                current = String(line.dropFirst().dropLast())
-                    .trimmingCharacters(in: .whitespaces)  // tolerate hand-edited [ stt ]
+            if let header = headerPath(line) {
+                current = header
                 continue
             }
-            guard current == section, !line.hasPrefix("#") else { continue }
-            guard let eq = line.firstIndex(of: "=") else { continue }
-            let lhs = String(line[..<eq]).trimmingCharacters(in: .whitespaces)
-            guard lhs == key else { continue }
+            guard !line.hasPrefix("#"), let eq = line.firstIndex(of: "=") else { continue }
+            guard current + keyPath(String(line[..<eq])) == [section, key] else { continue }
             var value = String(line[line.index(after: eq)...])
                 .trimmingCharacters(in: .whitespaces)
             if value.hasPrefix("\"") {
@@ -186,7 +203,9 @@ enum ConfigStore {
     ///
     /// TOML subset contract (deliberately thin — this is a line editor, not a
     /// serializer): plain `[section]` headers, single-line `key = "basic
-    /// string"` values with `\\`/`\"` escapes, `#` comments. NO dotted keys,
+    /// string"` values with `\\`/`\"` escapes, bare dotted keys at the top of
+    /// the file, `#` comments. A section written with dotted keys gets another
+    /// one, because TOML rejects a `[section]` header for it. NO quoted keys,
     /// arrays, multi-line strings, or literal ('…') strings — the Python side
     /// reads with full tomllib, so anything this writer emits must stay
     /// inside the subset both agree on (tests/test_native_contract_parity.py
@@ -218,32 +237,44 @@ enum ConfigStore {
                 description: "config.toml could not be read safely; refusing to overwrite it")
         }
         var lines = text.components(separatedBy: "\n")
-        let newLine = "\(key) = \"\(escape(value))\""
+        var newLine = "\(key) = \"\(escape(value))\""
 
-        var current = ""
+        var current: [String] = []
         var sectionHeaderIdx: Int? = nil
+        var dottedIdx: Int? = nil
         var keyIdx: Int? = nil
         for (i, rawLine) in lines.enumerated() {
             // CRLF-tolerant scan; see the matching comment in readValue.
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            if line.hasPrefix("["), line.hasSuffix("]") {
-                current = String(line.dropFirst().dropLast())
-                    .trimmingCharacters(in: .whitespaces)  // tolerate hand-edited [ stt ]
-                if current == section { sectionHeaderIdx = i }
+            if let header = headerPath(line) {
+                current = header
+                if current == [section] { sectionHeaderIdx = i }
                 continue
             }
-            guard current == section, !line.hasPrefix("#") else { continue }
-            if let eq = line.firstIndex(of: "="),
-               String(line[..<eq]).trimmingCharacters(in: .whitespaces) == key {
+            guard !line.hasPrefix("#"), let eq = line.firstIndex(of: "=") else { continue }
+            let path = current + keyPath(String(line[..<eq]))
+            if current.isEmpty, path.first == section {
+                guard path.count > 1 else {
+                    throw ConfigWriteError(
+                        description: "config.toml sets \(section) on one line; "
+                            + "write it as a [\(section)] section first")
+                }
+                if dottedIdx == nil { dottedIdx = i }
+            }
+            if path == [section, key] {
                 keyIdx = i
                 break
             }
         }
+        if sectionHeaderIdx == nil, dottedIdx != nil { newLine = "\(section).\(newLine)" }
 
         if let i = keyIdx {
             lines[i] = newLine
         } else if let header = sectionHeaderIdx {
             lines.insert(newLine, at: header + 1)
+        } else if let dotted = dottedIdx {
+            // Before it, not after: its value may span several lines.
+            lines.insert(newLine, at: dotted)
         } else {
             if !text.isEmpty, lines.last?.isEmpty == false { lines.append("") }
             lines.append("[\(section)]")
