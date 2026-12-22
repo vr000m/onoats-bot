@@ -2016,7 +2016,7 @@ async def _create_stt_service(
     if _mlx_available():
         from pipecat.services.whisper.stt import MLXModel, WhisperSTTServiceMLX
 
-        from onoats.stt.whisper_mlx import serialize_mlx_whisper
+        from onoats.stt.whisper_mlx import abandon_on_cancel, serialize_mlx_whisper
 
         # Mic and system audio each get a service; MLX cannot decode both at once.
         serialize_mlx_whisper()
@@ -2037,13 +2037,13 @@ async def _create_stt_service(
         )
         # language=None reaches mlx_whisper.transcribe unchanged, which then
         # auto-detects per segment.
-        return SttServiceResult(
-            WhisperSTTServiceMLX(
-                settings=WhisperSTTServiceMLX.Settings(
-                    model=mlx_model.value, language=language
-                )
+        mlx_service = WhisperSTTServiceMLX(
+            settings=WhisperSTTServiceMLX.Settings(
+                model=mlx_model.value, language=language
             )
         )
+        mlx_service.run_stt = abandon_on_cancel(mlx_service.run_stt)
+        return SttServiceResult(mlx_service)
     else:
         from pipecat.services.whisper.stt import WhisperSTTService
 

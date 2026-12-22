@@ -1241,7 +1241,12 @@ its scope; this list is a pointer, not the contract itself.
   system services share one MLX model, and two decodes at once crash the
   process or corrupt every later transcript. The lock is held in the worker
   thread because cancelling `run_stt` does not stop its thread; do not replace
-  it with an asyncio lock. Pinned by `tests/test_whisper_mlx_serialized.py`.
+  it with an asyncio lock. `abandon_on_cancel()` wraps each service's `run_stt`
+  so that cancelling it drops a decode still waiting for the lock; without it that
+  decode starts during shutdown and can exhaust the executor budget of
+  `run_bounded_event_loop` (rc=1). It is per call: a graceful stop, and the other
+  service, still decode every queued segment. A decode that has started cannot be
+  stopped. Pinned by `tests/test_whisper_mlx_serialized.py`.
 - `src/onoats/stt/diarization_timeline.py` — the them-channel diarization
   correlation clock (`SampleCounter`), the thread-safe coverage ring
   (`DiarizationTimeline`; the worker is its sole coverage writer) and the
@@ -1479,3 +1484,4 @@ should NOT re-flag go here, one per line:
 - **[Architecture] won't-fix**: `AppViewProbe.notes` is written but `status_json` reads only `sources` and the failure notes. It stays a diagnostic field pinned by `tests/test_app_view.py`. (2026-12-15)
 - **[Architecture] won't-fix**: `status_json` redacts a URI again (`_display_uri`, `_display_host`, `_display_socket_path`) on top of `_redact.display_uri`. The extra layer is deliberate: it cuts at the last `@`, so an `@` inside a path is over-redacted rather than risk a leaked credential. Never edit `_redact.py` to fold the two together. (2026-12-15)
 - **[Logic] won't-fix**: `status --json` does not model the package `.env` that the recorder loads at import, nor resolve a relative `[storage].data_dir` or `cliPath` against anything but the caller's cwd. Both are documented in `docs/status-json-contract.md`. (2026-12-15)
+- **[Documentation] analysis-error**: the leaf entry's "share one MLX model" is right, because `mlx_whisper.transcribe.ModelHolder` keeps the model at class level. (2026-12-21)
