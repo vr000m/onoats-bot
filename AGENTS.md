@@ -497,17 +497,28 @@ which would hand the abandoned task more turns — and the process hard-exits.
   `STT_MODEL` > `[stt.<service>].model` > the older shared `[stt].model` > default
   (`DEEPGRAM_DEFAULT_MODEL` for Deepgram). The menu bar writes only
   `[stt].service`, so `onoats.config.file_stt_model` skips a shared name that
-  belongs to another service (`onoats.config.stt_model_owner`). `onoats init` uses
-  the same helpers to move the shared key into one table: its owner's, else the
-  previously selected service's. A model that is not a string is unset. Do not
-  read `[stt].model` directly. Pinned by `tests/test_config.py` and
-  `tests/test_init.py`.
+  belongs to another service (`onoats.config.stt_model_owner`). Only published
+  names have an owner; a custom name or local directory has none, however it
+  starts. `onoats init` uses the same helpers to move the shared key into one
+  table: its owner's, else that of the service that runs now
+  (`OnoatsConfig.stt_service`: `STT_SERVICE`, else the file), or Whisper's when
+  that is websocket. So a rerun never changes the running service's model. A model
+  that is not a string is unset. Do not read `[stt].model` directly. Pinned by
+  `tests/test_config.py` and `tests/test_init.py`.
+- **Deepgram's languages depend on the model.** `runtime._DEEPGRAM_LANGUAGES` is
+  the one table, `multi` included, and `runtime._deepgram_settings` its only
+  reader. A language the model does not list gets English and a WARNING without the
+  value; a model that is not in the table takes any language in it. pipecat's
+  `Language` enum is not a check: it lacks languages Deepgram has. Pinned by
+  `tests/test_stt_config_wiring.py`.
 - **The Deepgram key is masked in every log sink.** The SDK puts the request
   headers, key included, in its connection errors, and pipecat logs those errors.
   `runtime._keep_out_of_logs` sets loguru's one global patcher before the service
-  is built. `logger.configure(patcher=...)` anywhere else would replace it. It also
-  renders tracebacks itself, without loguru's local variable values. Pinned by
-  `tests/test_stt_config_wiring.py`.
+  is built. `logger.configure(patcher=...)` anywhere else would replace it. It masks
+  the message and `record["extra"]` (keyword arguments, `bind()`,
+  `contextualize()`) in a copy, never the caller's objects, and renders tracebacks
+  itself, without loguru's local variable values. loguru does not catch a patcher's
+  exception, so it must never raise. Pinned by `tests/test_stt_config_wiring.py`.
 - **One immutable recorder configuration per Start.** Both entrypoints capture
   `RecorderSessionConfig` once after the instance lock and initial config read.
   STT construction for both arms, banner/display text, telemetry, diarization

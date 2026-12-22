@@ -82,19 +82,24 @@ where Whisper runs on MLX; Whisper on a CPU defaults to `base`. `STT_MODEL`
 overrides the selected service's model. The websocket server picks its own model.
 
 An older `[stt].model` still works for a service without its own table. It is
-ignored when the name clearly belongs to the other service, such as a Nova model
-with Whisper selected. Rerunning `onoats init` moves it into the right table: a
-name that fits both services, such as `base`, goes to the selected one.
-`onoats init --stt-model` sets the model of the service that will run: `--stt`,
-else `STT_SERVICE`, else the one in the file.
+ignored when the name clearly belongs to the other service, such as `nova-3` with
+Whisper selected. Rerunning `onoats init` moves it into the right table. A name
+that is not clearly one service's, such as `base` or a custom name, goes to the
+service that runs now (`STT_SERVICE`, else the one in the file), or to Whisper
+when that is the websocket server. `onoats init --stt-model` sets the model of the
+service that will run: `--stt`, else `STT_SERVICE`, else the one in the file. It
+is ignored for the websocket server.
 
 `[stt].language` defaults to `"en"` and applies to every backend. Use `"auto"`
 for detection on Whisper and websocket backends. Deepgram cannot detect the
 language of a live stream: there `"auto"` selects its multilingual mode on
 the general Nova-2 and Nova-3 models and Nova-3 medical, and English on others
-such as `nova-2-meeting`. Use a code such as `"de"`:
-Whisper also accepts names such as `"German"`, but for those, and for codes of no
-known language, Deepgram falls back to English and the run log has a warning.
+such as `nova-2-meeting`. Use a code such as `"de"`: Whisper also accepts names
+such as `"German"`, but Deepgram does not. Each Deepgram model has its own
+[list of languages](https://developers.deepgram.com/docs/models-languages-overview).
+With a name, or a language that the chosen model does not support, Deepgram gets
+English and the run log has a warning. For a model onoats does not know, such as a
+custom one, any language that some Deepgram model supports is sent.
 
 ### Websocket endpoint
 

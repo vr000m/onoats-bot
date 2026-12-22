@@ -1511,11 +1511,43 @@ def _resolve_stt_language(cfg) -> str | None:
     return None if raw.lower() == "auto" else raw
 
 
-# The Deepgram models that take ``language=multi``. Deepgram has no language
-# detection for streaming, so this is the only meaning ``auto`` can have there.
-_DEEPGRAM_MULTI_MODELS = frozenset(
-    {"nova-2", "nova-2-general", "nova-3", "nova-3-general", "nova-3-medical"}
-)
+# The languages Deepgram lists for each streaming model, without regions, from
+# https://developers.deepgram.com/docs/models-languages-overview (2026-12-21).
+# ``<family>-general`` is the family itself. ``multi`` is the closest thing to
+# language detection that Deepgram has for a live stream.
+_DEEPGRAM_LANGUAGES: dict[str, frozenset[str]] = {
+    model: frozenset(codes.split())
+    for model, codes in {
+        "nova-3": (
+            "multi af ar be bn bs bg ca zh hr cs da nl en et fi fr gl de el gu he hi "
+            "hu id it ja kn ko lv lt mk ms mr no fa pl pt ro ru sr sk sl es sv tl ta "
+            "te th tr uk vi xh zu ab ady ak sq am hy as az eu brx ckb dv mhr ka ha is "
+            "kbd kab kln ks kk rw kok ky lg luo ml mn ne kmr or ps sd si nr sw dav tn "
+            "ur ug uz ve cy fy yo"
+        ),
+        "nova-3-medical": "multi en",
+        "nova-2": (
+            "multi bg ca zh cs da nl en et fi fr de el hi hu id it ja ko lv lt ms no "
+            "pl pt ro ru sk es sv th tr uk vi"
+        ),
+        "nova": "en es hi",
+        "enhanced": "da nl en fr de hi it ja ko no pl pt es sv taq ta",
+        "base": "zh da nl en fr de hi id it ja ko no pl pt ru es sv taq tr uk",
+        **dict.fromkeys(
+            (
+                "nova-3-pharma nova-2-meeting nova-2-phonecall nova-2-finance "
+                "nova-2-conversationalai nova-2-voicemail nova-2-video nova-2-medical "
+                "nova-2-drivethru nova-2-automotive nova-2-atc nova-phonecall "
+                "nova-medical enhanced-meeting enhanced-phonecall enhanced-finance "
+                "base-meeting base-phonecall base-finance base-conversationalai "
+                "base-voicemail base-video"
+            ).split(),
+            "en",
+        ),
+    }.items()
+}
+# For a custom or newer model, whose own list is not known here.
+_DEEPGRAM_ANY_LANGUAGE = frozenset().union(*_DEEPGRAM_LANGUAGES.values())
 # Deepgram rejects the connection above 500 keyterm tokens, and allows 100
 # keywords. It does not publish its tokeniser, so every UTF-8 byte counts as one
 # token. Live checks (2026-12-21) put unusual names at about 1.7 bytes per token
@@ -1527,42 +1559,34 @@ _DEEPGRAM_KEYWORD_LIMIT = 100
 _DEEPGRAM_LANGUAGE_CODE = re.compile(r"multi|[a-z]{2,3}(-[a-z0-9]+)*", re.IGNORECASE)
 
 
-def _is_deepgram_language(language: str) -> bool:
-    """Whether ``language`` is ``multi`` or a code whose language exists.
-
-    Only the language is checked, not its region or script. ``taq`` is added
-    because Deepgram has it and pipecat's ``Language`` enum does not.
-    """
-    from pipecat.transcriptions.language import Language
-
-    if not _DEEPGRAM_LANGUAGE_CODE.fullmatch(language):
-        return False
-    known = {str(code.value).partition("-")[0].lower() for code in Language}
-    return language.partition("-")[0].lower() in known | {"multi", "taq"}
-
-
 def _deepgram_settings(model: str, language: str | None, vocabulary: list[str]) -> dict:
     """Map onoats's STT settings to Deepgram ``Settings`` keyword arguments.
 
     ``model`` is always set: ``OnoatsConfig.stt_model`` owns the default. Vocabulary
     goes to ``keyterm`` on Nova-3 and to ``keywords`` on older models: each
     model family supports only its own field. ``language=None`` (``auto``) is
-    ``multi`` where the model supports it, else pipecat's English default. A
-    language that is not a known code also gets English, with a WARNING.
+    ``multi`` where Deepgram lists it for the model, else pipecat's English
+    default. A language not listed for the model also gets English. Both fallbacks
+    log a WARNING. Regions are passed on unchecked.
     """
     settings: dict = {"model": model}
     effective_model = model.lower()
+    listed = _DEEPGRAM_LANGUAGES.get(effective_model.removesuffix("-general"))
 
-    if language and _is_deepgram_language(language):
+    if language:
         primary, dash, region = language.partition("-")
-        settings["language"] = primary.lower() + dash + region
-    elif language:
-        # The value is left out: it can be a secret pasted into the wrong setting.
-        logger.warning(
-            "STT: Deepgram needs a known language code such as 'de'; using "
-            "English. Set STT_LANGUAGE or [stt].language to a code."
-        )
-    elif effective_model in _DEEPGRAM_MULTI_MODELS:
+        if _DEEPGRAM_LANGUAGE_CODE.fullmatch(language) and primary.lower() in (
+            listed or _DEEPGRAM_ANY_LANGUAGE
+        ):
+            settings["language"] = primary.lower() + dash + region
+        else:
+            # Not the value: it can be a secret pasted into the wrong setting.
+            logger.warning(
+                "STT: the configured language is not a language code that Deepgram "
+                f"lists for model {model!r}; using English. Set STT_LANGUAGE or "
+                "[stt].language to one it lists."
+            )
+    elif listed and "multi" in listed:
         settings["language"] = "multi"
     else:
         logger.warning(
@@ -1593,16 +1617,67 @@ def _deepgram_settings(model: str, language: str | None, vocabulary: list[str]) 
 _log_secrets: set[str] = set()
 
 
+def _mask_log_text(text: str) -> str:
+    for secret in _log_secrets:
+        text = text.replace(secret, "[REDACTED]")
+    return text
+
+
+def _mask_log_value(value):
+    """``value`` without ``_log_secrets``: itself if it holds none, else a copy.
+
+    Dicts, lists and tuples are walked because ``json.dumps`` prints what is in
+    them with ``str()``, and their own text uses ``repr()``. Anything else prints
+    as its own text, which replaces it if that holds a secret.
+    """
+    if isinstance(value, dict):
+        old = [part for item in value.items() for part in item]
+    elif isinstance(value, (list, tuple)):
+        old = list(value)
+    else:
+        old = []
+    new = [_mask_log_value(part) for part in old]
+    if any(a is not b for a, b in zip(old, new, strict=True)):
+        if isinstance(value, dict):
+            return dict(zip(new[::2], new[1::2], strict=True))
+        return new if isinstance(value, list) else tuple(new)
+    text = str(value)
+    if any(secret in text or secret in repr(value) for secret in _log_secrets):
+        return _mask_log_text(text)
+    return value
+
+
+def _mask_log_extra(value):
+    """:func:`_mask_log_value` that never raises: loguru does not catch a patcher."""
+    try:
+        return _mask_log_value(value)
+    except Exception:  # a cycle, or an object that cannot be printed
+        try:
+            return _mask_log_text(repr(value))
+        except Exception:
+            return "[unprintable]"
+
+
 def _mask_log_secrets(record: dict) -> None:
-    """Loguru patcher: remove ``_log_secrets`` from a record, for every sink."""
+    """Loguru patcher: remove ``_log_secrets`` from a record, for every sink.
+
+    ``message``, ``exception`` and ``extra`` are the fields that hold run-time
+    values. The others name the code, level, thread, process and time.
+    """
     if record["exception"] is not None:
         # Rendered here because sinks format it later, out of the patcher's
         # reach, and loguru's own format prints local variables such as headers.
-        trace = "".join(traceback.format_exception(*record["exception"]))
+        try:
+            trace = "".join(traceback.format_exception(*record["exception"]))
+        except Exception:
+            trace = f"{record['exception'][0]} (traceback cannot be formatted)"
         record["message"] += "\n" + trace.rstrip()
         record["exception"] = None
-    for secret in _log_secrets:
-        record["message"] = record["message"].replace(secret, "[REDACTED]")
+    record["message"] = _mask_log_text(record["message"])
+    record["extra"] = {
+        _mask_log_extra(key): _mask_log_extra(value)
+        for key, value in record["extra"].items()
+    }
 
 
 def _keep_out_of_logs(secret: str) -> None:

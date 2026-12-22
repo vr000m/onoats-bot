@@ -179,28 +179,29 @@ def _pick_devices_interactive(
     return mic, system
 
 
-def _carried_stt_models(existing: dict) -> dict[str, str]:
+def _carried_stt_models(existing: dict, runs: str) -> dict[str, str]:
     """Each service's model from the config FILE, keyed by service.
 
     A shared `[stt].model` goes to one service only: the one its name clearly
-    belongs to, else the one selected in the file (Whisper when that one takes no
-    model).
+    belongs to, else ``runs``, the service that runs now (Whisper when that one
+    takes no model). So rerunning init never changes the running service's model.
     """
     shared = stt_model_name(existing)
-    selected = str(existing.get("service") or _LOCAL_WHISPER).strip().lower()
-    if selected not in STT_MODEL_SERVICES:
-        selected = _LOCAL_WHISPER
+    if runs not in STT_MODEL_SERVICES:
+        runs = _LOCAL_WHISPER
     own_only = {k: v for k, v in existing.items() if k != "model"}
     models = {}
     for name in STT_MODEL_SERVICES:
-        takes_shared = (stt_model_owner(shared) or selected) == name
+        takes_shared = (stt_model_owner(shared) or runs) == name
         model = file_stt_model(existing if takes_shared else own_only, name)
         if model:
             models[name] = model
     return models
 
 
-def _configure_stt_interactive(existing: dict) -> tuple[dict, dict]:
+def _configure_stt_interactive(
+    existing: dict, models: dict[str, str]
+) -> tuple[dict, dict]:
     """Interactive STT setup. Returns (stt_table, secrets_to_write)."""
     print("\n--- Speech-to-text ---")
     local = _confirm(
@@ -209,7 +210,6 @@ def _configure_stt_interactive(existing: dict) -> tuple[dict, dict]:
     )
     stt: dict = {}
     secrets: dict = {}
-    models = _carried_stt_models(existing)
     if local:
         use_ws = _confirm(
             "Use the local stt_server websocket (vs in-process Whisper-MLX)?",
@@ -709,7 +709,13 @@ def _build_parser() -> argparse.ArgumentParser:
         help="STT backend (non-interactive). local|whisper, websocket, hosted|deepgram.",
     )
     parser.add_argument(
-        "--stt-model", default=None, help="STT model override (non-interactive)."
+        "--stt-model",
+        default=None,
+        help=(
+            "Model of the service that will run (non-interactive): --stt, else "
+            "STT_SERVICE, else the one in the file. Ignored for websocket, whose "
+            "server picks its own model."
+        ),
     )
     parser.add_argument(
         "--ws-socket", default=None, help="stt_server websocket socket path."
@@ -828,9 +834,10 @@ def main(argv: list[str] | None = None) -> int:
 
     # ---- 2. STT (local vs hosted FIRST) ----
     existing_stt = existing.raw.get("stt", {})
+    models = _carried_stt_models(existing_stt, existing.stt_service)
     secrets: dict = {}
     if interactive:
-        stt, secrets = _configure_stt_interactive(existing_stt)
+        stt, secrets = _configure_stt_interactive(existing_stt, models)
     else:
         # Normalised like `OnoatsConfig.stt_service`, which accepts "Deepgram".
         flag_service = _normalize_stt_flag(args.stt)
@@ -861,7 +868,7 @@ def main(argv: list[str] | None = None) -> int:
     # Keep every service's model, not only the selected one's, so switching
     # service and back loses nothing. This is also what moves the older shared
     # `[stt].model` into a service's table.
-    for name, model in _carried_stt_models(existing_stt).items():
+    for name, model in models.items():
         stt.setdefault(name, {"model": model})
 
     # Carry over config.toml keys `onoats init` never prompts for. The

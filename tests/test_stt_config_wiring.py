@@ -909,7 +909,6 @@ def test_deepgram_auto_language(monkeypatch, model, expected):
         ("zh-Hant", "zh-Hant"),
         ("ZH-hant-TW", "zh-hant-TW"),
         ("multi", "multi"),
-        ("taq", "taq"),  # Deepgram has it; pipecat's Language enum does not
         # None: English and a WARNING that does not repeat the value.
         ("zz", None),
         ("zz-US", None),
@@ -937,12 +936,93 @@ def test_deepgram_language_is_a_real_code(monkeypatch, language, sent):
         assert not [m for m in messages if language in m]
 
 
-def test_deepgram_accepts_every_language_pipecat_knows():
-    """Deepgram's own languages are all in this enum, except `taq`."""
-    from pipecat.transcriptions.language import Language
+# How many languages Deepgram's page listed per model on 2026-12-21, `multi`
+# included, to catch a slip in the table itself.
+_DG_LANGUAGE_COUNTS = {
+    "nova-3": 99,
+    "nova-3-medical": 2,
+    "nova-3-pharma": 1,
+    "nova-2": 34,
+    "nova-2-meeting": 1,
+    "nova-2-atc": 1,
+    "nova": 3,
+    "nova-medical": 1,
+    "enhanced": 16,
+    "enhanced-finance": 1,
+    "base": 20,
+    "base-video": 1,
+}
 
-    for code in {str(lang.value) for lang in Language if lang.value[2:3] in ("", "-")}:
-        assert runtime._deepgram_settings("nova-3", code, [])["language"] == code
+
+def test_deepgram_language_support_state_space():
+    """Every model x every language anyone lists (and none) x spelling."""
+    table = runtime._DEEPGRAM_LANGUAGES
+    assert {m: len(table[m]) for m in _DG_LANGUAGE_COUNTS} == _DG_LANGUAGE_COUNTS
+    assert all("en" in codes for codes in table.values())  # the fallback
+    everything = frozenset().union(*table.values())
+    models = {name: (name, codes) for name, codes in table.items()}
+    models |= {f"{m}-general": models[m] for m in ("nova-3", "nova-2", "nova")}
+    models |= {f"{m}-general": models[m] for m in ("enhanced", "base")}
+    models |= {m: (None, everything) for m in ("my-model", "nova-4", "flux-general-en")}
+    for model, (listed_as, codes) in models.items():
+        for spelled in (model, model.upper()):
+            for code in everything | {"la", "zz", "qqq"}:
+                for text in (code, code.upper(), f"{code}-US"):
+                    if code == "multi" and "-" in text:
+                        continue
+                    got = runtime._deepgram_settings(spelled, text, []).get("language")
+                    want = code + text[len(code) :] if code in codes else None
+                    assert got == want, (spelled, text)
+            auto = runtime._deepgram_settings(spelled, None, []).get("language")
+            multi = listed_as is not None and "multi" in codes
+            assert auto == ("multi" if multi else None), spelled
+
+
+@pytest.mark.parametrize(
+    ("model", "language", "sent"),
+    [
+        ("nova-2-meeting", "multi", None),
+        ("nova-2-meeting", "de", None),
+        ("nova-2-meeting", "en-AU", "en-AU"),
+        ("nova-3-general", "la", None),
+        ("nova-3-medical", "multi", "multi"),
+        ("nova-3-pharma", "multi", None),
+        ("nova", "es", "es"),
+        ("nova-phonecall", "es", None),
+        ("enhanced", "taq", "taq"),
+        ("nova-2", "taq", None),
+        ("base-general", "uk", "uk"),
+        ("my-custom-model", "yo", "yo"),
+        ("my-custom-model", "la", None),
+        # Deepgram lists these; pipecat's Language enum does not.
+        *(
+            ("nova-3", code, code)
+            for code in "ab ady ak dv mhr kbd kln rw kmr nr dav tn ve fy".split()
+        ),
+    ],
+)
+def test_deepgram_gets_only_a_language_its_model_lists(
+    monkeypatch, model, language, sent
+):
+    from loguru import logger
+
+    messages: list[str] = []
+    sink = logger.add(lambda m: messages.append(m.record["message"]), level="WARNING")
+    try:
+        params = _build_deepgram(monkeypatch, model=model, language=language)
+    finally:
+        logger.remove(sink)
+    assert params["language"] == (sent or "en")
+    assert len(messages) == (sent is None)
+
+
+def test_every_model_with_known_languages_is_recognised_as_deepgrams():
+    """`config` recognises names and `runtime` holds their languages."""
+    from onoats.config import stt_model_owner
+
+    owners = {name: stt_model_owner(name) for name in runtime._DEEPGRAM_LANGUAGES}
+    assert owners.pop("base") is None  # also a Whisper model
+    assert set(owners.values()) == {"deepgram"}
 
 
 @pytest.fixture(autouse=True)
@@ -995,6 +1075,66 @@ def _log_exception_with_key_only_in_a_local(logger, exc):
         logger.exception("connection lost")
 
 
+class _Headers:
+    def __init__(self, text, representation):
+        self._text, self._repr = text, representation
+
+    def __str__(self):
+        return self._text
+
+    def __repr__(self):
+        return self._repr
+
+
+def _log_keyword(logger, exc):
+    logger.warning("connection lost: {headers}", headers={"Authorization": str(exc)})
+
+
+def _log_unused_keyword(logger, exc):
+    logger.warning("connection lost", header=str(exc))
+
+
+def _log_bound(logger, exc):
+    logger.bind(headers=[("Authorization", str(exc))]).warning("connection lost")
+
+
+def _log_contextualized(logger, exc):
+    with logger.contextualize(headers={"Authorization": str(exc)}):
+        logger.warning("connection lost")
+
+
+def _log_nested(logger, exc):
+    nested = {"request": [{"headers": ({"Authorization": str(exc)},)}]}
+    logger.bind(ctx=nested).warning("connection lost")
+
+
+def _log_exception_in_dict(logger, exc):
+    logger.bind(ctx={"error": exc}, error=exc).warning("connection lost")
+
+
+def _log_key_only_in_str(logger, exc):
+    value = _Headers(str(exc), "<headers>")
+    logger.bind(a=value, b={"h": value}, c=[value]).warning("connection lost")
+
+
+def _log_key_only_in_str_in_a_tuple(logger, exc):
+    logger.bind(ctx=(_Headers(str(exc), "<headers>"),)).warning("connection lost")
+
+
+def _log_key_only_in_repr(logger, exc):
+    logger.bind(headers=_Headers("<headers>", str(exc))).warning("connection lost")
+
+
+def _log_dict_key_and_bytes(logger, exc):
+    logger.bind(ctx={str(exc): 1}, raw=str(exc).encode()).warning("connection lost")
+
+
+def _log_cyclic(logger, exc):
+    ctx = {"error": exc}
+    ctx["self"] = ctx
+    logger.bind(ctx=ctx).warning("connection lost")
+
+
 @pytest.mark.parametrize("sink_added", ["before", "after"])
 @pytest.mark.parametrize("serialize", [False, True])
 @pytest.mark.parametrize(
@@ -1006,6 +1146,17 @@ def _log_exception_with_key_only_in_a_local(logger, exc):
         _log_exception,
         _log_chained_exception,
         _log_exception_with_key_only_in_a_local,
+        _log_keyword,
+        _log_unused_keyword,
+        _log_bound,
+        _log_contextualized,
+        _log_nested,
+        _log_exception_in_dict,
+        _log_key_only_in_str,
+        _log_key_only_in_str_in_a_tuple,
+        _log_key_only_in_repr,
+        _log_dict_key_and_bytes,
+        _log_cyclic,
     ],
 )
 def test_deepgram_key_never_reaches_a_log_sink(monkeypatch, log, serialize, sink_added):
@@ -1015,9 +1166,18 @@ def test_deepgram_key_never_reaches_a_log_sink(monkeypatch, log, serialize, sink
     out: list[str] = []
 
     def add():
-        # loguru's defaults, spelled out: `diagnose` prints local variables.
+        def sink(message):
+            # `{extra[name]}` in a format string prints the value's str().
+            out.extend([message, *map(str, message.record["extra"].values())])
+
+        # `diagnose` is loguru's default, spelled out: it prints local variables.
         return logger.add(
-            out.append, serialize=serialize, colorize=True, diagnose=True, level=0
+            sink,
+            format="{message} {extra}",
+            serialize=serialize,
+            colorize=True,
+            diagnose=True,
+            level=0,
         )
 
     sink = add() if sink_added == "before" else None
@@ -1032,6 +1192,57 @@ def test_deepgram_key_never_reaches_a_log_sink(monkeypatch, log, serialize, sink
     assert _DG_KEY not in text
     if log is _log_chained_exception:  # the traceback itself is still there
         assert "ValueError: wrapped" in text
+
+
+def test_log_masking_leaves_other_values_and_the_callers_objects_alone(monkeypatch):
+    from loguru import logger
+
+    _build_deepgram(monkeypatch, api_key=_DG_KEY)
+    clean = {"n": 1, "deep": [(1.5, None, True)], "error": ValueError("x")}
+    headers = {"Authorization": _DG_KEY, "n": 1, "clean": clean}
+    seen: list[dict] = []
+    sink = logger.add(lambda m: seen.append(m.record["extra"]), level="WARNING")
+    try:
+        logger.bind(clean=clean, headers=headers).warning("lost")
+    finally:
+        logger.remove(sink)
+    (extra,) = seen
+    assert extra["clean"] is clean
+    assert extra["headers"] == {"Authorization": "[REDACTED]", "n": 1, "clean": clean}
+    assert headers["Authorization"] == _DG_KEY
+
+
+class _Unprintable:
+    def __str__(self):
+        raise ValueError("no text")
+
+    __repr__ = __str__
+
+
+class _UnformattableError(Exception):
+    @property
+    def __cause__(self):
+        raise ValueError("no cause")
+
+
+@pytest.mark.parametrize(
+    "log",
+    [
+        lambda logger: logger.bind(ctx={"value": _Unprintable()}).warning("lost"),
+        lambda logger: logger.opt(exception=_UnformattableError()).warning("lost"),
+    ],
+)
+def test_log_masking_never_raises_into_the_log_call(monkeypatch, log):
+    from loguru import logger
+
+    _build_deepgram(monkeypatch, api_key=_DG_KEY)
+    out: list[str] = []
+    sink = logger.add(out.append, format="{message} {extra}", level="WARNING")
+    try:
+        log(logger)
+    finally:
+        logger.remove(sink)
+    assert len(out) == 1 and out[0].startswith("lost")
 
 
 def test_building_deepgram_twice_does_not_stack_log_masking(monkeypatch):

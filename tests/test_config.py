@@ -5,7 +5,12 @@ from __future__ import annotations
 import textwrap
 
 import pytest
-from onoats.config import OnoatsConfig, load_config, normalize_launchd_label
+from onoats.config import (
+    OnoatsConfig,
+    load_config,
+    normalize_launchd_label,
+    stt_model_owner,
+)
 
 _CONFIG = textwrap.dedent(
     """
@@ -372,9 +377,15 @@ def test_stt_model_is_resolved_per_service(monkeypatch, stt, env, expected):
         ("base.en", "nova-3-general", "base.en"),
         ("./base-ct2", "nova-3-general", "./base-ct2"),
         ("nova-lab/whisper-ct2", "nova-3-general", "nova-lab/whisper-ct2"),
-        # Unclear: `base-ct2` can be a local Whisper model directory.
+        # Deepgram's future versions and Flux.
+        ("nova-4-general", "nova-4-general", ""),
+        ("flux-general-en", "flux-general-en", ""),
+        # Unclear: `base` is both services'; the others can be a local Whisper
+        # model directory or a custom Deepgram model.
         ("base", "base", "base"),
         ("base-ct2", "base-ct2", "base-ct2"),
+        ("nova-whisper-ct2", "nova-whisper-ct2", "nova-whisper-ct2"),
+        ("medium-calls", "medium-calls", "medium-calls"),
         # Not a string: unset, never its Python spelling.
         (["nova-3"], "nova-3-general", ""),
         ({"a": "nova-3"}, "nova-3-general", ""),
@@ -396,3 +407,36 @@ def test_shared_stt_model_reaches_only_a_service_it_fits(
         assert OnoatsConfig(raw={"stt": malformed}).stt_model == expected, service
         own = stt | {service: {"model": "own"}}
         assert OnoatsConfig(raw={"stt": own}).stt_model == "own", service
+
+
+@pytest.mark.parametrize(
+    ("owner", "names"),
+    [
+        (
+            "deepgram",
+            """nova nova-general nova-phonecall nova-medical nova-2 nova-2-atc nova-3
+            nova-3-pharma nova-4 nova-10-general enhanced enhanced-general
+            enhanced-meeting enhanced-phonecall enhanced-finance base-general
+            flux-general-en flux-general-multi NOVA-3-Medical""",
+        ),
+        (
+            "whisper",
+            """tiny tiny.en base.en small small.en medium medium.en large large-v1
+            large-v2 large-v3 large-v3-turbo large-v3-turbo-q4 turbo distil-small.en
+            distil-medium.en distil-large-v2 distil-large-v3.5 Large-V3
+            ./nova-3 ~/m/nova-3 openai/whisper-small""",
+        ),
+        (
+            None,
+            """base base-ct2 base-medical nova-whisper-ct2 nova-meeting nova-lab nova2
+            nova- nova-2- enhanced-ct2 enhanced-video flux flux-ct2 flux-general
+            tiny-ct2 small-calls medium-calls large-calls largest turbo-calls
+            distil-calls base.english whisper-1 meeting-transcriber-ct2""",
+        ),
+    ],
+)
+def test_stt_model_owner_recognises_only_published_names(owner, names):
+    """A loose match would make a service silently ignore its own custom model."""
+    assert {n: stt_model_owner(n) for n in names.split()} == dict.fromkeys(
+        names.split(), owner
+    )

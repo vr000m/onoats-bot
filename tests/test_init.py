@@ -1236,13 +1236,13 @@ def test_init_keeps_one_model_per_service(
 
 
 _SHARED_STT_MODELS = {
-    # TOML value: (table it moves to, or None for the previously selected one)
+    # TOML value: (table it moves to, or None for the running service's)
     '"nova-2"': "deepgram",
     '"base-meeting"': "deepgram",
     '"large-v3"': "whisper",
     '"nova-lab/whisper-ct2"': "whisper",
     '"base"': None,
-    '"base-ct2"': None,
+    '"nova-whisper-ct2"': None,
     '["nova-3"]': "",  # malformed: unset, so it moves nowhere
     "3": "",
     "true": "",
@@ -1252,9 +1252,10 @@ _SHARED_STT_MODELS = {
 @pytest.mark.parametrize("interactive", [False, True])
 @pytest.mark.parametrize("chosen", ["deepgram", "whisper"])
 @pytest.mark.parametrize("before", ["deepgram", "whisper", "websocket"])
+@pytest.mark.parametrize("env", [None, "Deepgram", "whisper", "websocket"])
 @pytest.mark.parametrize("shared", _SHARED_STT_MODELS)
 def test_init_moves_a_shared_model_to_exactly_one_table(
-    monkeypatch, shared, before, chosen, interactive
+    monkeypatch, shared, env, before, chosen, interactive
 ):
     """Same result whether the service is picked by flag or by accepting every
     prompt's default, and rerunning never changes the running service's model."""
@@ -1263,7 +1264,9 @@ def test_init_moves_a_shared_model_to_exactly_one_table(
     path = config_toml_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(f'[stt]\nservice = "{before}"\nmodel = {shared}\n')
-    model_before = load_config().stt_model
+    if env:
+        monkeypatch.setenv("STT_SERVICE", env)
+    running, model_before = load_config().stt_service, load_config().stt_model
 
     _force_tty(monkeypatch, value=interactive)
     if interactive:
@@ -1286,13 +1289,14 @@ def test_init_moves_a_shared_model_to_exactly_one_table(
 
     owner = _SHARED_STT_MODELS[shared]
     if owner is None:
-        owner = before if before != "websocket" else "whisper"
+        owner = running if running != "websocket" else "whisper"
     stt = _load_toml(path)["stt"]
     assert stt["service"] == chosen
     assert "model" not in stt
     tables = {k: v for k, v in stt.items() if isinstance(v, dict)}
     assert tables == ({owner: {"model": shared.strip('"')}} if owner else {})
-    if chosen == before:
+    # The websocket server picks its own model, so its value is never used.
+    if load_config().stt_service == running != "websocket":
         assert load_config().stt_model == model_before
 
 

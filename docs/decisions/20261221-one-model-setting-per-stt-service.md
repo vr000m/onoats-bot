@@ -11,7 +11,7 @@ This decision was made in PR #69, which had no dev plan. The source plan above i
 
 ## Decision
 
-`[stt].service` picks the service and `[stt.<service>].model` picks that service's model, today for `deepgram` and `whisper`. The websocket server picks its own model. `OnoatsConfig.stt_model` is the one place that resolves the model: `STT_MODEL`, then `[stt.<service>].model`, then the older shared `[stt].model`, then the service's default. The shared key is skipped when its name clearly belongs to another service. Onoats sets Deepgram's default itself (`nova-3-general`).
+`[stt].service` picks the service and `[stt.<service>].model` picks that service's model, today for `deepgram` and `whisper`. The websocket server picks its own model. `OnoatsConfig.stt_model` is the one place that resolves the model: `STT_MODEL`, then `[stt.<service>].model`, then the older shared `[stt].model`, then the service's default. The shared key is skipped when its name clearly belongs to another service, which only a published model name does: a custom name or local directory could be either service's. Onoats sets Deepgram's default itself (`nova-3-general`).
 
 ## Why
 
@@ -26,6 +26,6 @@ The menu bar changes only `[stt].service`. With one shared `[stt].model`, switch
 ## Consequences
 
 - Code that needs the model reads `OnoatsConfig.stt_model`, or `onoats.config.file_stt_model` for the file's value alone. It does not read `[stt].model`. The 1.9.0 plan still describes `model status` as reading `[stt].model`; built that way, it could report a different Whisper model from the one the recorder uses.
-- A new service that picks its own model is added to `STT_MODEL_SERVICES`, and its model names to `onoats.config.stt_model_owner`.
+- A new service that picks its own model is added to `STT_MODEL_SERVICES`, and its published model names to the ones `onoats.config.stt_model_owner` recognises.
 - A model picker in the menu bar would write `[stt.<service>].model`.
-- `base` is a model name in both Deepgram and Whisper, so a shared `model = "base"` applies to whichever is selected until `onoats init` is rerun, which moves the key into one service's table.
+- `base` is a model name in both Deepgram and Whisper, so a shared `model = "base"` applies to whichever is selected until `onoats init` is rerun. That moves the key into the table of the service that runs at that time (`STT_SERVICE`, else the file), or Whisper's when that is the websocket server. Custom names work the same way.

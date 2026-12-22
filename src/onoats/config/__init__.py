@@ -236,20 +236,22 @@ STT_MODEL_SERVICES = ("deepgram", "whisper")
 #: Sent explicitly so a pipecat update cannot change the model.
 DEEPGRAM_DEFAULT_MODEL = "nova-3-general"
 
-# Listed in full because any other ``base-*`` name may be a local Whisper model
-# directory. ``base`` itself is a model name in both services.
-_DEEPGRAM_BASE_MODELS = frozenset(
-    f"base-{use}"
-    for use in (
-        "general",
-        "meeting",
-        "phonecall",
-        "finance",
-        "conversationalai",
-        "voicemail",
-        "video",
-    )
-)
+# Each service's published names, in the shapes its versions take. A prefix alone is
+# not enough: a local Whisper directory or a custom Deepgram model can have any
+# name. ``base`` is left out because both services have it.
+_STT_MODEL_NAMES = {
+    "whisper": re.compile(
+        r"(tiny|small|medium)(\.en)?|base\.en|large(-v\d.*)?|turbo"
+        r"|distil-(small|medium|large)\b.*",
+        re.IGNORECASE,
+    ),
+    "deepgram": re.compile(
+        r"nova(-general|-phonecall|-medical|-\d+(-.+)?)?|flux-general-.+"
+        r"|enhanced(-general|-meeting|-phonecall|-finance)?"
+        r"|base-(general|meeting|phonecall|finance|conversationalai|voicemail|video)",
+        re.IGNORECASE,
+    ),
+}
 
 
 def stt_model_owner(name: str) -> str | None:
@@ -257,15 +259,11 @@ def stt_model_owner(name: str) -> str | None:
 
     A path or Hugging Face id is always Whisper's: Deepgram names have no ``/``.
     """
-    lowered = name.lower()
-    if "/" in lowered or lowered.startswith(
-        ("tiny", "base.", "small", "medium", "large", "distil", "turbo")
-    ):
+    if "/" in name:
         return "whisper"
-    if lowered in _DEEPGRAM_BASE_MODELS or lowered.startswith(
-        ("nova", "flux", "enhanced")
-    ):
-        return "deepgram"
+    for service, names in _STT_MODEL_NAMES.items():
+        if names.fullmatch(name):
+            return service
     return None
 
 
