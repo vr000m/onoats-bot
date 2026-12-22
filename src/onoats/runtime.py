@@ -2016,6 +2016,11 @@ async def _create_stt_service(
     if _mlx_available():
         from pipecat.services.whisper.stt import MLXModel, WhisperSTTServiceMLX
 
+        from onoats.stt.whisper_mlx import serialize_mlx_whisper
+
+        # Mic and system audio each get a service; MLX cannot decode both at once.
+        serialize_mlx_whisper()
+
         mlx_key = _MLX_MODEL_MAP.get(
             model_name or "large-v3-turbo", "LARGE_V3_TURBO"
         ).upper()

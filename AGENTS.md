@@ -1236,6 +1236,12 @@ its scope; this list is a pointer, not the contract itself.
   `processor_config.hop_length` exactly `int` 160 = `ROW_HOP_SAMPLES`, pinned
   equal to the timeline's `FRAME_SAMPLES`) shared by the worker's load-time
   guard and the release-time contract test.
+- `src/onoats/stt/whisper_mlx.py` — `serialize_mlx_whisper()`, the one
+  process-wide lock around `mlx_whisper.transcribe`. The recorder's mic and
+  system services share one MLX model, and two decodes at once crash the
+  process or corrupt every later transcript. The lock is held in the worker
+  thread because cancelling `run_stt` does not stop its thread; do not replace
+  it with an asyncio lock. Pinned by `tests/test_whisper_mlx_serialized.py`.
 - `src/onoats/stt/diarization_timeline.py` — the them-channel diarization
   correlation clock (`SampleCounter`), the thread-safe coverage ring
   (`DiarizationTimeline`; the worker is its sole coverage writer) and the

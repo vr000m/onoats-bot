@@ -30,6 +30,8 @@ Annotated tags exist from `v0.9.0` forward.
 
 ### Fixed
 
+- **Whisper no longer crashes or writes nonsense when you and the other side talk at once.** On Apple Silicon, if both sides spoke at the start of a recording, the recorder could crash, or every line could come out as the same wrong word, such as "you". The two sides now take turns, so a line can appear slightly later when both talk.
+  - Mic and system audio each run a Whisper service, and pipecat decodes each in its own thread. Two threads making the first MLX Whisper call together crashed the process or left the shared model giving wrong text. `onoats.stt.whisper_mlx.serialize_mlx_whisper` puts one process-wide lock around `mlx_whisper.transcribe`, model load included.
 - **Deepgram works again with a chosen model or a custom dictionary.** Setting either one made recording fail at Start. Your dictionary terms now also reach Deepgram's current models, and `[stt].language` applies to Deepgram.
   - deepgram-sdk v6 removed `LiveOptions`; `_deepgram_settings` now builds `DeepgramSTTService.Settings`.
   - Vocabulary goes to `keyterm` on Nova-3 and `keywords` on older models, capped below Deepgram's limits, with a WARNING when terms are dropped.
