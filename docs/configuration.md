@@ -88,7 +88,8 @@ with Whisper selected. Rerunning `onoats init` moves it into the right table.
 `[stt].language` defaults to `"en"` and applies to every backend. Use `"auto"`
 for detection on Whisper and websocket backends. Deepgram cannot detect the
 language of a live stream: there `"auto"` selects its multilingual mode on
-Nova-2 and Nova-3 models, and English on others. Use a code such as `"de"`:
+the general Nova-2 and Nova-3 models and Nova-3 medical, and English on others
+such as `nova-2-meeting`. Use a code such as `"de"`:
 Whisper also accepts names such as `"German"`, but Deepgram falls back to English
 for them.
 
