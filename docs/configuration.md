@@ -77,21 +77,24 @@ model = "nova-3-general"
 model = "large-v3-turbo"
 ~~~
 
-Both tables are optional, and the values above are the defaults (Whisper on a
-CPU defaults to `base`). `STT_MODEL` overrides the selected service's model. The
-websocket server picks its own model.
+Both tables are optional. The values above are the defaults on Apple Silicon,
+where Whisper runs on MLX; Whisper on a CPU defaults to `base`. `STT_MODEL`
+overrides the selected service's model. The websocket server picks its own model.
 
 An older `[stt].model` still works for a service without its own table. It is
 ignored when the name clearly belongs to the other service, such as a Nova model
-with Whisper selected. Rerunning `onoats init` moves it into the right table.
+with Whisper selected. Rerunning `onoats init` moves it into the right table: a
+name that fits both services, such as `base`, goes to the selected one.
+`onoats init --stt-model` sets the model of the service that will run: `--stt`,
+else `STT_SERVICE`, else the one in the file.
 
 `[stt].language` defaults to `"en"` and applies to every backend. Use `"auto"`
 for detection on Whisper and websocket backends. Deepgram cannot detect the
 language of a live stream: there `"auto"` selects its multilingual mode on
 the general Nova-2 and Nova-3 models and Nova-3 medical, and English on others
 such as `nova-2-meeting`. Use a code such as `"de"`:
-Whisper also accepts names such as `"German"`, but Deepgram falls back to English
-for them.
+Whisper also accepts names such as `"German"`, but for those, and for codes of no
+known language, Deepgram falls back to English and the run log has a warning.
 
 ### Websocket endpoint
 

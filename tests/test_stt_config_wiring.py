@@ -848,17 +848,20 @@ def test_dual_passes_stamp_false_on_both_arms_when_flag_off(monkeypatch, tmp_pat
 # --- Deepgram: model, language and vocabulary reach the service -------------
 
 
-def _build_deepgram(monkeypatch, *, vocabulary=(), **stt):
+def _build_deepgram(monkeypatch, **kwargs):
     """Build the real Deepgram service and return its connect parameters."""
+    return _build_deepgram_service(monkeypatch, **kwargs)._build_connect_kwargs()
+
+
+def _build_deepgram_service(monkeypatch, *, vocabulary=(), api_key="k" * 40, **stt):
     import asyncio
 
     for name in ("STT_SERVICE", "STT_MODEL", "STT_LANGUAGE", "STT_WS_LANGUAGE"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("DEEPGRAM_API_KEY", "k" * 40)
+    monkeypatch.setenv("DEEPGRAM_API_KEY", api_key)
     monkeypatch.setattr(runtime, "_vocabulary_bias", lambda: list(vocabulary))
     cfg = OnoatsConfig(raw={"stt": {"service": "deepgram", **stt}})
-    result = asyncio.run(runtime._create_stt_service(config=cfg))
-    return result.service._build_connect_kwargs()
+    return asyncio.run(runtime._create_stt_service(config=cfg)).service
 
 
 def test_deepgram_builds_with_model_language_and_vocabulary(monkeypatch):
@@ -897,18 +900,183 @@ def test_deepgram_auto_language(monkeypatch, model, expected):
 
 
 @pytest.mark.parametrize(
-    ("language", "expected"),
+    ("language", "sent"),
     [
         ("de", "de"),
         ("EN", "en"),
         ("pt-BR", "pt-BR"),
+        ("es-419", "es-419"),
+        ("zh-Hant", "zh-Hant"),
+        ("ZH-hant-TW", "zh-hant-TW"),
         ("multi", "multi"),
-        # Whisper accepts names; Deepgram does not, so it keeps English.
-        ("German", "en"),
+        ("taq", "taq"),  # Deepgram has it; pipecat's Language enum does not
+        # None: English and a WARNING that does not repeat the value.
+        ("zz", None),
+        ("zz-US", None),
+        ("qqq", None),
+        ("multi-US", None),
+        ("de_DE", None),
+        ("de-", None),
+        ("German", None),  # Whisper accepts names; Deepgram does not
+        ("https://user:secret-example@host", None),
     ],
 )
-def test_deepgram_language_is_a_code(monkeypatch, language, expected):
-    assert _build_deepgram(monkeypatch, language=language)["language"] == expected
+def test_deepgram_language_is_a_real_code(monkeypatch, language, sent):
+    from loguru import logger
+
+    messages: list[str] = []
+    sink = logger.add(lambda m: messages.append(m.record["message"]), level="DEBUG")
+    try:
+        params = _build_deepgram(monkeypatch, language=language)
+    finally:
+        logger.remove(sink)
+    assert params["language"] == (sent or "en")
+    warnings = [m for m in messages if "language code" in m]
+    assert len(warnings) == (sent is None)
+    if sent is None:
+        assert not [m for m in messages if language in m]
+
+
+def test_deepgram_accepts_every_language_pipecat_knows():
+    """Deepgram's own languages are all in this enum, except `taq`."""
+    from pipecat.transcriptions.language import Language
+
+    for code in {str(lang.value) for lang in Language if lang.value[2:3] in ("", "-")}:
+        assert runtime._deepgram_settings("nova-3", code, [])["language"] == code
+
+
+@pytest.fixture(autouse=True)
+def _restore_log_masking(monkeypatch):
+    """Building the Deepgram service masks its key process-wide."""
+    from loguru import logger
+
+    monkeypatch.setattr(runtime, "_log_secrets", set())
+    yield
+    logger.configure(patcher=lambda record: None)
+
+
+_DG_KEY = "dummykey" * 5
+
+
+def _log_plain(logger, exc):
+    logger.warning(f"connection lost: {exc}")
+
+
+def _log_argument(logger, exc):
+    logger.warning("connection lost: {}", exc)
+
+
+def _log_colors(logger, exc):
+    logger.opt(colors=True).warning("<red>lost</red>: {}", exc)
+
+
+def _log_exception(logger, exc):
+    try:
+        raise exc
+    except RuntimeError:
+        logger.exception("connection lost")
+
+
+def _log_chained_exception(logger, exc):
+    try:
+        try:
+            raise exc
+        except RuntimeError as cause:
+            raise ValueError("wrapped") from cause
+    except ValueError:
+        logger.exception("connection lost")
+
+
+def _log_exception_with_key_only_in_a_local(logger, exc):
+    headers = {"Authorization": str(exc)}
+    try:
+        int(headers)
+    except TypeError:
+        logger.exception("connection lost")
+
+
+@pytest.mark.parametrize("sink_added", ["before", "after"])
+@pytest.mark.parametrize("serialize", [False, True])
+@pytest.mark.parametrize(
+    "log",
+    [
+        _log_plain,
+        _log_argument,
+        _log_colors,
+        _log_exception,
+        _log_chained_exception,
+        _log_exception_with_key_only_in_a_local,
+    ],
+)
+def test_deepgram_key_never_reaches_a_log_sink(monkeypatch, log, serialize, sink_added):
+    """However a log call carries the key, and whenever the sink was added."""
+    from loguru import logger
+
+    out: list[str] = []
+
+    def add():
+        # loguru's defaults, spelled out: `diagnose` prints local variables.
+        return logger.add(
+            out.append, serialize=serialize, colorize=True, diagnose=True, level=0
+        )
+
+    sink = add() if sink_added == "before" else None
+    _build_deepgram(monkeypatch, api_key=_DG_KEY)
+    sink = add() if sink is None else sink
+    try:
+        log(logger, RuntimeError(f"headers: {{'Authorization': 'Token {_DG_KEY}'}}"))
+    finally:
+        logger.remove(sink)
+    text = "".join(str(m) for m in out)
+    assert "lost" in text
+    assert _DG_KEY not in text
+    if log is _log_chained_exception:  # the traceback itself is still there
+        assert "ValueError: wrapped" in text
+
+
+def test_building_deepgram_twice_does_not_stack_log_masking(monkeypatch):
+    from loguru import logger
+
+    _build_deepgram(monkeypatch, api_key=_DG_KEY)
+    _build_deepgram(monkeypatch, api_key=_DG_KEY)
+    assert runtime._log_secrets == {_DG_KEY}
+    assert logger._core.patcher is runtime._mask_log_secrets
+
+
+def test_refused_deepgram_handshake_does_not_log_the_key(monkeypatch):
+    """The real pipecat and SDK path: the SDK puts the request headers, with the
+    key, in its error, and pipecat logs that error."""
+    import asyncio
+
+    from deepgram.listen.v1 import client as dg_client
+    from loguru import logger
+
+    class _Refused:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            raise dg_client.InvalidWebSocketStatus(503, {})
+
+        async def __aexit__(self, *a):
+            return None
+
+    monkeypatch.setattr(dg_client, "websockets_client_connect", _Refused)
+    service = _build_deepgram_service(monkeypatch, api_key=_DG_KEY)
+    out: list[str] = []
+    sink = logger.add(lambda m: out.append(str(m)), level="DEBUG")
+
+    async def _connect():
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(service._connection_handler(), 0.3)
+
+    try:
+        asyncio.run(_connect())
+    finally:
+        logger.remove(sink)
+    text = "".join(out)
+    assert "Connection lost" in text and "Authorization" in text
+    assert _DG_KEY not in text
 
 
 @pytest.mark.parametrize(

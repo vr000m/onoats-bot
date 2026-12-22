@@ -236,21 +236,43 @@ STT_MODEL_SERVICES = ("deepgram", "whisper")
 #: Sent explicitly so a pipecat update cannot change the model.
 DEEPGRAM_DEFAULT_MODEL = "nova-3-general"
 
+# Listed in full because any other ``base-*`` name may be a local Whisper model
+# directory. ``base`` itself is a model name in both services.
+_DEEPGRAM_BASE_MODELS = frozenset(
+    f"base-{use}"
+    for use in (
+        "general",
+        "meeting",
+        "phonecall",
+        "finance",
+        "conversationalai",
+        "voicemail",
+        "video",
+    )
+)
+
 
 def stt_model_owner(name: str) -> str | None:
     """The service a model name clearly belongs to, or ``None`` if unclear.
 
-    ``base`` is unclear: Deepgram and Whisper both have a model of that name.
-    ``base.en`` is Whisper's, and ``base-meeting`` and the like are Deepgram's.
+    A path or Hugging Face id is always Whisper's: Deepgram names have no ``/``.
     """
     lowered = name.lower()
-    if lowered.startswith(("nova", "flux", "enhanced", "base-")):
-        return "deepgram"
     if "/" in lowered or lowered.startswith(
         ("tiny", "base.", "small", "medium", "large", "distil", "turbo")
     ):
         return "whisper"
+    if lowered in _DEEPGRAM_BASE_MODELS or lowered.startswith(
+        ("nova", "flux", "enhanced")
+    ):
+        return "deepgram"
     return None
+
+
+def stt_model_name(table: Any) -> str:
+    """``table["model"]`` from config.toml, or ``""`` unless it is a string."""
+    value = table.get("model") if isinstance(table, dict) else None
+    return value.strip() if isinstance(value, str) else ""
 
 
 def file_stt_model(stt: dict[str, Any], service: str) -> str:
@@ -261,11 +283,10 @@ def file_stt_model(stt: dict[str, Any], service: str) -> str:
     name belongs to a different one. ``onoats init`` uses this too, to move the
     shared key into its service's table.
     """
-    table = stt.get(service)
-    own = table.get("model") if isinstance(table, dict) else None
-    if isinstance(own, str) and own.strip():
-        return own.strip()
-    shared = str(stt.get("model") or "").strip()
+    own = stt_model_name(stt.get(service))
+    if own:
+        return own
+    shared = stt_model_name(stt)
     return shared if stt_model_owner(shared) in (None, service) else ""
 
 

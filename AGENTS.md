@@ -496,9 +496,18 @@ which would hand the abandoned task more turns — and the process hard-exits.
 - **Each STT service has its own model.** `OnoatsConfig.stt_model` resolves
   `STT_MODEL` > `[stt.<service>].model` > the older shared `[stt].model` > default
   (`DEEPGRAM_DEFAULT_MODEL` for Deepgram). The menu bar writes only
-  `[stt].service`, so `config.file_stt_model` skips a shared name that belongs to
-  another service (`stt_model_owner`). `onoats init` uses the same helpers to move
-  the shared key into a table. Do not read `[stt].model` directly.
+  `[stt].service`, so `onoats.config.file_stt_model` skips a shared name that
+  belongs to another service (`onoats.config.stt_model_owner`). `onoats init` uses
+  the same helpers to move the shared key into one table: its owner's, else the
+  previously selected service's. A model that is not a string is unset. Do not
+  read `[stt].model` directly. Pinned by `tests/test_config.py` and
+  `tests/test_init.py`.
+- **The Deepgram key is masked in every log sink.** The SDK puts the request
+  headers, key included, in its connection errors, and pipecat logs those errors.
+  `runtime._keep_out_of_logs` sets loguru's one global patcher before the service
+  is built. `logger.configure(patcher=...)` anywhere else would replace it. It also
+  renders tracebacks itself, without loguru's local variable values. Pinned by
+  `tests/test_stt_config_wiring.py`.
 - **One immutable recorder configuration per Start.** Both entrypoints capture
   `RecorderSessionConfig` once after the instance lock and initial config read.
   STT construction for both arms, banner/display text, telemetry, diarization

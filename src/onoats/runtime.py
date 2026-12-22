@@ -29,6 +29,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1526,6 +1527,20 @@ _DEEPGRAM_KEYWORD_LIMIT = 100
 _DEEPGRAM_LANGUAGE_CODE = re.compile(r"multi|[a-z]{2,3}(-[a-z0-9]+)*", re.IGNORECASE)
 
 
+def _is_deepgram_language(language: str) -> bool:
+    """Whether ``language`` is ``multi`` or a code whose language exists.
+
+    Only the language is checked, not its region or script. ``taq`` is added
+    because Deepgram has it and pipecat's ``Language`` enum does not.
+    """
+    from pipecat.transcriptions.language import Language
+
+    if not _DEEPGRAM_LANGUAGE_CODE.fullmatch(language):
+        return False
+    known = {str(code.value).partition("-")[0].lower() for code in Language}
+    return language.partition("-")[0].lower() in known | {"multi", "taq"}
+
+
 def _deepgram_settings(model: str, language: str | None, vocabulary: list[str]) -> dict:
     """Map onoats's STT settings to Deepgram ``Settings`` keyword arguments.
 
@@ -1533,18 +1548,19 @@ def _deepgram_settings(model: str, language: str | None, vocabulary: list[str]) 
     goes to ``keyterm`` on Nova-3 and to ``keywords`` on older models: each
     model family supports only its own field. ``language=None`` (``auto``) is
     ``multi`` where the model supports it, else pipecat's English default. A
-    language that is not a code also gets English, with a WARNING.
+    language that is not a known code also gets English, with a WARNING.
     """
     settings: dict = {"model": model}
     effective_model = model.lower()
 
-    if language and _DEEPGRAM_LANGUAGE_CODE.fullmatch(language):
+    if language and _is_deepgram_language(language):
         primary, dash, region = language.partition("-")
         settings["language"] = primary.lower() + dash + region
     elif language:
+        # The value is left out: it can be a secret pasted into the wrong setting.
         logger.warning(
-            f"STT: Deepgram needs a language code such as 'de', not {language!r}; "
-            "using English. Set [stt].language to a code."
+            "STT: Deepgram needs a known language code such as 'de'; using "
+            "English. Set STT_LANGUAGE or [stt].language to a code."
         )
     elif effective_model in _DEEPGRAM_MULTI_MODELS:
         settings["language"] = "multi"
@@ -1572,6 +1588,31 @@ def _deepgram_settings(model: str, language: str | None, vocabulary: list[str]) 
         if terms:
             settings[field] = terms
     return settings
+
+
+_log_secrets: set[str] = set()
+
+
+def _mask_log_secrets(record: dict) -> None:
+    """Loguru patcher: remove ``_log_secrets`` from a record, for every sink."""
+    if record["exception"] is not None:
+        # Rendered here because sinks format it later, out of the patcher's
+        # reach, and loguru's own format prints local variables such as headers.
+        trace = "".join(traceback.format_exception(*record["exception"]))
+        record["message"] += "\n" + trace.rstrip()
+        record["exception"] = None
+    for secret in _log_secrets:
+        record["message"] = record["message"].replace(secret, "[REDACTED]")
+
+
+def _keep_out_of_logs(secret: str) -> None:
+    """Mask ``secret`` in everything logged from now on, by any library.
+
+    When Deepgram refuses a connection, its SDK's error holds the request headers,
+    API key included, and pipecat logs that error.
+    """
+    _log_secrets.add(secret)
+    logger.configure(patcher=_mask_log_secrets)
 
 
 # Canonical set of STT_SERVICE values dispatched by _create_stt_service below
@@ -1837,6 +1878,7 @@ async def _create_stt_service(
             validate=looks_like_bearer_token,
             hint="Get one at https://console.deepgram.com",
         )
+        _keep_out_of_logs(api_key)
         dg_settings = _deepgram_settings(model_name, language, vocabulary)
         bias = dg_settings.get("keyterm") or dg_settings.get("keywords") or []
         logger.info(

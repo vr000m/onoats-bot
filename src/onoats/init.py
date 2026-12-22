@@ -49,6 +49,7 @@ from onoats.config import (
     parse_diarization_value,
     parse_idle_remint_sec,
     secrets_env_path,
+    stt_model_name,
     stt_model_owner,
 )
 
@@ -181,10 +182,11 @@ def _pick_devices_interactive(
 def _carried_stt_models(existing: dict) -> dict[str, str]:
     """Each service's model from the config FILE, keyed by service.
 
-    A shared `[stt].model` whose name fits several services goes only to the
-    selected one (Whisper when that one takes no model).
+    A shared `[stt].model` goes to one service only: the one its name clearly
+    belongs to, else the one selected in the file (Whisper when that one takes no
+    model).
     """
-    shared = str(existing.get("model") or "").strip()
+    shared = stt_model_name(existing)
     selected = str(existing.get("service") or _LOCAL_WHISPER).strip().lower()
     if selected not in STT_MODEL_SERVICES:
         selected = _LOCAL_WHISPER
@@ -207,6 +209,7 @@ def _configure_stt_interactive(existing: dict) -> tuple[dict, dict]:
     )
     stt: dict = {}
     secrets: dict = {}
+    models = _carried_stt_models(existing)
     if local:
         use_ws = _confirm(
             "Use the local stt_server websocket (vs in-process Whisper-MLX)?",
@@ -225,7 +228,7 @@ def _configure_stt_interactive(existing: dict) -> tuple[dict, dict]:
             stt["service"] = _LOCAL_WHISPER
             model = _prompt(
                 "Whisper model (blank = large-v3-turbo on MLX / base on CPU)",
-                file_stt_model(existing, _LOCAL_WHISPER),
+                models.get(_LOCAL_WHISPER),
             )
             if model:
                 stt[_LOCAL_WHISPER] = {"model": model}
@@ -240,7 +243,7 @@ def _configure_stt_interactive(existing: dict) -> tuple[dict, dict]:
         stt["service"] = _HOSTED_DEEPGRAM
         model = _prompt(
             f"Deepgram model (blank = {DEEPGRAM_DEFAULT_MODEL})",
-            file_stt_model(existing, _HOSTED_DEEPGRAM),
+            models.get(_HOSTED_DEEPGRAM),
         )
         if model:
             stt[_HOSTED_DEEPGRAM] = {"model": model}
@@ -830,16 +833,20 @@ def main(argv: list[str] | None = None) -> int:
         stt, secrets = _configure_stt_interactive(existing_stt)
     else:
         # Normalised like `OnoatsConfig.stt_service`, which accepts "Deepgram".
-        service = _normalize_stt_flag(args.stt) or (
+        flag_service = _normalize_stt_flag(args.stt)
+        service = flag_service or (
             str(existing_stt.get("service") or _LOCAL_WHISPER).strip().lower()
         )
         stt = {"service": service}
         if args.stt_model:
-            if service in STT_MODEL_SERVICES:
-                stt[service] = {"model": args.stt_model}
+            # STT_SERVICE can make another service run than the file names. The
+            # model follows it; the service written to the file does not.
+            runs = flag_service or existing.stt_service
+            if runs in STT_MODEL_SERVICES:
+                stt[runs] = {"model": args.stt_model}
             else:
                 print(
-                    f"  note: ignoring --stt-model: the {service} server picks "
+                    f"  note: ignoring --stt-model: the {runs} server picks "
                     "its own model."
                 )
         ws_socket = args.ws_socket or existing_stt.get("ws_socket")

@@ -349,3 +349,50 @@ def test_stt_model_is_resolved_per_service(monkeypatch, stt, env, expected):
     if env:
         monkeypatch.setenv("STT_MODEL", env)
     assert OnoatsConfig(raw={"stt": stt}).stt_model == expected
+
+
+@pytest.mark.parametrize(
+    ("shared", "deepgram", "whisper"),
+    [
+        # Each service's model when only the older shared key is set.
+        (None, "nova-3-general", ""),
+        ("  ", "nova-3-general", ""),
+        # Deepgram's names, any case.
+        ("nova-2", "nova-2", ""),
+        ("Enhanced-Phonecall", "Enhanced-Phonecall", ""),
+        ("base-general", "base-general", ""),
+        ("base-meeting", "base-meeting", ""),
+        ("base-phonecall", "base-phonecall", ""),
+        ("base-finance", "base-finance", ""),
+        ("base-conversationalai", "base-conversationalai", ""),
+        ("base-voicemail", "base-voicemail", ""),
+        ("base-video", "base-video", ""),
+        # Whisper's names and any path, even one that starts like Deepgram's.
+        ("large-v3", "nova-3-general", "large-v3"),
+        ("base.en", "nova-3-general", "base.en"),
+        ("./base-ct2", "nova-3-general", "./base-ct2"),
+        ("nova-lab/whisper-ct2", "nova-3-general", "nova-lab/whisper-ct2"),
+        # Unclear: `base-ct2` can be a local Whisper model directory.
+        ("base", "base", "base"),
+        ("base-ct2", "base-ct2", "base-ct2"),
+        # Not a string: unset, never its Python spelling.
+        (["nova-3"], "nova-3-general", ""),
+        ({"a": "nova-3"}, "nova-3-general", ""),
+        (3, "nova-3-general", ""),
+        (True, "nova-3-general", ""),
+    ],
+    ids=repr,
+)
+def test_shared_stt_model_reaches_only_a_service_it_fits(
+    monkeypatch, shared, deepgram, whisper
+):
+    for var in ("STT_SERVICE", "STT_MODEL"):
+        monkeypatch.delenv(var, raising=False)
+    for service, expected in (("deepgram", deepgram), ("whisper", whisper)):
+        stt = {"service": service} | ({} if shared is None else {"model": shared})
+        assert OnoatsConfig(raw={"stt": stt}).stt_model == expected, service
+        # A malformed own table changes nothing; a good one always wins.
+        malformed = stt | {service: {"model": ["x"]}}
+        assert OnoatsConfig(raw={"stt": malformed}).stt_model == expected, service
+        own = stt | {service: {"model": "own"}}
+        assert OnoatsConfig(raw={"stt": own}).stt_model == "own", service

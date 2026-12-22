@@ -20,6 +20,7 @@ def _isolate_env(tmp_path, monkeypatch):
         "ONOATS_SPEAKER_THEM",
         "ONOATS_CATEGORIES",
         "STT_SERVICE",
+        "STT_MODEL",
         "DEEPGRAM_API_KEY",
     ):
         monkeypatch.delenv(var, raising=False)
@@ -1232,3 +1233,102 @@ def test_init_keeps_one_model_per_service(
         stt = _load_toml(path)["stt"]
         assert "model" not in stt
         assert {k: v for k, v in stt.items() if isinstance(v, dict)} == expected
+
+
+_SHARED_STT_MODELS = {
+    # TOML value: (table it moves to, or None for the previously selected one)
+    '"nova-2"': "deepgram",
+    '"base-meeting"': "deepgram",
+    '"large-v3"': "whisper",
+    '"nova-lab/whisper-ct2"': "whisper",
+    '"base"': None,
+    '"base-ct2"': None,
+    '["nova-3"]': "",  # malformed: unset, so it moves nowhere
+    "3": "",
+    "true": "",
+}
+
+
+@pytest.mark.parametrize("interactive", [False, True])
+@pytest.mark.parametrize("chosen", ["deepgram", "whisper"])
+@pytest.mark.parametrize("before", ["deepgram", "whisper", "websocket"])
+@pytest.mark.parametrize("shared", _SHARED_STT_MODELS)
+def test_init_moves_a_shared_model_to_exactly_one_table(
+    monkeypatch, shared, before, chosen, interactive
+):
+    """Same result whether the service is picked by flag or by accepting every
+    prompt's default, and rerunning never changes the running service's model."""
+    from onoats.config import config_toml_path, load_config
+
+    path = config_toml_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f'[stt]\nservice = "{before}"\nmodel = {shared}\n')
+    model_before = load_config().stt_model
+
+    _force_tty(monkeypatch, value=interactive)
+    if interactive:
+        _patch_devices(monkeypatch, [])
+        monkeypatch.setattr(
+            init_mod, "_pick_devices_interactive", lambda *a: (None, None)
+        )
+        answers = {
+            "Use LOCAL": "y" if chosen == "whisper" else "n",
+            "Use the local": "n",
+        }
+        monkeypatch.setattr(
+            "builtins.input",
+            lambda p="": next((v for k, v in answers.items() if p.startswith(k)), ""),
+        )
+        argv = []
+    else:
+        argv = ["--stt", chosen]
+    assert init_mod.main(["--no-preflight", *argv]) == 0
+
+    owner = _SHARED_STT_MODELS[shared]
+    if owner is None:
+        owner = before if before != "websocket" else "whisper"
+    stt = _load_toml(path)["stt"]
+    assert stt["service"] == chosen
+    assert "model" not in stt
+    tables = {k: v for k, v in stt.items() if isinstance(v, dict)}
+    assert tables == ({owner: {"model": shared.strip('"')}} if owner else {})
+    if chosen == before:
+        assert load_config().stt_model == model_before
+
+
+@pytest.mark.parametrize(
+    ("flag", "env", "file", "target"),
+    [
+        # --stt, else STT_SERVICE, else the file, else Whisper.
+        (None, None, None, "whisper"),
+        (None, None, "deepgram", "deepgram"),
+        (None, "deepgram", "whisper", "deepgram"),
+        (None, "Whisper", "deepgram", "whisper"),
+        (None, "deepgram", None, "deepgram"),
+        ("whisper", "deepgram", "deepgram", "whisper"),
+        ("hosted", "whisper", "whisper", "deepgram"),
+        (None, "websocket", "whisper", None),
+        ("websocket", "deepgram", "whisper", None),
+    ],
+)
+def test_init_stt_model_goes_to_the_service_that_will_run(
+    monkeypatch, capsys, flag, env, file, target
+):
+    from onoats.config import config_toml_path
+
+    path = config_toml_path()
+    if file:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f'[stt]\nservice = "{file}"\n')
+    if env:
+        monkeypatch.setenv("STT_SERVICE", env)
+    argv = ["--non-interactive", "--no-preflight", "--stt-model", "m"]
+    assert init_mod.main([*argv, *(["--stt", flag] if flag else [])]) == 0
+
+    stt = _load_toml(path)["stt"]
+    tables = {k: v for k, v in stt.items() if isinstance(v, dict)}
+    assert tables == ({target: {"model": "m"}} if target else {})
+    assert ("ignoring --stt-model" in capsys.readouterr().out) == (target is None)
+    # The environment's service is never written to the file.
+    flag_service = {"hosted": "deepgram"}.get(flag, flag)
+    assert stt["service"] == (flag_service or file or "whisper")
