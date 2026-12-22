@@ -88,9 +88,8 @@ name that is not clearly one service's, such as `base` or a custom name, applies
 both. Rerunning `onoats init` replaces the key with the two tables, giving each
 service the model it already uses, so an unclear name is written to both.
 
-`onoats init --stt-model` sets the model of the service that will run: `--stt`,
-else `STT_SERVICE`, else the one in the file. It is ignored for the websocket
-server.
+`onoats init --stt-model` sets the model of the service named by `--stt`, else by
+`STT_SERVICE`, else in the file. It is ignored for the websocket server.
 
 `[stt].language` defaults to `"en"` and applies to every backend. Use `"auto"`
 for detection on Whisper and websocket backends. Deepgram cannot detect the

@@ -374,26 +374,28 @@ def _extract_raw_section(text: str, section: str) -> str | None:
     file unreadable. A line inside a multi-line value leaves the text incomplete,
     so it does not end the section.
     """
-    lines = text.splitlines()
-    start = next(
-        (
-            i
-            for i, line in enumerate(lines)
-            if _section_header_name(line.strip()) == section
-        ),
-        None,
-    )
-    if start is None:
+
+    def is_toml(part: list[str]) -> bool:
+        try:
+            tomllib.loads("\n".join(part))
+        except tomllib.TOMLDecodeError:
+            return False
+        return True
+
+    lines = text.split("\n")
+    starts = [
+        i for i, x in enumerate(lines) if _section_header_name(x.strip()) == section
+    ]
+    if not starts:
         return None
+    # A look-alike inside an earlier multi-line value is not the section. When
+    # nothing fits, the file is broken before the section: take the first.
+    start = next((i for i in starts if is_toml(lines[:i])), starts[0])
     ends = [j for j in range(start + 1, len(lines)) if lines[j].lstrip()[:1] == "["]
     for end in [*ends, len(lines)]:
-        # The caller adds its own blank line after every section.
-        block = "\n".join(lines[start:end]).rstrip()
-        try:
-            tomllib.loads(block)
-        except tomllib.TOMLDecodeError:
-            continue
-        return block
+        if is_toml(lines[start:end]):
+            # The caller adds its own blank line after every section.
+            return "\n".join(lines[start:end]).rstrip()
     # Not TOML that can be copied: treat the section as absent.
     return None
 
@@ -666,8 +668,8 @@ def _build_parser() -> argparse.ArgumentParser:
         "--stt-model",
         default=None,
         help=(
-            "Model of the service that will run (non-interactive): --stt, else "
-            "STT_SERVICE, else the one in the file. Ignored for websocket, whose "
+            "Model to set (non-interactive), for the service named by --stt, else "
+            "by STT_SERVICE, else in the file. Ignored for websocket, whose "
             "server picks its own model."
         ),
     )
@@ -801,13 +803,13 @@ def main(argv: list[str] | None = None) -> int:
         # Normalised like `OnoatsConfig.stt_service`, which accepts "Deepgram".
         flag_service = _normalize_stt_flag(args.stt)
         service = flag_service or (
-            str(existing_stt.get("service") or _LOCAL_WHISPER).strip().lower()
+            str(existing_stt.get("service") or "").strip().lower() or _LOCAL_WHISPER
         )
         stt = {"service": service}
         if args.stt_model:
             # STT_SERVICE can make another service run than the file names. The
             # model follows it; the service written to the file does not.
-            runs = flag_service or existing.stt_service
+            runs = flag_service or existing.stt_service or _LOCAL_WHISPER
             if runs in STT_MODEL_SERVICES:
                 stt[runs] = {"model": args.stt_model}
             else:

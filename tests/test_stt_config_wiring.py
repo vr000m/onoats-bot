@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import os
 
+import re
+
 import pytest
 
 from onoats import runtime
@@ -916,6 +918,7 @@ def test_deepgram_auto_language(monkeypatch, model, expected):
         ("multi-US", None),
         ("de_DE", None),
         ("de-", None),
+        ("en-123456789", None),
         ("German", None),  # Whisper accepts names; Deepgram does not
         ("https://user:secret-example@host", None),
     ],
@@ -1037,7 +1040,8 @@ def _build_whisper(monkeypatch, *, mlx, language):
         service = asyncio.run(runtime._create_stt_service(config=cfg)).service
     finally:
         logger.remove(sink)
-    return service._settings.language, messages
+    ours = [m for m in messages if m.startswith("STT: ")]
+    return service._settings.language, ours
 
 
 @pytest.mark.parametrize("mlx", [True, False])
@@ -1051,8 +1055,13 @@ def _build_whisper(monkeypatch, *, mlx, language):
         ("auto", None, False),
         ("multi", None, False),
         ("Multi", None, False),
-        ("German", "German", False),
-        ("lao", "lao", False),
+        ("German", "de", False),
+        ("Haitian Creole", "ht", False),
+        ("lao", "lo", False),
+        ("de_DE", "de", False),
+        ("Deutsch", None, True),
+        ("qqqq", None, True),
+        ("https://user:secret@host", None, True),
         ("taq", None, True),
         ("kbd", None, True),
         ("zz-US", None, True),
@@ -1068,12 +1077,8 @@ def test_whisper_gets_a_language_it_has(monkeypatch, mlx, language, sent, warned
 
 def test_whisper_languages_match_the_installed_whisper():
     tokenizer = pytest.importorskip("mlx_whisper.tokenizer")
-    assert runtime._WHISPER_LANGUAGES == {*tokenizer.LANGUAGES, "lao"}
-    assert "lao" in tokenizer.TO_LANGUAGE_CODE
-    names = [
-        n for n in tokenizer.TO_LANGUAGE_CODE if runtime._LANGUAGE_CODE.fullmatch(n)
-    ]
-    assert names == ["lao"]
+    codes = {code: code for code in tokenizer.LANGUAGES}
+    assert runtime._WHISPER_LANGUAGES == codes | tokenizer.TO_LANGUAGE_CODE
 
 
 @pytest.mark.parametrize(
@@ -1104,6 +1109,24 @@ def test_every_model_with_known_languages_is_recognised_as_deepgrams():
     owners = {name: stt_model_owner(name) for name in runtime._DEEPGRAM_LANGUAGES}
     assert owners.pop("base") is None  # also a Whisper model
     assert set(owners.values()) == {"deepgram"}
+
+
+def test_every_recognised_deepgram_model_has_its_languages():
+    """The other direction, over every name the ownership pattern can spell."""
+    from onoats.config import _STT_MODEL_NAMES
+
+    families = ["nova", "nova-2", "nova-3", "enhanced", "base"]
+    pattern = _STT_MODEL_NAMES["deepgram"].pattern
+    options = {w for w in re.findall(r"[a-z]{2,}", pattern) if w not in families}
+    names = {f"{family}-{option}" for family in families for option in options}
+    names = {
+        n for n in names | set(families) if _STT_MODEL_NAMES["deepgram"].fullmatch(n)
+    }
+    assert len(names) == 32
+    listed = {n.removesuffix("-general") for n in names}
+    assert listed <= set(runtime._DEEPGRAM_LANGUAGES)
+    # Flux is deliberately absent: it takes the unknown-model path.
+    assert "flux-general-en" not in runtime._DEEPGRAM_LANGUAGES
 
 
 @pytest.fixture(autouse=True)

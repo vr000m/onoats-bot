@@ -792,16 +792,27 @@ def test_rerun_never_writes_a_model_table_twice(_isolate_env, monkeypatch, heade
         assert cfg["speakers"]["me"] == "Ann"
 
 
-def test_section_header_grammar_is_shared_by_start_and_end_scans():
-    """Round-5 finding 14: `_extract_raw_section`'s end-of-section scan and
-    `_section_header_name`'s start-of-section lookup used two regexes that
-    disagreed on the degenerate `[]` — the former required a non-empty
-    interior, the latter did not. One grammar now serves both."""
-    text = "[app]\nx = 1\n[]\n[stt]\ny = 2\n"
-    # The `[]` line ends the `[app]` section under both readings now.
-    assert init_mod._extract_raw_section(text, "app") == "[app]\nx = 1"
-    assert init_mod._section_header_name("[]") == ""
-    assert not hasattr(init_mod, "_SECTION_HEADER_RE")
+def test_extract_raw_section_skips_a_look_alike_inside_a_value():
+    example = '[notes]\nx = """\n[app] # example\nlaunch_at_login = false\n[y]\n"""\n'
+    real = "[app]\nlaunch_at_login = true"
+    got = init_mod._extract_raw_section(f"{example}{real}\n[stt]\n", "app")
+    assert got == real
+    # A file that is broken earlier still keeps its section.
+    assert init_mod._extract_raw_section(f"x =\n{real}\n[stt]\n", "app") == real
+
+
+def test_init_replaces_a_blank_service_with_whisper(_isolate_env, monkeypatch):
+    from onoats.config import config_toml_path
+
+    path = config_toml_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('[stt]\nservice = "   "\n')
+    argv = ["--non-interactive", "--no-preflight", "--stt-model", "tiny"]
+    assert init_mod.main(argv) == 0
+    assert _load_toml(path)["stt"] == {
+        "service": "whisper",
+        "whisper": {"model": "tiny"},
+    }
 
 
 # ---------------------------------------------------------------------------

@@ -1515,34 +1515,53 @@ def _resolve_stt_language(cfg) -> str | None:
     return None if raw.lower() in detect else raw
 
 
-# Every language Whisper has, plus "lao", the one name that looks like a code.
-_WHISPER_LANGUAGES = frozenset(
-    (
-        "af am ar as az ba be bg bn bo br bs ca cs cy da de el en es et eu fa fi fo fr "
-        "gl gu ha haw he hi hr ht hu hy id is it ja jw ka kk km kn ko la lb ln lo lt lv "
-        "mg mi mk ml mn mr ms mt my ne nl nn no oc pa pl ps pt ro ru sa sd si sk sl sn "
-        "so sq sr su sv sw ta te tg th tk tl tr tt uk ur uz vi yi yo yue zh lao"
-    ).split()
-)
+# Every language Whisper has: its code, then the names Whisper also uses for it.
+_WHISPER_LANGUAGES = {
+    spelling: entry.split(" ", 1)[0]
+    for entry in (
+        "af afrikaans; am amharic; ar arabic; as assamese; az azerbaijani; ba "
+        "bashkir; be belarusian; bg bulgarian; bn bengali; bo tibetan; br breton; bs "
+        "bosnian; ca catalan, valencian; cs czech; cy welsh; da danish; de german; el "
+        "greek; en english; es spanish, castilian; et estonian; eu basque; fa "
+        "persian; fi finnish; fo faroese; fr french; gl galician; gu gujarati; ha "
+        "hausa; haw hawaiian; he hebrew; hi hindi; hr croatian; ht haitian creole, "
+        "haitian; hu hungarian; hy armenian; id indonesian; is icelandic; it italian; "
+        "ja japanese; jw javanese; ka georgian; kk kazakh; km khmer; kn kannada; ko "
+        "korean; la latin; lb luxembourgish, letzeburgesch; ln lingala; lo lao; lt "
+        "lithuanian; lv latvian; mg malagasy; mi maori; mk macedonian; ml malayalam; "
+        "mn mongolian; mr marathi; ms malay; mt maltese; my myanmar, burmese; ne "
+        "nepali; nl dutch, flemish; nn nynorsk; no norwegian; oc occitan; pa punjabi, "
+        "panjabi; pl polish; ps pashto, pushto; pt portuguese; ro romanian, "
+        "moldavian, moldovan; ru russian; sa sanskrit; sd sindhi; si sinhala, "
+        "sinhalese; sk slovak; sl slovenian; sn shona; so somali; sq albanian; sr "
+        "serbian; su sundanese; sv swedish; sw swahili; ta tamil; te telugu; tg "
+        "tajik; th thai; tk turkmen; tl tagalog; tr turkish; tt tatar; uk ukrainian; "
+        "ur urdu; uz uzbek; vi vietnamese; yi yiddish; yo yoruba; yue cantonese; zh "
+        "chinese, mandarin"
+    ).split("; ")
+    for spelling in (entry.split(" ", 1)[0], *entry.split(" ", 1)[1].split(", "))
+}
 
 
 def _whisper_language(language: str | None) -> str | None:
-    """``language`` as local Whisper takes it, which has no regions or scripts.
+    """``language`` as a code local Whisper has, or ``None`` to detect it.
 
-    Whisper fails every segment in a language it does not have, and the services
-    share one ``[stt].language``, so a code only Deepgram has is detected instead,
-    with a WARNING. Names such as "German" pass through.
+    Whisper fails every segment in anything else, and the services share one
+    ``[stt].language``, so a value it does not have is detected, with a WARNING.
+    Whisper has no regions or scripts: ``zh-Hant`` is ``zh``.
     """
-    if language is None or not _LANGUAGE_CODE.fullmatch(language):
-        return language
-    code = language.lower().partition("-")[0]
-    if code in _WHISPER_LANGUAGES:
-        return code
-    logger.warning(
-        "STT: Whisper does not have the configured language; detecting it "
-        "instead. Set STT_LANGUAGE or [stt].language to one it has."
+    if language is None:
+        return None
+    text = language.lower()
+    code = _WHISPER_LANGUAGES.get(text) or _WHISPER_LANGUAGES.get(
+        re.split("[-_]", text)[0]
     )
-    return None
+    if code is None:
+        logger.warning(
+            "STT: Whisper does not have the configured language; detecting it "
+            "instead. Set STT_LANGUAGE or [stt].language to one it has."
+        )
+    return code
 
 
 # The languages Deepgram lists for each streaming model, without regions, from
@@ -1590,7 +1609,9 @@ _DEEPGRAM_KEYTERM_TOKEN_LIMIT = 500
 _DEEPGRAM_KEYWORD_LIMIT = 100
 # Deepgram takes codes ("de", "pt-BR", "multi"). Whisper also takes names
 # ("German"), and the services share one ``[stt].language``.
-_LANGUAGE_CODE = re.compile(r"multi|[a-z]{2,3}(-[a-z0-9]+)*", re.IGNORECASE)
+_DEEPGRAM_LANGUAGE_CODE = re.compile(
+    r"multi|[a-z]{2,3}(-[a-z0-9]{1,8})*", re.IGNORECASE
+)
 
 
 def _deepgram_settings(model: str, language: str | None, vocabulary: list[str]) -> dict:
@@ -1609,7 +1630,7 @@ def _deepgram_settings(model: str, language: str | None, vocabulary: list[str]) 
 
     if language:
         primary, dash, region = language.partition("-")
-        if _LANGUAGE_CODE.fullmatch(language) and primary.lower() in (
+        if _DEEPGRAM_LANGUAGE_CODE.fullmatch(language) and primary.lower() in (
             listed or _DEEPGRAM_ANY_LANGUAGE
         ):
             settings["language"] = primary.lower() + dash + region

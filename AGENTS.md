@@ -511,7 +511,7 @@ which would hand the abandoned task more turns — and the process hard-exits.
   `Language` enum is not a check: it lacks languages Deepgram has. The services share
   one `[stt].language`, so a value only Deepgram takes must not reach the others:
   `_resolve_stt_language` turns `multi` into detection for them, and
-  `_whisper_language` keeps local Whisper to `_WHISPER_LANGUAGES`. Pinned by
+  `_whisper_language` gives local Whisper a code from `_WHISPER_LANGUAGES` or none. Pinned by
   `tests/test_stt_config_wiring.py`.
 - **The Deepgram key is masked in every log sink.** The SDK puts the request
   headers, key included, in its connection errors, and pipecat logs those errors.
