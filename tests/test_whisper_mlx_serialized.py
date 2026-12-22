@@ -129,11 +129,12 @@ def test_repeating_it_does_not_wrap_twice(fake_mlx):
 
 
 def test_a_failed_decode_releases_the_lock(fake_mlx):
-    module, _ = fake_mlx
+    module, decoder = fake_mlx
     serialize_mlx_whisper()
     with pytest.raises(ValueError, match="bad audio"):
         module.transcribe(None)
     _call_from_threads(module, 1)
+    assert decoder.calls == 2  # a stuck lock ends the thread without a decode
 
 
 def test_the_recorders_two_services_never_decode_together(fake_mlx):
