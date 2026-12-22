@@ -170,7 +170,7 @@ async def run_onoats(
 
     from pipecat.audio.vad.silero import SileroVADAnalyzer
     from pipecat.pipeline.runner import PipelineRunner
-    from pipecat.pipeline.task import PipelineParams
+    from pipecat.pipeline.task import PipelineParams, PipelineTask
     from pipecat.processors.audio.vad_processor import VADProcessor
     from pipecat.transports.local.audio import (
         LocalAudioTransport,
@@ -180,7 +180,6 @@ async def run_onoats(
     from onoats.config.audio_devices import select_input_device
     from onoats.processors.silence_detector import SilenceDetector
     from onoats.processors.transcript_buffer import TranscriptBuffer
-    from onoats.recorder_task import RecorderPipelineTask
 
     # ----------------------------------------------------------------
     # Step 2: Select audio device (input only — silent recorder)
@@ -301,7 +300,7 @@ async def run_onoats(
         transport, vad_processor, stt, transcript_buffer, silence_detector
     )
 
-    task = RecorderPipelineTask(
+    task = PipelineTask(
         pipeline,
         params=PipelineParams(
             enable_metrics=True,

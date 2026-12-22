@@ -345,17 +345,13 @@ def _env_float(
 #
 #   2. CANCEL (fallback) — if the drain stalls past its timeout, or a second
 #      Ctrl+C forces exit, hard-cancel with ``task.cancel()`` (a CancelFrame).
-#      pipecat pushes nothing past an EndFrame that has not reached the pipeline
-#      end, so here the CancelFrame waits behind it and an in-flight ``run_stt``
-#      is NOT cancelled. The recorder's task (``onoats.recorder_task``) therefore
-#      tells MLX Whisper itself to start no further decode; the other STT services
-#      go on through what they have queued. With no EndFrame ahead of it (a
-#      fatal ErrorFrame) the CancelFrame does abort in-flight STT, and pipecat
-#      waits up to ``cancel_timeout_secs`` for it to reach the pipeline end; the
-#      local-audio transport tends to block it, so this is capped at
-#      SHUTDOWN_CANCEL_TIMEOUT_SEC instead of pipecat's 20s default to avoid a
-#      hung-feeling exit. Either way this fallback is best-effort teardown, not
-#      a transcript-preserving path.
+#      pipecat then waits up to ``cancel_timeout_secs`` for that frame to reach
+#      the pipeline end; the local-audio transport tends to block it, so this is
+#      capped at SHUTDOWN_CANCEL_TIMEOUT_SEC instead of pipecat's 20s default to
+#      avoid a hung-feeling exit. pipecat holds a CancelFrame behind an EndFrame
+#      that is still draining, so segments already queued may still be transcribed;
+#      with no EndFrame ahead (a fatal ErrorFrame) it aborts in-flight STT. Either
+#      way this is best-effort teardown, not a transcript-preserving path.
 #
 # Both are env-only operator escape hatches (no config.toml [tuning] key), read
 # raw from the environment without loading config. (The silence timeout and the
@@ -447,11 +443,10 @@ async def stop_pipeline_for_shutdown(
     pending) returns promptly.
 
     Phase 2 (fallback): if the drain stalls past its timeout or is force-exited,
-    hard-cancel with ``task.cancel()``. The CancelFrame waits behind the EndFrame
-    from phase 1, so a decode that is already running can still end and deliver its
-    text. With MLX Whisper, ``RecorderPipelineTask`` drops the segments waiting for
-    their turn; the other queueing services (websocket, CPU Whisper) still work
-    through theirs. Best-effort teardown only.
+    hard-cancel with ``task.cancel()`` (a CancelFrame, internally capped at the
+    task's ``cancel_timeout_secs`` = SHUTDOWN_CANCEL_TIMEOUT_SEC). It waits behind
+    the unfinished EndFrame, so queued segments may still be transcribed, but
+    nothing guarantees it: best-effort teardown only.
 
     The caller flushes (rotates the buffer into pending/) AFTER this returns —
     in the drained case that flush captures the final segment.
@@ -2022,9 +2017,12 @@ async def _create_stt_service(
     # Default: Whisper (MLX on Apple Silicon, CPU otherwise). The MLX import
     # lives inside this branch so the off-mac baseline never imports it.
     if _mlx_available():
-        from pipecat.services.whisper.stt import MLXModel
+        from pipecat.services.whisper.stt import MLXModel, WhisperSTTServiceMLX
 
-        from onoats.stt.whisper_mlx import SerialWhisperSTTServiceMLX
+        from onoats.stt.whisper_mlx import serialize_mlx_whisper
+
+        # Mic and system audio each get a service; MLX cannot decode both at once.
+        serialize_mlx_whisper()
 
         mlx_key = _MLX_MODEL_MAP.get(
             model_name or "large-v3-turbo", "LARGE_V3_TURBO"
@@ -2043,8 +2041,8 @@ async def _create_stt_service(
         # language=None reaches mlx_whisper.transcribe unchanged, which then
         # auto-detects per segment.
         return SttServiceResult(
-            SerialWhisperSTTServiceMLX(
-                settings=SerialWhisperSTTServiceMLX.Settings(
+            WhisperSTTServiceMLX(
+                settings=WhisperSTTServiceMLX.Settings(
                     model=mlx_model.value, language=language
                 )
             )

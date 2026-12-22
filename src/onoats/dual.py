@@ -453,13 +453,12 @@ async def run_onoats_dual(
 ) -> int:
     from pipecat.audio.vad.silero import SileroVADAnalyzer
     from pipecat.pipeline.runner import PipelineRunner
-    from pipecat.pipeline.task import PipelineParams
+    from pipecat.pipeline.task import PipelineParams, PipelineTask
     from pipecat.processors.audio.vad_processor import VADProcessor
 
     from onoats._vendor.store import onoats_data_dir
     from onoats.processors.dual_silence_detector import DualSilenceDetector
     from onoats.processors.transcript_buffer import TranscriptBuffer
-    from onoats.recorder_task import RecorderPipelineTask
 
     # One canonical derivation per session: the socket supervisor resolves the
     # data dir once and passes it in, so its failure stamps and the recorder's
@@ -743,7 +742,7 @@ async def run_onoats_dual(
         idle_remint_sec=cfg.diarization_idle_remint_sec,
     )
 
-    task = RecorderPipelineTask(
+    task = PipelineTask(
         pipeline,
         params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
         idle_timeout_secs=None,
@@ -961,7 +960,10 @@ async def run_onoats_dual(
         #      socket failure surfaces a CancelFrame (fatal ErrorFrame), not an
         #      EndFrame.
         # If a future processor pushes its own EndFrame/StopFrame outside the
-        # shutdown path, this inference breaks — revisit it then.
+        # shutdown path, this inference breaks — revisit it then. pipecat 1.3.0
+        # exposes no on_pipeline_error event or PipelineTask observer hook to read
+        # the fatal ErrorFrame directly; if a future version adds one, switch to
+        # observing the frame and drop this inference.
         ended_by_error = _pipeline_ended_by_error(shutdown_event, "Dual recorder")
     except BaseException as exc:
         ended_by_error = _pipeline_ended_by_error(
