@@ -304,3 +304,45 @@ def test_parse_diarization_value_distinguishes_absent_off_and_garbage():
     for garbage in ("maybe", "ture", 2, 1.0):
         with pytest.raises(ValueError):
             parse_diarization_value(garbage)
+
+
+@pytest.mark.parametrize(
+    ("stt", "env", "expected"),
+    [
+        # Each service has its own model, and a default when it has none.
+        ({"service": "deepgram"}, None, "nova-3-general"),
+        ({"service": "whisper"}, None, ""),
+        ({"service": "deepgram", "deepgram": {"model": "nova-2"}}, None, "nova-2"),
+        ({"service": "whisper", "deepgram": {"model": "nova-2"}}, None, ""),
+        # Its own table beats the older shared key; STT_MODEL beats both.
+        (
+            {"service": "deepgram", "model": "base", "deepgram": {"model": "nova-2"}},
+            None,
+            "nova-2",
+        ),
+        (
+            {"service": "deepgram", "deepgram": {"model": "nova-2"}},
+            "nova-3-medical",
+            "nova-3-medical",
+        ),
+        # The shared key still works, unless it names the other service's model.
+        ({"service": "deepgram", "model": "nova-2"}, None, "nova-2"),
+        ({"service": "deepgram", "model": "base"}, None, "base"),
+        ({"service": "deepgram", "model": "large-v3-turbo"}, None, "nova-3-general"),
+        ({"service": "whisper", "model": "nova-3"}, None, ""),
+        ({"service": "whisper", "model": "large-v3"}, None, "large-v3"),
+        # Malformed tables read as unset.
+        ({"service": "deepgram", "deepgram": "nova-2"}, None, "nova-3-general"),
+        (
+            {"service": "deepgram", "deepgram": {"model": 3}, "model": " "},
+            None,
+            "nova-3-general",
+        ),
+    ],
+)
+def test_stt_model_is_resolved_per_service(monkeypatch, stt, env, expected):
+    for var in ("STT_SERVICE", "STT_MODEL"):
+        monkeypatch.delenv(var, raising=False)
+    if env:
+        monkeypatch.setenv("STT_MODEL", env)
+    assert OnoatsConfig(raw={"stt": stt}).stt_model == expected

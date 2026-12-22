@@ -15,8 +15,9 @@ anything. A missing ``config.toml`` is not an error — sensible defaults apply.
 
     [storage]   data_dir = "..."                       # recorder data root (else XDG)
     [devices]   mic = "...", system = "..."           # by stable device name
-    [stt]       service = "...", model = "...", language = "en"|"auto"|<code>,
+    [stt]       service = "...", language = "en"|"auto"|<code>,
                 ws_socket/ws_host/ws_port/ws_uri = "..."
+    [stt.deepgram] / [stt.whisper]   model = "..."     # one model per service
     [speakers]  me = "Me", them = "Them"               # RENDER-ONLY display labels
     [categories] set = ["uncategorized", ...]
     [tuning]    silence_timeout_sec / segment_hint_threshold / audio_heartbeat_sec
@@ -191,7 +192,7 @@ def secrets_env_path() -> Path:
 
 _DEFAULTS: dict[str, dict[str, Any]] = {
     "audio": {"source": "portaudio"},
-    "stt": {"service": "whisper", "model": "", "language": "en"},
+    "stt": {"service": "whisper", "language": "en"},
     "speakers": {"me": "Me", "them": "Them"},
     "categories": {"set": ["uncategorized"]},
     "tuning": {
@@ -227,6 +228,44 @@ def _env_or(env_name: str, file_value: Any) -> Any:
 def _source_of(env_name: str, file_value: Any) -> str:
     """Provenance label for the value :func:`_env_or` would return."""
     return _env_or_with_source(env_name, file_value)[1]
+
+
+#: The services that pick their own model. The websocket server pins its own.
+STT_MODEL_SERVICES = ("deepgram", "whisper")
+
+#: Sent explicitly so a pipecat update cannot change the model.
+DEEPGRAM_DEFAULT_MODEL = "nova-3-general"
+
+
+def stt_model_owner(name: str) -> str | None:
+    """The service a model name clearly belongs to, or ``None`` if unclear.
+
+    ``base`` is unclear: Deepgram and Whisper both have a model of that name.
+    """
+    lowered = name.lower()
+    if lowered.startswith(("nova", "flux", "enhanced")):
+        return "deepgram"
+    if "/" in lowered or lowered.startswith(
+        ("tiny", "small", "medium", "large", "distil")
+    ):
+        return "whisper"
+    return None
+
+
+def file_stt_model(stt: dict[str, Any], service: str) -> str:
+    """``service``'s model in a config.toml ``[stt]`` table, or ``""``.
+
+    ``[stt.<service>].model`` wins. The older ``[stt].model`` is shared by every
+    service, and the menu bar changes only ``service``, so it is skipped when its
+    name belongs to a different one. ``onoats init`` uses this too, to move the
+    shared key into its service's table.
+    """
+    table = stt.get(service)
+    own = table.get("model") if isinstance(table, dict) else None
+    if isinstance(own, str) and own.strip():
+        return own.strip()
+    shared = str(stt.get("model") or "").strip()
+    return shared if stt_model_owner(shared) in (None, service) else ""
 
 
 #: Unrecognised ``diarization`` values already warned about (warn-once dedupe).
@@ -339,10 +378,16 @@ class OnoatsConfig:
 
     @property
     def stt_model(self) -> str:
-        return str(
-            _env_or("STT_MODEL", self.raw.get("stt", {}).get("model"))
-            or _DEFAULTS["stt"]["model"]
-        ).strip()
+        """Model for the selected service; ``""`` means that backend's default.
+
+        env ``STT_MODEL`` > ``[stt.<service>].model`` > ``[stt].model`` (shared,
+        see :func:`file_stt_model`) > built-in default.
+        """
+        service = self.stt_service
+        model = _env_or("STT_MODEL", file_stt_model(self.raw.get("stt", {}), service))
+        if not model and service == "deepgram":
+            return DEEPGRAM_DEFAULT_MODEL
+        return str(model or "").strip()
 
     @property
     def stt_language(self) -> str:

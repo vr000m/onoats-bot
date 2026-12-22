@@ -14,8 +14,9 @@ The main configuration contains:
 - `[storage]`: `data_dir`;
 - `[devices]`: PortAudio device names;
 - `[audio]`: capture source and manual socket paths;
-- `[stt]`: service, model, language, websocket endpoint, launchd label, and
+- `[stt]`: service, language, websocket endpoint, launchd label, and
   diarization;
+- `[stt.deepgram]` and `[stt.whisper]`: the model for each service;
 - `[speakers]`: render-time display labels;
 - `[categories]`: allowed and default categories;
 - `[tuning]`: recorder timing and buffering values; and
@@ -61,6 +62,28 @@ behaviour.
 - `websocket`: local `pipecat-local-stt-server`;
 - `deepgram`: hosted Deepgram; and
 - `whisper`: local Whisper-MLX on Apple Silicon.
+
+The menu bar's speech-to-text picker changes only the service. Deepgram and
+Whisper each keep their own model, so switching between them is safe:
+
+~~~toml
+[stt]
+service = "deepgram"
+
+[stt.deepgram]
+model = "nova-3-general"
+
+[stt.whisper]
+model = "large-v3-turbo"
+~~~
+
+Both tables are optional, and the values above are the defaults (Whisper on a
+CPU defaults to `base`). `STT_MODEL` overrides the selected service's model. The
+websocket server picks its own model.
+
+An older `[stt].model` still works for a service without its own table. It is
+ignored when the name clearly belongs to the other service, such as a Nova model
+with Whisper selected. Rerunning `onoats init` moves it into the right table.
 
 `[stt].language` defaults to `"en"` and applies to every backend. Use `"auto"`
 for detection on Whisper and websocket backends. Deepgram cannot detect the

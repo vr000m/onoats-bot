@@ -493,6 +493,12 @@ which would hand the abandoned task more turns — and the process hard-exits.
   heartbeat). Pinned by `tests/test_tuning_config.py` and
   `tests/test_init.py`.
 
+- **Each STT service has its own model.** `OnoatsConfig.stt_model` resolves
+  `STT_MODEL` > `[stt.<service>].model` > the older shared `[stt].model` > default
+  (`DEEPGRAM_DEFAULT_MODEL` for Deepgram). The menu bar writes only
+  `[stt].service`, so `config.file_stt_model` skips a shared name that belongs to
+  another service (`stt_model_owner`). `onoats init` uses the same helpers to move
+  the shared key into a table. Do not read `[stt].model` directly.
 - **One immutable recorder configuration per Start.** Both entrypoints capture
   `RecorderSessionConfig` once after the instance lock and initial config read.
   STT construction for both arms, banner/display text, telemetry, diarization

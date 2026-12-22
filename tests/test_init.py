@@ -1169,3 +1169,60 @@ def test_init_rerun_does_not_copy_the_hint_threshold_from_the_environment(monkey
     monkeypatch.setenv("SEGMENT_HINT_THRESHOLD", "5")
     existing = OnoatsConfig(raw={"tuning": {"segment_hint_threshold": 45}})
     assert init_mod._file_segment_hint_threshold(existing) == 45.0
+
+
+@pytest.mark.parametrize(
+    ("before", "argv", "expected"),
+    [
+        # The older shared key moves to its service's table.
+        (
+            {"service": "deepgram", "model": "nova-2"},
+            [],
+            {"deepgram": {"model": "nova-2"}},
+        ),
+        # Even when the menu bar has since switched service.
+        (
+            {"service": "deepgram", "model": "large-v3"},
+            [],
+            {"whisper": {"model": "large-v3"}},
+        ),
+        # A name both services have goes only to the selected one.
+        ({"service": "whisper", "model": "base"}, [], {"whisper": {"model": "base"}}),
+        (
+            {"service": "websocket", "model": "base"},
+            [],
+            {"whisper": {"model": "base"}},
+        ),
+        # Changing service or one model keeps the other service's model.
+        (
+            {
+                "service": "whisper",
+                "deepgram": {"model": "nova-2"},
+                "whisper": {"model": "large-v3"},
+            },
+            ["--stt", "deepgram", "--stt-model", "nova-3-medical"],
+            {"deepgram": {"model": "nova-3-medical"}, "whisper": {"model": "large-v3"}},
+        ),
+        # The websocket server picks its own model.
+        ({"service": "websocket"}, ["--stt-model", "x"], {}),
+    ],
+)
+def test_init_keeps_one_model_per_service(
+    _isolate_env, monkeypatch, before, argv, expected
+):
+    from onoats.config import config_toml_path
+
+    path = config_toml_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = ["[stt]"] + [f'{k} = "{v}"' for k, v in before.items() if type(v) is str]
+    for k, v in before.items():
+        if isinstance(v, dict):
+            lines += [f"[stt.{k}]", f'model = "{v["model"]}"']
+    path.write_text("\n".join(lines) + "\n")
+    _force_tty(monkeypatch, value=False)
+
+    for _ in range(2):  # a second rerun changes nothing
+        assert init_mod.main(["--no-preflight", *argv]) == 0
+        stt = _load_toml(path)["stt"]
+        assert "model" not in stt
+        assert {k: v for k, v in stt.items() if isinstance(v, dict)} == expected

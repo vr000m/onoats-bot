@@ -1522,20 +1522,16 @@ _DEEPGRAM_KEYTERM_TOKEN_LIMIT = 500
 _DEEPGRAM_KEYWORD_LIMIT = 100
 
 
-def _deepgram_settings(
-    model: str | None, language: str | None, vocabulary: list[str]
-) -> dict:
+def _deepgram_settings(model: str, language: str | None, vocabulary: list[str]) -> dict:
     """Map onoats's STT settings to Deepgram ``Settings`` keyword arguments.
 
-    An omitted ``model`` leaves pipecat's default, a Nova-3 model. Vocabulary
+    ``model`` is always set: ``OnoatsConfig.stt_model`` owns the default. Vocabulary
     goes to ``keyterm`` on Nova-3 and to ``keywords`` on older models: each
     model family supports only its own field. ``language=None`` (``auto``) is
     ``multi`` where the model supports it, else pipecat's English default.
     """
-    settings: dict = {}
-    if model:
-        settings["model"] = model
-    effective_model = (model or "nova-3").lower()
+    settings: dict = {"model": model}
+    effective_model = model.lower()
 
     if language:
         settings["language"] = language
@@ -1833,7 +1829,7 @@ async def _create_stt_service(
         dg_settings = _deepgram_settings(model_name, language, vocabulary)
         bias = dg_settings.get("keyterm") or dg_settings.get("keywords") or []
         logger.info(
-            f"STT: deepgram (model={model_name or 'default'}, "
+            f"STT: deepgram (model={model_name}, "
             f"language={dg_settings.get('language', 'en')}, "
             f"vocabulary_bias={len(bias)} term(s))"
         )

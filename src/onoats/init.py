@@ -40,12 +40,16 @@ from pathlib import Path
 
 from onoats.config import (
     _DEFAULTS,
+    DEEPGRAM_DEFAULT_MODEL,
+    STT_MODEL_SERVICES,
     config_toml_path,
+    file_stt_model,
     load_config,
     normalize_launchd_label,
     parse_diarization_value,
     parse_idle_remint_sec,
     secrets_env_path,
+    stt_model_owner,
 )
 
 # --- STT backend identifiers written into config.toml [stt].service ---------
@@ -174,6 +178,26 @@ def _pick_devices_interactive(
     return mic, system
 
 
+def _carried_stt_models(existing: dict) -> dict[str, str]:
+    """Each service's model from the config FILE, keyed by service.
+
+    A shared `[stt].model` whose name fits several services goes only to the
+    selected one (Whisper when that one takes no model).
+    """
+    shared = str(existing.get("model") or "").strip()
+    selected = str(existing.get("service") or _LOCAL_WHISPER).strip().lower()
+    if selected not in STT_MODEL_SERVICES:
+        selected = _LOCAL_WHISPER
+    own_only = {k: v for k, v in existing.items() if k != "model"}
+    models = {}
+    for name in STT_MODEL_SERVICES:
+        takes_shared = (stt_model_owner(shared) or selected) == name
+        model = file_stt_model(existing if takes_shared else own_only, name)
+        if model:
+            models[name] = model
+    return models
+
+
 def _configure_stt_interactive(existing: dict) -> tuple[dict, dict]:
     """Interactive STT setup. Returns (stt_table, secrets_to_write)."""
     print("\n--- Speech-to-text ---")
@@ -201,10 +225,10 @@ def _configure_stt_interactive(existing: dict) -> tuple[dict, dict]:
             stt["service"] = _LOCAL_WHISPER
             model = _prompt(
                 "Whisper model (blank = large-v3-turbo on MLX / base on CPU)",
-                existing.get("model"),
+                file_stt_model(existing, _LOCAL_WHISPER),
             )
             if model:
-                stt["model"] = model
+                stt[_LOCAL_WHISPER] = {"model": model}
         # Every backend uses the language, but only the `local` branch prompts.
         lang = _prompt(
             "STT language (blank = en, 'auto' = detect)",
@@ -215,10 +239,11 @@ def _configure_stt_interactive(existing: dict) -> tuple[dict, dict]:
     else:
         stt["service"] = _HOSTED_DEEPGRAM
         model = _prompt(
-            "Deepgram model (blank = Deepgram default)", existing.get("model")
+            f"Deepgram model (blank = {DEEPGRAM_DEFAULT_MODEL})",
+            file_stt_model(existing, _HOSTED_DEEPGRAM),
         )
         if model:
-            stt["model"] = model
+            stt[_HOSTED_DEEPGRAM] = {"model": model}
         key = _prompt("Deepgram API key (stored 0600 in secrets.env)")
         if key:
             secrets["DEEPGRAM_API_KEY"] = key
@@ -442,8 +467,6 @@ def _render_config_toml(
     lines.append("")
     lines.append("[stt]")
     lines.append(f'service = "{_toml_escape(stt.get("service", "whisper"))}"')
-    if stt.get("model"):
-        lines.append(f'model = "{_toml_escape(stt["model"])}"')
     if stt.get("ws_socket"):
         lines.append(f'ws_socket = "{_toml_escape(stt["ws_socket"])}"')
     if stt.get("ws_host") and stt.get("ws_port"):
@@ -460,6 +483,11 @@ def _render_config_toml(
             f"diarization_idle_remint_sec = {stt['diarization_idle_remint_sec']!r}"
         )
     lines.append("")
+    for name in STT_MODEL_SERVICES:
+        if stt.get(name):
+            lines.append(f"[stt.{name}]")
+            lines.append(f'model = "{_toml_escape(stt[name]["model"])}"')
+            lines.append("")
     # `[app]` is Swift-only (the Python config reader never reads it), but it
     # still has to survive a regeneration — see the carry-over in `main()`,
     # which extracts it via `_extract_raw_section`. Preserved as the
@@ -805,9 +833,14 @@ def main(argv: list[str] | None = None) -> int:
             existing_stt.get("service") or _LOCAL_WHISPER
         )
         stt = {"service": service}
-        model = args.stt_model or existing_stt.get("model")
-        if model:
-            stt["model"] = model
+        if args.stt_model:
+            if service in STT_MODEL_SERVICES:
+                stt[service] = {"model": args.stt_model}
+            else:
+                print(
+                    f"  note: ignoring --stt-model: the {service} server picks "
+                    "its own model."
+                )
         ws_socket = args.ws_socket or existing_stt.get("ws_socket")
         if ws_socket:
             stt["ws_socket"] = ws_socket
@@ -816,6 +849,12 @@ def main(argv: list[str] | None = None) -> int:
             stt["language"] = language
         if args.deepgram_key:
             secrets["DEEPGRAM_API_KEY"] = args.deepgram_key
+
+    # Keep every service's model, not only the selected one's, so switching
+    # service and back loses nothing. This is also what moves the older shared
+    # `[stt].model` into a service's table.
+    for name, model in _carried_stt_models(existing_stt).items():
+        stt.setdefault(name, {"model": model})
 
     # Carry over config.toml keys `onoats init` never prompts for. The
     # renderer rebuilds the file from scratch out of the prompted field set

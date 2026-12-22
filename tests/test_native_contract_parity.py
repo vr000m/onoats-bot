@@ -475,6 +475,19 @@ def test_configstore_write_absent_section_appends_at_end():
     assert out == doc + '\n\n[storage]\ndata_dir = "/new"\n'
 
 
+@pytest.mark.parametrize("header", ["[stt]\n", '[stt]\nservice = "whisper"\n', ""])
+def test_configstore_service_write_leaves_the_model_tables_alone(header: str):
+    """The menu bar's service picker edits `[stt]` in a file that also has the
+    per-service model tables, whether or not `[stt]` and its key exist yet."""
+    tables = '[stt.deepgram]\nmodel = "nova-2"\n\n[stt.whisper]\nmodel = "small"\n'
+    out = _swift_write_value(header + tables, "stt", "service", "deepgram")
+    assert tomllib.loads(out)["stt"] == {
+        "service": "deepgram",
+        "deepgram": {"model": "nova-2"},
+        "whisper": {"model": "small"},
+    }
+
+
 def test_configstore_write_absent_key_inserts_after_header():
     """Section exists, key doesn't: the new line lands directly under the
     header; every original line is byte-identical; the result parses."""
