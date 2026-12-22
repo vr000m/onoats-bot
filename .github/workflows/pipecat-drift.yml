@@ -20,6 +20,7 @@ on:
     paths:
       - ".github/workflows/pipecat-drift.yml"
       - "pyproject.toml"
+      - "src/onoats/recorder_task.py"
       - "src/onoats/stt/diarization_timeline.py"
       - "src/onoats/stt/websocket_stt_service.py"
       - "src/onoats/stt/whisper_mlx.py"

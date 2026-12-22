@@ -1122,8 +1122,9 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
 `uv.lock` pin one pipecat, but users float to the newest release in range, and
 `segmented_stt_orders_spans` fails closed on any shape it cannot read. The
 workflow runs Monday and Thursday, on manual dispatch, and on PRs touching the
-probe, `pyproject.toml`, the STT service or their tests: `uv sync
---upgrade-package pipecat-ai`, a named probe step, then the full suite. A red run means pipecat refactored
+probe, `pyproject.toml`, `websocket_stt_service.py`, `whisper_mlx.py`,
+`recorder_task.py` or their tests: `uv sync --upgrade-package pipecat-ai`, a named
+probe step, then the full suite. A red run means pipecat refactored
 something we depend on; extend the probe or adapter and keep it fail-closed.
 It reports by failing the run only (no issue is opened), so check the Actions tab.
 
@@ -1242,15 +1243,21 @@ its scope; this list is a pointer, not the contract itself.
   transcript, so building one puts a process-wide lock around
   `mlx_whisper.transcribe`. The lock is held in the worker thread because
   cancelling `run_stt` does not stop its thread; do not replace it with an
-  asyncio lock. A decode still waiting for the lock is dropped with a WARNING
-  once nobody wants its text, checked after the lock is taken. Two setters, and
-  neither covers the other: `stop_pipeline_for_shutdown` calls
-  `abandon_waiting_decodes()` on every service in the pipeline when it gives up on
-  the drain (pipecat holds the CancelFrame behind the EndFrame, so `run_stt` is
-  not cancelled there), and a cancelled `run_stt` drops only its own decode. A
-  graceful stop still decodes every queued segment. The state is per service, so
-  there is nothing to reset for the next session. A decode that has started
-  cannot be stopped. Pinned by `tests/test_whisper_mlx_serialized.py`.
+  asyncio lock. Once the session has given up, a decode that has not started is
+  dropped with a WARNING, checked after the lock is taken. The signal comes from
+  `onoats.recorder_task.RecorderPipelineTask`, which both entrypoints must build
+  instead of pipecat's `PipelineTask`: it calls `abandon_waiting_decodes()` on every
+  service that has it (only this one; the other STT services are unaffected). Two
+  triggers, and both are needed. Queueing a CancelFrame covers every way pipecat
+  cancels a pipeline (drain timeout, second Ctrl+C, a cancelled recorder, a fatal
+  error), before an unfinished EndFrame or a slow input transport can hold the frame
+  back. A pushed fatal ErrorFrame covers an error during a drain, which
+  `ParallelPipeline` keeps from the task until both sides have finished. A graceful
+  stop still decodes every queued segment, and a non-fatal error drops nothing. The
+  state is per service, so there is nothing to reset for the next session. Python
+  cannot stop a decode that has started: it runs to its end unless the bounded exit
+  ends the process first, which can also cut off the WARNING for a dropped one.
+  Pinned by `tests/test_whisper_mlx_serialized.py`.
 - `src/onoats/stt/diarization_timeline.py` — the them-channel diarization
   correlation clock (`SampleCounter`), the thread-safe coverage ring
   (`DiarizationTimeline`; the worker is its sole coverage writer) and the

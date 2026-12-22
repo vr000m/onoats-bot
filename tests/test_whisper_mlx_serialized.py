@@ -4,6 +4,7 @@ for a queued decode never starts it."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import functools
 import itertools
@@ -15,6 +16,8 @@ import types
 import pytest
 from loguru import logger
 from pipecat.frames.frames import (
+    CancelFrame,
+    EndFrame,
     ErrorFrame,
     InputAudioRawFrame,
     TranscriptionFrame,
@@ -23,15 +26,18 @@ from pipecat.frames.frames import (
 )
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.runner import PipelineRunner
-from pipecat.pipeline.task import PipelineParams, PipelineTask
+from pipecat.pipeline.task import PipelineParams
 from pipecat.processors.frame_processor import FrameProcessor
 
 from onoats import runtime
 from onoats._event_loop import run_bounded_event_loop
 from onoats.config import OnoatsConfig
 from onoats.dual import _build_dual_pipeline
+from onoats.recorder_task import RecorderPipelineTask
 
 DROPPED = "waiting for MLX Whisper"
+ERROR = "a test error"
+HUNG = 30  # seconds; the first decode in a fresh environment has taken over 7
 
 
 class _Decoder:
@@ -61,7 +67,7 @@ class _BoundedLock:
         self._lock = threading.Lock()
 
     def __enter__(self):
-        assert self._lock.acquire(timeout=5), "deadlock on the decode lock"
+        assert self._lock.acquire(timeout=HUNG), "deadlock on the decode lock"
 
     def __exit__(self, *exc_info):
         self._lock.release()
@@ -98,7 +104,7 @@ async def _decode(service):
 
 
 async def _until(condition) -> None:
-    async with asyncio.timeout(5):
+    async with asyncio.timeout(HUNG):
         while not condition():
             await asyncio.sleep(0.005)
 
@@ -114,7 +120,7 @@ def _call_from_threads(module, count: int) -> None:
     for t in threads:
         t.start()
     for t in threads:
-        t.join(5)
+        t.join(HUNG)
     assert not any(t.is_alive() for t in threads)
 
 
@@ -163,6 +169,7 @@ class _Gate:
         self.release = threading.Event()
         self.asked: list[int] = []
         self.started: list[int] = []
+        self.returned: list[int] = []
         self._module = module
         self._noted = None
         module.transcribe = self._decode
@@ -173,7 +180,7 @@ class _Gate:
 
     def _decode(self, audio, **kwargs):
         self.started.append(self._level(audio))
-        assert self.release.wait(5)
+        assert self.release.wait(HUNG)
         text = str(self._level(audio))
         return {"segments": [{"text": text, "no_speech_prob": 0.0}]}
 
@@ -187,7 +194,10 @@ class _Gate:
         @functools.wraps(serialized)
         def noted(audio, **kwargs):
             self.asked.append(self._level(audio))
-            return serialized(audio, **kwargs)
+            try:
+                return serialized(audio, **kwargs)
+            finally:
+                self.returned.append(self._level(audio))
 
         self._module.transcribe = self._noted = noted
         return services
@@ -199,15 +209,33 @@ class _PassThrough(FrameProcessor):
         await self.push_frame(frame, direction)
 
 
-class _Transport:
+class _SlowInput(FrameProcessor):
+    """Handles its own cancel before passing it on, as pipecat's inputs do.
+
+    The socket transport can hold a CancelFrame for a second while it closes.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.ended = False
+        self.closed = asyncio.Event()
+
     def input(self):
-        return _PassThrough()
+        return self
+
+    async def process_frame(self, frame, direction):
+        await super().process_frame(frame, direction)
+        self.ended = self.ended or isinstance(frame, EndFrame)
+        if isinstance(frame, CancelFrame):
+            await self.closed.wait()
+        await self.push_frame(frame, direction)
 
 
 class _Recording:
     """One running pipeline, and what came out of it."""
 
-    def __init__(self, build) -> None:
+    def __init__(self, inputs, build) -> None:
+        self.inputs: list[_SlowInput] = inputs
         self.texts: list[int] = []
         self.errors: list[str] = []
         recording = self
@@ -219,11 +247,11 @@ class _Recording:
                     recording.texts.append(int(frame.text))
                 await self.push_frame(frame, direction)
 
-        self.task = PipelineTask(
+        self.task = RecorderPipelineTask(
             build(Collect()),
             params=PipelineParams(audio_in_sample_rate=16000),
             idle_timeout_secs=None,
-            cancel_timeout_secs=0.5,
+            cancel_timeout_secs=5,
         )
         self.ready = asyncio.Event()
 
@@ -242,25 +270,29 @@ class _Recording:
 
     @classmethod
     def one_side(cls, service) -> _Recording:
-        return cls(lambda collect: Pipeline([service, collect]))
+        source = _SlowInput()
+        return cls([source], lambda collect: Pipeline([source, service, collect]))
 
     @classmethod
     def both_sides(cls, mic, system) -> _Recording:
-        """The pipeline ``onoats bot`` runs, less audio input and VAD."""
+        """The pipeline ``onoats bot`` runs, less audio capture and VAD."""
+        inputs = [_SlowInput(), _SlowInput()]
         return cls(
+            inputs,
             lambda collect: _build_dual_pipeline(
-                *(_Transport(), _Transport(), _PassThrough(), _PassThrough()),
+                *(*inputs, _PassThrough(), _PassThrough()),
                 *(mic, system, collect, _PassThrough()),
-            )
+            ),
         )
 
-    async def give_up(self, how: str) -> None:
-        """Everything the recorder does until it no longer wants queued text."""
+    async def stop(self, how: str, service) -> None:
+        """Everything that happens until the recorder has, or has not, given up."""
         if how == "drain timeout":
             await runtime.stop_pipeline_for_shutdown(
                 self.task, asyncio.Event(), drain_timeout_sec=0
             )
-        elif how == "second Ctrl+C":
+            return
+        if how == "second Ctrl+C":
             force_exit = asyncio.Event()
             stopping = asyncio.create_task(
                 runtime.stop_pipeline_for_shutdown(
@@ -270,18 +302,34 @@ class _Recording:
             await asyncio.sleep(0.02)
             force_exit.set()
             await stopping
-        elif how == "cancel":  # what a fatal ErrorFrame does: no EndFrame first
+            return
+        what, _, draining = how.partition(", ")
+        if draining or what == "graceful":
+            await self.task.stop_when_done()
+            await _until(lambda: all(source.ended for source in self.inputs))
+        if what == "cancel":
             await self.task.cancel()
-            await asyncio.wait_for(self.run, 5)
+        elif what == "recorder cancelled":
+            self.run.cancel()
+        elif what.endswith("error"):
+            source = service if "STT" in what else self.inputs[0]
+            await source.push_error(ERROR, fatal=what.startswith("fatal"))
+        await asyncio.sleep(0.02)
+
+    def close_inputs(self) -> None:
+        for source in self.inputs:
+            source.closed.set()
 
     async def finish(self) -> None:
+        self.close_inputs()
         await asyncio.wait_for(
-            runtime.stop_pipeline_for_shutdown(self.task, asyncio.Event()), 5
+            runtime.stop_pipeline_for_shutdown(self.task, asyncio.Event()), HUNG
         )
-        await asyncio.wait_for(self.run, 5)
+        await asyncio.wait_for(self.run, HUNG)
 
     async def abort(self) -> None:
         """``asyncio.run`` never returns while a failed test's pipeline runs."""
+        self.close_inputs()
         if not self.run.done():
             self.run.cancel()
             await asyncio.wait({self.run}, timeout=5)
@@ -313,25 +361,43 @@ STATES = {
     "waiting for the lock": [B, A],
     "waiting behind its own": [A, A2],
 }
-GIVE_UPS = ["drain timeout", "second Ctrl+C", "cancel"]
+CARRY_ON = [
+    "none",
+    "graceful",
+    "non-fatal capture error",
+    "non-fatal capture error, draining",
+    "non-fatal STT error",
+    "non-fatal STT error, draining",
+]
+UNDRAINED = ["cancel", "recorder cancelled", "fatal capture error", "fatal STT error"]
+GIVE_UPS = [
+    "drain timeout",
+    "second Ctrl+C",
+    *UNDRAINED,
+    "recorder cancelled, draining",
+    "fatal capture error, draining",
+    "fatal STT error, draining",
+]
 
 
 @pytest.mark.parametrize(
     ("state", "stop", "scope"),
-    itertools.product(
-        STATES, ["none", "graceful", *GIVE_UPS], ["A only", "both sides"]
-    ),
+    itertools.product(STATES, [*CARRY_ON, *GIVE_UPS], ["A only", "both sides"]),
 )
 def test_which_decodes_run_when_the_recorder_stops(fake_mlx, logs, state, stop, scope):
     """A segment is lost only if it was waiting when its own pipeline was given up on.
 
     "A only" gives each side its own pipeline and stops A's; "both sides" stops
-    the recorder's real two-arm pipeline.
+    the recorder's real two-arm pipeline. "draining" means an EndFrame is still on
+    its way through.
     """
     module, _ = fake_mlx
     gate = _Gate(module)
     spoken = STATES[state]
     recordings: list[_Recording] = []
+
+    def dropped() -> int:
+        return sum(DROPPED in r["message"] for r in logs)
 
     async def session():
         a, b = await gate.services()
@@ -341,21 +407,19 @@ def test_which_decodes_run_when_the_recorder_stops(fake_mlx, logs, state, stop, 
             recordings.append(_Recording.both_sides(a, b))
         try:
             for recording in recordings:
-                await asyncio.wait_for(recording.ready.wait(), 5)
+                await asyncio.wait_for(recording.ready.wait(), HUNG)
             for n, level in enumerate(spoken):
                 await _speak(b if level == B else a, level)
                 if n == 0:
                     await _until(lambda: gate.started == spoken[:1])
                 elif state != "waiting behind its own":
                     await _until(lambda: gate.asked == spoken)
-            finishing = []
-            if stop == "graceful":
-                finishing = [asyncio.create_task(recordings[0].finish())]
-                await asyncio.sleep(0.02)
-            else:
-                await recordings[0].give_up(stop)
+            await recordings[0].stop(stop, a)
             gate.release.set()
-            await asyncio.gather(*finishing)
+            # The inputs still hold the CancelFrame back: each segment meets its
+            # fate in a pipeline that has not been told to stop yet.
+            await _until(lambda: len(gate.returned) == len(spoken))
+            await asyncio.sleep(0.02)
             for recording in recordings:
                 await recording.finish()
         finally:
@@ -370,17 +434,18 @@ def test_which_decodes_run_when_the_recorder_stops(fake_mlx, logs, state, stop, 
         given_up = {A, A2} if scope == "A only" else {A, A2, B}
     lost = [s for s in spoken[1:] if s in given_up]
     assert gate.started == [s for s in spoken if s not in lost]
+    assert dropped() == len(lost)
 
-    delivered = [t for recording in recordings for t in recording.texts]
-    unread = given_up if stop == "cancel" else lost
-    assert sorted(delivered) == sorted(s for s in spoken if s not in unread)
-
-    # pipecat itself discards what a cancelled service had not handed over.
-    ours = [] if (state, stop) == ("waiting behind its own", "cancel") else lost
-    warnings = [r["message"] for r in logs if DROPPED in r["message"]]
-    assert len(warnings) == len(ours)
-    assert [e for recording in recordings for e in recording.errors] == []
-    assert [r["message"] for r in logs if r["level"].no >= 40] == []
+    delivered = sorted(t for recording in recordings for t in recording.texts)
+    if scope == "both sides" and stop in UNDRAINED:
+        # ParallelPipeline holds text back while a CancelFrame is on its way
+        # through, and the CancelFrame then overtakes it.
+        assert set(delivered) <= set(gate.started)
+    else:
+        assert delivered == sorted(gate.started)
+    assert {e for recording in recordings for e in recording.errors} <= {ERROR}
+    severe = [r["message"] for r in logs if r["level"].no >= 40]
+    assert [message for message in severe if ERROR not in message] == []
 
 
 @pytest.mark.parametrize("stop", GIVE_UPS)
@@ -394,16 +459,17 @@ def test_a_later_session_decodes_while_the_old_one_is_still_waiting(fake_mlx, st
         old = _Recording.both_sides(a, b)
         new = None
         try:
-            await asyncio.wait_for(old.ready.wait(), 5)
+            await asyncio.wait_for(old.ready.wait(), HUNG)
             await _speak(a, A)
             await _until(lambda: gate.started == [A])
             await _speak(b, B)
             await _until(lambda: gate.asked == [A, B])
-            await old.give_up(stop)
+            old.close_inputs()
+            await old.stop(stop, a)
 
             services = await gate.services()
             new = _Recording.both_sides(*services)
-            await asyncio.wait_for(new.ready.wait(), 5)
+            await asyncio.wait_for(new.ready.wait(), HUNG)
             await _speak(services[0], C)
             await _until(lambda: gate.asked[-1] == C)
             gate.release.set()
@@ -420,27 +486,123 @@ def test_a_later_session_decodes_while_the_old_one_is_still_waiting(fake_mlx, st
 
 
 def test_event_loop_teardown_does_not_start_a_waiting_decode(fake_mlx):
-    """Tasks the loop cancels at exit: a second decode would outlive its budget."""
+    """The recorder ended with an exception and left its pipeline to the loop.
+
+    pipecat cannot finish a pipeline whose tasks were all cancelled, so teardown
+    uses up its grace, and a decode that started then would run until it does.
+    """
     module, _ = fake_mlx
     gate = _Gate(module)
-    exits = []
 
-    async def session():
-        decodes = [asyncio.create_task(_decode(s)) for s in await gate.services()]
-        for decode in decodes:
-            decode.add_done_callback(
-                lambda _: all(d.done() for d in decodes) and gate.release.set()
+    async def release_during_teardown():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0.02)
+            gate.release.set()
+
+    async def recorder():
+        a, b = await gate.services()
+        recording = _Recording.both_sides(a, b)
+        await asyncio.wait_for(recording.ready.wait(), HUNG)
+        await _speak(a, A)
+        await _until(lambda: gate.started == [A])
+        await _speak(b, B)
+        await _until(lambda: gate.asked == [A, B])
+        _teardown = asyncio.create_task(release_during_teardown())
+        await asyncio.sleep(0)
+        raise RuntimeError("recorder failed")
+
+    try:
+        with contextlib.suppress(RuntimeError):
+            run_bounded_event_loop(
+                recorder(),
+                cancel_timeout=0.3,
+                hard_exit=lambda code: None,
+                on_cleanup_failure=lambda: None,
             )
-        await _until(lambda: len(gate.asked) == 2)
-        return 0
+        deadline = time.monotonic() + HUNG
+        while len(gate.returned) < 2 and time.monotonic() < deadline:
+            time.sleep(0.005)
+    finally:
+        gate.release.set()
+    assert (gate.started, sorted(gate.returned)) == ([A], [A, B])
 
-    rc = run_bounded_event_loop(
-        session(),
-        cancel_timeout=2.0,
-        hard_exit=exits.append,
-        on_cleanup_failure=lambda: None,
+
+# --- Both recorders use the task that gives up -------------------------------
+
+
+class _Stt(_PassThrough):
+    abandoned = False
+
+    def abandon_waiting_decodes(self) -> None:
+        self.abandoned = True
+
+
+@pytest.mark.parametrize("entrypoint", ["bot", "bot-single"])
+def test_each_recorder_tells_all_its_services_when_it_gives_up(
+    monkeypatch, tmp_path, entrypoint
+):
+    import onoats.__main__ as single
+    from onoats import dual, recorder_task
+
+    module = dual if entrypoint == "bot" else single
+    services: list[_Stt] = []
+
+    class Built(Exception):
+        """Ends the recorder's startup once it has built its pipeline task."""
+
+    async def create_stt_service(**kwargs):
+        services.append(_Stt())
+        return runtime.SttServiceResult(services[-1])
+
+    class Task(RecorderPipelineTask):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            raise Built(self)
+
+    def plain_task(*args, **kwargs):
+        raise AssertionError("the recorder built a task that never gives up")
+
+    local_audio = types.ModuleType("pipecat.transports.local.audio")
+    local_audio.LocalAudioTransport = lambda params: _SlowInput()
+    local_audio.LocalAudioTransportParams = lambda **kwargs: None
+    monkeypatch.setitem(sys.modules, local_audio.__name__, local_audio)
+    monkeypatch.setattr(
+        "onoats.config.audio_devices.select_input_device", lambda **kwargs: None
     )
-    assert (rc, exits, len(gate.started)) == (0, [], 1)
+    monkeypatch.setattr(
+        "pipecat.audio.vad.silero.SileroVADAnalyzer", lambda **kwargs: None
+    )
+    monkeypatch.setattr(
+        "pipecat.processors.audio.vad_processor.VADProcessor",
+        lambda **kwargs: _PassThrough(),
+    )
+    monkeypatch.setattr(
+        dual,
+        "_build_portaudio_transports",
+        lambda cfg: (_SlowInput(), _SlowInput(), "mic", "system"),
+    )
+    monkeypatch.setenv("AUDIO_SOURCE", "portaudio")
+    monkeypatch.setenv("ONOATS_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setattr(module, "_acquire_instance_lock", lambda active_dir: None)
+    monkeypatch.setattr(module, "_create_stt_service", create_stt_service)
+    monkeypatch.setattr(recorder_task, "RecorderPipelineTask", Task)
+    monkeypatch.setattr("pipecat.pipeline.task.PipelineTask", plain_task)
+
+    async def give_up():
+        run = dual.run_onoats_dual if entrypoint == "bot" else single.run_onoats
+        with pytest.raises(Built) as built:
+            await run()
+        assert not any(service.abandoned for service in services)
+        await built.value.args[0].cancel()
+
+    asyncio.run(give_up())
+    assert [s.abandoned for s in services] == [True] * (2 if entrypoint == "bot" else 1)
+
+
+# --- One ended decode, and the next one --------------------------------------
 
 
 @pytest.mark.parametrize("ended", ["done", "given up", "cancelled", "closed early"])
