@@ -287,6 +287,20 @@ Context lifecycle:
   - The crash does not need the diarizer. 0.4-minute repeats from the same start, up to seven processes at once: two `WhisperSTTServiceMLX` alone crashed in 5 of 6 runs, with the diarizer in 3 of 6, and with `language="en"` in 2 of 2 (one was a Metal command buffer error). So a recorder with `[stt].service = "whisper"` on Apple Silicon, which builds two of these services, is exposed today; this was shown with the pipecat services in a test script, not with the recorder itself.
   - A process-wide lock around `mlx_whisper.transcribe` gave 8 clean runs of 8 (4 with the diarizer), and one lock around all MLX work gave 4 of 4. These show no crash in short runs only; the 30-minute locked soak is separate.
   - Versions: mlx 0.31.2, mlx-whisper 0.4.3, mlx-audio 0.5.8, pipecat 1.18.0.
+- 2026-12-21 Phase 0 MLX soak, locked, 30 minutes each on the same recordings (mic arm = the same audio rotated by half): **both fail the p95 < 0.6x rule**, neither crashed. The Mac was in normal use (load average about 5-10), not idle. Decode time includes waiting for the lock.
+
+  | | lock on all MLX work (the plan's fallback) | lock on Whisper only |
+  |---|---|---|
+  | p95 window | 0.971x | 0.697x |
+  | p95 while Whisper decoded / idle | 1.122x / 0.247x | 0.740x / 0.256x |
+  | slowest window | 8.545x (cause unknown) | 1.387x |
+  | diarizer degraded / queue drops | no / 0 | no / 0 |
+  | transcripts / segments | 1057 / 1057 | 1057 / 1057 |
+  | decode p95, mic / system | 0.880 s / 1.077 s | 0.710 s / 0.700 s |
+  | longest queue delay | 2.097 s | 0.240 s |
+  | peak RSS | 2.63 GB | 2.79 GB |
+
+  By the contract, Whisper with diarization stays refused and Phase 2 keeps only the resolver, order check and refusal, unless the owner changes the lock scope and the pass rule and re-reviews the plan.
 
 ## Promoted Decisions
 
