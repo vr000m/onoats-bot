@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 
 import pytest
+from pipecat.processors.frame_processor import FrameProcessor
 
 from onoats.runtime import _env_float, stop_pipeline_for_shutdown, wait_or_force
 
@@ -25,6 +26,7 @@ class FakeTask:
         self._finished = finished
         self.stop_called = False
         self.cancel_called = False
+        self.pipeline = FrameProcessor()
 
     def has_finished(self) -> bool:
         return self._finished

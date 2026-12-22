@@ -345,11 +345,16 @@ def _env_float(
 #
 #   2. CANCEL (fallback) — if the drain stalls past its timeout, or a second
 #      Ctrl+C forces exit, hard-cancel with ``task.cancel()`` (a CancelFrame).
-#      pipecat then waits up to ``cancel_timeout_secs`` for that frame to reach
-#      the pipeline end; the local-audio transport tends to block it, so this is
-#      capped at SHUTDOWN_CANCEL_TIMEOUT_SEC instead of pipecat's 20s default to
-#      avoid a hung-feeling exit. A CancelFrame *aborts* in-flight STT, so this
-#      fallback is best-effort teardown, not a transcript-preserving path.
+#      pipecat pushes nothing past an EndFrame that has not reached the pipeline
+#      end, so here the CancelFrame waits behind it and an in-flight ``run_stt``
+#      is NOT cancelled: STT services that can start more queued work are told
+#      directly (``abandon_waiting_decodes``). With no EndFrame ahead of it (a
+#      fatal ErrorFrame) the CancelFrame does abort in-flight STT, and pipecat
+#      waits up to ``cancel_timeout_secs`` for it to reach the pipeline end; the
+#      local-audio transport tends to block it, so this is capped at
+#      SHUTDOWN_CANCEL_TIMEOUT_SEC instead of pipecat's 20s default to avoid a
+#      hung-feeling exit. Either way this fallback is best-effort teardown, not
+#      a transcript-preserving path.
 #
 # Both are env-only operator escape hatches (no config.toml [tuning] key), read
 # raw from the environment without loading config. (The silence timeout and the
@@ -426,6 +431,15 @@ async def wait_or_force(coro_or_future, label: str, *, force_exit_event) -> None
             )
 
 
+def _abandon_waiting_decodes(processor) -> None:
+    """Tell every STT service under *processor* to start no further decode."""
+    abandon = getattr(processor, "abandon_waiting_decodes", None)
+    if abandon is not None:
+        abandon()
+    for child in processor.processors:
+        _abandon_waiting_decodes(child)
+
+
 async def stop_pipeline_for_shutdown(
     task, force_exit_event, *, drain_timeout_sec: float = SHUTDOWN_DRAIN_TIMEOUT_SEC
 ) -> None:
@@ -441,9 +455,10 @@ async def stop_pipeline_for_shutdown(
     pending) returns promptly.
 
     Phase 2 (fallback): if the drain stalls past its timeout or is force-exited,
-    hard-cancel with ``task.cancel()`` (a CancelFrame, internally capped at the
-    task's ``cancel_timeout_secs`` = SHUTDOWN_CANCEL_TIMEOUT_SEC). A CancelFrame
-    aborts in-flight STT, so this is best-effort teardown only.
+    tell the pipeline's STT services to start no further decode, then hard-cancel
+    with ``task.cancel()``. The CancelFrame waits behind the EndFrame from phase
+    1, so a decode that is already running still ends first and delivers its text;
+    segments waiting for their turn are lost. Best-effort teardown only.
 
     The caller flushes (rotates the buffer into pending/) AFTER this returns —
     in the drained case that flush captures the final segment.
@@ -481,6 +496,7 @@ async def stop_pipeline_for_shutdown(
 
     reason = "forced (2nd Ctrl+C)" if force_exit_event.is_set() else "drain timed out"
     logger.info(f"Shutdown: {reason} — hard-cancelling pipeline")
+    _abandon_waiting_decodes(task.pipeline)
     await task.cancel()
 
 
@@ -2014,12 +2030,9 @@ async def _create_stt_service(
     # Default: Whisper (MLX on Apple Silicon, CPU otherwise). The MLX import
     # lives inside this branch so the off-mac baseline never imports it.
     if _mlx_available():
-        from pipecat.services.whisper.stt import MLXModel, WhisperSTTServiceMLX
+        from pipecat.services.whisper.stt import MLXModel
 
-        from onoats.stt.whisper_mlx import abandon_on_cancel, serialize_mlx_whisper
-
-        # Mic and system audio each get a service; MLX cannot decode both at once.
-        serialize_mlx_whisper()
+        from onoats.stt.whisper_mlx import SerialWhisperSTTServiceMLX
 
         mlx_key = _MLX_MODEL_MAP.get(
             model_name or "large-v3-turbo", "LARGE_V3_TURBO"
@@ -2037,13 +2050,13 @@ async def _create_stt_service(
         )
         # language=None reaches mlx_whisper.transcribe unchanged, which then
         # auto-detects per segment.
-        mlx_service = WhisperSTTServiceMLX(
-            settings=WhisperSTTServiceMLX.Settings(
-                model=mlx_model.value, language=language
+        return SttServiceResult(
+            SerialWhisperSTTServiceMLX(
+                settings=SerialWhisperSTTServiceMLX.Settings(
+                    model=mlx_model.value, language=language
+                )
             )
         )
-        mlx_service.run_stt = abandon_on_cancel(mlx_service.run_stt)
-        return SttServiceResult(mlx_service)
     else:
         from pipecat.services.whisper.stt import WhisperSTTService
 

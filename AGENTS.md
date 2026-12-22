@@ -1236,17 +1236,21 @@ its scope; this list is a pointer, not the contract itself.
   `processor_config.hop_length` exactly `int` 160 = `ROW_HOP_SAMPLES`, pinned
   equal to the timeline's `FRAME_SAMPLES`) shared by the worker's load-time
   guard and the release-time contract test.
-- `src/onoats/stt/whisper_mlx.py` — `serialize_mlx_whisper()`, the one
-  process-wide lock around `mlx_whisper.transcribe`. The recorder's mic and
-  system services share one MLX model, and two decodes at once crash the
-  process or corrupt every later transcript. The lock is held in the worker
-  thread because cancelling `run_stt` does not stop its thread; do not replace
-  it with an asyncio lock. `abandon_on_cancel()` wraps each service's `run_stt`
-  so that cancelling it drops a decode still waiting for the lock; without it that
-  decode starts during shutdown and can exhaust the executor budget of
-  `run_bounded_event_loop` (rc=1). It is per call: a graceful stop, and the other
-  service, still decode every queued segment. A decode that has started cannot be
-  stopped. Pinned by `tests/test_whisper_mlx_serialized.py`.
+- `src/onoats/stt/whisper_mlx.py` — `SerialWhisperSTTServiceMLX`, the only MLX
+  Whisper service the recorder may build. The mic and system services share one
+  MLX model, and two decodes at once crash the process or corrupt every later
+  transcript, so building one puts a process-wide lock around
+  `mlx_whisper.transcribe`. The lock is held in the worker thread because
+  cancelling `run_stt` does not stop its thread; do not replace it with an
+  asyncio lock. A decode still waiting for the lock is dropped with a WARNING
+  once nobody wants its text, checked after the lock is taken. Two setters, and
+  neither covers the other: `stop_pipeline_for_shutdown` calls
+  `abandon_waiting_decodes()` on every service in the pipeline when it gives up on
+  the drain (pipecat holds the CancelFrame behind the EndFrame, so `run_stt` is
+  not cancelled there), and a cancelled `run_stt` drops only its own decode. A
+  graceful stop still decodes every queued segment. The state is per service, so
+  there is nothing to reset for the next session. A decode that has started
+  cannot be stopped. Pinned by `tests/test_whisper_mlx_serialized.py`.
 - `src/onoats/stt/diarization_timeline.py` — the them-channel diarization
   correlation clock (`SampleCounter`), the thread-safe coverage ring
   (`DiarizationTimeline`; the worker is its sole coverage writer) and the
