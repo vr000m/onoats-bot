@@ -18,7 +18,6 @@ import pytest
 from onoats import cli, runtime, status
 from onoats.config import OnoatsConfig
 from onoats.stt import whisper_download
-
 from onoats.stt.whisper_download import WhisperModelError, ensure_whisper_model
 
 KEY = "k" * 40
@@ -221,6 +220,122 @@ def test_stop_kills_the_download_and_its_helpers(monkeypatch, tmp_path):
     while any(map(alive, map(int, out.read_text().split()))):
         assert time.monotonic() < deadline, "the download outlived the Stop"
         time.sleep(0.02)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+def test_the_download_ends_when_the_recorder_is_killed(tmp_path):
+    """SIGTERM before the recorder has handlers, or SIGKILL, runs no cleanup."""
+    import signal
+    import subprocess
+
+    out = tmp_path / "pid"
+    script = (
+        "import os, time; "
+        f"open({str(out)!r} + '.new', 'w').write(str(os.getpid())); "
+        f"os.rename({str(out)!r} + '.new', {str(out)!r}); time.sleep(60)"
+    )
+    recorder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import asyncio, sys\n"
+            "from onoats.stt import whisper_download as w\n"
+            "w._is_downloaded = lambda *a: False\n"
+            "w._DOWNLOAD_MLX = sys.argv[1]\n"
+            "asyncio.run(w.ensure_whisper_model('org/m', mlx=True, "
+            "on_download=lambda: None))\n",
+            script,
+        ]
+    )
+    try:
+        deadline = time.monotonic() + 20
+        while not out.exists():
+            assert time.monotonic() < deadline and recorder.poll() is None
+            time.sleep(0.02)
+        recorder.kill()
+        recorder.wait()
+        child = int(out.read_text())
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                break
+            if time.monotonic() > deadline:
+                os.kill(child, signal.SIGKILL)
+                pytest.fail("the download outlived its recorder")
+            time.sleep(0.05)
+    finally:
+        if recorder.poll() is None:
+            recorder.kill()
+
+
+def test_a_cpu_model_not_in_an_older_hubs_cache_is_downloaded(monkeypatch):
+    """Before huggingface_hub 1.0, "not in the cache" is also a ValueError."""
+
+    class LocalEntryNotFoundError(FileNotFoundError, ValueError):
+        pass
+
+    error = [LocalEntryNotFoundError("not cached")]
+
+    def download_model(model, *, local_files_only):
+        raise error[0]
+
+    module = types.ModuleType("faster_whisper")
+    module.download_model = download_model
+    monkeypatch.setitem(sys.modules, "faster_whisper", module)
+    assert whisper_download._is_downloaded("org/model", False) is False
+    error[0] = ValueError("Invalid model size 'huge'")
+    with pytest.raises(ValueError, match="Invalid model size"):
+        whisper_download._is_downloaded("huge", False)
+
+
+def test_a_stop_during_a_model_load_still_exits_cleanly():
+    """A call left running must not fail the bounded loop teardown (rc 1)."""
+    import contextlib
+    import threading
+
+    from onoats._event_loop import run_bounded_event_loop
+
+    release = threading.Event()
+    exits = []
+
+    async def stop_during_the_call():
+        call = asyncio.ensure_future(
+            whisper_download.run_in_own_thread(release.wait, 30)
+        )
+        await asyncio.sleep(0.05)
+        call.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await call
+        return 0
+
+    try:
+        rc = run_bounded_event_loop(
+            stop_during_the_call(),
+            cancel_timeout=1.0,
+            hard_exit=exits.append,
+            on_cleanup_failure=lambda: None,
+        )
+    finally:
+        release.set()
+    assert (rc, exits) == (0, [])
+
+
+def test_a_call_in_its_own_thread_gives_its_result_or_error():
+    async def both():
+        assert await whisper_download.run_in_own_thread(divmod, 7, b=2) == (3, 1)
+
+    def divmod(a, *, b):
+        return a // b, a % b
+
+    asyncio.run(both())
+
+    async def fails():
+        await whisper_download.run_in_own_thread(int, "x")
+
+    with pytest.raises(ValueError):
+        asyncio.run(fails())
 
 
 @pytest.mark.parametrize("weights", ["weights.safetensors", "weights.npz"])

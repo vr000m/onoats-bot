@@ -1290,7 +1290,11 @@ its scope; this list is a pointer, not the contract itself.
   guard and the release-time contract test.
 - `src/onoats/stt/whisper_download.py` — `ensure_whisper_model()`: whether the Whisper
   model is on this computer, and its download in a child process with a deny-by-default
-  environment and its own process group.
+  environment and its own process group, which ends itself if its parent dies without
+  cleanup (SIGTERM before the recorder's handlers, SIGKILL). Also `run_in_own_thread()`,
+  for a blocking call a Stop may abandon (the cache probe, the MLX model load): the
+  default executor gets one second at exit (`_event_loop`), so a call still running
+  there would turn a clean Stop into rc 1.
 - `src/onoats/stt/whisper_mlx.py` — `serialize_mlx_whisper()`, the one
   process-wide lock around `mlx_whisper.transcribe`. The recorder's mic and
   system services share one MLX model, and two decodes at once crash the

@@ -22,6 +22,7 @@ from pipecat.services.whisper.stt import WhisperSTTService, WhisperSTTServiceMLX
 
 from onoats._redact import safe_exc_text
 from onoats.stt.connection_events import SttConnectionEvent, SttConnectionState
+from onoats.stt.whisper_download import run_in_own_thread
 
 
 class _ReportsDecodes:
@@ -76,7 +77,9 @@ class RecorderWhisperSTTServiceMLX(_ReportsDecodes, WhisperSTTServiceMLX):
         import mlx_whisper
 
         try:
-            await asyncio.to_thread(
+            # Not asyncio.to_thread: a Stop during a load must not read as a
+            # failed exit (see run_in_own_thread).
+            await run_in_own_thread(
                 mlx_whisper.transcribe,
                 np.zeros(8000, dtype=np.float32),
                 path_or_hf_repo=self._settings.model,
