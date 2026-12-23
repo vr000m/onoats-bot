@@ -302,6 +302,12 @@ struct RecordingPanelView: View {
                     .frame(maxWidth: .infinity)
                     .focused($focus, equals: .primary)
                     .help("Cancel the automatic fresh-generation restart")
+            } else if model.canCancelStart {
+                Button("Cancel") { model.stop() }
+                    .buttonStyle(.borderedProminent).controlSize(.large)
+                    .frame(maxWidth: .infinity)
+                    .focused($focus, equals: .primary)
+                    .help("Stop waiting and do not record")
             } else {
                 Button("Starting…") {}
                     .buttonStyle(.borderedProminent).controlSize(.large)

@@ -1641,37 +1641,112 @@ private func testStartAuxiliaryStateSpace(_ root: URL) throws {
 
 @MainActor
 private func testExitDiagnosticIdentityStateSpace(_ root: URL) throws {
+    // The last reason would start recovery if the generation were known.
+    let reasons = ["owned-diagnostic", RecorderModel.heartbeatStallExitReason]
     for published in [false, true] {
       for matchingPid in [false, true] {
         for offset in [-1.0, 0.0, 1.0] {
-            let ops = FakeSystemOps()
-            let model = makeModel(ops, suite: "onoats.harness.exit-identity",
-                                  directory: DirectoryChoice(root))
-            model.start()
-            let handle = ops.processes[0]
-            let epoch = ops.nowValue.timeIntervalSince1970
-            if published {
-                putPid(ops, directory: root, pid: handle.pid, epoch: epoch)
-                model.refresh()
+          for running in [false, true] {
+            for reason in reasons {
+              let ops = FakeSystemOps()
+              let model = makeModel(ops, suite: "onoats.harness.exit-identity",
+                                    directory: DirectoryChoice(root))
+              model.start()
+              let handle = ops.processes[0]
+              let epoch = ops.nowValue.timeIntervalSince1970
+              if published {
+                  putPid(ops, directory: root, pid: handle.pid, epoch: epoch)
+                  model.refresh()
+              }
+              var record = status(pid: matchingPid ? handle.pid : handle.pid + 1,
+                                  epoch: epoch + offset, running: running)
+              record["exit_reason"] = reason
+              record["last_error"] = "owned-detail"
+              try ops.putJSON(record, active(root, "onoats.status.json"))
+              ops.finish(handle, status: 1)
+              // A published recorder's diagnostic must match its exact stored
+              // generation. A Start that ended before it published a PID has none:
+              // its own stopped record, not older than the spawn, is the diagnostic,
+              // and it never admits automatic recovery.
+              let accepted = matchingPid && (published ? offset == 0 : offset >= 0 && !running)
+              let cell = "published=\(published) pid=\(matchingPid) offset=\(offset) "
+                  + "running=\(running) reason=\(reason)"
+              let recovers = published && accepted
+                  && reason == RecorderModel.heartbeatStallExitReason
+              try require(model.automaticRecoveryActive == recovers,
+                          "exit diagnostic recovery admission failed: \(cell)")
+              if !recovers {
+                  try require(model.state == .failed(
+                      reason: accepted ? reason : "exit code 1",
+                      detail: accepted ? "owned-detail" : nil),
+                      "exit diagnostic identity matrix failed: \(cell)")
+              }
             }
-            var record = status(pid: matchingPid ? handle.pid : handle.pid + 1,
-                                epoch: epoch + offset)
-            record["exit_reason"] = "owned-diagnostic"
-            record["last_error"] = "owned-detail"
-            try ops.putJSON(record, active(root, "onoats.status.json"))
-            ops.finish(handle, status: 1)
-            // Exit diagnostics require the complete stored generation.  A
-            // status record alone cannot substitute for the PID-file command
-            // fingerprint captured while the owned recorder was alive.
-            let accepted = published && matchingPid && offset == 0
-            try require(model.state == .failed(
-                reason: accepted ? "owned-diagnostic" : "exit code 1",
-                detail: accepted ? "owned-detail" : nil),
-                "exit diagnostic identity matrix failed")
+          }
         }
       }
     }
     cleanupSuite("onoats.harness.exit-identity")
+}
+
+@MainActor
+private func testCancelIsOfferedOnlyWhileAStartWaits(_ root: URL) throws {
+    let suite = "onoats.harness.cancel-start"
+    defer { cleanupSuite(suite) }
+    let directory = root.appendingPathComponent("cancel-start")
+    let ops = FakeSystemOps()
+    let model = makeModel(ops, suite: suite, directory: DirectoryChoice(directory))
+    try require(!model.canCancelStart, "Cancel was offered with nothing started")
+    model.start()
+    let child = ops.processes[0]
+    let epoch = ops.nowValue.timeIntervalSince1970
+    func put(warning: String?, pid: Int32) throws {
+        let now = ops.nowValue.timeIntervalSince1970
+        try ops.putJSON(status(pid: pid, epoch: now, warning: warning),
+                        active(directory, "onoats.status.json"))
+        model.refresh()
+    }
+    try require(!model.canCancelStart, "Cancel was offered before the Start waited")
+    try put(warning: "Downloading", pid: child.pid + 1)
+    try require(!model.canCancelStart, "another process's wait offered Cancel")
+    try put(warning: "Downloading", pid: child.pid)
+    try require(model.canCancelStart, "a waiting Start did not offer Cancel")
+    try put(warning: nil, pid: child.pid)
+    try require(!model.canCancelStart, "Cancel outlived the wait")
+    try put(warning: "Downloading", pid: child.pid)
+
+    model.stop()
+    try require(child.terminateCount == 1 && model.state == .stopping,
+                "Cancel did not stop the Start")
+    try require(!model.canCancelStart, "Cancel stayed after it was used")
+    var record = stoppedStatus(pid: child.pid, epoch: epoch, reason: "graceful")
+    record["supervisor_rc"] = 0
+    try ops.putJSON(record, active(directory, "onoats.status.json"))
+    ops.finish(child, status: 0)
+    try require(model.state == .stopped, "a cancelled Start read as a failure")
+
+    // Once recording, Stop Recording is the way out.
+    model.start()
+    let recorder = ops.processes[1]
+    try put(warning: "Downloading", pid: recorder.pid)
+    putPid(ops, directory: directory, pid: recorder.pid, epoch: epoch)
+    model.refresh()
+    try require(model.state == .running(ours: true) && !model.canCancelStart,
+                "Cancel was offered for a running recorder")
+
+    // An automatic restart has its own Cancel Recovery.
+    removePid(ops, directory: directory, pid: recorder.pid)
+    try ops.putJSON(
+        stoppedStatus(pid: recorder.pid, epoch: epoch,
+                      reason: RecorderModel.heartbeatStallExitReason),
+        active(directory, "onoats.status.json"))
+    ops.finish(recorder, status: 1)
+    try ops.fireNextOneShot()
+    try require(ops.processes.count == 3 && model.automaticRecoveryActive,
+                "recovery setup failed")
+    try put(warning: "Downloading", pid: ops.processes[2].pid)
+    try require(model.prestartDetail != nil && !model.canCancelStart,
+                "Cancel was offered during automatic recovery")
 }
 
 @MainActor
@@ -4274,6 +4349,7 @@ struct RecorderModelHarness {
         try testAppVersionLabel()
         try testStartAuxiliaryStateSpace(root)
         try testExitDiagnosticIdentityStateSpace(root)
+        try testCancelIsOfferedOnlyWhileAStartWaits(root)
         try testHeartbeatAutomaticRecovery(root)
         try testHeartbeatRecoveryFailureAndCancellationMatrix(root)
         try testPruningQuarantineStateSpace(root)

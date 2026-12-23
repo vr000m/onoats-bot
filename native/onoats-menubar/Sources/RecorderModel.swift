@@ -248,6 +248,13 @@ final class RecorderModel: ObservableObject {
         return proc != nil
     }
 
+    /// Our Start is waiting for something it named (a model download, a permission
+    /// prompt), which can take minutes. The panel then offers Cancel (`stop()`).
+    var canCancelStart: Bool {
+        state == .starting && proc?.isRunning == true && !automaticRecoveryActive
+            && prestartDetail != nil
+    }
+
     var canOpenLogForCurrentSurface: Bool {
         if isOwnedSession { return true }
         if case .failed = state { return lastFailureWasAppOwned }
@@ -1048,10 +1055,19 @@ final class RecorderModel: ObservableObject {
         if handle.terminationStatus == 0 {
             state = .stopped
         } else {
-            if let directory, let knownGeneration, let attempt,
-               knownGeneration.pid == handle.pid {
-                acceptedStatus = matchingExitStatus(
-                    under: directory, generation: knownGeneration, notBefore: attempt)
+            if let directory, let attempt {
+                if let knownGeneration {
+                    if knownGeneration.pid == handle.pid {
+                        acceptedStatus = matchingExitStatus(
+                            under: directory, generation: knownGeneration,
+                            notBefore: attempt)
+                    }
+                } else {
+                    // No PID file yet, so no generation. Diagnostic only: recovery
+                    // below still needs a generation.
+                    acceptedStatus = prestartExitStatus(
+                        under: directory, pid: handle.pid, notBefore: attempt)
+                }
             }
             let pidWasPublished = ownedRecorderPidWasPublished
                 || currentAttemptPublicationEvidence(handle: handle, directory: directory)
@@ -1106,6 +1122,18 @@ final class RecorderModel: ObservableObject {
               status.pid == generation.pid,
               status.start_time == generation.startEpoch,
               attempt.map({ status.start_time >= $0.timeIntervalSince1970 }) ?? true
+        else { return nil }
+        return status
+    }
+
+    /// The stopped record of a Start that ended before its recorder published a PID,
+    /// matched by the rule `prestartDetail` uses for its running record.
+    private func prestartExitStatus(
+        under directory: URL, pid: Int32, notBefore attempt: Date
+    ) -> StatusRecord? {
+        guard let status = readStatus(under: directory),
+              status.pid == pid, !status.running,
+              status.start_time >= attempt.timeIntervalSince1970
         else { return nil }
         return status
     }
