@@ -522,16 +522,28 @@ which would hand the abandoned task more turns — and the process hard-exits.
   `tests/test_stt_config_wiring.py`.
 - **Deepgram reconnects for as long as the recording runs.** pipecat 1.19 gives up
   after 3 reconnects, 4 handshakes or 3 quick drops and ends its receive loop.
-  `onoats.stt.deepgram_service.RecorderDeepgramSTTService` overrides two private
-  methods: `_report_error` drops the "out of attempts" flag, and
-  `_receive_task_handler` starts the loop again after `RETRY_PAUSE_SEC`. Both are
-  needed. An error with a permanent category (a refused key or model) still makes
-  the service unusable and ends the retries. `runtime` maps each state to the panel's
-  STT row and to the instance's `stt-mic` / `stt-system` warning, with fixed text,
-  because a connection error can quote the request. A drop is reported before the first
-  reconnect attempt, which can hang for 10 s, and every failed attempt writes the
-  warning again. `bot-single` retries but has no status record to warn in. Before 1.19
-  the overrides are never called. Pinned by `tests/test_deepgram_reconnect.py`.
+  `onoats.stt.deepgram_service.RecorderDeepgramSTTService` overrides three private
+  names, all needed: `_report_error` drops the "out of attempts" flag,
+  `_receive_task_handler` starts the loop again after `RETRY_PAUSE_SEC`, and
+  `_connect_max_failures` is infinite, because at its limit pipecat stops recording
+  the wait (backoff or `Retry-After`) before the next handshake. The next attempt
+  starts at most 10 s after a failed one, or 30 s (pipecat's cap) after a
+  `Retry-After`. An error with a permanent category (a refused key or model) still
+  makes the service unusable and ends the retries. `runtime` maps each
+  `SttConnectionEvent` to the panel's STT row and to the instance's `stt-mic` /
+  `stt-system` warning, with fixed text, because a connection error can quote the
+  request. A drop is reported before the first reconnect attempt, which can hang for
+  10 s, and every failed attempt writes the warning again. Ready is reported only once
+  the connection has lasted `SETTLE_SEC`, because a server can accept a connection and
+  close it at once, and never after a newer drop. A refusal for lack of credit (HTTP
+  402) is retried too, since added credit ends it, but has its own warning; pipecat's
+  retry loop repeats each failure without its cause, so `_report_error` keeps that
+  report from replacing the cause. `bot-single` retries but has no status record to
+  warn in. Before 1.19 the overrides are never called: 1.3.0 retries for ever, even a
+  refused key, and reports nothing; 1.18.0 gives up after three failures in a row or a
+  refusal, and only that is reported. The tests skip by pipecat version, never by
+  looking for a private name, so a rename fails them (`tests/_deepgram.py`). Pinned by
+  `tests/test_deepgram_reconnect.py`.
 - **The Deepgram key is masked in every log sink.** pipecat logs connection
   errors. Before pipecat 1.19 they came from the Deepgram SDK, which puts the
   request headers, key included, in them. 1.19 connects without the SDK, but the
@@ -1137,8 +1149,10 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
 `uv.lock` pin one pipecat, but users float to the newest release in range, and
 `segmented_stt_orders_spans` fails closed on any shape it cannot read. The
 workflow runs Monday and Thursday, on manual dispatch, and on PRs touching the
-probe, `pyproject.toml`, `runtime.py`, `websocket_stt_service.py`,
-`whisper_mlx.py` or their tests (`test_stt_config_wiring.py` for `runtime.py`):
+probe, `pyproject.toml`, `runtime.py`, `deepgram_service.py`,
+`websocket_stt_service.py`, `whisper_mlx.py` or their tests
+(`test_stt_config_wiring.py` for `runtime.py`, `test_deepgram_reconnect.py` and
+`_deepgram.py` for `deepgram_service.py`), and on PRs touching the workflow itself:
 `uv sync --upgrade-package pipecat-ai`, a named probe step, then the full
 suite. A red run means pipecat refactored
 something we depend on; extend the probe or adapter and keep it fail-closed.
@@ -1228,6 +1242,11 @@ its scope; this list is a pointer, not the contract itself.
   `stt_server` is imported lazily inside `select_endpoint`.
 - `src/onoats/stt/deepgram_models.py` — Deepgram's published model names and each
   one's languages, shared by `config` (whose model a name is) and `runtime`.
+- `src/onoats/stt/connection_events.py` — `SttConnectionState` and
+  `SttConnectionEvent`, the connection health that `websocket_stt_service` and
+  `deepgram_service` report and `runtime._connection_event_adapter` turns into the
+  panel's STT row. Separate so that the Deepgram path does not import
+  `websocket_stt_service` and `stt_server`.
 - `src/onoats/_redact.py` — `safe_exc_text()`/`redact_uri()`, stripping
   `user:pass@` userinfo out of a third-party exception's `str()` (or a raw
   connect URI) before it reaches a log line or user-visible error message,

@@ -25,6 +25,7 @@ on:
       - "src/onoats/stt/diarization_timeline.py"
       - "src/onoats/stt/websocket_stt_service.py"
       - "src/onoats/stt/whisper_mlx.py"
+      - "tests/_deepgram.py"
       - "tests/test_deepgram_reconnect.py"
       - "tests/test_diarization_timeline.py"
       - "tests/test_stt_config_wiring.py"

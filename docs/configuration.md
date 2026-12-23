@@ -106,9 +106,12 @@ custom one, any language that some Deepgram model supports is sent.
 
 If the connection to Deepgram drops, onoats keeps reconnecting for as long as the
 recording runs and shows a warning until it is back. Speech during the outage is
-not transcribed. If Deepgram refuses the connection, for example because of a wrong
-key, onoats stops trying: fix the setting, then stop and start the recording. This
-needs pipecat 1.19 or newer; older versions give up after a few failed attempts.
+not transcribed. If your Deepgram account is out of credit, the warning says so;
+onoats keeps trying and reconnects once you add credit. If Deepgram refuses the
+connection for another reason, for example a wrong key, onoats stops trying: fix the
+setting, then stop and start the recording. This needs pipecat 1.19 or newer. Older
+versions follow their own rule and show no warning while they reconnect: some give up
+after a few failed attempts, and 1.3.0 keeps trying even when the key is wrong.
 
 ### Websocket endpoint
 

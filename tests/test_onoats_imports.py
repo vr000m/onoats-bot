@@ -50,6 +50,14 @@ def test_config_and_categories_import_is_clean():
     _import_in_subprocess("onoats.categories", _FORBIDDEN)
 
 
+def test_deepgram_does_not_import_the_websocket_service():
+    """They share only the connection events; ``stt_server`` is not needed here."""
+    _import_in_subprocess(
+        "onoats.stt.deepgram_service",
+        [*_FORBIDDEN, "stt_server", "onoats.stt.websocket_stt_service"],
+    )
+
+
 def test_dual_and_diarization_modules_import_clean_and_build_flag_off():
     """Importing onoats.dual + the diarization processors, then building the dual
     pipeline with the flag OFF, must never load ``mlx_audio`` (production factory

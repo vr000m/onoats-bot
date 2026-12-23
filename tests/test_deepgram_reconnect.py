@@ -13,6 +13,7 @@ import time
 from contextlib import asynccontextmanager
 
 import pytest
+from _deepgram import OWN_WEBSOCKET, require_own_websocket
 
 from onoats import runtime, status
 from onoats.config import OnoatsConfig
@@ -27,7 +28,9 @@ class _FakeDeepgram:
 
     def __init__(self, mode):
         self.mode = mode
+        self.retry_after = None
         self.attempts = 0
+        self.refused_at = []
         self.open = set()
         self.answer = asyncio.Event()
 
@@ -36,7 +39,11 @@ class _FakeDeepgram:
         if self.mode == "hang":
             await self.answer.wait()
         if isinstance(self.mode, int):
-            return connection.respond(self.mode, "refused\n")
+            response = connection.respond(self.mode, "refused\n")
+            if self.retry_after is not None:
+                response.headers["Retry-After"] = self.retry_after
+            self.refused_at.append(time.monotonic())
+            return response
         return None
 
     async def handler(self, ws):
@@ -95,7 +102,7 @@ async def _build(monkeypatch, data_dir, states):
 
 
 @asynccontextmanager
-async def _session(monkeypatch, data_dir, mode):
+async def _session(monkeypatch, data_dir, mode, *, settle=0.3):
     from pipecat.frames.frames import TranscriptionFrame
     from pipecat.pipeline.pipeline import Pipeline
     from pipecat.pipeline.runner import PipelineRunner
@@ -113,11 +120,11 @@ async def _session(monkeypatch, data_dir, mode):
                 lines.append(frame.text)
             await self.push_frame(frame, direction)
 
+    require_own_websocket()
     server = _FakeDeepgram(mode)
     service = await _build(monkeypatch, data_dir, states)
-    if not hasattr(service, "_websocket_connect"):
-        pytest.skip("pipecat before 1.19 connects through the Deepgram SDK")
     monkeypatch.setattr(deepgram_service, "RETRY_PAUSE_SEC", 0.02)
+    monkeypatch.setattr(deepgram_service, "SETTLE_SEC", settle)
     service._reconnect_backoff_min_wait = 0.01
     service._reconnect_backoff_max_wait = 0.02
     async with serve(
@@ -154,10 +161,11 @@ def test_deepgram_comes_back_after_a_long_outage(monkeypatch, tmp_path, down, at
                 await server.go_down(down)
             seen = server.attempts
             await _until(lambda: server.attempts >= seen + _MANY, "retries")
-            if down == 503:
-                assert states[-1] == "recovering"
-                assert _warning(tmp_path) == WARNING["reconnecting"]
-            assert "failed" not in states
+            assert set(states) == (
+                {"recovering"} if at_start else {"ready", "recovering"}
+            )
+            assert states.count("ready") == (0 if at_start else 1)
+            assert _warning(tmp_path) == WARNING["recovering"]
 
             server.mode = "ok"
             await _until(lambda: server.open, "the reconnect")
@@ -180,7 +188,7 @@ def test_dropped_deepgram_is_reported_before_the_reconnect_fails(monkeypatch, tm
             await _until(lambda: server.attempts == 2, "the reconnect attempt")
             try:
                 assert states == ["ready", "recovering"]
-                assert _warning(tmp_path) == WARNING["reconnecting"]
+                assert _warning(tmp_path) == WARNING["recovering"]
             finally:
                 server.answer.set()
             await _until(lambda: states[-1] == "ready", "the ready state")
@@ -205,30 +213,180 @@ def test_refused_deepgram_stops_and_says_so(monkeypatch, tmp_path, refusal, at_s
             await asyncio.sleep(0.2)
             assert server.attempts == (1 if at_start else 2)
             assert states[-1] == "failed"
-            assert _warning(tmp_path) == WARNING["rejected"]
+            assert _warning(tmp_path) == WARNING["failed"]
             assert not svc.is_usable
 
     asyncio.run(_run())
 
 
 def test_deepgram_giving_up_is_reported_on_any_pipecat(monkeypatch, tmp_path):
-    """Before 1.19 pipecat reports giving up only through its usability."""
+    """pipecat 1.18 reports giving up only through its usability; 1.3 never does."""
 
     async def _run():
         states: list[str] = []
         service = await _build(monkeypatch, tmp_path, states)
-        if not hasattr(service, "set_usable"):
+        if not OWN_WEBSOCKET and not hasattr(service, "set_usable"):
             pytest.skip("this pipecat has no usability state")
         await service.set_usable(False)
         await _until(lambda: states == ["failed"], "the failed state")
-        assert _warning(tmp_path) == WARNING["rejected"]
+        assert _warning(tmp_path) == WARNING["failed"]
+
+    asyncio.run(_run())
+
+
+_OUTAGE = WARNING["recovering"]
+# The warning each server behaviour ends in, whatever came before it.
+_ENDS_IN = {
+    "ok": None,
+    "drop": _OUTAGE,
+    503: _OUTAGE,
+    402: WARNING["no_credit"],
+    401: WARNING["failed"],
+}
+
+
+@pytest.mark.parametrize("then", list(_ENDS_IN))
+@pytest.mark.parametrize("first", ["ok", "drop", 503, 402])
+def test_deepgram_warning_follows_the_cause(monkeypatch, tmp_path, first, then):
+    """Every warning written, in order, for each change of server behaviour.
+
+    401 is not a first state: it ends the retries.
+    """
+    written: list[str | None] = []
+    real = status.set_warning_branch
+
+    def _record(data_dir, branch, message):
+        if not written or written[-1] != message:
+            written.append(message)
+        return real(data_dir, branch, message)
+
+    monkeypatch.setattr(status, "set_warning_branch", _record)
+    expected = [_ENDS_IN[first]]
+    # A working connection is lost before the server can say why it refuses.
+    for message in ([_OUTAGE] if first == "ok" else []) + [_ENDS_IN[then]]:
+        if message != expected[-1]:
+            expected.append(message)
+
+    async def _settled(server, states, mode):
+        seen = server.attempts
+        if mode == "ok":
+            await _until(lambda: states[-1:] == ["ready"], "the ready state")
+        elif mode == 401:
+            await _until(lambda: states[-1:] == ["failed"], "the failed state")
+        else:
+            await _until(lambda: server.attempts >= seen + 6, "retries")
+
+    async def _run():
+        async with _session(monkeypatch, tmp_path, first) as (server, _svc, states, _):
+            await _settled(server, states, first)
+            assert written == expected[:1]
+            await server.go_down(then)
+            if first == "ok":
+                await _until(lambda: states[-1] != "ready", "the drop")
+            await _settled(server, states, then)
+        assert written == expected
+        assert states[-1] == {None: "ready", WARNING["failed"]: "failed"}.get(
+            expected[-1], "recovering"
+        )
+
+    asyncio.run(_run())
+
+
+class _Socket:
+    """What the ready check reads of a websocket."""
+
+    def __init__(self):
+        from websockets.protocol import State
+
+        self.state = State.OPEN
+        self.closed = asyncio.Event()
+
+    async def wait_closed(self):
+        await self.closed.wait()
+
+    def close(self):
+        from websockets.protocol import State
+
+        self.state = State.CLOSED
+        self.closed.set()
+
+
+@pytest.mark.parametrize("reported", [False, True])
+@pytest.mark.parametrize("socket", ["none", "open", "closed", "replaced"])
+def test_ready_is_reported_only_for_a_connection_that_lasts(
+    monkeypatch, tmp_path, socket, reported
+):
+    """``socket``: the connection by the end of the wait. ``reported``: whether a
+    drop was reported during it."""
+    require_own_websocket()
+    monkeypatch.setattr(deepgram_service, "SETTLE_SEC", 0.05)
+
+    async def _run():
+        states: list[str] = []
+        service = await _build(monkeypatch, tmp_path, states)
+        first = None if socket == "none" else _Socket()
+        service._websocket = first
+        await service._call_event_handler("on_connected")
+        await asyncio.sleep(0.01)
+        if socket in ("closed", "replaced"):
+            first.close()
+        if reported:
+            await service._call_event_handler("on_disconnected")
+        if socket == "replaced":
+            await asyncio.sleep(0.01)
+            service._websocket = _Socket()
+            await service._call_event_handler("on_connected")
+        await asyncio.sleep(0.2)
+        lasts = socket == "replaced" or (socket == "open" and not reported)
+        assert states == ["recovering"] * reported + ["ready"] * lasts
+
+    asyncio.run(_run())
+
+
+def test_stopping_does_not_wait_for_a_connection_to_settle(monkeypatch, tmp_path):
+    async def _run():
+        session = _session(monkeypatch, tmp_path, "ok", settle=60)
+        async with session as (server, _svc, states, _):
+            await _until(lambda: server.open, "the connection")
+            await asyncio.sleep(0.05)
+            started = time.monotonic()
+        assert time.monotonic() - started < 5
+        assert states == []
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize("retry_after", [None, "1"])
+@pytest.mark.parametrize("refusal", [429, 503])
+def test_every_retry_waits_as_long_as_asked(
+    monkeypatch, tmp_path, refusal, retry_after
+):
+    """Past each of pipecat's limits too (3 reconnects, 4 handshakes)."""
+
+    async def _run():
+        async with _session(monkeypatch, tmp_path, "ok") as (server, svc, states, _):
+            await _until(lambda: "ready" in states, "the first connection")
+            backoff = svc._reconnect_backoff_min_wait = 0.1
+            svc._reconnect_backoff_max_wait = 0.1
+            svc._connect_max_retry_after = 0.3
+            server.retry_after = retry_after
+            await server.go_down(refusal)
+            await _until(lambda: len(server.refused_at) >= 9, "nine refusals")
+            assert "failed" not in states
+        at = server.refused_at
+        waits = [later - earlier for earlier, later in zip(at, at[1:])]
+        assert min(waits) >= (0.3 if retry_after else backoff), waits
 
     asyncio.run(_run())
 
 
 def test_deepgram_warnings_survive_the_status_grammar():
-    assert set(WARNING) | {"connected"} == {
-        s.value for s in deepgram_service.DeepgramState
+    from onoats.stt.connection_events import SttConnectionState
+
+    assert set(WARNING) == {
+        SttConnectionState.RECOVERING,
+        SttConnectionState.FAILED,
+        deepgram_service.NO_CREDIT,
     }
     for message in WARNING.values():
         entry = status.format_warning_branch("stt-mic", message)

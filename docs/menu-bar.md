@@ -156,8 +156,9 @@ Audio activity states mean:
 | Unavailable | telemetry is missing, stale, malformed, unsupported, or from another run |
 
 Websocket STT and Deepgram are ready only when both branches report ready.
-While Deepgram is disconnected the row shows it as recovering and the panel shows
-a warning; if Deepgram refuses the connection it shows as failed. Whisper displays
+While Deepgram is disconnected or out of credit the row shows it as recovering and
+the panel shows a warning, until a new connection has lasted for a second; if
+Deepgram refuses the connection for another reason it shows as failed. Whisper displays
 **status not reported** because it does not publish a health signal.
 
 Telemetry is fail-open. A telemetry or rich-status publication failure never

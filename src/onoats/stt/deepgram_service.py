@@ -4,55 +4,84 @@ pipecat 1.19 gives up on a connection after three or four failed attempts (an
 outage of about ten seconds), marks the service unusable and ends its receive
 loop. A bot can then switch service; a recorder would go on with no transcript
 for the rest of the session. Here only an error pipecat classes as permanent
-(a rejected key, model or request) ends the retries.
+(a rejected key, model or request) ends the retries. The next attempt starts at
+most 10 s after a failed one, or 30 s if Deepgram asked for that long a wait.
 
 Before 1.19 pipecat ran Deepgram through its SDK in one connection task, and the
-overrides below are never called: that version keeps its own retry limit, and
-only its giving up is reported.
+overrides below are never called. Those versions follow their own retry rule
+(1.3.0 never stops, 1.18.0 stops after three failures in a row or a refusal) and
+do not report a drop. Giving up is reported where pipecat has a usability state.
 
-A leaf: no ``onoats`` imports. It imports pipecat's Deepgram service, so import
-it only when Deepgram is the chosen service.
+It imports pipecat's Deepgram service, so import it only when Deepgram is the
+chosen service.
 """
 
 from __future__ import annotations
 
 import asyncio
+import math
 from collections.abc import Callable
-from enum import Enum
 
 from loguru import logger
 from pipecat.services.deepgram.stt import DeepgramSTTService
+from websockets.protocol import State
+
+from onoats.stt.connection_events import SttConnectionEvent, SttConnectionState
 
 # Pause between rounds of pipecat's own attempts, which back off by 4-10 s each.
 # It also paces a server that accepts each connection and drops it at once.
 RETRY_PAUSE_SEC = 5.0
 
+# How long a new connection must last before it is reported as ready.
+SETTLE_SEC = 1.0
 
-class DeepgramState(Enum):
-    CONNECTED = "connected"
-    RECONNECTING = "reconnecting"
-    REJECTED = "rejected"
+# ``SttConnectionEvent.detail`` of a refusal that added credit would end.
+NO_CREDIT = "no_credit"
 
 
 class RecorderDeepgramSTTService(DeepgramSTTService):
     """``DeepgramSTTService`` that retries for as long as the session runs.
 
-    ``on_state`` gets a :class:`DeepgramState` for each connection, drop, failed
-    attempt and permanent rejection. A state repeats: every failed attempt reports.
+    ``on_connection_event`` gets an :class:`SttConnectionEvent` for each connection
+    that lasts, drop, failed attempt and permanent rejection. An event repeats:
+    every failed attempt reports.
     """
 
+    # At its limit pipecat stops recording the wait before the next handshake,
+    # Retry-After included, because it expects no further one.
+    _connect_max_failures = math.inf
+
     def __init__(
-        self, *, on_state: Callable[[DeepgramState], None] | None = None, **kwargs
+        self,
+        *,
+        on_connection_event: Callable[[SttConnectionEvent], None] | None = None,
+        **kwargs,
     ):
         super().__init__(**kwargs)
-        if on_state is None:
+        self._no_credit = False
+        self._retry_summary = None
+        self._settling = None
+        if on_connection_event is None:
             return
 
+        def _failed_attempt(service, error) -> None:
+            if error is not service._retry_summary:
+                # pipecat 1.3 errors carry no category.
+                category = getattr(error, "category", None)
+                service._no_credit = getattr(category, "name", None) == "QUOTA"
+
         def _down(service, *_args) -> None:
+            service._settling = None
             # Read when the handler runs: pipecat settles usability first, then
             # reports the same failure through on_connection_error.
-            usable = getattr(service, "is_usable", True)
-            on_state(DeepgramState.RECONNECTING if usable else DeepgramState.REJECTED)
+            if not getattr(service, "is_usable", True):
+                event = SttConnectionEvent(SttConnectionState.FAILED)
+            else:
+                event = SttConnectionEvent(
+                    SttConnectionState.RECOVERING,
+                    NO_CREDIT if service._no_credit else None,
+                )
+            on_connection_event(event)
 
         def _disconnected(service, *_args) -> None:
             # pipecat fires this before each reconnect attempt, which can hang for
@@ -60,13 +89,26 @@ class RecorderDeepgramSTTService(DeepgramSTTService):
             if not getattr(service, "_disconnecting", False):
                 _down(service)
 
-        def _connected(*_args) -> None:
-            on_state(DeepgramState.CONNECTED)
+        async def _connected(service) -> None:
+            service._no_credit = False
+            ws = service._settling = service._websocket
+            if ws is None:
+                return
+            # pipecat reports the handshake; a server can still close at once.
+            # A stop closes the connection too, which ends this wait.
+            try:
+                await asyncio.wait_for(ws.wait_closed(), SETTLE_SEC)
+            except TimeoutError:
+                pass
+            # Closed: the drop is about to be reported. Not settling: it was.
+            if service._settling is ws and ws.state is State.OPEN:
+                on_connection_event(SttConnectionEvent(SttConnectionState.READY))
 
         def _usable_changed(service, usable: bool) -> None:
             if not usable:
                 _down(service)
 
+        self.add_event_handler("on_error", _failed_attempt)
         self.add_event_handler("on_connected", _connected)
         self.add_event_handler("on_disconnected", _disconnected)
         self.add_event_handler("on_connection_error", _down)
@@ -75,7 +117,9 @@ class RecorderDeepgramSTTService(DeepgramSTTService):
 
     async def _report_error(self, error, force_treat_as_permanent: bool = False):
         # The flag means "out of attempts". An error that is permanent in itself
-        # still makes the service unusable, through its category.
+        # still makes the service unusable, through its category. pipecat's retry
+        # loop reports here after the attempt has already reported the cause.
+        self._retry_summary = error
         await super()._report_error(error)
 
     async def _receive_task_handler(self, report_error):

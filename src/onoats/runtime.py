@@ -31,7 +31,7 @@ import threading
 import time
 import traceback
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, NamedTuple
@@ -64,6 +64,7 @@ from onoats._vendor.pid import (
 )
 from onoats.stt import diarization_model as _diarization_model
 from onoats.stt import endpoint as _endpoint
+from onoats.stt.connection_events import SttConnectionEvent, SttConnectionState
 from onoats.stt.deepgram_models import (
     DEEPGRAM_ANY_LANGUAGE,
     deepgram_model_languages,
@@ -1749,17 +1750,46 @@ class SttServiceResult:
     preflight_recovery_message: str | None = None
 
 
-# Status-file warning per `DeepgramState` value; connected has none.
+# Status-file warning per connection event, by its detail or else its state; ready
+# has none.
 _DEEPGRAM_WARNINGS = {
-    "reconnecting": (
+    "recovering": (
         "Deepgram is disconnected, reconnecting — speech is not transcribed until then"
     ),
-    "rejected": (
+    "no_credit": (
+        "Deepgram refused the connection — the account is out of credit. Speech is "
+        "not transcribed. Add credit and it reconnects by itself"
+    ),
+    "failed": (
         "Deepgram stopped — it refused the connection or could not be reached. "
         "Speech is not transcribed. Check the API key, model and network, then "
         "stop and start recording"
     ),
 }
+
+
+def _connection_event_adapter(
+    on_ready: Callable[[], None] | None,
+    on_recovering: Callable[[], None] | None,
+    on_failed: Callable[[str], None] | None,
+) -> Callable[[SttConnectionEvent], None]:
+    """Turn a service's connection events into the display callbacks.
+
+    The runtime/UI boundary: a service owns its connection's health and does not
+    know which presentation state consumes it.
+    """
+
+    def _adapt(event: SttConnectionEvent) -> None:
+        if event.state is SttConnectionState.READY:
+            if on_ready is not None:
+                on_ready()
+        elif event.state is SttConnectionState.RECOVERING:
+            if on_recovering is not None:
+                on_recovering()
+        elif event.state is SttConnectionState.FAILED and on_failed is not None:
+            on_failed(event.detail or "STT connection failed")
+
+    return _adapt
 
 
 async def _create_stt_service(
@@ -1871,11 +1901,7 @@ async def _create_stt_service(
 
     if service == "websocket":
         try:
-            from onoats.stt.websocket_stt_service import (
-                SttConnectionEvent,
-                SttConnectionState,
-                WebSocketSTTService,
-            )
+            from onoats.stt.websocket_stt_service import WebSocketSTTService
         except ImportError as exc:
             raise RuntimeError(
                 "STT_SERVICE=websocket requires the 'websockets' package, "
@@ -1951,21 +1977,11 @@ async def _create_stt_service(
         # the warning.
         recovered_in_preflight = recovery_holder.get("message") is not None
 
-        # Adapt framework-neutral connection events to the display callbacks at
-        # the runtime/UI boundary. WebSocketSTTService owns transport health;
-        # it does not know which presentation state consumes that health.
         on_connection_event: Callable[[SttConnectionEvent], None] | None = None
         if any((on_ready, on_recovering, on_failed)):
-
-            def on_connection_event(event: SttConnectionEvent) -> None:
-                if event.state is SttConnectionState.READY:
-                    if on_ready is not None:
-                        on_ready()
-                elif event.state is SttConnectionState.RECOVERING:
-                    if on_recovering is not None:
-                        on_recovering()
-                elif event.state is SttConnectionState.FAILED and on_failed is not None:
-                    on_failed(event.detail or "STT connection failed")
+            on_connection_event = _connection_event_adapter(
+                on_ready, on_recovering, on_failed
+            )
 
         service = WebSocketSTTService(
             language=language,
@@ -1992,10 +2008,7 @@ async def _create_stt_service(
 
     if service == "deepgram":
         from onoats.config import looks_like_bearer_token
-        from onoats.stt.deepgram_service import (
-            DeepgramState,
-            RecorderDeepgramSTTService,
-        )
+        from onoats.stt.deepgram_service import RecorderDeepgramSTTService
 
         api_key = cfg.require_secret(
             "DEEPGRAM_API_KEY",
@@ -2016,17 +2029,12 @@ async def _create_stt_service(
             else None
         )
 
-        def _on_deepgram_state(state: DeepgramState) -> None:
+        display = _connection_event_adapter(on_ready, on_recovering, on_failed)
+
+        def _on_deepgram_event(event: SttConnectionEvent) -> None:
             # Fixed text: a connection error can quote the request.
-            message = _DEEPGRAM_WARNINGS.get(state.value)
-            if state is DeepgramState.CONNECTED:
-                if on_ready is not None:
-                    on_ready()
-            elif state is DeepgramState.RECONNECTING:
-                if on_recovering is not None:
-                    on_recovering()
-            elif on_failed is not None:
-                on_failed(message or "Deepgram failed")
+            message = _DEEPGRAM_WARNINGS.get(event.detail or event.state)
+            display(replace(event, detail=message))
             if write_warning is not None:
                 write_warning(message)
 
@@ -2034,7 +2042,7 @@ async def _create_stt_service(
             RecorderDeepgramSTTService(
                 api_key=api_key,
                 settings=RecorderDeepgramSTTService.Settings(**dg_settings),
-                on_state=_on_deepgram_state,
+                on_connection_event=_on_deepgram_event,
             )
         )
 
