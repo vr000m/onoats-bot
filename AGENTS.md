@@ -553,7 +553,8 @@ which would hand the abandoned task more turns — and the process hard-exits.
   runs right after the instance lock: in the socket supervisor before it spawns the
   capturer, in `run_onoats_dual` when no supervisor passed a session config, and in
   `bot-single`. Deepgram: only a refusal pipecat classes as permanent stops the Start;
-  an outage or no credit starts the recording, whose own retries and warning take over.
+  an outage, no credit or a check that cannot run (a renamed pipecat private name)
+  starts the recording, whose own retries and warning take over.
   Whisper: only that the model is downloaded. Do not load it there: a cold 1.6 GB model
   took 21 s once, and speech in that time would not be captured, whereas segments wait
   for `RecorderWhisperSTTServiceMLX`'s load. The download is a child process so that Stop

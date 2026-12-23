@@ -169,17 +169,26 @@ async def refused_at_start(
         extract_http_status_code,
     )
 
-    probe = _CheckDeepgramSTTService(
-        api_key=api_key, settings=DeepgramSTTService.Settings(**settings)
-    )
-    # A pipeline sets this when it starts.
-    probe._sample_rate = sample_rate
     try:
+        probe = _CheckDeepgramSTTService(
+            api_key=api_key, settings=DeepgramSTTService.Settings(**settings)
+        )
+        # A pipeline sets this when it starts.
+        probe._sample_rate = sample_rate
         async with asyncio.timeout(CHECK_TIMEOUT_SEC):
             await probe._connect_websocket()
             if probe._websocket is not None:
                 await probe._websocket.close()
     except TimeoutError:
+        return None
+    except Exception as exc:
+        # A pipecat that renamed a private name used here is no refusal: the
+        # recording starts, and its own retries and warning take over. The type
+        # only, since the text can quote the request.
+        logger.warning(
+            f"Deepgram: the check at Start could not run ({type(exc).__name__}); "
+            "starting the recording anyway"
+        )
         return None
     if probe.failure is None or not classify_http_exception(probe.failure).is_permanent:
         return None

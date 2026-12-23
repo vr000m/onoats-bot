@@ -125,6 +125,20 @@ def test_the_deepgram_check_sends_the_recordings_request(monkeypatch):
     assert ("keyterm", "onoats") in sent and ("sample_rate", "16000") in sent
 
 
+def test_a_check_that_cannot_run_does_not_stop_the_start(monkeypatch):
+    """A pipecat that renamed a private name the check uses is no refusal."""
+    from _deepgram import require_own_websocket
+
+    require_own_websocket()
+    from pipecat.services.deepgram.stt import DeepgramSTTService
+
+    def renamed(self):
+        raise AttributeError("'DeepgramSTTService' has no attribute '_connect_ws'")
+
+    monkeypatch.setattr(DeepgramSTTService, "_connect_websocket", renamed)
+    asyncio.run(runtime.check_stt_at_start(_config("deepgram")))
+
+
 def test_a_missing_deepgram_key_stops_the_start(monkeypatch):
     monkeypatch.delenv("DEEPGRAM_API_KEY")
     monkeypatch.setattr(OnoatsConfig, "get_secret", lambda self, name: None)
