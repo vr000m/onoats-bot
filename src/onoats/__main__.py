@@ -65,6 +65,7 @@ logger.add(sys.stderr, level=os.getenv("LOG_LEVEL", "INFO"))
 # into this module for leading-underscore symbols.
 # ---------------------------------------------------------------------------
 
+from onoats._event_loop import run_in_own_thread  # noqa: E402
 from onoats.runtime import (  # noqa: E402
     BOT_NAME,
     PIPELINE_SAMPLE_RATE,
@@ -154,30 +155,33 @@ async def run_onoats(
     from onoats._vendor.store import onoats_data_dir
 
     data_dir = onoats_data_dir()
-    _acquire_instance_lock(data_dir / ".active")
 
-    # Single-input mode has no "them" arm, so the diarization flag cannot do
-    # anything here. A warning, not a fail-loud: nothing capture-side is
-    # mis-configured.
     from onoats.config import load_config as _load_config
-    from onoats.start_record import run_checked_recorder
+    from onoats.start_record import run_start
 
-    session_config = RecorderSessionConfig.capture(_load_config())
-    if session_config.diarization:
-        logger.warning(
-            "diarization is enabled but ignored in single-input mode "
-            "(`onoats bot-single`): there is no 'them' arm to diarize."
-        )
-    return await run_checked_recorder(
-        session_config,
-        data_dir,
-        audio_source="portaudio",
-        recorder=lambda: _record_single(
+    async def start(start_record) -> int:
+        session_config = RecorderSessionConfig.capture(_load_config())
+        # Single-input mode has no "them" arm, so the diarization flag cannot do
+        # anything here. A warning, not a fail-loud: nothing capture-side is
+        # mis-configured.
+        if session_config.diarization:
+            logger.warning(
+                "diarization is enabled but ignored in single-input mode "
+                "(`onoats bot-single`): there is no 'them' arm to diarize."
+            )
+        await start_record.check_stt(session_config)
+        return await _record_single(
             session_config,
             data_dir,
             interactive=interactive,
             locked_category=locked_category,
-        ),
+        )
+
+    return await run_start(
+        start,
+        data_dir,
+        audio_source="portaudio",
+        acquire_lock=lambda: _acquire_instance_lock(data_dir / ".active"),
     )
 
 
@@ -209,7 +213,11 @@ async def _record_single(
     # ----------------------------------------------------------------
     # INPUT_DEVICE is read only from the environment (single-input mode has no
     # config.toml key), so the provenance is unambiguously "from env".
-    input_dev = select_input_device(input_device_env=INPUT_DEVICE, source="from env")
+    # In a thread: it asks for a device on a terminal, and waits for macOS, and a
+    # stop must not have to wait for either.
+    input_dev = await run_in_own_thread(
+        select_input_device, input_device_env=INPUT_DEVICE, source="from env"
+    )
 
     # ----------------------------------------------------------------
     # Step 3: Zero SQLite — the recorder opens no database. It emits files

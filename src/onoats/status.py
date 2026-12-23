@@ -982,14 +982,16 @@ def write_prestart_failure(
 
 
 def write_prestart_waiting(data_dir: Path, *, audio_source: str, note: str) -> Path:
-    """Write a FRESH record for the prompt-pending window before the recorder runs.
+    """Write a FRESH record for a Start that waits before the recorder runs.
 
-    Release-plan Phase 7: the capturer's tap preflight makes the TCC-prompting
-    call before its sockets exist, so a first start can legitimately sit for
-    tens of seconds waiting on the Screen & System Audio Recording dialog. The
-    supervisor calls this (once, when it extends its socket wait) so
-    ``onoats status`` / the menu bar show *why* nothing is recording yet
-    instead of a stale previous-session record.
+    ``onoats status`` / the menu bar then show *why* nothing is recording yet
+    instead of a stale previous-session record. The one caller is
+    ``onoats.start_record.StartRecord.wait``, for two waits: the check of the
+    STT service at Start, when it downloads a Whisper model, and the
+    supervisor's extended socket wait. That one is release-plan Phase 7: the
+    capturer's tap preflight makes the TCC-prompting call before its sockets
+    exist, so a first start can legitimately sit for tens of seconds waiting on
+    the Screen & System Audio Recording dialog.
 
     The record is ``running=True`` with ``note`` in the v2 ``warning`` field —
     the session is genuinely in progress (the supervisor pid is live), just not

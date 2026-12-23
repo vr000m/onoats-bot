@@ -214,6 +214,9 @@ class RecorderSessionConfig:
             from onoats.config import load_config
 
             config = load_config()
+        # First: the key can be pasted into any other setting by mistake, and what
+        # follows logs settings and puts them in the status file.
+        _keep_deepgram_key_out_of_logs(config)
         # Backend-specific validation belongs to the selected backend.  A stale
         # or malformed websocket-only setting must not abort a whisper or
         # Deepgram session that will never consume it.
@@ -245,7 +248,7 @@ class RecorderSessionConfig:
             stt_launchd_label=config.stt_launchd_label,
             diarization=bool(config.diarization),
             diarization_idle_remint_sec=config.diarization_idle_remint_sec,
-            display_label=_stt_banner_for_config(config),
+            display_label=stt_banner(config),
             secrets=secrets,
             heartbeat_sec=resolve_heartbeat_sec(config),
             silence_timeout_sec=resolve_silence_timeout_sec(config),
@@ -657,13 +660,14 @@ def stt_banner(config: OnoatsConfig | RecorderSessionConfig | None = None) -> st
     logged on connect by ``WebSocketSTTService._ensure_connected``.
     """
     if isinstance(config, RecorderSessionConfig):
-        # The model name is in it, and the key can be pasted there by mistake.
-        return _mask_log_text(config.display_label)
+        return config.display_label
     if config is None:
         from onoats.config import load_config
 
         config = load_config()
-    return _stt_banner_for_config(config)
+    _keep_deepgram_key_out_of_logs(config)
+    # The model name is in it, and the key can be pasted there by mistake.
+    return _mask_log_text(_stt_banner_for_config(config))
 
 
 def _ws_env(cfg) -> dict[str, str]:
@@ -1568,7 +1572,9 @@ _WHISPER_LANGUAGES = {
 _WHISPER_WITHOUT_CANTONESE = re.compile(r"\b(tiny|base|small|medium|large-v[12])\b")
 
 
-def _whisper_language(language: str | None, model: str) -> str | None:
+def _whisper_language(
+    language: str | None, model: str, *, english_only: bool = False
+) -> str | None:
     """``language`` as a code Whisper's ``model`` has, or ``None`` to detect it.
 
     Whisper fails every segment in anything else, and the services share one
@@ -1584,6 +1590,13 @@ def _whisper_language(language: str | None, model: str) -> str | None:
     name = model.rstrip("/").rpartition("/")[2].lower()
     if code == "yue" and _WHISPER_WITHOUT_CANTONESE.search(name):
         code = None
+    if english_only and code != "en":
+        logger.warning(
+            "STT: this Whisper model transcribes only English, so the configured "
+            "language is not used. For another language set STT_MODEL or "
+            "[stt.whisper].model to a model without .en in its name."
+        )
+        return None
     if code is None:
         logger.warning(
             "STT: this Whisper model does not have the configured language; "
@@ -1736,6 +1749,33 @@ def _keep_out_of_logs(secret: str) -> None:
     logger.configure(patcher=_mask_log_secrets)
 
 
+def _keep_deepgram_key_out_of_logs(config: OnoatsConfig) -> None:
+    """Mask the key of ``config``, whichever service is chosen."""
+    from onoats.config import looks_like_bearer_token
+
+    key = (config.get_secret("DEEPGRAM_API_KEY") or "").strip()
+    # Anything else in the setting is not a key, and could be a common word.
+    if looks_like_bearer_token(key):
+        _keep_out_of_logs(key)
+
+
+def _keep_proxy_passwords_out_of_logs() -> None:
+    """Mask the user and password of every proxy URL in the environment.
+
+    The error for a malformed one quotes it: websockets whole, urllib only the part
+    before the first ``/``, ``?`` or ``#``, which can end inside a password.
+    """
+    for name, value in os.environ.items():
+        if not name.lower().endswith("_proxy") or "@" not in value:
+            continue
+        address = value.partition("://")[2] or value
+        _keep_out_of_logs(address.rpartition("@")[0] + "@")
+        start = re.split("[/?#]", address, maxsplit=1)[0]
+        # urllib checks, and quotes, only a part that is not plain ASCII.
+        if "@" not in start and not start.isascii():
+            _keep_out_of_logs(start)
+
+
 # Canonical set of STT_SERVICE values dispatched by _create_stt_service below
 # ("whisper" is the fall-through default branch). The menu bar's STT picker
 # (native/onoats-menubar/Sources/RecorderModel.swift `sttServices`) mirrors
@@ -1834,10 +1874,7 @@ def _deepgram_options(
         hint="Get one at https://console.deepgram.com",
     )
     _keep_out_of_logs(api_key)
-    for name, value in os.environ.items():
-        # websockets quotes a malformed proxy URL whole, password included.
-        if name.lower().endswith("_proxy") and "@" in value:
-            _keep_out_of_logs(value)
+    _keep_proxy_passwords_out_of_logs()
     return api_key, _deepgram_settings(cfg.stt_model, language, vocabulary)
 
 
@@ -2274,15 +2311,24 @@ async def _create_stt_service(
             write_warning(message)
         last_state = event.state
 
-    from onoats.stt.whisper_download import WhisperModelError, model_folder
+    from onoats._event_loop import run_in_own_thread
+    from onoats.stt.whisper_download import (
+        WhisperModelError,
+        english_only,
+        model_folder,
+    )
 
     model, mlx = _whisper_model(cfg)
-    language = _whisper_language(language, model)
     # The check at Start found it. If it went away since, the load itself reports it.
     try:
         folder = model_folder(model, mlx=mlx) or model
     except (WhisperModelError, OSError):
         folder = model
+    # faster-whisper does not load an English-only model for another language. The
+    # models for MLX all know more than one.
+    language = _whisper_language(
+        language, model, english_only=not mlx and english_only(folder)
+    )
     if mlx:
         from onoats.stt.whisper_mlx import serialize_mlx_whisper
 
@@ -2304,16 +2350,21 @@ async def _create_stt_service(
             )
         )
     logger.info(f"STT: whisper-cpu (model={model}, language={language or 'auto'})")
+
     # device/compute_type are WhisperSTTService constructor kwargs, NOT
     # Settings fields — passing device into Settings raises TypeError.
-    try:
-        service = RecorderWhisperSTTService(
+    def load() -> STTService:
+        return RecorderWhisperSTTService(
             device="cpu",
             settings=RecorderWhisperSTTService.Settings(
                 model=folder, language=language
             ),
             on_connection_event=_on_whisper_event,
         )
+
+    try:
+        # Building it loads the model, which a stop must not have to wait for.
+        service = await run_in_own_thread(load)
     except RuntimeError:  # CTranslate2, about the model's files
         raise
     except Exception as exc:
@@ -2322,7 +2373,7 @@ async def _create_stt_service(
         raise SttPreflightError(
             f"The Whisper model could not be loaded ({type(exc).__name__})."
         ) from None
-    # Building it loaded the model. No status record exists yet to hold a warning.
+    # It is loaded. No status record exists yet to hold a warning.
     if on_ready is not None:
         on_ready()
     return SttServiceResult(service)
@@ -3061,6 +3112,17 @@ def _remove_pid_file(
 # take down a recording, so each wrapper swallows + logs and carries on.
 # ---------------------------------------------------------------------------
 
+# When this process last tried to write a recorder's running record.
+_running_status_tried_at = float("-inf")
+
+
+def recorder_wrote_status_since(floor: float) -> bool:
+    """True once the recorder of the Start that began at ``floor`` has reported.
+
+    Also when that write failed: the recording goes on without a status file then.
+    """
+    return _running_status_tried_at >= floor
+
 
 def _write_status_running(
     data_dir: Path,
@@ -3076,6 +3138,8 @@ def _write_status_running(
     into the fresh record (see ``status.write_running``'s docstring) — the
     live-path equivalent still goes through ``status.set_warning_branch``.
     """
+    global _running_status_tried_at
+    _running_status_tried_at = time.time()
     try:
         result = _status_mod.write_running(
             data_dir,

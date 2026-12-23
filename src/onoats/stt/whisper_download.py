@@ -19,40 +19,60 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import glob
+import json
 import os
-import re
 import signal
+import subprocess
 import sys
 from collections.abc import Callable
 
 from onoats._event_loop import run_in_own_thread
 
-# The child has its own session, so a signal that ends this process before its
-# cleanup can run (SIGTERM or SIGHUP before a recorder installs its handlers,
-# SIGKILL) never reaches it. It ends itself once its parent is gone. argv[2] is
-# the parent's pid. Of an error it reports only the type (see above).
-_ERROR_MARK = "onoats-download-error "
-_CHILD_SETUP = (
-    "import os, sys, threading, time\n"
-    "def _watch_parent(parent=int(sys.argv[2])):\n"
-    "    while os.getppid() == parent:\n"
-    "        time.sleep(0.5)\n"
-    "    os._exit(1)\n"
-    "threading.Thread(target=_watch_parent, daemon=True).start()\n"
-    "sys.excepthook = lambda kind, *_: print("
-    f"'\\n{_ERROR_MARK}' + kind.__name__, file=sys.stderr)\n"
-)
+# The child reports one line: "ok", or the type of its error (see above). Only the
+# child itself holds the pipe, not a helper of it, so its end is always seen. It has
+# its own session, so a signal that ends this process without cleanup (SIGKILL) never
+# reaches it: it ends its group once its parent is gone. argv[2] is the parent's pid.
+_CHILD_SETUP = """\
+import os, sys, threading, time
+_pipe = os.dup(1)
+os.dup2(2, 1)
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=lambda: os.close(_pipe))
+def _report(line):
+    os.write(_pipe, line.encode() + b"\\n")
+def _watch_parent(parent=int(sys.argv[2])):
+    while os.getppid() == parent:
+        time.sleep(0.5)
+    if hasattr(os, "killpg"):
+        os.killpg(os.getpid(), 9)
+    os._exit(1)
+threading.Thread(target=_watch_parent, daemon=True).start()
+sys.excepthook = lambda kind, *_: _report(kind.__name__)
+"""
+_CHILD_END = "\n_report('ok')\n"
 
-# How long an exited child may take to be reaped.
+# A download that makes no progress would hold the Start for ever.
+DOWNLOAD_LIMIT_SEC = 3600.0
+# How long a killed child may take to be reaped.
 _REAP_SEC = 5.0
 
 _DOWNLOAD_MLX = (
     "import sys; from huggingface_hub import snapshot_download; "
     "snapshot_download(repo_id=sys.argv[1])"
 )
-_DOWNLOAD_CPU = (
-    "import sys; from faster_whisper import download_model; download_model(sys.argv[1])"
-)
+# Without a tokenizer.json in the model's folder, faster-whisper takes one of these
+# (see _has_tokenizer). Both, because they are small.
+_DOWNLOAD_CPU = """\
+import os, sys
+from faster_whisper import download_model
+folder = sys.argv[1]
+if not os.path.isdir(folder):
+    folder = download_model(folder)
+if not os.path.isfile(os.path.join(folder, "tokenizer.json")):
+    from huggingface_hub import hf_hub_download
+    for repo in ("openai/whisper-tiny", "openai/whisper-tiny.en"):
+        hf_hub_download(repo, "tokenizer.json")
+"""
 
 # Deny by default: the child needs the Hugging Face cache, token, proxy and
 # certificate settings, and no other secret this process holds.
@@ -133,6 +153,36 @@ def _has_model_files(folder: str, mlx: bool) -> bool:
     return has("model.bin") and any(map(os.path.isfile, vocabulary))
 
 
+def english_only(folder: str) -> bool:
+    """Whether the CPU model in ``folder`` knows no other language.
+
+    CTranslate2's own rule: only the multilingual vocabulary has an empty token.
+    """
+    try:
+        path = os.path.join(folder, "vocabulary.json")
+        if os.path.isfile(path):  # it goes before vocabulary.txt
+            with open(path, encoding="utf-8") as file:
+                return "" not in json.load(file)
+        with open(os.path.join(folder, "vocabulary.txt"), encoding="utf-8") as file:
+            return "\n" not in file
+    except (OSError, ValueError, TypeError):
+        return False  # the load will say what is wrong with it
+
+
+def _has_tokenizer(folder: str) -> bool:
+    """Whether the CPU model in ``folder`` loads without asking Hugging Face.
+
+    faster-whisper takes tokenizer.json from the folder, or else that of the smallest
+    Whisper model of the same kind from the Hugging Face cache.
+    """
+    if os.path.isfile(os.path.join(folder, "tokenizer.json")):
+        return True
+    from huggingface_hub import try_to_load_from_cache
+
+    repo = "openai/whisper-tiny" + (".en" if english_only(folder) else "")
+    return isinstance(try_to_load_from_cache(repo, "tokenizer.json"), str)
+
+
 def model_folder(model: str, *, mlx: bool) -> str | None:
     """The folder on this computer that holds all of ``model``, or None.
 
@@ -148,7 +198,7 @@ def model_folder(model: str, *, mlx: bool) -> str | None:
                 "The configured Whisper model folder does not hold a complete "
                 f"model. {_CHECK_NAME}"
             )
-        return model
+        return model if mlx or _has_tokenizer(model) else None
     if mlx:
         from huggingface_hub import try_to_load_from_cache
 
@@ -170,59 +220,66 @@ def model_folder(model: str, *, mlx: bool) -> str | None:
             ) from None
     if folder is None or not _has_model_files(folder, mlx):
         return None
-    return folder
+    return folder if mlx or _has_tokenizer(folder) else None
 
 
 async def _download(model: str, mlx: bool) -> None:
-    child = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-I",
-        "-c",
-        _CHILD_SETUP + (_DOWNLOAD_MLX if mlx else _DOWNLOAD_CPU),
-        model,
-        str(os.getpid()),
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.PIPE,
+    # Not asyncio's subprocess: that one waits for the child by itself, and _end must
+    # come first.
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            _CHILD_SETUP + (_DOWNLOAD_MLX if mlx else _DOWNLOAD_CPU) + _CHILD_END,
+            model,
+            str(os.getpid()),
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
         env=_download_env(),
         # Ctrl+C reaches the recorder only, which then stops the child itself.
         start_new_session=True,
     )
     try:
-        _, err = await child.communicate()
-    finally:
-        if child.returncode is None:
-            await _kill(child)
-    if child.returncode:
-        names = re.findall(rf"^{_ERROR_MARK}(\w+)$", err.decode(errors="replace"), re.M)
+        async with asyncio.timeout(DOWNLOAD_LIMIT_SEC):
+            said = await run_in_own_thread(_first_line, child.stdout)
+    except TimeoutError:
         raise WhisperModelError(
-            _download_failure(
-                model, names[-1] if names else f"exit code {child.returncode}"
-            )
+            f"The download of the Whisper model {model} took longer than an hour and "
+            "was stopped. Check the internet connection and start again, or choose a "
+            "smaller model with STT_MODEL or [stt.whisper].model."
+        ) from None
+    finally:
+        await _end(child)
+    if said != "ok":
+        raise WhisperModelError(
+            _download_failure(model, said or "it ended unexpectedly")
         )
 
 
-async def _kill(child: asyncio.subprocess.Process) -> None:
-    """End the child and its helpers, and wait until it is reaped.
+def _first_line(stream) -> str:
+    with stream:
+        return stream.readline().decode(errors="replace").strip()
 
-    The loop can learn late that the child has exited, and then there is nothing
-    left to signal. That must not replace the cancellation that led here.
+
+async def _end(child: subprocess.Popen) -> None:
+    """Kill the child and its helpers, then reap the child, in this order.
+
+    A process keeps its id until it is waited for, even after it has exited, and the
+    group has the child's id. So the signal reaches every helper that is left, and can
+    never reach a stranger's group.
     """
-    try:
-        if hasattr(os, "killpg"):
+    if hasattr(os, "killpg"):
+        # Nothing left to kill; macOS says so with EPERM while the child is not reaped.
+        with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(child.pid, signal.SIGKILL)
-        else:
-            child.kill()
-    except ProcessLookupError:
-        pass
-    except PermissionError:
-        # macOS says this of an exited child that is not reaped yet, which is about
-        # to be. A child that stays is alive, and that is an error.
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(child.wait(), _REAP_SEC)
-            return
-        raise
-    await child.wait()
+    else:
+        child.kill()
+    with contextlib.suppress(TimeoutError):
+        async with asyncio.timeout(_REAP_SEC):
+            await run_in_own_thread(child.wait)
 
 
 def _download_failure(model: str, kind: str) -> str:
@@ -238,7 +295,7 @@ def _download_failure(model: str, kind: str) -> str:
             "HTTP_PROXY, ALL_PROXY and HF_ENDPOINT."
         )
     return (
-        f"The Whisper model {model} is not on this computer and could not be "
+        f"The Whisper model {model} is not complete on this computer and could not be "
         f"downloaded ({kind}). Check the internet connection and the free disk space, "
         "and start again."
     )

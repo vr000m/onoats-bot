@@ -46,6 +46,7 @@ stale-socket/nonce test below also drives the *real* transport directly.
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import os
 import signal
@@ -70,6 +71,9 @@ from test_socket_audio_transport import (  # noqa: E402
 )
 
 from onoats import cli
+from onoats.start_record import StartRecord
+
+RECORDER_ARGS = argparse.Namespace(live_terminal=False, category=None)
 
 # Bounded ceiling for blocking (subprocess / loop) waits in this suite. The
 # supervisor's own internal timeouts (socket-wait, drain grace) are larger, so
@@ -2442,7 +2446,7 @@ async def test_wait_for_sockets_extension_writes_waiting_record(
                 _FakeProc(),
                 (str(sock),),
                 logger,
-                data_dir=data_dir,
+                on_wait=StartRecord(data_dir, audio_source="socket").wait,
                 permission_event=permission_event,
             ),
             timeout=SUP_TIMEOUT,
@@ -3586,7 +3590,12 @@ def test_simultaneous_recorder_and_capturer_completion_is_fail_loud(
     logger = Logger()
     rc = asyncio.run(
         cli._run_recorder_with_capturer(
-            [], Capturer(), logger, tmp_path, session_config=object()
+            RECORDER_ARGS,
+            Capturer(),
+            logger,
+            tmp_path,
+            session_config=object(),
+            start_record=StartRecord(tmp_path, audio_source="socket"),
         )
     )
     assert rc == 1
@@ -3618,25 +3627,25 @@ def test_capturer_death_before_write_running_stamps_only_this_starts_record(
         tmp_path, audio_source="socket", note="waiting for the system-audio prompt"
     )
     written = status_file.read_status(tmp_path).start_time
-    floor = written - 5.0 if record_age == "this-start" else written + 5.0
+    before = status_file.read_status(tmp_path)
+    start_record = StartRecord(tmp_path, audio_source="socket")
+    start_record.floor = written + (-5.0 if record_age == "this-start" else 0.001)
     rc = asyncio.run(
         cli._run_recorder_with_capturer(
-            [],
+            RECORDER_ARGS,
             Capturer(),
             logging.getLogger("test"),
             tmp_path,
             session_config=object(),
-            stamp_floor=floor,
+            start_record=start_record,
         )
     )
     after = status_file.read_status(tmp_path)
     assert rc == 1
-    if record_age == "this-start":
-        assert after.running is False
-        assert after.exit_reason == "capturer-crash"
-        assert after.supervisor_rc == 1
-    else:
-        assert after.running is True and after.exit_reason is None
+    assert (after.running, after.exit_reason) == (False, "capturer-crash")
+    assert after.supervisor_rc == 1
+    # An older record is not changed: this Start gets one of its own.
+    assert (after.start_time == before.start_time) == (record_age == "this-start")
 
 
 class _NeverExitingCapturer:
@@ -3665,11 +3674,12 @@ def test_supervisor_passes_the_per_start_snapshot_unconditionally(
     monkeypatch.setattr(runtime, "_graceful_shutdown_requested", False)
     rc = asyncio.run(
         cli._run_recorder_with_capturer(
-            [],
+            RECORDER_ARGS,
             _NeverExitingCapturer(),
             logging.getLogger("test"),
             tmp_path,
             session_config=snapshot,
+            start_record=None,
         )
     )
     assert rc == 0
@@ -3695,10 +3705,11 @@ def test_supervisor_recorder_runner_requires_the_snapshot(
     with pytest.raises(TypeError, match="session_config"):
         asyncio.run(
             cli._run_recorder_with_capturer(
-                [],
+                RECORDER_ARGS,
                 _NeverExitingCapturer(),
                 logging.getLogger("test"),
                 tmp_path,
+                start_record=None,
                 **kwargs,
             )
         )
@@ -3736,11 +3747,12 @@ def test_recorder_that_cannot_take_the_snapshot_fails_loudly(
     with pytest.raises(TypeError, match="session_config"):
         asyncio.run(
             cli._run_recorder_with_capturer(
-                [],
+                RECORDER_ARGS,
                 _NeverExitingCapturer(),
                 logging.getLogger("test"),
                 tmp_path,
                 session_config=object(),
+                start_record=None,
             )
         )
     assert calls == []

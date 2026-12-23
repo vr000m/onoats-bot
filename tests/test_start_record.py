@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 
 import pytest
+from _deepgram import require_own_websocket
 
 from onoats import cli, runtime, start_record, status
 
@@ -76,7 +77,7 @@ def _edit(data_dir, **changes):
     ("end", "expected"),
     [
         (lambda r: r.settle(0), ("graceful", None, 0)),
-        (lambda r: r.settle(1), ("start-failed", None, 1)),
+        (lambda r: r.settle(1), ("start-failed", "the run log has the reason", 1)),
         (lambda r: r.settle(1, exit_reason="why", error="text"), ("why", "text", 1)),
         (lambda r: r.settle_exception(asyncio.CancelledError()), ("graceful", None, 0)),
         (
@@ -89,17 +90,22 @@ def _edit(data_dir, **changes):
         ),
     ],
 )
-def test_only_this_starts_waiting_record_is_replaced(tmp_path, write, end, expected):
-    """Whatever else the file holds is another session's, or says more."""
+def test_a_start_ends_with_a_stopped_record_of_its_own(tmp_path, write, end, expected):
+    """Another session's record is never changed, and the first reason stays."""
     record = start_record.StartRecord(tmp_path, audio_source="socket")
     write(tmp_path)
     before = status.read_status(tmp_path)
     end(record)
     after = status.read_status(tmp_path)
-    if write is not _write_waiting:
+    reason, error, rc = expected
+    not_ours = write in (_write_nothing, _write_other_process, _write_older)
+    if write is _write_specific or (not_ours and rc == 0):
         assert after == before
         return
-    reason, error, rc = expected
+    assert after.stt_label == ("whisper" if write is _write_recorder else "")
+    if write is _write_recorder:  # the reason is in its log; the text is not ours
+        assert (after.running, after.exit_reason) == (False, reason)
+        return
     assert (after.running, after.warning) == (False, None)
     assert (after.exit_reason, after.supervisor_rc) == (reason, rc)
     assert after.last_error == error or error in after.last_error
@@ -133,262 +139,354 @@ def test_an_unwritable_status_never_stops_the_start(tmp_path, monkeypatch):
 
 
 # --- Every way out of a Start ------------------------------------------------
+#
+# Rows: entrypoint x phase x whether the Start had waited x outcome. A cell that is
+# not in ``_cells`` cannot happen:
+#   bot-single        has no diarization to refuse
+#   dual, bot-single  have no capturer: no spawn, no socket wait, no capturer death
+#   diarization       comes before the check, the first thing that can wait
+
+PHASES = {
+    "supervisor": ("diarization", "check", "spawn", "sockets", "recorder", "recording"),
+    "dual": ("diarization", "check", "recorder", "recording"),
+    "single": ("check", "recorder", "recording"),
+}
+MODES = tuple(PHASES)
+REASONS = {
+    ("check", "refused"): "stt-check-failed",
+    ("spawn", "refused"): "capturer-start-failed",
+    ("sockets", "refused"): "capturer-start-timeout",
+}
+
+
+def _cells():
+    for mode, phases in PHASES.items():
+        for phase, waited in itertools.product(phases, (False, True)):
+            if phase == "diarization" and waited:
+                continue
+            outcomes = ["refused", "error", "stop"]
+            if mode == "supervisor" and phase in ("recorder", "recording"):
+                outcomes.append("capturer dies")
+            if phase == "recording":
+                outcomes.append("no record of its own")
+            for outcome in outcomes:
+                yield pytest.param(
+                    mode,
+                    phase,
+                    waited,
+                    outcome,
+                    id=f"{mode}-{phase}-{waited}-{outcome}",
+                )
 
 
 @pytest.fixture
 def start(monkeypatch, tmp_path):
-    """Start a recorder whose check, and what follows it, a test decides.
+    """Run one cell of the table. Returns the exit code, or the error's type.
 
-    ``seen`` gets the status record at each step.
+    ``steps`` gets the phases that ran, ``older`` is the record of an older session.
     """
     from onoats import __main__ as single
     from onoats import dual
 
-    monkeypatch.setenv("ONOATS_DATA_DIR", str(tmp_path / "data"))
+    data_dir = tmp_path / "data"
+    capturer = tmp_path / "capturer"
+    monkeypatch.setenv("ONOATS_DATA_DIR", str(data_dir))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("STT_SERVICE", "whisper")
-    monkeypatch.delenv("ONOATS_DIARIZATION", raising=False)
-    monkeypatch.setenv("ONOATS_CAPTURER_BIN", "/nonexistent")
-    seen = []
+    monkeypatch.setenv("ONOATS_DIARIZATION", "1")
+    monkeypatch.setenv("ONOATS_CAPTURER_BIN", str(capturer))
+    monkeypatch.setattr(cli, "_RECORDER_DRAIN_GRACE_SEC", 0.2)
+    real_spawn = asyncio.create_subprocess_exec
+    real_running = status.write_running
+    status.write_running(
+        data_dir, pid=os.getpid() + 1, audio_source="socket", stt_label="other"
+    )
+    _edit(data_dir, running=False, exit_reason="graceful", start_time=1.0)
 
-    def read():
-        return status.read_status(tmp_path / "data")
-
-    def run(mode, *, check, recorder=None):
+    def run(mode, phase, waited, outcome, argv=()):
+        capturer.write_text(
+            "#!/bin/sh\nexec sleep 60\n"
+            if outcome != "capturer dies"
+            else "#!/bin/sh\nsleep 0.3\nexit 10\n"
+        )
+        capturer.chmod(0o755)
         monkeypatch.setenv(
             "AUDIO_SOURCE", "socket" if mode == "supervisor" else "portaudio"
         )
 
-        async def checked(cfg, *, on_wait=None):
-            on_wait(NOTE)
-            seen.append(read())
-            await check()
+        def here(name):
+            run.steps.append(name)
+            if name != phase:
+                return False
+            if outcome == "error":
+                raise LookupError("http://user:SECRET@host")
+            if outcome == "stop":
+                os.kill(os.getpid(), signal.SIGTERM)
+            return True
+
+        def diarization(cfg):
+            if here("diarization") and outcome == "refused":
+                raise runtime.DiarizationPreflightError("no weights")
+
+        async def check(cfg, *, on_wait=None):
+            await asyncio.sleep(0.05)  # a signal is handled here
+            if waited:
+                on_wait(NOTE)
+            if here("check") and outcome == "refused":
+                raise runtime.SttStartCheckError("no model")
+            await asyncio.sleep(0.05)
+
+        async def spawn(*args, **kwargs):
+            if here("spawn") and outcome == "refused":
+                raise FileNotFoundError(2, "No such file")
+            await asyncio.sleep(0.05)
+            return await real_spawn(*args, **kwargs)
+
+        async def sockets(*_a, **_k):
+            if here("sockets") and outcome == "refused":
+                return False
+            await asyncio.sleep(0.05)
+            return True
 
         async def record(*_a, **_k):
-            seen.append(read())
-            return await recorder()
+            if here("recorder"):
+                if outcome == "refused":
+                    raise runtime.SttPreflightError("no server")
+                await asyncio.sleep(20)
+            run.at_recorder = status.read_status(data_dir)
+            stop = asyncio.Event()
+            runtime._install_signal_handlers(
+                stop, asyncio.Event(), None, None, asyncio.get_running_loop()
+            )
+            with monkeypatch.context() as patch:
+                if outcome == "no record of its own":
+                    patch.setattr(status, "write_running", _full)
+                runtime._write_status_running(
+                    data_dir,
+                    audio_source="socket",
+                    stt_label="whisper",
+                    start_epoch=time.time(),
+                )
+            assert status.write_running is real_running
+            if outcome == "no record of its own":
+                here("recording")
+                return 1
+            reason = "fatal_error_frame"
+            try:
+                if here("recording") and outcome == "stop":
+                    await asyncio.wait_for(stop.wait(), 20)
+                    reason = "graceful"
+                elif outcome == "capturer dies":
+                    await asyncio.sleep(0.4)  # its sockets close
+            finally:
+                status.write_stopped(data_dir, exit_reason=reason)
+            return 0 if reason == "graceful" else 1
 
-        monkeypatch.setattr(runtime, "check_stt_at_start", checked)
+        monkeypatch.setattr(runtime, "_preflight_diarization", diarization)
+        monkeypatch.setattr(runtime, "check_stt_at_start", check)
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+        monkeypatch.setattr(cli, "_wait_for_sockets", sockets)
         monkeypatch.setattr(dual, "_record_dual", record)
         monkeypatch.setattr(single, "_record_single", record)
-        if mode == "supervisor":
-            return cli._run_socket_supervisor([])
-        return dual.main([]) if mode == "dual" else single.main([])
+        entry = {
+            "supervisor": cli._run_socket_supervisor,
+            "dual": dual.main,
+            "single": single.main,
+        }[mode]
+        try:
+            return entry(list(argv))
+        except LookupError as exc:
+            return type(exc)
 
-    run.seen, run.read = seen, read
+    run.steps, run.older = [], status.read_status(data_dir)
+    run.read = lambda: status.read_status(data_dir)
     return run
 
 
-MODES = ("supervisor", "dual", "single")
+def _full(*_a, **_k):
+    raise OSError("disk full")
 
 
-async def _passes():
-    pass
+@posix
+@pytest.mark.parametrize(("mode", "phase", "waited", "outcome"), _cells())
+def test_every_way_out_of_a_start(start, mode, phase, waited, outcome):
+    before = [signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)]
+    began = time.time()
+    ended = start(mode, phase, waited, outcome)
+    record = start.read()
+    # Refusals that cost nothing come first, and nothing runs after the end.
+    assert start.steps == list(PHASES[mode][: PHASES[mode].index(phase) + 1])
+    assert [signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)] == before
+    if phase == "recording" and waited:
+        assert start.at_recorder.warning is None  # the wait was over by then
+
+    if outcome == "stop":
+        assert ended == 0
+        if not waited and phase != "recording":  # nothing went wrong, nothing to say
+            assert record == start.older
+            return
+        assert (record.running, record.warning) == (False, None)
+        assert (record.exit_reason, record.last_error) == ("graceful", None)
+        assert record.start_time >= began
+        return
+
+    assert ended == (LookupError if outcome == "error" else 1)
+    if outcome == "no record of its own" and not waited:
+        # The recorder ran without a status file: its log and exit code say it all.
+        assert record == start.older
+        return
+    assert (record.running, record.pid) == (False, os.getpid())
+    assert record.start_time >= began and "SECRET" not in str(record)
+    if phase == "recording":  # the recorder's own reason stays
+        # ... unless the supervisor knows more.
+        dies = outcome == "capturer dies"
+        if outcome != "no record of its own":
+            assert record.exit_reason == ("mic-denied" if dies else "fatal_error_frame")
+            assert record.stt_label == "whisper"
+        return
+    assert record.supervisor_rc == 1
+    if outcome == "capturer dies":
+        assert record.exit_reason == "mic-denied"
+        return
+    assert record.exit_reason == REASONS.get((phase, outcome), "start-failed")
+    says = {
+        "diarization": "no weights",
+        "check": "no model",
+        "spawn": "No such file",
+        "sockets": "did not create its sockets",
+        "recorder": "no server",
+    }[phase]
+    assert ("LookupError" if outcome == "error" else says) in record.last_error
 
 
-async def _refuses():
-    raise runtime.SttStartCheckError("no model")
+@posix
+@pytest.mark.parametrize("mode", MODES)
+def test_a_start_without_the_lock_writes_nothing(start, mode):
+    import fcntl
 
-
-def _signals(sig):
-    async def check():
-        os.kill(os.getpid(), sig)
-        await asyncio.wait_for(asyncio.Event().wait(), 20)
-
-    return check
+    active = Path(os.environ["ONOATS_DATA_DIR"]) / ".active"
+    fd = os.open(active / "onoats.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        assert start(mode, "check", True, "refused") == 1
+    finally:
+        os.close(fd)
+    assert start.steps == [] and start.read() == start.older
 
 
 @pytest.mark.parametrize("mode", MODES)
-def test_a_refusal_is_on_record(start, mode, capsys):
-    assert start(mode, check=_refuses) == 1
-    assert start.seen[0].running and start.seen[0].warning == NOTE
+def test_a_start_that_loses_the_lock_later_writes_nothing(start, monkeypatch, mode):
+    """Another recorder can own the status file by then."""
+
+    def lost(cfg, *, on_wait=None):
+        raise runtime.RecorderAlreadyRunningError("lost")
+
+    monkeypatch.setattr(runtime, "SttStartCheckError", lambda text: lost(None))
+    try:
+        start(mode, "check", False, "refused")
+    except runtime.RecorderAlreadyRunningError:
+        pass
+    assert start.read() == start.older
+
+
+@posix
+def test_a_stop_whose_teardown_fails_is_on_record(start, monkeypatch):
+    real = cli._stop_capturer
+
+    async def survives(*args, **kwargs):
+        await real(*args, **kwargs)
+        raise OSError("still there")
+
+    monkeypatch.setattr(cli, "_stop_capturer", survives)
+    assert start("supervisor", "sockets", False, "stop") == 1
     record = start.read()
-    assert (record.running, record.exit_reason) == (False, "stt-check-failed")
-    assert record.last_error == "no model"
-    assert "no model" in capsys.readouterr().err
+    assert (record.running, record.exit_reason) == (False, "capturer-teardown-failed")
+    assert record.supervisor_rc == 1 and record.last_error
+
+
+def test_a_missing_capturer_is_refused_before_a_download(start, monkeypatch):
+    monkeypatch.delenv("ONOATS_CAPTURER_BIN")
+    assert start("supervisor", "check", True, "refused") == 1
+    record = start.read()
+    assert start.steps == []
+    assert (record.pid, record.running) == (os.getpid(), False)
+    assert "ONOATS_CAPTURER_BIN" in record.last_error
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_a_bad_category_is_refused_before_the_start(start, mode):
+    """Before the lock, in every entrypoint: nothing ran and nothing is written."""
+    assert start(mode, "check", True, "refused", argv=["--category", "n/a!"]) == 1
+    assert start.steps == [] and start.read() == start.older
+
+
+# --- The stop signals ---------------------------------------------------------
+
+
+def _run_start(data_dir, start, lock=lambda: None):
+    return start_record.run_start(
+        start, data_dir, audio_source="socket", acquire_lock=lock
+    )
 
 
 @posix
 @pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
-@pytest.mark.parametrize("mode", MODES)
-def test_a_stop_during_the_check_is_clean(start, mode, sig):
-    before = [signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)]
-    assert start(mode, check=_signals(sig)) == 0
-    assert len(start.seen) == 1  # no recorder ran
-    record = start.read()
-    assert (record.running, record.warning, record.last_error) == (False, None, None)
-    assert (record.exit_reason, record.supervisor_rc) == ("graceful", 0)
-    assert [signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)] == before
-
-
-@pytest.mark.parametrize("ends", ["returns 0", "returns 1", "raises"])
-@pytest.mark.parametrize("mode", ["dual", "single"])
-def test_a_direct_recorder_that_ends_before_its_own_record(start, mode, ends):
-    async def recorder():
-        if ends == "raises":
-            raise LookupError("no device: http://user:SECRET@host")
-        return int(ends[-1])
-
-    if ends == "raises":
-        with pytest.raises(LookupError):
-            start(mode, check=_passes, recorder=recorder)
-    else:
-        assert start(mode, check=_passes, recorder=recorder) == int(ends[-1])
-    # The note went when the download was over, not when the recorder ran.
-    assert start.seen[1].running and start.seen[1].warning is None
-    record = start.read()
-    clean = ends == "returns 0"
-    assert not record.running
-    assert record.exit_reason == ("graceful" if clean else "start-failed")
-    assert record.supervisor_rc == (0 if clean else 1)
-    assert "SECRET" not in (record.last_error or "")
-
-
-@pytest.mark.parametrize("mode", ["dual", "single"])
-def test_a_recorders_own_record_is_left_alone(start, mode):
-    data_dir = Path(os.environ["ONOATS_DATA_DIR"])
-
-    async def recorder():
-        _write_recorder(data_dir)
+@pytest.mark.parametrize("when", ["in the lock", "during", "as it ends", "twice"])
+def test_a_signal_ends_a_start_that_does_not_record_yet(tmp_path, sig, when):
+    async def start(_record):
+        if when != "in the lock":
+            signal.raise_signal(sig)
+        if when == "twice":
+            signal.raise_signal(sig)
+        if when != "as it ends":
+            await asyncio.wait_for(asyncio.Event().wait(), 20)
+        await asyncio.sleep(0.05)
         return 1
 
-    start(mode, check=_passes, recorder=recorder)
-    assert start.read().running and start.read().stt_label == "whisper"
+    def lock():
+        if when == "in the lock":
+            signal.raise_signal(sig)
 
-
-SUPERVISOR_EXITS = {
-    "spawn fails": ("capturer-start-failed", 1),
-    "stop during spawn": ("graceful", 0),
-    "stop while waiting for sockets": ("graceful", 0),
-    "wait for sockets raises": ("start-failed", 1),
-    "recorder raises": ("start-failed", 1),
-    "recorder returns 1": ("start-failed", 1),
-    "recorder returns 0": ("graceful", 0),
-    "stop, then the teardown fails": ("capturer-teardown-failed", 1),
-}
-
-
-@posix
-@pytest.mark.parametrize("way", SUPERVISOR_EXITS)
-def test_every_way_out_of_the_supervisor_after_a_download(
-    start, monkeypatch, tmp_path, way
-):
-    reason, rc = SUPERVISOR_EXITS[way]
-    capturer = tmp_path / "capturer"
-    capturer.write_text("#!/bin/sh\nexec sleep 60\n")
-    capturer.chmod(0o755 if way != "spawn fails" else 0o644)
-    notes = []
-
-    async def stop():
-        os.kill(os.getpid(), signal.SIGTERM)
-        await asyncio.wait_for(asyncio.Event().wait(), 20)
-
-    if way == "stop during spawn":
-        real_spawn = asyncio.create_subprocess_exec
-
-        async def spawn(*args, **kwargs):
-            os.kill(os.getpid(), signal.SIGTERM)
-            await asyncio.sleep(0)  # the supervisor's handler runs
-            return await real_spawn(*args, **kwargs)
-
-        monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
-
-    async def sockets(*_a, **_k):
-        notes.append(start.read())
-        if way.startswith("stop"):
-            await stop()
-        if way == "wait for sockets raises":
-            raise ValueError("http://user:SECRET@host")
-        return True
-
-    async def recorder(*_a, **_k):
-        notes.append(start.read())
-        if way == "recorder raises":
-            raise ValueError("http://user:SECRET@host")
-        return int(way[-1])
-
-    monkeypatch.setattr(cli, "_wait_for_sockets", sockets)
-    monkeypatch.setattr(cli, "_run_recorder_with_capturer", recorder)
-    if way == "stop, then the teardown fails":
-        real = cli._stop_capturer
-
-        async def survives(*args, **kwargs):
-            await real(*args, **kwargs)
-            raise OSError("still there")
-
-        monkeypatch.setattr(cli, "_stop_capturer", survives)
-
-    monkeypatch.setenv("ONOATS_CAPTURER_BIN", str(capturer))
-    assert start("supervisor", check=_passes) == rc
-    assert all(note.running and note.warning is None for note in notes)
-    record = start.read()
-    assert (record.running, record.warning) == (False, None)
-    assert (record.exit_reason, record.supervisor_rc) == (reason, rc)
-    assert (record.last_error is None) == (reason == "graceful" or "returns" in way)
-    assert "SECRET" not in (record.last_error or "")
-
-
-# --- Signals around the check ------------------------------------------------
+    old = [signal.getsignal(s) for s in (2, 15)]
+    assert asyncio.run(_run_start(tmp_path, start, lock)) == 0
+    assert [signal.getsignal(s) for s in (2, 15)] == old
+    assert status.read_status(tmp_path) is None
 
 
 @posix
 @pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
-@pytest.mark.parametrize(
-    "when", ["during", "as it ends", "in the swap", "after", "never"]
-)
-def test_a_signal_stops_the_check_or_reaches_the_previous_handler(
-    monkeypatch, sig, when
-):
-    """Never both, never neither, wherever it lands."""
-    reached = []
-    old = {s: signal.signal(s, lambda n, f: reached.append(n)) for s in (2, 15)}
-    swaps = []
-    real_signal = signal.signal
-
-    def swap(number, handler):
-        swaps.append(number)
-        if when == "in the swap" and len(swaps) == 4:  # one of the two is restored
-            os.kill(os.getpid(), sig)
-        return real_signal(number, handler)
-
-    async def check():
-        if when in ("during", "as it ends"):
+@pytest.mark.parametrize("when", ["as the recorder takes over", "later"])
+def test_a_signal_reaches_a_recorder_that_took_over(tmp_path, sig, when):
+    async def start(_record):
+        stop = asyncio.Event()
+        if when != "later":
             signal.raise_signal(sig)
-        if when == "during":
-            await asyncio.wait_for(asyncio.Event().wait(), 20)
-
-    async def main():
-        with monkeypatch.context() as patch:
-            patch.setattr(start_record.signal, "signal", swap)
-            passed = await start_record._run_unless_stopped(check())
-        if when == "after":
+        runtime._install_signal_handlers(
+            stop, asyncio.Event(), None, None, asyncio.get_running_loop()
+        )
+        if when == "later":
             signal.raise_signal(sig)
-        await asyncio.sleep(0)  # a cancellation left on this task would end it
-        return passed
+        await asyncio.wait_for(stop.wait(), 20)
+        return 7
 
-    try:
-        passed = asyncio.run(main())
-    finally:
-        for number, handler in old.items():
-            real_signal(number, handler)
-    assert passed == (when in ("in the swap", "after", "never"))
-    assert reached == ([sig] if when in ("in the swap", "after") else [])
+    assert asyncio.run(_run_start(tmp_path, start)) == 7
 
 
 @posix
-def test_a_refusal_beats_a_stop_that_came_with_it():
-    async def check():
+def test_a_refusal_beats_a_stop_that_came_with_it(tmp_path):
+    async def start(_record):
         signal.raise_signal(signal.SIGTERM)
         raise runtime.SttStartCheckError("no")
 
     with pytest.raises(runtime.SttStartCheckError):
-        asyncio.run(start_record._run_unless_stopped(check()))
+        asyncio.run(_run_start(tmp_path, start))
+    assert status.read_status(tmp_path).exit_reason == "stt-check-failed"
 
 
-def test_a_cancellation_that_is_no_signal_is_not_swallowed():
+def test_a_cancellation_that_is_no_signal_is_not_swallowed(tmp_path):
     async def main():
         task = asyncio.create_task(
-            start_record._run_unless_stopped(asyncio.Event().wait())
+            _run_start(tmp_path, lambda _record: asyncio.Event().wait())
         )
         await asyncio.sleep(0)
         task.cancel()
@@ -398,17 +496,19 @@ def test_a_cancellation_that_is_no_signal_is_not_swallowed():
         asyncio.run(main())
 
 
-def test_the_check_runs_outside_the_main_thread():
+def test_a_start_runs_outside_the_main_thread(tmp_path):
     """Only the main thread can own signals."""
+
+    async def start(_record):
+        return 7
+
     box = []
     thread = threading.Thread(
-        target=lambda: box.append(
-            asyncio.run(start_record._run_unless_stopped(_passes()))
-        )
+        target=lambda: box.append(asyncio.run(_run_start(tmp_path, start)))
     )
     thread.start()
     thread.join(20)
-    assert box == [True]
+    assert box == [7]
 
 
 # --- The end of the process --------------------------------------------------
@@ -420,7 +520,8 @@ def _python(script, *argv, env=None):
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        env=os.environ | (env or {}),
+        env={k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
+        | (env or {}),
     )
 
 
@@ -478,21 +579,40 @@ sys.exit(code)
 
 @posix
 @pytest.mark.parametrize("entry", ["bot socket", "bot portaudio", "bot-single", "-m"])
-def test_a_stop_during_a_stuck_native_call_ends_the_process(tmp_path, entry):
-    """The interpreter would wait for the call; the app gives up on Quit at 15 s."""
+@pytest.mark.parametrize("call", ["cache", "lookup", "devices", "load"])
+def test_a_stop_during_a_stuck_native_call_ends_the_process(tmp_path, entry, call):
+    """The interpreter would wait for the call; the app gives up on Quit at 15 s.
+
+    cache: is the Whisper model here. lookup: the address of Deepgram. devices: the
+    question which microphone to use. load: a CPU Whisper model.
+    """
+    if entry == "bot socket" and call in ("devices", "load"):
+        pytest.skip("needs a capturer; the recorder is the one of `bot portaudio`")
+    if call == "lookup":
+        require_own_websocket()
     process = _python(
         """
-import ctypes, runpy, sys
-from onoats import cli, runtime
+import ctypes, runpy, socket, sys
+from onoats import cli, dual, runtime
+from onoats.config import audio_devices
 from onoats.stt import whisper_download
 libc = ctypes.CDLL(None)
-def stuck(model, *, mlx):
+def stuck(*args, **kwargs):
     print("in the call", flush=True)
     libc.sleep(60)
-whisper_download.model_folder = stuck
+entry, call = sys.argv[1:]
+whisper_download.model_folder = stuck if call == "cache" else lambda *a, **k: "/m"
 runtime._whisper_packages_missing = lambda: None
-runtime._whisper_model = lambda cfg: ("org/model", True)
-entry = sys.argv[1]
+runtime._whisper_model = lambda cfg: ("org/model", False)
+if call == "lookup":
+    socket.getaddrinfo = stuck
+if call == "devices":
+    dual._build_portaudio_transports = audio_devices.select_input_device = stuck
+if call == "load":
+    import faster_whisper
+    faster_whisper.WhisperModel = stuck
+    dual._build_portaudio_transports = lambda cfg: (None, None, 0, 0)
+    audio_devices.select_input_device = lambda **k: 0
 if entry == "-m":
     sys.argv = ["onoats"]
     runpy.run_module("onoats", run_name="__main__")
@@ -500,9 +620,11 @@ else:
     sys.exit(cli.main([entry.split()[0]]))
 """,
         entry,
+        call,
         env={
             "AUDIO_SOURCE": "socket" if entry == "bot socket" else "portaudio",
-            "STT_SERVICE": "whisper",
+            "STT_SERVICE": "deepgram" if call == "lookup" else "whisper",
+            "DEEPGRAM_API_KEY": "k" * 40,
             "ONOATS_DIARIZATION": "0",
             "ONOATS_DATA_DIR": str(tmp_path / "data"),
             "XDG_CONFIG_HOME": str(tmp_path / "config"),

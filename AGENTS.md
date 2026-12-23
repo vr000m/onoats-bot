@@ -145,9 +145,9 @@ GitHub renders a newline inside a release body as a line break. So new entries:
   that event seen, the supervisor extends the wait once (+120 s) and surfaces
   the pending prompt in the status file.
 - **Startup signals are owned before spawn.** Until the recorder installs its
-  normal drain handlers, SIGINT/SIGTERM cancel startup through the supervisor's
-  authoritative `finally`. Cancellation during spawn first retains the child
-  handle, so the capturer group is still reaped. A signal that lands while that
+  normal drain handlers, `start_record.run_start` owns SIGINT/SIGTERM and cancels
+  startup through the supervisor's authoritative `finally`. Cancellation during spawn
+  first retains the child handle, so the capturer group is still reaped. A signal that lands while that
   `finally` is already tearing down is deferred
   (`CancellationLedger.run_to_completion` in `onoats._closing`): every teardown
   step still runs — including when the signal lands in the same event-loop turn
@@ -273,24 +273,30 @@ GitHub renders a newline inside a release body as a line break. So new entries:
   test pins that the hold fits inside the wait. Capturer stderr lines are
   scrubbed of control characters and written with `write(2)` after SIGPIPE is
   ignored; do not reintroduce `FileHandle` stderr writes.
-- **Failure stamps are floor-guarded.** `status.stamp_supervisor_failure` takes
-  `not_before`, and the supervisor passes `stamp_floor`, minted before this Start's
-  first status write (so the prompt-pending waiting record still counts). A record
-  older than the floor belongs to a previous generation and is never rewritten;
-  `onoats status` must not show this Start's failure on an older session's record.
-  The recorder's `session_floor` (device apply) is later and deliberately
-  separate. Pinned by `tests/test_socket_supervisor.py`
+- **Failure stamps are floor-guarded.** `StartRecord.floor` is minted right after the
+  lock, before this Start's first status write, so both waiting records (a model
+  download at Start, the permission prompt) count as its own, and it is the
+  `not_before` of `status.stamp_supervisor_failure`. A record older than the floor
+  belongs to a previous generation and is never rewritten: a Start that fails gets a
+  fresh record of its own instead. The recorder's `session_floor` (device apply) is
+  later and deliberately separate. Pinned by `tests/test_socket_supervisor.py`
   (`capturer_death_before_write_running`) and `tests/test_status_file.py`.
-- **A waiting record never outlives its Start.** `onoats.start_record` owns the status
-  from a Start's first waiting record (a model download, the permission prompt) to the
-  recorder's own: the note goes when the wait is over, and every other way out leaves a
-  stopped record. `StartRecord.settle` reads the file back and replaces only this
-  Start's waiting record (own pid, not older than `floor`, empty STT label), so it never
-  overwrites a more specific stamp. The supervisor settles last in its `finally`, when it
-  knows whether teardown worked. `dual` and `bot-single` use `run_checked_recorder`, which
-  also owns SIGINT/SIGTERM during the check and hands them back without losing one.
-  Between that and the recorder's own handlers a direct recorder has the default signal
-  behaviour, as before. Pinned by `tests/test_start_record.py`.
+- **One Start, one owner of its signals and its status.** The supervisor, `dual` and
+  `bot-single` all run their Start through `start_record.run_start`. From just before
+  the instance lock until the recorder installs its own handlers, SIGINT/SIGTERM
+  cancel the Start and it exits 0. Every status write in that time goes through
+  `StartRecord`, and the table in the module docstring says what is left: a failure
+  always leaves a stopped record of this Start with its reason, whether or not it
+  waited first; a lock that was not obtained leaves nothing; a clean stop without a
+  wait leaves the last session's record alone. The text of an unknown exception is
+  never stored, only its type. The supervisor's own verdict on a finished recorder
+  (`add_verdict`) is the one thing that goes on top of a recorder's record. If the
+  recorder's running record could not be written, none is made up later
+  (`runtime.recorder_wrote_status_since`). `--category` is checked before the lock,
+  so it leaves no record. Do not write a prestart record anywhere else. What costs
+  nothing to refuse (diarization, a missing capturer path) comes before the STT check,
+  which can download. Pinned by `tests/test_start_record.py`: every entrypoint x phase
+  x waited or not x outcome.
 - `onoats flush` and `onoats stop` share `cli._send_generation_bound_command`, so
   argument checks, generation verification and stale-pid cleanup cannot drift.
 - Shared recorder arg handling lives in `dual._apply_recorder_args` — both
@@ -356,7 +362,8 @@ Load-bearing invariants (pinned by `tests/test_cli.py`):
   into rc=1. Worst case to `hard_exit`: grace + 2 × finalizer budget. The
   contract table is the function docstring; `tests/test_event_loop.py` pins it.
 - **A blocking call left running does not hold the process.** A call that a Stop may
-  abandon (an MLX model load, a cache lookup) runs through
+  abandon (a Whisper model load, a cache lookup, the choice of a PortAudio device, and
+  every host name lookup, through the loop's `getaddrinfo`) runs through
   `_event_loop.run_in_own_thread`, and every process that may record ends through
   `_event_loop.exit_code_of`: the `onoats` command for `bot` and `bot-single`, and the
   two `if __name__ == "__main__"` blocks. If such a call is still running it waits
@@ -538,7 +545,8 @@ which would hand the abandoned task more turns — and the process hard-exits.
   one `[stt].language`, so a value only Deepgram takes must not reach the others:
   `_resolve_stt_language` turns `multi` into detection for them, and
   `_whisper_language` gives local Whisper a code from `_WHISPER_LANGUAGES` or none
-  (none for Cantonese on a model older than large-v3). Pinned by
+  (none for Cantonese on a model older than large-v3, or for anything but English on an
+  English-only CPU model, which faster-whisper would refuse to load). Pinned by
   `tests/test_stt_config_wiring.py`.
 - **Deepgram reconnects for as long as the recording runs.** pipecat 1.19 gives up
   after 3 reconnects, 4 handshakes or 3 quick drops and ends its receive loop.
@@ -587,14 +595,19 @@ which would hand the abandoned task more turns — and the process hard-exits.
   took 21 s once, and speech in that time would not be captured, whereas segments wait
   for `RecorderWhisperSTTServiceMLX`'s load. The download is a child process so that Stop
   can kill it. Pinned by `tests/test_stt_start_check.py`; what the status file says
-  meanwhile is `onoats.start_record`'s (see "A waiting record never outlives its Start").
+  meanwhile is `onoats.start_record`'s (see "One Start, one owner of its signals and its
+  status").
 - **The Deepgram key is masked in every log sink.** pipecat logs connection
   errors. Before pipecat 1.19 they came from the Deepgram SDK, which puts the
   request headers, key included, in them. 1.19 connects without the SDK, but the
   masking stays: older versions are allowed, and pipecat's own redaction catches
   only a labelled key (`Authorization: ...`).
-  `runtime._keep_out_of_logs` sets loguru's one global patcher before the service
-  is built. `logger.configure(patcher=...)` anywhere else would replace it. It masks
+  `RecorderSessionConfig.capture` registers the key before it reads any other setting,
+  whichever service is chosen, because the key can be pasted into another setting; the
+  STT label and `StartRecord` texts are masked with it too. The user and password of a
+  malformed proxy URL are registered as urllib quotes them, not only whole.
+  `runtime._keep_out_of_logs` sets loguru's one global patcher.
+  `logger.configure(patcher=...)` anywhere else would replace it. It masks
   the message and `record["extra"]` (keyword arguments, `bind()`,
   `contextualize()`) in a copy, never the caller's objects, and renders tracebacks
   itself, without loguru's local variable values. loguru does not catch a patcher's
@@ -1327,8 +1340,14 @@ its scope; this list is a pointer, not the contract itself.
 - `src/onoats/stt/whisper_download.py` — `model_folder()`: where the complete Whisper
   model is on this computer. `ensure_whisper_model()`: its download in a child process with a deny-by-default
   environment and its own process group, which ends itself if its parent dies without
-  cleanup (SIGTERM before the recorder's handlers, SIGKILL). Its one `onoats` import is
-  the leaf `_event_loop`.
+  cleanup (SIGKILL). It has one hour in total. However it ends, `_end` kills the group
+  first and reaps the child second: an exited child keeps its id, which is the group's,
+  until it is reaped, so the signal reaches every helper and never a recycled group.
+  That is why it is a plain `Popen`; asyncio's reaps by itself. The child reports on a
+  pipe that no helper inherits. A CPU model without `tokenizer.json` is complete only
+  if the tokenizer faster-whisper takes instead (`openai/whisper-tiny`, or `.en` for an
+  `english_only` model) is in the cache; the child downloads it. Its one `onoats`
+  import is the leaf `_event_loop`.
 - `src/onoats/stt/whisper_mlx.py` — `serialize_mlx_whisper()`, the one
   process-wide lock around `mlx_whisper.transcribe`. The recorder's mic and
   system services share one MLX model, and two decodes at once crash the

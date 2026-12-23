@@ -170,7 +170,7 @@ Before it records, Onoats checks that transcription can work, and refuses to sta
 with the reason if it cannot: Deepgram rejects the key, model or request, Whisper
 is not installed, or its model is missing and cannot be downloaded. While a Whisper
 model downloads, the panel stays at starting, says so and offers **Cancel**, which
-ends the download. Cancel is also there while macOS waits for you to answer a
+ends the download. A download that takes longer than an hour is stopped. Cancel is also there while macOS waits for you to answer a
 permission prompt. If Deepgram
 cannot be reached, or the account is out of credit, recording starts and the
 STT row shows recovering.

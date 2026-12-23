@@ -101,7 +101,8 @@ such as `"German"`, but Deepgram does not. Each Deepgram model has its own
 With a name, or a language that the chosen model does not support, Deepgram gets
 English and the run log has a warning. The other way round, `"multi"` on Whisper or
 the websocket server means detection, and local Whisper detects the language, with a
-warning, when it does not have the one you set. For a model onoats does not know, such as a
+warning, when it does not have the one you set. An English-only Whisper model on a CPU,
+such as `base.en`, transcribes English whatever you set, also with a warning. For a model onoats does not know, such as a
 custom one, any language that some Deepgram model supports is sent.
 
 Before it records, onoats connects to Deepgram once. If Deepgram refuses for good,

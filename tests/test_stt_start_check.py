@@ -167,9 +167,13 @@ def test_a_renamed_private_name_gives_a_warning(monkeypatch, warnings):
     asyncio.run(_check_against(monkeypatch, 401, check))
 
 
-@pytest.mark.parametrize("answer", [None, 403, 407, 502])
+@pytest.mark.parametrize("answer", ["path", "netloc", "cut", 403, 407, 502])
 def test_a_proxys_refusal_does_not_stop_the_start(monkeypatch, answer, warnings):
-    """``None`` is a proxy URL that is malformed; websockets quotes it whole."""
+    """A word is a proxy URL that is malformed.
+
+    websockets quotes it whole (``path``). urllib quotes the part before the first
+    slash if it has a character like U+FF0F, which can end inside the password (``cut``).
+    """
     from _deepgram import require_own_websocket
 
     require_own_websocket()
@@ -195,15 +199,22 @@ def test_a_proxys_refusal_does_not_stop_the_start(monkeypatch, answer, warnings)
         server = await asyncio.start_server(refuse, "127.0.0.1", 0)
         port = server.sockets[0].getsockname()[1]
         url = f"http://user:PASSWORD@127.0.0.1:{port}"
+        url = {
+            "path": f"{url}/path",
+            "netloc": url.replace("D@", "D\uff0f@"),
+            "cut": url.replace("D@", "D\uff0f/PASSWORD@"),
+        }.get(answer, url)
         for name in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
-            monkeypatch.setenv(name, url if answer else f"{url}/path")
+            monkeypatch.setenv(name, url)
         for name in ("no_proxy", "NO_PROXY", "all_proxy", "ALL_PROXY"):
             monkeypatch.delenv(name, raising=False)
         async with server:
             await runtime.check_stt_at_start(_config("deepgram"))
 
     asyncio.run(check())
-    assert [line.split()[0] for line in asked] == ([b"CONNECT"] if answer else [])
+    connects = isinstance(answer, int)
+    assert [line.split()[0] for line in asked] == ([b"CONNECT"] if connects else [])
+    assert len(warnings) >= 1
     assert not [line for line in warnings if "PASSWORD" in line]
 
 
@@ -211,12 +222,17 @@ def test_a_proxys_refusal_does_not_stop_the_start(monkeypatch, answer, warnings)
 def test_a_key_pasted_as_the_model_is_never_shown(
     monkeypatch, tmp_path, capsys, answer, warnings
 ):
-    from onoats.start_record import StartRecord
+    from onoats.start_record import run_start
 
     config = _config("deepgram", deepgram={"model": KEY})
 
     async def check(_config):
-        await StartRecord(tmp_path, audio_source="socket").check_stt(config)
+        await run_start(
+            lambda record: record.check_stt(config),
+            tmp_path,
+            audio_source="socket",
+            acquire_lock=lambda: None,
+        )
 
     with pytest.raises(runtime.SttStartCheckError) as info:
         asyncio.run(_check_against(monkeypatch, answer, check))
@@ -364,7 +380,7 @@ def test_a_missing_model_is_downloaded(monkeypatch, tmp_path):
         ("LocalEntryNotFoundError", "internet connection"),
         ("ConnectError", "internet connection"),
         ("OSError", "disk space"),
-        (None, "exit code 3"),  # ended without a Python error
+        (None, "ended unexpectedly"),  # without a Python error
     ],
 )
 def test_a_failed_download_says_what_to_do_and_never_quotes_the_error(
@@ -378,7 +394,7 @@ def test_a_failed_download_says_what_to_do_and_never_quotes_the_error(
         asyncio.run(coro)
     said = str(info.value)
     assert says in said and "SECRET" not in said
-    failed = says in ("internet connection", "disk space", "exit code 3")
+    failed = says in ("internet connection", "disk space", "ended unexpectedly")
     assert ("internet connection" in said) == failed
 
 
@@ -426,13 +442,17 @@ def test_a_partly_downloaded_model_does_not_pass_offline(tmp_path, mlx, complete
     (repo / "refs" / "main").write_text("a" * 40)
     (snapshot / "config.json").write_text("{}")
     if complete:
-        for name in ("weights.npz",) if mlx else ("model.bin", "vocabulary.txt"):
+        for name in (
+            ("weights.npz",)
+            if mlx
+            else ("model.bin", "vocabulary.txt", "tokenizer.json")
+        ):
             (snapshot / name).write_text("")
     said = _ensure_in_a_new_process("org/model", mlx, {"HF_HOME": str(tmp_path)})
     if complete:
         assert said == "passed\n"
     else:
-        assert said.startswith("downloading\nrefused: Files of the Whisper model")
+        assert said.startswith("downloading\nrefused: ") and "model" in said
 
 
 @pytest.mark.parametrize("mlx", [True, False])
@@ -452,79 +472,103 @@ def test_a_malformed_proxy_url_is_not_quoted(tmp_path, mlx, proxy):
     assert "S3C" not in said and "internet" not in said
 
 
-@pytest.mark.parametrize("exited", [True, False])
-def test_a_download_that_cannot_be_signalled_is_ignored_only_if_it_exited(
-    monkeypatch, exited
-):
-    """macOS answers EPERM for an exited child that is not reaped yet."""
-    if not hasattr(os, "killpg"):
-        pytest.skip("POSIX process groups")
+HELPERS = {
+    "no helper": "",
+    "spawned": (
+        "h = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])"
+        ".pid\n"
+    ),
+    "forked": "h = os.fork()\nif h == 0:\n    time.sleep(60)\n    os._exit(0)\n",
+}
+DOWNLOAD_ENDS = {
+    "works": ("", None),
+    "fails": ("raise OSError('no')", "disk space"),
+    "exits": ("os._exit(3)", "ended unexpectedly"),
+    "crashes": ("os.kill(os.getpid(), 9)", "ended unexpectedly"),
+    "stalls": ("time.sleep(60)", "longer than"),
+    "is stopped": ("time.sleep(60)", None),
+}
 
-    class Child:
-        pid = 1
 
-        async def wait(self):
-            if not exited:
-                await asyncio.Event().wait()
+def _gone(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
 
-    def refuse(pid, sig):
-        raise PermissionError
 
-    monkeypatch.setattr(whisper_download.os, "killpg", refuse)
-    monkeypatch.setattr(whisper_download, "_REAP_SEC", 5 if exited else 0.01)
-    if exited:
-        asyncio.run(whisper_download._kill(Child()))
-    else:
-        with pytest.raises(PermissionError):
-            asyncio.run(whisper_download._kill(Child()))
+def _wait_for(condition, what):
+    deadline = time.monotonic() + 20
+    while not condition():
+        assert time.monotonic() < deadline, what
+        time.sleep(0.02)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
-def test_stop_kills_the_download_and_its_helpers(monkeypatch, tmp_path):
+@pytest.mark.parametrize("helper", HELPERS)
+@pytest.mark.parametrize("end", DOWNLOAD_ENDS)
+def test_a_download_ends_with_its_whole_group(monkeypatch, tmp_path, end, helper):
+    """However it ends: no helper lives on, or holds up the Start.
+
+    And the group is signalled only while its id is taken: the child, dead or alive,
+    must not have been waited for yet.
+    """
+    last, says = DOWNLOAD_ENDS[end]
     out = tmp_path / "pids"
     coro, _ = _ensure(
         monkeypatch,
-        "import os, subprocess, sys, time; "
-        "h = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
-        f"open({str(out)!r} + '.new', 'w').write(f'{{os.getpid()}} {{h.pid}}'); "
-        f"os.rename({str(out)!r} + '.new', {str(out)!r}); time.sleep(60)",
+        "import os, subprocess, sys, time\nh = 0\n"
+        + HELPERS[helper]
+        + f"open({str(out)!r} + '.new', 'w').write(f'{{os.getpid()}} {{h}}')\n"
+        + f"os.rename({str(out)!r} + '.new', {str(out)!r})\n"
+        + last,
     )
+    signalled = []
+    killpg = os.killpg
 
-    async def stop_midway():
+    def kill_group(pgid, sig):
+        signalled.append(not _gone(pgid))
+        killpg(pgid, sig)
+
+    monkeypatch.setattr(whisper_download.os, "killpg", kill_group)
+    if end == "stalls":
+        monkeypatch.setattr(whisper_download, "DOWNLOAD_LIMIT_SEC", 3.0)
+
+    async def run():
         task = asyncio.create_task(coro)
-        deadline = time.monotonic() + 20
-        while not out.exists():
-            assert time.monotonic() < deadline
-            await asyncio.sleep(0.02)
-        task.cancel()
+        if end == "is stopped":
+            await run_in_own_thread(_wait_for, out.exists, "no download")
+            task.cancel()
+        await asyncio.wait_for(task, 20)
+
+    began = time.monotonic()
+    if end == "is stopped":
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(task, 5)
-
-    asyncio.run(stop_midway())
-
-    def alive(pid):
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return False
-        return True
-
-    deadline = time.monotonic() + 10
-    while any(map(alive, map(int, out.read_text().split()))):
-        assert time.monotonic() < deadline, "the download outlived the Stop"
-        time.sleep(0.02)
+            asyncio.run(run())
+    elif says is None:
+        asyncio.run(run())
+    else:
+        with pytest.raises(WhisperModelError, match=says):
+            asyncio.run(run())
+    assert time.monotonic() - began < 15
+    assert signalled == [True]
+    child, helper_pid = map(int, out.read_text().split())
+    assert _gone(child)  # and reaped
+    if helper_pid:
+        _wait_for(lambda: _gone(helper_pid), "a helper outlived the download")
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
 def test_the_download_ends_when_the_recorder_is_killed(tmp_path):
-    """SIGTERM before the recorder has handlers, or SIGKILL, runs no cleanup."""
-    import signal
+    """SIGKILL runs no cleanup."""
     import subprocess
 
     out = tmp_path / "pid"
     script = (
-        "import os, time; "
-        f"open({str(out)!r} + '.new', 'w').write(str(os.getpid())); "
+        "import os, subprocess, sys, time; "
+        "h = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+        f"open({str(out)!r} + '.new', 'w').write(f'{{os.getpid()}} {{h.pid}}'); "
         f"os.rename({str(out)!r} + '.new', {str(out)!r}); time.sleep(60)"
     )
     recorder = subprocess.Popen(
@@ -547,17 +591,8 @@ def test_the_download_ends_when_the_recorder_is_killed(tmp_path):
             time.sleep(0.02)
         recorder.kill()
         recorder.wait()
-        child = int(out.read_text())
-        deadline = time.monotonic() + 10
-        while True:
-            try:
-                os.kill(child, 0)
-            except ProcessLookupError:
-                break
-            if time.monotonic() > deadline:
-                os.kill(child, signal.SIGKILL)
-                pytest.fail("the download outlived its recorder")
-            time.sleep(0.05)
+        for pid in map(int, out.read_text().split()):
+            _wait_for(lambda pid=pid: _gone(pid), "the download outlived its recorder")
     finally:
         if recorder.poll() is None:
             recorder.kill()
@@ -631,7 +666,13 @@ def test_a_call_in_its_own_thread_gives_its_result_or_error():
 
 
 MLX_FILES = ("config.json", "weights.safetensors", "weights.npz")
-CPU_FILES = ("model.bin", "vocabulary.txt", "vocabulary.json", "config.json")
+CPU_FILES = (
+    "model.bin",
+    "vocabulary.txt",
+    "vocabulary.json",
+    "tokenizer.json",
+    "config.json",
+)
 
 
 @pytest.mark.parametrize("local", [False, True], ids=["cached", "folder"])
@@ -659,18 +700,122 @@ def test_a_model_is_here_only_with_all_the_files_it_needs(
         )
         monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
         monkeypatch.setitem(sys.modules, "faster_whisper", faster)
+        loads = False
         if mlx:
             complete = "config.json" in have and len(have) > 1
         else:
-            complete = "model.bin" in have and any("vocab" in name for name in have)
+            loads = "model.bin" in have and any("vocab" in name for name in have)
+            complete = loads and "tokenizer.json" in have
         model = str(folder) if local else "org/model"
         if complete:
             assert whisper_download.model_folder(model, mlx=mlx) == str(folder)
-        elif local:  # a download cannot help
+        elif local and not loads:  # a download cannot help
             with pytest.raises(WhisperModelError, match="complete model"):
                 whisper_download.model_folder(model, mlx=mlx)
         else:
             assert whisper_download.model_folder(model, mlx=mlx) is None
+
+
+@pytest.mark.parametrize("multilingual", [False, True])
+@pytest.mark.parametrize("file", ["vocabulary.txt", "vocabulary.json"])
+@pytest.mark.parametrize(
+    "cached", ["", "openai/whisper-tiny", "openai/whisper-tiny.en"]
+)
+def test_a_cpu_model_without_a_tokenizer_needs_the_one_faster_whisper_takes(
+    monkeypatch, tmp_path, multilingual, file, cached
+):
+    """faster-whisper would ask Hugging Face for it at every load, with no limit."""
+    _tiny_whisper(tmp_path, multilingual, file)
+    ctranslate2 = pytest.importorskip("ctranslate2")
+    # The rule in whisper_download is the one CTranslate2 has.
+    loaded = ctranslate2.models.Whisper(str(tmp_path))
+    assert loaded.is_multilingual == multilingual
+    assert whisper_download.english_only(str(tmp_path)) == (not multilingual)
+
+    hub = types.ModuleType("huggingface_hub")
+    hub.try_to_load_from_cache = lambda repo, name: (
+        "/cache/tokenizer.json" if (repo, name) == (cached, "tokenizer.json") else None
+    )
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+    takes = "openai/whisper-tiny" if multilingual else "openai/whisper-tiny.en"
+    found = whisper_download.model_folder(str(tmp_path), mlx=False)
+    assert found == (str(tmp_path) if cached == takes else None)
+
+
+def _tiny_whisper(folder, multilingual, file):
+    """The smallest Whisper model that CTranslate2 loads; its weights are zeros."""
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("ctranslate2")
+    from ctranslate2.specs import whisper_spec
+
+    words = ["a", "b", "<|endoftext|>", "<|startoftranscript|>", "<|en|>"]
+    words += ["<|transcribe|>", "<|nospeech|>", "<|notimestamps|>", "<|0.00|>"]
+    if multilingual:
+        words.insert(2, "")
+    size = 8
+
+    def zeros(*shape):
+        return np.zeros(shape, np.float32)
+
+    def norm(spec):
+        spec.gamma, spec.beta = zeros(size), zeros(size)
+
+    def linear(spec, outputs, inputs):
+        spec.weight, spec.bias = zeros(outputs, inputs), zeros(outputs)
+
+    def layer(spec, attentions):
+        for attention, outputs in attentions:
+            norm(attention.layer_norm)
+            for part, width in zip(attention.linear, outputs, strict=True):
+                linear(part, width * size, size)
+        norm(spec.ffn.layer_norm)
+        linear(spec.ffn.linear_0, size, size)
+        linear(spec.ffn.linear_1, size, size)
+
+    spec = whisper_spec.WhisperSpec(1, 1, 1, 1)
+    encoder, decoder = spec.encoder, spec.decoder
+    for conv, inputs in ((encoder.conv1, 80), (encoder.conv2, size)):
+        conv.weight, conv.bias = zeros(size, inputs, 3), zeros(size)
+    encoder.position_encodings.encodings = zeros(1500, size)
+    decoder.position_encodings.encodings = zeros(448, size)
+    decoder.embeddings.weight = decoder.projection.weight = zeros(len(words), size)
+    norm(encoder.layer_norm)
+    norm(decoder.layer_norm)
+    layer(encoder.layer[0], [(encoder.layer[0].self_attention, (3, 1))])
+    block = decoder.layer[0]
+    layer(block, [(block.self_attention, (3, 1)), (block.attention, (1, 2, 1))])
+    spec.config.suppress_ids = spec.config.suppress_ids_begin = []
+    spec.config.lang_ids = spec.config.alignment_heads = []
+    spec.register_vocabulary(words)
+    spec.validate()
+    spec.save(str(folder))
+    if file == "vocabulary.txt":
+        (folder / "vocabulary.json").unlink()
+        (folder / file).write_text("\n".join(words) + "\n")
+
+
+@pytest.mark.parametrize("given", ["name", "folder"])
+@pytest.mark.parametrize("has_tokenizer", [False, True])
+def test_the_download_fetches_a_missing_tokenizer(
+    monkeypatch, tmp_path, given, has_tokenizer
+):
+    if has_tokenizer:
+        (tmp_path / "tokenizer.json").write_text("{}")
+    asked = []
+    faster = types.ModuleType("faster_whisper")
+    faster.download_model = lambda name: asked.append(name) or str(tmp_path)
+    hub = types.ModuleType("huggingface_hub")
+    hub.hf_hub_download = lambda repo, name: asked.append((repo, name))
+    monkeypatch.setitem(sys.modules, "faster_whisper", faster)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+    model = "base" if given == "name" else str(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["-c", model])
+    exec(whisper_download._DOWNLOAD_CPU, {})
+    tokenizers = [
+        ("openai/whisper-tiny", "tokenizer.json"),
+        ("openai/whisper-tiny.en", "tokenizer.json"),
+    ]
+    assert asked == ["base"] * (given == "name") + tokenizers * (not has_tokenizer)
 
 
 # --- The supervisor ----------------------------------------------------------
@@ -717,7 +862,7 @@ def test_stopping_a_download_leaves_a_clean_stopped_record(monkeypatch, tmp_path
         monkeypatch.setattr(whisper_download, "ensure_whisper_model", hang)
         monkeypatch.setattr(runtime, "_whisper_packages_missing", lambda: None)
         run = asyncio.create_task(
-            cli._supervise_socket_session_inner([], config=_config("whisper"))
+            cli._supervise_socket_session([], config=_config("whisper"))
         )
         await asyncio.wait_for(downloading.wait(), 20)
         run.cancel()

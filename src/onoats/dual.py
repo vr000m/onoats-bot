@@ -48,6 +48,7 @@ load_dotenv(
     interpolate=False,
 )
 
+from onoats._event_loop import run_in_own_thread  # noqa: E402
 from onoats.runtime import (  # noqa: E402
     BOT_NAME,
     PIPELINE_SAMPLE_RATE,
@@ -467,9 +468,10 @@ async def run_onoats_dual(
     # idempotent no-op; in the PortAudio path this is the early gate. A losing
     # concurrent start raises RecorderAlreadyRunningError here, before it touches
     # an audio device. Held for the process lifetime (kernel releases on exit).
-    _acquire_instance_lock(data_dir / ".active")
+    def acquire_lock() -> None:
+        _acquire_instance_lock(data_dir / ".active")
 
-    def record() -> Awaitable[int]:
+    def record(session_config) -> Awaitable[int]:
         return _record_dual(
             session_config,
             data_dir,
@@ -478,21 +480,26 @@ async def run_onoats_dual(
         )
 
     if session_config is not None:
-        # From the socket supervisor, which checked it before it spawned the capturer.
-        return await record()
+        # From the socket supervisor, whose Start this is: it has checked the config.
+        acquire_lock()
+        return await record(session_config)
 
+    from onoats import runtime
     from onoats.config import load_config
-    from onoats.runtime import RecorderSessionConfig
-    from onoats.start_record import run_checked_recorder
+    from onoats.start_record import run_start
 
-    session_config = RecorderSessionConfig.capture(
-        config if config is not None else load_config()
-    )
-    return await run_checked_recorder(
-        session_config,
-        data_dir,
-        audio_source=session_config.audio_source,
-        recorder=record,
+    async def start(start_record) -> int:
+        session_config = runtime.RecorderSessionConfig.capture(
+            config if config is not None else load_config()
+        )
+        start_record.audio_source = session_config.audio_source
+        if session_config.diarization:
+            runtime._preflight_diarization(session_config)
+        await start_record.check_stt(session_config)
+        return await record(session_config)
+
+    return await run_start(
+        start, data_dir, audio_source="portaudio", acquire_lock=acquire_lock
     )
 
 
@@ -585,15 +592,6 @@ async def _record_dual(
         telemetry_state.set_stt_state("me", initial_stt_state)
         telemetry_state.set_stt_state("them", initial_stt_state)
 
-    # Diarization config-time gate: right after the lock, before PortAudio opens
-    # or the socket transports are built. Only when the flag is on. The backend
-    # check re-runs on every call; the extra/weights probes are memoized, so the
-    # socket supervisor's earlier call spares this one those probes.
-    if cfg.diarization:
-        from onoats.runtime import _preflight_diarization
-
-        _preflight_diarization(cfg)
-
     # Build the two capture-branch transports. The branch is the AUDIO_SOURCE
     # swap seam: `portaudio` keeps today's LocalAudioTransport path verbatim;
     # `socket` reads framed PCM16 from per-branch unix sockets. The socket
@@ -615,7 +613,9 @@ async def _record_dual(
         )
     elif audio_source == "portaudio":
         mic_transport, system_transport, mic_input_label, system_input_label = (
-            _build_portaudio_transports(cfg)
+            # It asks for a device on a terminal, and waits for macOS: a stop must
+            # not have to wait for either.
+            await run_in_own_thread(_build_portaudio_transports, cfg)
         )
     else:
         raise ValueError(

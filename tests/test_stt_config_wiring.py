@@ -1180,6 +1180,30 @@ def test_cantonese_only_reaches_a_whisper_model_that_has_it(
     assert len(messages) == (sent is None)
 
 
+@pytest.mark.parametrize("english", [False, True])
+@pytest.mark.parametrize("name", ["base.en", "models/my-model"])
+@pytest.mark.parametrize("language", ["en", "English", "de", "pt-BR", "auto"])
+def test_an_english_only_whisper_model_gets_no_other_language(
+    monkeypatch, tmp_path, language, name, english
+):
+    """faster-whisper refuses to load it for another language. Its files decide."""
+    from onoats.stt import whisper_download
+
+    words = ["a", "<|endoftext|>"] if english else ["a", "", "<|endoftext|>"]
+    (tmp_path / "vocabulary.txt").write_text("\n".join(words) + "\n")
+    monkeypatch.setattr(whisper_download, "model_folder", lambda *a, **k: str(tmp_path))
+    got, messages = _build_whisper(
+        monkeypatch, mlx=False, language=language, model=name
+    )
+    code = {"English": "en", "pt-BR": "pt", "auto": None}.get(language, language)
+    refused = english and code not in (None, "en")
+    assert got == (None if refused else code)
+    assert len(messages) == refused
+    assert (
+        not refused or "English" in messages[0] and language not in messages[0].split()
+    )
+
+
 @pytest.fixture(autouse=True)
 def _restore_log_masking(monkeypatch):
     """Building the Deepgram service masks its key process-wide."""
@@ -1501,3 +1525,34 @@ def test_deepgram_vocabulary_is_capped_in_order(model, field, sent_count):
         logger.remove(sink)
     assert len(messages) == 1
     assert f"first {sent_count} of 150" in messages[0]
+
+
+@pytest.mark.parametrize("service", ["whisper", "websocket", "deepgram"])
+def test_a_deepgram_key_pasted_elsewhere_is_never_shown(monkeypatch, service):
+    """Whatever the service: the key is in the settings, so it can be in the wrong one."""
+    from loguru import logger
+
+    from onoats.config import OnoatsConfig
+
+    monkeypatch.setenv("STT_SERVICE", service)
+    monkeypatch.setenv("DEEPGRAM_API_KEY", _DG_KEY + " ")
+    monkeypatch.setenv("STT_MODEL", _DG_KEY)
+    monkeypatch.setenv("STT_WS_URI", f"ws://localhost:1/{_DG_KEY}")
+    # This one is quoted in a warning before the label is built.
+    monkeypatch.setenv("ONOATS_DIARIZATION", _DG_KEY)
+    monkeypatch.setattr("onoats.config._warned_diarization_values", set())
+    monkeypatch.setattr(runtime, "_mlx_available", lambda: True)
+    monkeypatch.setitem(runtime._MLX_MODEL_MAP, _DG_KEY, "not in this pipecat")
+    out: list[str] = []
+    sink = logger.add(lambda m: out.append(str(m)), level=0)
+    try:
+        snapshot = runtime.RecorderSessionConfig.capture(OnoatsConfig(raw={}))
+        out.append(snapshot.display_label)
+        out.append(runtime.stt_banner(snapshot))
+        out.append(runtime.stt_banner(OnoatsConfig(raw={})))
+        if service == "whisper":
+            runtime._whisper_model(snapshot)
+            assert any("Unknown MLX model name" in text for text in out)
+    finally:
+        logger.remove(sink)
+    assert not [text for text in out if _DG_KEY in text]

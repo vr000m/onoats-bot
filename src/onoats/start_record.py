@@ -1,14 +1,28 @@
-"""What a Start does before its recorder has a status record of its own.
+"""One Start, from its instance lock until its recorder records.
 
-The check of the speech-to-text service can take minutes (it may download a Whisper
-model), so a Start can show a waiting record first. The rule: from the first waiting
-record until the recorder's own running record, every exit leaves a truthful stopped
-record. A Start that wrote no waiting record leaves the status file alone, except
-that a refusal always writes its reason.
+All three entrypoints (the socket supervisor in ``cli``, ``dual`` and ``__main__``)
+run their Start through :func:`run_start`, the one owner of two things in that time:
 
-The socket supervisor (``cli``) uses :class:`StartRecord` directly, because it owns
-the capturer and the stop signals for the whole Start. The direct recorders
-(``dual`` and ``__main__``) use :func:`run_checked_recorder`.
+* the stop signals: SIGINT and SIGTERM end the Start cleanly (exit code 0), until the
+  recorder installs handlers of its own;
+* the status file: every write goes through :class:`StartRecord`.
+
+What a Start leaves in the status file, whether or not it had to wait first:
+
+=======================  =========================================================
+how the Start ends       the status file
+=======================  =========================================================
+lock not obtained        untouched: it belongs to the recorder that has the lock
+failure                  a stopped record of this Start, with the reason
+stop, after a wait       a stopped record, ``graceful``
+stop, without a wait     untouched: nothing went wrong, so the record of the last
+                         session stays the last word
+after the recorder's     the recorder's record, stopped; only the supervisor's own
+own record               verdict (``add_verdict``) changes the reason
+=======================  =========================================================
+
+If the recorder's running record could not be written, the recording went on without
+a status file, and none is made up afterwards.
 """
 
 from __future__ import annotations
@@ -27,62 +41,116 @@ from loguru import logger
 
 from onoats import runtime, status
 
+_STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM)
+
+
+async def run_start(
+    start: Callable[[StartRecord], Awaitable[int]],
+    data_dir: Path,
+    *,
+    audio_source: str,
+    acquire_lock: Callable[[], None],
+) -> int:
+    """Take the lock and run ``start``; 0 if a stop ended it before it recorded."""
+    loop = asyncio.get_running_loop()
+    task = asyncio.current_task()
+    stopped = False
+
+    def stop() -> None:
+        nonlocal stopped
+        if not stopped:
+            stopped = True
+            runtime._mark_graceful_shutdown_requested()
+            task.cancel()
+
+    previous = {}
+    if (
+        sys.platform != "win32"
+        and threading.current_thread() is threading.main_thread()
+    ):
+        for sig in _STOP_SIGNALS:
+            previous[sig] = signal.getsignal(sig)
+            loop.add_signal_handler(sig, stop)
+    try:
+        acquire_lock()
+        record = StartRecord(data_dir, audio_source=audio_source)
+        try:
+            rc = await start(record)
+        except BaseException as exc:
+            record.settle_exception(exc)
+            raise
+        record.settle(rc)
+        return rc
+    except asyncio.CancelledError:
+        if not stopped:
+            raise
+        logger.info("Stopped before recording started")
+        return 0
+    finally:
+        for sig, handler in previous.items():
+            loop.remove_signal_handler(sig)
+            signal.signal(sig, handler or signal.SIG_DFL)
+
 
 class StartRecord:
-    """The status record of one Start, until its recorder writes its own."""
+    """The status record of one Start. See the table in the module docstring."""
 
     def __init__(self, data_dir: Path, *, audio_source: str):
         self._data_dir = data_dir
-        self._audio_source = audio_source
+        self.audio_source = audio_source
         # No record this Start writes is older; an older one is another session's.
         self.floor = time.time()
 
     async def check_stt(self, cfg) -> None:
-        """Run the check at Start, with its waiting note and its refusal on record."""
-        try:
-            await runtime.check_stt_at_start(cfg, on_wait=self.wait)
-        except runtime.SttStartCheckError as exc:
-            # No recorder will write a record, so an older session's would show.
-            self._write(
-                status.write_prestart_failure,
-                exit_reason="stt-check-failed",
-                last_error=str(exc),
-            )
-            raise
+        """Run the check at Start, with a note in the status file while it waits."""
+        await runtime.check_stt_at_start(cfg, on_wait=self.wait)
         self.wait_is_over()
 
     def wait(self, note: str) -> None:
-        self._write(status.write_prestart_waiting, note=note)
+        self._write(
+            status.write_prestart_waiting, audio_source=self.audio_source, note=note
+        )
 
     def wait_is_over(self) -> None:
         """Take the note away: what it says is no longer true."""
-        record = self._waiting()
+        record = self._own()
         # A capture warning can have replaced the note already; that one stays.
-        if record is not None and status.unparsed_warning_text(record.warning):
-            try:
-                status.write_status(self._data_dir, replace(record, warning=None))
-            except OSError as exc:
-                self._not_written(exc)
+        if _is_waiting(record) and status.unparsed_warning_text(record.warning):
+            self._write(status.write_status, replace(record, warning=None))
 
     def settle(
         self, rc: int, *, exit_reason: str | None = None, error: str | None = None
     ) -> None:
-        """Replace a waiting record that is still there with a stopped one.
-
-        A no-op once anything else was written: the recorder's own record, or a
-        stop with a more specific reason.
-        """
-        if self._waiting() is not None:
+        """Leave the record the table names. The first reason given is the one kept."""
+        exit_reason = exit_reason or ("start-failed" if rc else "graceful")
+        if rc and not error:
+            error = "the run log has the reason"
+        record = self._own()
+        if record is None:
+            fresh = rc != 0 and not runtime.recorder_wrote_status_since(self.floor)
+        else:
+            fresh = _is_waiting(record)
+        if fresh:
             self._write(
                 status.write_prestart_failure,
-                exit_reason=exit_reason or ("start-failed" if rc else "graceful"),
-                last_error=error,
+                audio_source=self.audio_source,
+                exit_reason=exit_reason,
+                last_error=runtime._mask_log_text(error) if error else None,
                 supervisor_rc=rc,
             )
+        elif record is not None and record.running:
+            # The recorder ended without a stopped record.
+            self._stamp(rc, exit_reason, None)
 
     def settle_exception(self, exc: BaseException) -> None:
         if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt)):
             self.settle(0)
+        elif isinstance(exc, runtime.RecorderAlreadyRunningError):
+            # The lock was lost after all: only this Start's own note may go.
+            if self._own() is not None:
+                self.settle(1, error=str(exc))
+        elif isinstance(exc, runtime.SttStartCheckError):
+            self.settle(1, exit_reason="stt-check-failed", error=str(exc))
         elif isinstance(exc, runtime.SttPreflightError):
             self.settle(1, error=str(exc))
         else:
@@ -96,92 +164,46 @@ class StartRecord:
                 ),
             )
 
-    def _waiting(self) -> status.StatusRecord | None:
-        """This Start's waiting record, if that is still what the file holds."""
+    def add_verdict(
+        self, rc: int, *, exit_reason: str, error: str | None = None
+    ) -> None:
+        """What the supervisor knows about the end of its recorder.
+
+        It says more than the recorder's own stopped record, so it goes on top.
+        """
+        if self._own() is None:
+            self.settle(rc, exit_reason=exit_reason, error=error)
+        else:
+            self._stamp(rc, exit_reason, error)
+
+    def _own(self) -> status.StatusRecord | None:
+        """This Start's record (its recorder's too), if the file holds one."""
         # Read back, not remembered: a write can fail, and the recorder writes too.
-        # Only a record from before a recorder has an empty STT label.
         record = status.read_status(self._data_dir)
         if (
             record is not None
-            and record.running
             and record.pid == os.getpid()
             and record.start_time >= self.floor
-            and not record.stt_label
         ):
             return record
         return None
 
-    def _write(self, write, **fields) -> None:
+    def _stamp(self, rc: int, exit_reason: str, error: str | None) -> None:
+        self._write(
+            status.stamp_supervisor_failure,
+            exit_reason=exit_reason,
+            supervisor_rc=rc,
+            last_error=error,
+            not_before=self.floor,
+        )
+
+    def _write(self, write, *args, **fields) -> None:
         try:
-            write(self._data_dir, audio_source=self._audio_source, **fields)
+            write(self._data_dir, *args, **fields)
         except OSError as exc:
-            self._not_written(exc)
-
-    @staticmethod
-    def _not_written(exc: OSError) -> None:
-        logger.warning(f"Start: could not write the status file ({exc})")
+            logger.warning(f"Start: could not write the status file ({exc})")
 
 
-async def run_checked_recorder(
-    cfg,
-    data_dir: Path,
-    *,
-    audio_source: str,
-    recorder: Callable[[], Awaitable[int]],
-) -> int:
-    """Check the STT service, then run ``recorder``; 0 if a stop ended the check."""
-    record = StartRecord(data_dir, audio_source=audio_source)
-    try:
-        if not await _run_unless_stopped(record.check_stt(cfg)):
-            logger.info("Stopped before recording started")
-            record.settle(0)
-            return 0
-        rc = await recorder()
-    except BaseException as exc:
-        record.settle_exception(exc)
-        raise
-    record.settle(rc)
-    return rc
-
-
-async def _run_unless_stopped(awaitable: Awaitable[None]) -> bool:
-    """Run ``awaitable``; False if SIGINT or SIGTERM came before it was over.
-
-    Plain ``signal.signal`` handlers, not ``loop.add_signal_handler``: the loop drops
-    a signal it has received but not yet handled when its handler is removed.
-    """
-    loop = asyncio.get_running_loop()
-    # A task of its own: a cancellation that lands as the check ends must not stay
-    # pending on the caller's task.
-    task = asyncio.ensure_future(awaitable)
-    stopped = False
-
-    def stop(_signum, _frame) -> None:
-        nonlocal stopped
-        if not stopped:
-            stopped = True
-            task.cancel()
-            loop.call_soon_threadsafe(lambda: None)  # wake the loop
-
-    previous = {}
-    if (
-        sys.platform != "win32"
-        and threading.current_thread() is threading.main_thread()
-    ):
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            previous[sig] = signal.signal(sig, stop)
-    try:
-        await task
-    except asyncio.CancelledError:
-        if not stopped:
-            raise
-    finally:
-        if previous:
-            # Blocked for the swap, so that a signal in the middle of it waits for
-            # the handler that comes next.
-            mask = signal.pthread_sigmask(signal.SIG_BLOCK, previous)
-            for sig, handler in previous.items():
-                signal.signal(sig, handler or signal.SIG_DFL)
-            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
-    # Read after the swap: up to then a signal is a stop.
-    return not stopped
+def _is_waiting(record: status.StatusRecord | None) -> bool:
+    # Only a record from before a recorder has an empty STT label.
+    return record is not None and record.running and not record.stt_label

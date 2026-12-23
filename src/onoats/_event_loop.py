@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 import inspect
 import os
+import socket
 import sys
 import threading
 import time
@@ -102,6 +103,9 @@ def run_bounded_event_loop(
     ===========================  ===============================================
     """
     loop = asyncio.new_event_loop()
+    # asyncio looks names up in the default executor. A lookup can take as long as the
+    # network does, and a Stop in that time would fail stage 3.
+    loop.getaddrinfo = _getaddrinfo
     asyncio.set_event_loop(loop)
     result: T | None = None
     failure: tuple[BaseException, object] | None = None
@@ -228,6 +232,12 @@ async def run_in_own_thread(function: Callable[..., T], *args, **kwargs) -> T:
     _own_threads.add(thread)
     thread.start()
     return await future
+
+
+async def _getaddrinfo(host, port, *, family=0, type=0, proto=0, flags=0):
+    return await run_in_own_thread(
+        socket.getaddrinfo, host, port, family, type, proto, flags
+    )
 
 
 def exit_code_of(entrypoint: Callable[[], int]) -> int:
