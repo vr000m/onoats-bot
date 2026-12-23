@@ -613,6 +613,7 @@ def _write_warning_field(
 # probe against one server, before any WebSocketSTTService instance exists).
 # Live-session recoveries are per-instance and use ``stt_branch(name)`` below,
 # so mic's and system's independent warnings cannot clobber each other.
+# ``bot-single`` has one STT service, so all its STT warnings use this branch.
 STT_WARNING_BRANCH = "stt"
 
 # Capture warning branch keys: the capturer's zero-run events name its two
@@ -624,7 +625,8 @@ def stt_branch(instance: str | None = None) -> str:
     """Status-warning branch key for an STT warning.
 
     ``None`` -> the shared ``"stt"`` branch, used for the startup preflight
-    recovery (one probe, one server, no instance exists yet).
+    recovery (one probe, one server, no instance exists yet) and for every STT
+    warning of ``bot-single``, which has only one instance.
     ``"mic"``/``"system"`` -> ``"stt-mic"``/``"stt-system"``, the per-instance
     live-session branches. ``dual.py`` constructs two independent
     ``WebSocketSTTService`` instances against the same server; sharing one

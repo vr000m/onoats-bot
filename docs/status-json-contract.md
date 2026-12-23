@@ -249,7 +249,7 @@ informative; `path` is an absolute string, `timestamp` is `{iso, epoch}`.
 
 A closed set, pinned by a test against the producers: `mic` and `system` come from
 capturer zero-run events only; `stt`, `stt-mic` and `stt-system` come from
-`status.stt_branch` (STT recovery). `system` means capturer zero-run only and never
+`status.stt_branch` (STT recovery and connection). `system` means capturer zero-run only and never
 matches `stt-system`; match keys exactly. An unknown key is reported as-is with
 `known: false`.
 
@@ -257,7 +257,7 @@ matches `stt-system`; match keys exactly. An unknown key is reported as-is with
 |--------|----------|
 | `mic` | capturer zero-run |
 | `system` | capturer zero-run |
-| `stt` | shared startup-preflight STT recovery |
+| `stt` | shared startup-preflight STT recovery; for `onoats bot-single`, also the two below |
 | `stt-mic` | live mic STT recovery, or Deepgram disconnected, out of credit or refused |
 | `stt-system` | live system STT recovery, or Deepgram disconnected, out of credit or refused |
 
