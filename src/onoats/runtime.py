@@ -64,7 +64,11 @@ from onoats._vendor.pid import (
 )
 from onoats.stt import diarization_model as _diarization_model
 from onoats.stt import endpoint as _endpoint
-from onoats.stt.connection_events import SttConnectionEvent, SttConnectionState
+from onoats.stt.connection_events import (
+    SttConnectionEvent,
+    SttConnectionReason,
+    SttConnectionState,
+)
 from onoats.stt.deepgram_models import (
     DEEPGRAM_ANY_LANGUAGE,
     deepgram_model_languages,
@@ -1750,17 +1754,17 @@ class SttServiceResult:
     preflight_recovery_message: str | None = None
 
 
-# Status-file warning per connection event, by its detail or else its state; ready
-# has none.
-_DEEPGRAM_WARNINGS = {
-    "recovering": (
+# Status-file warning per state and reason. A reason without its own text gets the
+# text of its state.
+_DEEPGRAM_WARNINGS: dict[tuple[SttConnectionState, SttConnectionReason | None], str] = {
+    (SttConnectionState.RECOVERING, None): (
         "Deepgram is disconnected, reconnecting — speech is not transcribed until then"
     ),
-    "no_credit": (
+    (SttConnectionState.RECOVERING, SttConnectionReason.NO_CREDIT): (
         "Deepgram refused the connection — the account is out of credit. Speech is "
         "not transcribed. Add credit and it reconnects by itself"
     ),
-    "failed": (
+    (SttConnectionState.FAILED, None): (
         "Deepgram stopped — it refused the connection or could not be reached. "
         "Speech is not transcribed. Check the API key, model and network, then "
         "stop and start recording"
@@ -1914,8 +1918,8 @@ async def _create_stt_service(
         # this instance's own live-session reconnect recoveries.
         preflight_branch = _status_mod.stt_branch(None)
         live_branch = _status_mod.stt_branch(branch_instance)
-        # Captures the display-ready message so the caller (dual.py) can
-        # thread it into `write_running(warning=...)` — a plain callback-only
+        # Captures the display-ready message so the caller can thread it
+        # into `write_running(warning=...)` — a plain callback-only
         # seam is overwritten the moment `_write_status_running` next builds a
         # fresh record, since no running record exists yet at preflight time.
         recovery_holder: dict[str, str | None] = {}
@@ -2033,9 +2037,14 @@ async def _create_stt_service(
 
         def _on_deepgram_event(event: SttConnectionEvent) -> None:
             # Fixed text: a connection error can quote the request.
-            message = _DEEPGRAM_WARNINGS.get(event.detail or event.state)
+            message = _DEEPGRAM_WARNINGS.get(
+                (event.state, event.reason)
+            ) or _DEEPGRAM_WARNINGS.get((event.state, None))
             display(replace(event, detail=message))
-            if write_warning is not None:
+            # No text is not proof of a connection: only ready clears a warning.
+            if write_warning is not None and (
+                message is not None or event.state is SttConnectionState.READY
+            ):
                 write_warning(message)
 
         return SttServiceResult(

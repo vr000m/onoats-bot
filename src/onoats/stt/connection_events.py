@@ -20,7 +20,16 @@ class SttConnectionState(enum.StrEnum):
     FAILED = "failed"
 
 
+class SttConnectionReason(enum.StrEnum):
+    """Why a service is down, where the display says more than the state does."""
+
+    NO_CREDIT = "no_credit"  # refused until the account has credit
+
+
 @dataclass(frozen=True)
 class SttConnectionEvent:
+    """``detail`` is display text only; code decides on ``state`` and ``reason``."""
+
     state: SttConnectionState
     detail: str | None = None
+    reason: SttConnectionReason | None = None

@@ -26,7 +26,11 @@ from loguru import logger
 from pipecat.services.deepgram.stt import DeepgramSTTService
 from websockets.protocol import State
 
-from onoats.stt.connection_events import SttConnectionEvent, SttConnectionState
+from onoats.stt.connection_events import (
+    SttConnectionEvent,
+    SttConnectionReason,
+    SttConnectionState,
+)
 
 # Pause between rounds of pipecat's own attempts, which back off by 4-10 s each.
 # It also paces a server that accepts each connection and drops it at once.
@@ -34,9 +38,6 @@ RETRY_PAUSE_SEC = 5.0
 
 # How long a new connection must last before it is reported as ready.
 SETTLE_SEC = 1.0
-
-# ``SttConnectionEvent.detail`` of a refusal that added credit would end.
-NO_CREDIT = "no_credit"
 
 
 class RecorderDeepgramSTTService(DeepgramSTTService):
@@ -79,7 +80,9 @@ class RecorderDeepgramSTTService(DeepgramSTTService):
             else:
                 event = SttConnectionEvent(
                     SttConnectionState.RECOVERING,
-                    NO_CREDIT if service._no_credit else None,
+                    reason=(
+                        SttConnectionReason.NO_CREDIT if service._no_credit else None
+                    ),
                 )
             on_connection_event(event)
 

@@ -18,8 +18,16 @@ from _deepgram import OWN_WEBSOCKET, require_own_websocket
 from onoats import runtime, status
 from onoats.config import OnoatsConfig
 from onoats.stt import deepgram_service
+from onoats.stt.connection_events import (
+    SttConnectionEvent,
+    SttConnectionReason,
+    SttConnectionState,
+)
 
-WARNING = runtime._DEEPGRAM_WARNINGS
+WARNING = {
+    reason or state: text
+    for (state, reason), text in runtime._DEEPGRAM_WARNINGS.items()
+}
 
 
 class _FakeDeepgram:
@@ -82,7 +90,7 @@ def _warning(data_dir):
     return status.parse_warning_branches(record.warning).get("stt-mic")
 
 
-async def _build(monkeypatch, data_dir, states):
+async def _build(monkeypatch, data_dir, states, *, on_failed=None):
     for name in ("STT_SERVICE", "STT_MODEL", "STT_LANGUAGE", "STT_WS_LANGUAGE"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("DEEPGRAM_API_KEY", "k" * 40)
@@ -96,7 +104,7 @@ async def _build(monkeypatch, data_dir, states):
         branch_instance="mic",
         on_ready=lambda: states.append("ready"),
         on_recovering=lambda: states.append("recovering"),
-        on_failed=lambda detail: states.append("failed"),
+        on_failed=on_failed or (lambda detail: states.append("failed")),
     )
     return result.service
 
@@ -381,13 +389,45 @@ def test_every_retry_waits_as_long_as_asked(
 
 
 def test_deepgram_warnings_survive_the_status_grammar():
-    from onoats.stt.connection_events import SttConnectionState
-
-    assert set(WARNING) == {
-        SttConnectionState.RECOVERING,
-        SttConnectionState.FAILED,
-        deepgram_service.NO_CREDIT,
+    assert set(runtime._DEEPGRAM_WARNINGS) == {
+        (SttConnectionState.RECOVERING, None),
+        (SttConnectionState.RECOVERING, SttConnectionReason.NO_CREDIT),
+        (SttConnectionState.FAILED, None),
     }
     for message in WARNING.values():
         entry = status.format_warning_branch("stt-mic", message)
         assert status.parse_warning_branches(entry) == {"stt-mic": message}
+
+
+@pytest.mark.parametrize("before", [None, "earlier warning"])
+@pytest.mark.parametrize("detail", [None, "no_credit", "text from the server"])
+@pytest.mark.parametrize("reason", [None, *SttConnectionReason, "one without a text"])
+@pytest.mark.parametrize("state", list(SttConnectionState))
+def test_every_event_maps_to_one_warning(
+    monkeypatch, tmp_path, state, reason, detail, before
+):
+    """Only ready clears; ``detail`` decides nothing and is never shown."""
+    wired = {}
+
+    class _Wired(deepgram_service.RecorderDeepgramSTTService):
+        def __init__(self, *, on_connection_event, **kwargs):
+            wired["send"] = on_connection_event
+            super().__init__(on_connection_event=on_connection_event, **kwargs)
+
+    monkeypatch.setattr(deepgram_service, "RecorderDeepgramSTTService", _Wired)
+    shown: list[str] = []
+    asyncio.run(_build(monkeypatch, tmp_path, shown, on_failed=shown.append))
+    status.set_warning_branch(tmp_path, "stt-mic", before)
+    wired["send"](SttConnectionEvent(state, detail, reason))
+
+    down = WARNING["recovering"]
+    if reason is SttConnectionReason.NO_CREDIT:
+        down = WARNING["no_credit"]
+    warning, display = {
+        "starting": (before, []),
+        "ready": (None, ["ready"]),
+        "recovering": (down, ["recovering"]),
+        "failed": (WARNING["failed"], [WARNING["failed"]]),
+    }[state]
+    assert _warning(tmp_path) == warning
+    assert shown == display
