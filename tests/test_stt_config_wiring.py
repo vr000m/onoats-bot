@@ -1424,6 +1424,51 @@ def test_log_masking_never_raises_into_the_log_call(monkeypatch, log):
     assert len(out) == 1 and out[0].startswith("lost")
 
 
+class _Quotes:
+    def __init__(self, text):
+        self.text = text
+
+    def __repr__(self):
+        return f"<{self.text!r}>"
+
+
+@pytest.mark.parametrize("seed", ["0", "1", "2", "3"])
+@pytest.mark.parametrize("order", [1, -1])
+def test_overlapping_secrets_are_masked_whole(seed, order):
+    """The order of a set changes with the hash seed of each process."""
+    import subprocess
+    import sys
+
+    script = f"""
+from onoats import runtime
+secrets = ["user:p\u00e4", "user:p\u00e4/S3C@", "p\u00e4/S3C"][::{order}]
+for secret in secrets:
+    runtime._keep_out_of_logs(secret)
+url = "http://user:p\u00e4/S3C@host:9"
+print(ascii([runtime._mask_log_text(url), runtime._mask_log_value({{"a": [url]}})]))
+"""
+    run = subprocess.run(
+        [sys.executable, "-c", script],
+        env=os.environ | {"PYTHONHASHSEED": seed},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    masked = "http://[REDACTED]host:9"
+    assert run.stdout.strip() == ascii([masked, {"a": [masked]}])
+
+
+def test_a_secret_is_masked_as_repr_writes_it_too():
+    r"""``!r`` of an error doubles each backslash of a password in it."""
+    secret = "user:p\\w\u200b@"
+    runtime._keep_out_of_logs(secret)
+    error = ValueError(f"bad proxy http://{secret}host")
+    for text in (f"{error}", f"{error!r}"):
+        assert runtime._mask_log_text(text).count("[REDACTED]host") == 1
+    masked = runtime._mask_log_value({"error": _Quotes(secret)})
+    assert masked == {"error": "<'[REDACTED]'>"}
+
+
 def test_building_deepgram_twice_does_not_stack_log_masking(monkeypatch):
     from loguru import logger
 

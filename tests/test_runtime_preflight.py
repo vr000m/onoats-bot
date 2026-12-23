@@ -243,7 +243,7 @@ def test_kickstart_attempted_only_after_handshake_unreachable_exhaustion(monkeyp
     is attempted exactly once."""
     kickstart_calls = []
 
-    async def fake_to_thread(fn, *args, **kwargs):
+    async def fake_own_thread(fn, *args, **kwargs):
         kickstart_calls.append(args)
         return fn(*args, **kwargs)
 
@@ -258,7 +258,7 @@ def test_kickstart_attempted_only_after_handshake_unreachable_exhaustion(monkeyp
         "onoats.stt.launchd.REGISTRY.stamp_cooldown",
         lambda label, **kw: stamped.append(label),
     )
-    monkeypatch.setattr(asyncio, "to_thread", fake_to_thread)
+    monkeypatch.setattr("onoats.stt.launchd.run_in_own_thread", fake_own_thread)
 
     _install_fake_client(
         monkeypatch, connect_raises=lambda: ConnectionRefusedError("refused")
@@ -278,7 +278,7 @@ def test_kickstart_attempted_only_after_handshake_unreachable_exhaustion(monkeyp
 
 def test_cooldown_stamped_before_kickstart_await_not_after(monkeypatch):
     """Review-gauntlet fix: `_kickstart_and_retry` must stamp the cooldown
-    BEFORE `await`ing `asyncio.to_thread(kickstart_stt_server, ...)`, not
+    BEFORE `await`ing `run_in_own_thread(kickstart_stt_server, ...)`, not
     after — matching `WebSocketSTTService._maybe_kickstart`'s ordering. An
     `await` yields control back to the event loop, so stamping first (with
     no `await` between the cooldown check and the stamp) is what closes the
@@ -286,7 +286,7 @@ def test_cooldown_stamped_before_kickstart_await_not_after(monkeypatch):
     same label."""
     events: list[str] = []
 
-    async def fake_to_thread(fn, *args, **kwargs):
+    async def fake_own_thread(fn, *args, **kwargs):
         events.append("kickstart_started")
         return fn(*args, **kwargs)
 
@@ -300,7 +300,7 @@ def test_cooldown_stamped_before_kickstart_await_not_after(monkeypatch):
         "onoats.stt.launchd.REGISTRY.stamp_cooldown",
         lambda label, **kw: events.append("stamped"),
     )
-    monkeypatch.setattr(asyncio, "to_thread", fake_to_thread)
+    monkeypatch.setattr("onoats.stt.launchd.run_in_own_thread", fake_own_thread)
     _install_fake_client(
         monkeypatch, connect_raises=lambda: ConnectionRefusedError("refused")
     )
@@ -527,18 +527,18 @@ def test_on_recovery_not_called_when_no_kickstart_was_needed(monkeypatch):
     assert recovered == []
 
 
-def test_kickstart_call_uses_asyncio_to_thread(monkeypatch):
+def test_kickstart_call_runs_in_a_thread_of_its_own(monkeypatch):
     """Every call site that invokes `kickstart_stt_server` from an async
-    context does so via `await asyncio.to_thread(kickstart_stt_server,
+    context does so via `await run_in_own_thread(kickstart_stt_server,
     label)` — assert the preflight path is no exception."""
-    to_thread_calls = []
-    real_to_thread = asyncio.to_thread
+    calls = []
+    real = launchd.run_in_own_thread
 
-    async def spy_to_thread(fn, *args, **kwargs):
-        to_thread_calls.append((fn, args, kwargs))
-        return await real_to_thread(fn, *args, **kwargs)
+    async def spy(fn, *args, **kwargs):
+        calls.append((fn, args, kwargs))
+        return await real(fn, *args, **kwargs)
 
-    monkeypatch.setattr(asyncio, "to_thread", spy_to_thread)
+    monkeypatch.setattr(launchd, "run_in_own_thread", spy)
     monkeypatch.setattr(
         "onoats.stt.launchd.kickstart_stt_server", lambda label, **kw: True
     )
@@ -560,14 +560,12 @@ def test_kickstart_call_uses_asyncio_to_thread(monkeypatch):
             )
         )
 
-    assert len(to_thread_calls) == 1
-    # First positional arg to asyncio.to_thread must BE kickstart_stt_server
+    assert len(calls) == 1
+    # First positional arg to run_in_own_thread must BE kickstart_stt_server
     # (imported into runtime's module namespace), not a wrapping lambda —
     # otherwise the "kickstart_stt_server" patch target above wouldn't have
     # taken effect for this call.
-    assert to_thread_calls[0][0].__name__ == "kickstart_stt_server" or callable(
-        to_thread_calls[0][0]
-    )
+    assert calls[0][0].__name__ == "kickstart_stt_server" or callable(calls[0][0])
 
 
 # ---------------------------------------------------------------------------

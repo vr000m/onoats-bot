@@ -157,8 +157,9 @@ GitHub renders a newline inside a release body as a line break. So new entries:
   whose docstring holds the step × outcome contract table): an exception is
   logged with redacted text, a self-cancellation is logged as `cancelled`, and
   neither skips a later step; within that `finally` the socket-dir removal and
-  env restore always run, a failed capturer stop counts as a surviving group,
-  and a failed stderr-reader retirement is logged only. One path never reaches
+  env restore always run, a failed capturer stop counts as a surviving group
+  (`capturer-teardown-failed` in the status file, unless a failure is on record
+  already), and a failed stderr-reader retirement is logged only. One path never reaches
   that `finally`: if a startup cancellation finds the recorder still running
   past its drain grace, `_run_recorder_with_capturer` stamps
   `recorder-drain-timeout`, stops the capturer group, then hard-exits (rc=1).
@@ -290,7 +291,10 @@ GitHub renders a newline inside a release body as a line break. So new entries:
   waited first; a lock that was not obtained leaves nothing; a clean stop without a
   wait leaves the last session's record alone. The text of an unknown exception is
   never stored, only its type. The supervisor's own verdict on a finished recorder
-  (`add_verdict`) is the one thing that goes on top of a recorder's record. If the
+  (`add_verdict`) is the one thing that goes on top of a recorder's record. The note of
+  a wait can name a folder of the user's, so `status.write_prestart_waiting` takes the
+  warning grammar's delimiters out of it; with them it would read as a branch warning
+  and stay for the whole recording. If the
   recorder's running record could not be written, none is made up later
   (`runtime.recorder_wrote_status_since`). `--category` is checked before the lock,
   so it leaves no record. Do not write a prestart record anywhere else. What costs
@@ -362,7 +366,8 @@ Load-bearing invariants (pinned by `tests/test_cli.py`):
   into rc=1. Worst case to `hard_exit`: grace + 2 × finalizer budget. The
   contract table is the function docstring; `tests/test_event_loop.py` pins it.
 - **A blocking call left running does not hold the process.** A call that a Stop may
-  abandon (a Whisper model load, a cache lookup, the choice of a PortAudio device, and
+  abandon (the import of Whisper, its model load, each cache lookup, the choice of a
+  PortAudio device, `launchctl`, a desktop notification, and
   every host name lookup, through the loop's `getaddrinfo`) runs through
   `_event_loop.run_in_own_thread`, and every process that may record ends through
   `_event_loop.exit_code_of`: the `onoats` command for `bot` and `bot-single`, and the
@@ -370,8 +375,10 @@ Load-bearing invariants (pinned by `tests/test_cli.py`):
   `OWN_CALL_GRACE_SECONDS`, flushes the logs and ends the process with the code it
   already had. Do not use a plain daemon thread instead: a daemon in MLX aborted the
   interpreter's own shutdown (rc 134) in 1 of 45 stops. Nor a non-daemon one: Python
-  waits for it, and the app gives up on Quit after 15 s. Pinned by
-  `tests/test_start_record.py`.
+  waits for it, and the app gives up on Quit after 15 s. Two calls of onoats's own stay in
+  the default executor on purpose: a transcript line's write, because leaving one behind is a lost
+  line and must fail the exit, and the diarizer's join, which only a forced exit
+  abandons. Pinned by `tests/test_start_record.py`.
 
 Single-instance + pid-file ownership (`runtime.py`, pinned by
 `tests/test_status_file.py` + `tests/test_socket_supervisor.py`):
@@ -504,7 +511,7 @@ which would hand the abandoned task more turns — and the process hard-exits.
   consumers compare the two times. Pinned by `tests/test_status_file.py`.
 - **The heartbeat threshold has one resolver.** `runtime.resolve_heartbeat_sec`
   runs in `RecorderSessionConfig.capture()` and feeds `heartbeat_sec`, which
-  `dual.run_onoats_dual` hands to `DualSilenceDetector`; the detector never reads
+  `dual._record_dual` hands to `DualSilenceDetector`; the detector never reads
   the environment. Layers: `ONOATS_AUDIO_HEARTBEAT_SEC` > `AUDIO_HEARTBEAT_SEC` >
   `[tuning].audio_heartbeat_sec` > 120 s, each used only when finite and `> 0`.
   **`0` means "default", never "off"**: `onoats init` writes `0.0` into new
@@ -570,7 +577,8 @@ which would hand the abandoned task more turns — and the process hard-exits.
   `detail` is display text, never a key. Only ready clears a warning. `bot-single`
   writes its warnings to the plain `stt` branch, once its own status record is on
   disk. The panel's STT row begins at "starting" only for a service that reports its
-  connection (`runtime._initial_stt_state`: websocket, and Deepgram from 1.19 on, which
+  state (`runtime._initial_stt_state`: websocket, Whisper, which reports its model load
+  and each decode, and Deepgram from 1.19 on, which
   `deepgram_models.pipecat_connects_to_deepgram` decides from the version);
   otherwise no event would ever end it. `tests/test_dual_socket_source.py` pins that.
   Before 1.19 the overrides are never called: 1.3.0 retries for ever, even a
@@ -584,9 +592,11 @@ which would hand the abandoned task more turns — and the process hard-exits.
   `bot-single`. Deepgram: only a refusal pipecat classes as permanent stops the Start;
   an outage, no credit or a check that cannot run (a renamed pipecat private name)
   starts the recording, whose own retries and warning take over. An error from an HTTP
-  proxy is not Deepgram's answer and never stops it. The message goes through
-  `_mask_log_text`, because the key can be pasted as the model name.
-  Whisper: only that its packages import and that the model's required files are here,
+  proxy is not Deepgram's answer and never stops it. Every message and the download
+  note go through `_mask_log_text`, because the key can be pasted as the model name.
+  Whisper: only that its packages import (on the CPU path `faster_whisper` by name:
+  pipecat 1.3 imports it only to load the model, and goes on without a model if it
+  cannot) and that the model's required files are here,
   looked for again after a download, because huggingface_hub offline returns a partial
   folder without an error. The service then loads that folder, not the model name: given
   a name, `mlx_whisper` contacts Hugging Face at every load. No error text from the
@@ -604,8 +614,11 @@ which would hand the abandoned task more turns — and the process hard-exits.
   only a labelled key (`Authorization: ...`).
   `RecorderSessionConfig.capture` registers the key before it reads any other setting,
   whichever service is chosen, because the key can be pasted into another setting; the
-  STT label and `StartRecord` texts are masked with it too. The user and password of a
-  malformed proxy URL are registered as urllib quotes them, not only whole.
+  STT label, every text `StartRecord` writes and the refusal that each entrypoint prints
+  are masked with it too. The user and password of a
+  malformed proxy URL are registered as urllib quotes them, not only whole. Secrets can
+  overlap, so `_mask_log_text` replaces the longest first, and each is also registered
+  as `repr()` writes it.
   `runtime._keep_out_of_logs` sets loguru's one global patcher.
   `logger.configure(patcher=...)` anywhere else would replace it. It masks
   the message and `record["extra"]` (keyword arguments, `bind()`,
@@ -1018,8 +1031,8 @@ feature rather than failing a test you'd notice:
 
 - **The kickstart cooldown is process-wide and label-keyed**, not
   per-`WebSocketSTTService`-instance. It lives in `src/onoats/stt/launchd.py`
-  (no `runtime`/`status`/`dual` imports; its one `onoats` import is
-  `onoats.config`, so it is not a true leaf, see "Not leaves" under Leaf modules)
+  (no `runtime`/`status`/`dual` imports; it imports `onoats.config` and
+  `onoats._event_loop`, so it is not a true leaf, see "Not leaves" under Leaf modules)
   so both the startup
   preflight (`runtime._preflight_stt_ws`) and the live reconnect path
   (`websocket_stt_service._ensure_connected`) stamp the *same* registry.
@@ -1340,13 +1353,17 @@ its scope; this list is a pointer, not the contract itself.
 - `src/onoats/stt/whisper_download.py` — `model_folder()`: where the complete Whisper
   model is on this computer. `ensure_whisper_model()`: its download in a child process with a deny-by-default
   environment and its own process group, which ends itself if its parent dies without
-  cleanup (SIGKILL). It has one hour in total. However it ends, `_end` kills the group
+  cleanup (SIGKILL). All downloads of a model share one hour. However one ends, `_end` kills the group
   first and reaps the child second: an exited child keeps its id, which is the group's,
   until it is reaped, so the signal reaches every helper and never a recycled group.
   That is why it is a plain `Popen`; asyncio's reaps by itself. The child reports on a
   pipe that no helper inherits. A CPU model without `tokenizer.json` is complete only
   if the tokenizer faster-whisper takes instead (`openai/whisper-tiny`, or `.en` for an
-  `english_only` model) is in the cache; the child downloads it. Its one `onoats`
+  `english_only` model) is in the cache. `_missing_tokenizer` is the one rule for which:
+  the parent applies it once the model is here and has a second child download that
+  repository only. A failed download is not looked at again: the check for a complete
+  model does not cover the optional `preprocessor_config.json`, without which a
+  large-v3 model loads but cannot transcribe. Its one `onoats`
   import is the leaf `_event_loop`.
 - `src/onoats/stt/whisper_mlx.py` — `serialize_mlx_whisper()`, the one
   process-wide lock around `mlx_whisper.transcribe`. The recorder's mic and
@@ -1413,7 +1430,8 @@ All three are CLI-only (the env swap is process-wide) and must never be imported
 the recorder path. `src/onoats/stt/launchd.py` — `kickstart_stt_server()` (the
 `launchctl kickstart` shellout) and the shared, process-wide, label-keyed kickstart
 cooldown/health registry — plays the same meeting-point role for `runtime` and
-`websocket_stt_service`, but imports `onoats.config` (and no `runtime`/`status`/`dual`),
+`websocket_stt_service`, but imports `onoats.config` and `onoats._event_loop` (and no
+`runtime`/`status`/`dual`),
 so it is not a true leaf either.
 
 ## Wire-format contract

@@ -646,6 +646,8 @@ def stt_branch(instance: str | None = None) -> str:
 def sanitize_warning_branch(branch: str) -> str:
     """Make `branch` safe to use as a key in the merged ``warning`` grammar.
 
+    Also what keeps the note of :func:`write_prestart_waiting` out of that grammar.
+
     Both delimiters, one replacement. :func:`format_warning_branch` writes the
     key and :func:`set_warning_branch` looks it up, and they have to agree on
     the *output*, not just on which substrings are illegal — a key sanitized
@@ -735,6 +737,17 @@ def unparsed_warning_text(warning: str | None) -> str | None:
     unparsed = _split_warning_entries(warning)[1]
     text = WARNING_ENTRY_DELIMITER.join(unparsed)
     return text or None
+
+
+def branch_warnings(warning: str | None) -> str | None:
+    """``warning`` without what is not branch grammar, or ``None``."""
+    branches = _parse_warning_branches(warning)
+    return (
+        WARNING_ENTRY_DELIMITER.join(
+            format_warning_branch(b, branches[b]) for b in sorted(branches)
+        )
+        or None
+    )
 
 
 def _is_well_formed_warning(warning: str) -> bool:
@@ -1008,10 +1021,11 @@ def write_prestart_waiting(data_dir: Path, *, audio_source: str, note: str) -> P
     pre-recorder sentinel), so there is nothing for :func:`set_warning_branch`
     to merge against and no concurrent-branch clobbering to protect; `note`
     is a plain, full sentence for the human reading ``onoats status``/the
-    menu bar (``cli._PERMISSION_WAIT_NOTE``, or that a model downloads), and it
-    must contain neither ``": "`` nor ``"; "``: with one, the parser would read
-    it as a branch entry and ``write_running``'s carry-forward would keep it in
-    the running session's ``warning`` for good. Routing it through
+    menu bar (``cli._PERMISSION_WAIT_NOTE``, or that a model downloads). Both
+    delimiters are taken out of it here, because it can name a folder of the
+    user's: with a ``": "`` in it, the parser would read it as a branch entry and
+    ``write_running``'s carry-forward would keep it in the running session's
+    ``warning`` for good. Routing it through
     :func:`format_warning_branch` would fabricate a branch key for a
     message that has none, changing what ships to the Swift menu bar for no
     behavioral gain. If a branch write lands on this record before its
@@ -1028,7 +1042,7 @@ def write_prestart_waiting(data_dir: Path, *, audio_source: str, note: str) -> P
             audio_source=audio_source,
             stt_label="",
             running=True,
-            warning=note,
+            warning=sanitize_warning_branch(note),
         ),
     )
 

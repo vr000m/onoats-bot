@@ -51,7 +51,7 @@ sys.excepthook = lambda kind, *_: _report(kind.__name__)
 """
 _CHILD_END = "\n_report('ok')\n"
 
-# A download that makes no progress would hold the Start for ever.
+# For all of a model. One that makes no progress would hold the Start for ever.
 DOWNLOAD_LIMIT_SEC = 3600.0
 # How long a killed child may take to be reaped.
 _REAP_SEC = 5.0
@@ -60,19 +60,13 @@ _DOWNLOAD_MLX = (
     "import sys; from huggingface_hub import snapshot_download; "
     "snapshot_download(repo_id=sys.argv[1])"
 )
-# Without a tokenizer.json in the model's folder, faster-whisper takes one of these
-# (see _has_tokenizer). Both, because they are small.
-_DOWNLOAD_CPU = """\
-import os, sys
-from faster_whisper import download_model
-folder = sys.argv[1]
-if not os.path.isdir(folder):
-    folder = download_model(folder)
-if not os.path.isfile(os.path.join(folder, "tokenizer.json")):
-    from huggingface_hub import hf_hub_download
-    for repo in ("openai/whisper-tiny", "openai/whisper-tiny.en"):
-        hf_hub_download(repo, "tokenizer.json")
-"""
+_DOWNLOAD_CPU = (
+    "import sys; from faster_whisper import download_model; download_model(sys.argv[1])"
+)
+_DOWNLOAD_TOKENIZER = (
+    "import sys; from huggingface_hub import hf_hub_download; "
+    "hf_hub_download(sys.argv[1], 'tokenizer.json')"
+)
 
 # Deny by default: the child needs the Hugging Face cache, token, proxy and
 # certificate settings, and no other secret this process holds.
@@ -169,18 +163,29 @@ def english_only(folder: str) -> bool:
         return False  # the load will say what is wrong with it
 
 
-def _has_tokenizer(folder: str) -> bool:
-    """Whether the CPU model in ``folder`` loads without asking Hugging Face.
+def _missing_tokenizer(folder: str) -> str | None:
+    """The repository of the tokenizer that the CPU model in ``folder`` lacks, if any.
 
     faster-whisper takes tokenizer.json from the folder, or else that of the smallest
-    Whisper model of the same kind from the Hugging Face cache.
+    Whisper model of the same kind from the Hugging Face cache. Without either it asks
+    Hugging Face at every load.
     """
     if os.path.isfile(os.path.join(folder, "tokenizer.json")):
-        return True
+        return None
     from huggingface_hub import try_to_load_from_cache
 
     repo = "openai/whisper-tiny" + (".en" if english_only(folder) else "")
-    return isinstance(try_to_load_from_cache(repo, "tokenizer.json"), str)
+    cached = isinstance(try_to_load_from_cache(repo, "tokenizer.json"), str)
+    return None if cached else repo
+
+
+def _tokenizer_to_download(model: str) -> str | None:
+    """:func:`_missing_tokenizer` of a CPU model whose files are here."""
+    if os.path.isdir(model):
+        return _missing_tokenizer(model)
+    from faster_whisper import download_model
+
+    return _missing_tokenizer(download_model(model, local_files_only=True))
 
 
 def model_folder(model: str, *, mlx: bool) -> str | None:
@@ -198,7 +203,7 @@ def model_folder(model: str, *, mlx: bool) -> str | None:
                 "The configured Whisper model folder does not hold a complete "
                 f"model. {_CHECK_NAME}"
             )
-        return model if mlx or _has_tokenizer(model) else None
+        return model if mlx or _missing_tokenizer(model) is None else None
     if mlx:
         from huggingface_hub import try_to_load_from_cache
 
@@ -220,10 +225,34 @@ def model_folder(model: str, *, mlx: bool) -> str | None:
             ) from None
     if folder is None or not _has_model_files(folder, mlx):
         return None
-    return folder if mlx or _has_tokenizer(folder) else None
+    return folder if mlx or _missing_tokenizer(folder) is None else None
 
 
 async def _download(model: str, mlx: bool) -> None:
+    said = "ok"
+    try:
+        async with asyncio.timeout(DOWNLOAD_LIMIT_SEC):
+            if not await run_in_own_thread(os.path.isdir, model):
+                said = await _run_child(_DOWNLOAD_MLX if mlx else _DOWNLOAD_CPU, model)
+            # Which tokenizer a model needs can only be read from its files.
+            if said == "ok" and not mlx:
+                repo = await run_in_own_thread(_tokenizer_to_download, model)
+                if repo is not None:
+                    said = await _run_child(_DOWNLOAD_TOKENIZER, repo)
+    except TimeoutError:
+        raise WhisperModelError(
+            f"The download of the Whisper model {model} took longer than an hour and "
+            "was stopped. Check the internet connection and start again, or choose a "
+            "smaller model with STT_MODEL or [stt.whisper].model."
+        ) from None
+    if said != "ok":
+        raise WhisperModelError(
+            _download_failure(model, said or "it ended unexpectedly")
+        )
+
+
+async def _run_child(script: str, repo: str) -> str:
+    """Run one download in a child process; returns the line it reports."""
     # Not asyncio's subprocess: that one waits for the child by itself, and _end must
     # come first.
     child = subprocess.Popen(
@@ -231,8 +260,8 @@ async def _download(model: str, mlx: bool) -> None:
             sys.executable,
             "-I",
             "-c",
-            _CHILD_SETUP + (_DOWNLOAD_MLX if mlx else _DOWNLOAD_CPU) + _CHILD_END,
-            model,
+            _CHILD_SETUP + script + _CHILD_END,
+            repo,
             str(os.getpid()),
         ],
         stdin=subprocess.DEVNULL,
@@ -243,20 +272,9 @@ async def _download(model: str, mlx: bool) -> None:
         start_new_session=True,
     )
     try:
-        async with asyncio.timeout(DOWNLOAD_LIMIT_SEC):
-            said = await run_in_own_thread(_first_line, child.stdout)
-    except TimeoutError:
-        raise WhisperModelError(
-            f"The download of the Whisper model {model} took longer than an hour and "
-            "was stopped. Check the internet connection and start again, or choose a "
-            "smaller model with STT_MODEL or [stt.whisper].model."
-        ) from None
+        return await run_in_own_thread(_first_line, child.stdout)
     finally:
         await _end(child)
-    if said != "ok":
-        raise WhisperModelError(
-            _download_failure(model, said or "it ended unexpectedly")
-        )
 
 
 def _first_line(stream) -> str:

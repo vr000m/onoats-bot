@@ -88,6 +88,13 @@ name that is not clearly one service's, such as `base` or a custom name, applies
 both. Rerunning `onoats init` replaces the key with the two tables, giving each
 service the model it already uses, so an unclear name is written to both.
 
+A Whisper model that is not on this computer is downloaded before recording starts.
+This can take several minutes, and Onoats stops it after an hour. To stop it earlier,
+press **Cancel** in the menu bar or Ctrl+C in the terminal. If the download fails, no
+recording starts and you see the reason. A CPU model that comes without a
+`tokenizer.json` also needs a small tokenizer file, from `openai/whisper-tiny` or, for
+an English-only model, `openai/whisper-tiny.en`. It is downloaded in the same way.
+
 `onoats init --stt-model` sets the model of the service named by `--stt`, else by
 `STT_SERVICE`, else in the file. It is ignored for the websocket server.
 

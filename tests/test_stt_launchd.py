@@ -481,11 +481,11 @@ def test_try_kickstart_checks_stamps_and_kickstarts_in_order(monkeypatch):
         lambda label, **kw: events.append("kickstarted") or True,
     )
 
-    async def fake_to_thread(fn, *args, **kwargs):
+    async def fake_own_thread(fn, *args, **kwargs):
         events.append("awaited")
         return fn(*args, **kwargs)
 
-    monkeypatch.setattr(launchd.asyncio, "to_thread", fake_to_thread)
+    monkeypatch.setattr(launchd, "run_in_own_thread", fake_own_thread)
 
     assert asyncio.run(launchd.try_kickstart("label-a")) is True
     assert events == ["stamped", "awaited", "kickstarted"]
@@ -785,7 +785,7 @@ def test_try_kickstart_has_no_await_between_the_check_and_the_stamp():
         "double-kickstart race try_kickstart exists to close"
     )
     # ...and the kickstart itself is still off-loop, after the stamp.
-    assert body.index("await asyncio.to_thread") > stamp
+    assert body.index("await run_in_own_thread") > stamp
 
 
 def test_preflight_path_registers_no_unhealthy_token(monkeypatch):

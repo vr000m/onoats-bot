@@ -18,7 +18,8 @@ stop, after a wait       a stopped record, ``graceful``
 stop, without a wait     untouched: nothing went wrong, so the record of the last
                          session stays the last word
 after the recorder's     the recorder's record, stopped; only the supervisor's own
-own record               verdict (``add_verdict``) changes the reason
+own record               verdict (``add_verdict``) changes the reason. That the
+                         capturer could not be stopped changes only ``graceful``
 =======================  =========================================================
 
 If the recorder's running record could not be written, the recording went on without
@@ -42,6 +43,7 @@ from loguru import logger
 from onoats import runtime, status
 
 _STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM)
+_CLEAN_REASON = "graceful"
 
 
 async def run_start(
@@ -114,15 +116,19 @@ class StartRecord:
     def wait_is_over(self) -> None:
         """Take the note away: what it says is no longer true."""
         record = self._own()
-        # A capture warning can have replaced the note already; that one stays.
-        if _is_waiting(record) and status.unparsed_warning_text(record.warning):
-            self._write(status.write_status, replace(record, warning=None))
+        if not _is_waiting(record):
+            return
+        # A capture warning can have replaced the note already; that one stays. No
+        # note reads as one (see status.write_prestart_waiting).
+        left = status.branch_warnings(record.warning)
+        if left != record.warning:
+            self._write(status.write_status, replace(record, warning=left))
 
     def settle(
         self, rc: int, *, exit_reason: str | None = None, error: str | None = None
     ) -> None:
         """Leave the record the table names. The first reason given is the one kept."""
-        exit_reason = exit_reason or ("start-failed" if rc else "graceful")
+        exit_reason = exit_reason or ("start-failed" if rc else _CLEAN_REASON)
         if rc and not error:
             error = "the run log has the reason"
         record = self._own()
@@ -135,7 +141,7 @@ class StartRecord:
                 status.write_prestart_failure,
                 audio_source=self.audio_source,
                 exit_reason=exit_reason,
-                last_error=runtime._mask_log_text(error) if error else None,
+                last_error=error,
                 supervisor_rc=rc,
             )
         elif record is not None and record.running:
@@ -165,15 +171,23 @@ class StartRecord:
             )
 
     def add_verdict(
-        self, rc: int, *, exit_reason: str, error: str | None = None
+        self,
+        rc: int,
+        *,
+        exit_reason: str,
+        error: str | None = None,
+        keep_failure: bool = False,
     ) -> None:
         """What the supervisor knows about the end of its recorder.
 
-        It says more than the recorder's own stopped record, so it goes on top.
+        It says more than the recorder's own stopped record, so it goes on top. With
+        ``keep_failure``, only on top of a clean end.
         """
-        if self._own() is None:
+        self.wait_is_over()
+        record = self._own()
+        if record is None:
             self.settle(rc, exit_reason=exit_reason, error=error)
-        else:
+        elif not (keep_failure and _has_failed(record)):
             self._stamp(rc, exit_reason, error)
 
     def _own(self) -> status.StatusRecord | None:
@@ -198,10 +212,19 @@ class StartRecord:
         )
 
     def _write(self, write, *args, **fields) -> None:
+        # A key or a password can be in any text: pasted into another setting.
+        fields = {
+            name: runtime._mask_log_text(value) if isinstance(value, str) else value
+            for name, value in fields.items()
+        }
         try:
             write(self._data_dir, *args, **fields)
         except OSError as exc:
             logger.warning(f"Start: could not write the status file ({exc})")
+
+
+def _has_failed(record: status.StatusRecord) -> bool:
+    return not record.running and record.exit_reason != _CLEAN_REASON
 
 
 def _is_waiting(record: status.StatusRecord | None) -> bool:

@@ -567,7 +567,11 @@ def _run_socket_supervisor(rest: list[str], *, config=None) -> int:
     from loguru import logger
 
     from onoats._event_loop import run_bounded_event_loop
-    from onoats.runtime import RecorderAlreadyRunningError, SttPreflightError
+    from onoats.runtime import (
+        RecorderAlreadyRunningError,
+        SttPreflightError,
+        _mask_log_text,
+    )
     from onoats.transports import SocketHandshakeError
 
     async def _run_handled() -> int:
@@ -575,7 +579,7 @@ def _run_socket_supervisor(rest: list[str], *, config=None) -> int:
             return await _supervise_socket_session(rest, config=config)
         except (SttPreflightError, RecorderAlreadyRunningError) as exc:
             # Mirror dual.main: actionable hint, not a traceback.
-            print(f"\n{exc}\n", file=sys.stderr)
+            print(_mask_log_text(f"\n{exc}\n"), file=sys.stderr)
             return 1
         except (
             SocketHandshakeError,
@@ -940,10 +944,11 @@ async def _supervise_socket_session_inner(
             # A stop is clean only if the teardown was. A body that failed has a
             # reason of its own, which run_start records.
             if teardown_failed and not body_failed:
-                start_record.settle(
+                start_record.add_verdict(
                     1,
                     exit_reason="capturer-teardown-failed",
                     error="the capturer could not be stopped",
+                    keep_failure=True,
                 )
         if startup_cancelled and teardown_failed:
             # The outer startup-signal owner normally maps cancellation to rc=0.

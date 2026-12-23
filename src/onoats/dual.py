@@ -60,6 +60,7 @@ from onoats.runtime import (  # noqa: E402
     _create_stt_service,
     _initial_stt_state,
     _install_signal_handlers,
+    _mask_log_text,
     _mark_graceful_shutdown_requested,
     _mark_status_rotation,
     _mint_start_epoch,
@@ -1097,7 +1098,7 @@ def main(argv: list[str] | None = None, *, session_config=None, config=None) -> 
             )
         )
     except (SttPreflightError, RecorderAlreadyRunningError) as exc:
-        print(f"\n{exc}\n", file=sys.stderr)
+        print(_mask_log_text(f"\n{exc}\n"), file=sys.stderr)
         return 1
     return rc
 

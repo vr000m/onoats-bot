@@ -56,6 +56,7 @@ from onoats import _closing
 # four function-local imports these replaced were deferring a cycle that
 # does not exist — the same finding that hoisted `launchd.py`'s.
 from onoats import status as _status_mod
+from onoats._event_loop import run_in_own_thread
 from onoats._redact import display_uri, safe_exc_text
 from onoats._vendor.pid import (  # noqa: F401
     PID_FILENAME,
@@ -1677,7 +1678,8 @@ _log_secrets: set[str] = set()
 
 
 def _mask_log_text(text: str) -> str:
-    for secret in _log_secrets:
+    # Longest first: one can hold another, and what is around that would stay.
+    for secret in sorted(_log_secrets, key=len, reverse=True):
         text = text.replace(secret, "[REDACTED]")
     return text
 
@@ -1745,7 +1747,8 @@ def _keep_out_of_logs(secret: str) -> None:
     pipecat logs connection errors. Before pipecat 1.19 they came from Deepgram's
     SDK, which puts the request headers, API key included, in the error.
     """
-    _log_secrets.add(secret)
+    # repr() doubles a backslash in it, for example.
+    _log_secrets.update((secret, repr(secret)[1:-1]))
     logger.configure(patcher=_mask_log_secrets)
 
 
@@ -1938,17 +1941,18 @@ async def check_stt_at_start(
                 f"Deepgram rejected the request (HTTP {status}). Check the model "
                 f"({cfg.stt_model!r}), the language and the dictionary"
             )
-        # The key can be in the text: pasted into the setting for the model.
-        message = _mask_log_text(f"{cause}. Recording did not start.")
+        message = f"{cause}."
     elif cfg.stt_service == "whisper":
-        message = _whisper_packages_missing()
+        # A stop must not have to wait for an import that takes long.
+        message = await run_in_own_thread(_whisper_packages_missing)
         if message is None:
             message = await _whisper_model_missing(cfg, on_wait)
         if message is None:
             return
-        message += " Recording did not start."
     else:
         return
+    # The key can be in the text: pasted into the setting for the model.
+    message = _mask_log_text(f"{message} Recording did not start.")
     logger.error(message)
     # No chained cause: a traceback would show the request.
     raise SttStartCheckError(message) from None
@@ -1958,8 +1962,8 @@ def _whisper_packages_missing() -> str | None:
     """Why the Whisper service cannot be imported, or None if it can.
 
     pipecat's module is what the service imports, and which packages it needs changed
-    between versions: 1.3 needs neither, 1.19 both on Apple Silicon. So it decides,
-    and the lookups name the culprit. Neither loads a model.
+    between versions: 1.3 needs neither, 1.19 both on Apple Silicon. So the imports
+    decide, and the lookups name the culprit. Neither loads a model.
     """
 
     def installed(module: str) -> bool:
@@ -1974,10 +1978,13 @@ def _whisper_packages_missing() -> str | None:
     kind = None
     try:
         importlib.import_module("pipecat.services.whisper.stt")
+        if not _mlx_available():
+            # pipecat 1.3 imports it only to load the model, and then goes on
+            # without a model if it cannot.
+            importlib.import_module("faster_whisper")
     except Exception as exc:  # a package that is there but broken, too
         kind = type(exc).__name__
-    # Before pipecat needed it at import, the CPU service needed it to load.
-    if kind is None and (_mlx_available() or "faster-whisper" not in absent):
+    if kind is None:
         return None
     if not absent:
         return (
@@ -2003,7 +2010,7 @@ async def _whisper_model_missing(
     model, mlx = _whisper_model(cfg)
 
     def _downloading() -> None:
-        note = (
+        note = _mask_log_text(
             f"Downloading the Whisper model {model} before recording starts. "
             "This happens once and can take several minutes"
         )
@@ -2099,8 +2106,8 @@ async def _create_stt_service(
     # used to silently fall through to the whisper branch — fail loud instead.
     if service not in VALID_STT_SERVICES:
         raise RuntimeError(
-            f"Unknown STT_SERVICE {service!r} — valid values: "
-            f"{', '.join(VALID_STT_SERVICES)}"
+            _mask_log_text(f"Unknown STT_SERVICE {service!r} — valid values: ")
+            + ", ".join(VALID_STT_SERVICES)
         )
 
     def _branch_writer(branch: str) -> Callable[[str | None], None]:
@@ -2311,7 +2318,6 @@ async def _create_stt_service(
             write_warning(message)
         last_state = event.state
 
-    from onoats._event_loop import run_in_own_thread
     from onoats.stt.whisper_download import (
         WhisperModelError,
         english_only,
@@ -2319,16 +2325,19 @@ async def _create_stt_service(
     )
 
     model, mlx = _whisper_model(cfg)
-    # The check at Start found it. If it went away since, the load itself reports it.
-    try:
-        folder = model_folder(model, mlx=mlx) or model
-    except (WhisperModelError, OSError):
-        folder = model
-    # faster-whisper does not load an English-only model for another language. The
-    # models for MLX all know more than one.
-    language = _whisper_language(
-        language, model, english_only=not mlx and english_only(folder)
-    )
+
+    def find() -> tuple[str, bool]:
+        # The check at Start found it. If it went away since, the load reports it.
+        try:
+            folder = model_folder(model, mlx=mlx) or model
+        except (WhisperModelError, OSError):
+            folder = model
+        # faster-whisper does not load an English-only model for another language.
+        # The models for MLX all know more than one.
+        return folder, not mlx and english_only(folder)
+
+    folder, only_english = await run_in_own_thread(find)
+    language = _whisper_language(language, model, english_only=only_english)
     if mlx:
         from onoats.stt.whisper_mlx import serialize_mlx_whisper
 

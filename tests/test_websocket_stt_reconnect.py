@@ -272,19 +272,19 @@ def test_preflight_kickstart_stamp_blocks_live_path_exhaustion(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# 4. kickstart_stt_server is invoked via `await asyncio.to_thread(...)`
+# 4. kickstart_stt_server is invoked via `await run_in_own_thread(...)`
 # ---------------------------------------------------------------------------
 
 
-def test_kickstart_call_uses_asyncio_to_thread(monkeypatch):
-    to_thread_calls = []
-    real_to_thread = asyncio.to_thread
+def test_kickstart_call_runs_in_a_thread_of_its_own(monkeypatch):
+    calls = []
+    real = launchd.run_in_own_thread
 
-    async def spy_to_thread(fn, *args, **kwargs):
-        to_thread_calls.append((fn, args, kwargs))
-        return await real_to_thread(fn, *args, **kwargs)
+    async def spy(fn, *args, **kwargs):
+        calls.append((fn, args, kwargs))
+        return await real(fn, *args, **kwargs)
 
-    monkeypatch.setattr(asyncio, "to_thread", spy_to_thread)
+    monkeypatch.setattr(launchd, "run_in_own_thread", spy)
     monkeypatch.setattr(launchd, "kickstart_stt_server", lambda label, **kw: True)
     _install_fake_client_factory(monkeypatch, _always_refused)
 
@@ -292,8 +292,8 @@ def test_kickstart_call_uses_asyncio_to_thread(monkeypatch):
     with pytest.raises(Exception):
         asyncio.run(svc._ensure_connected())
 
-    assert len(to_thread_calls) == 1
-    fn, args, kwargs = to_thread_calls[0]
+    assert len(calls) == 1
+    fn, args, kwargs = calls[0]
     assert fn.__name__ == "kickstart_stt_server" or callable(fn)
     assert "label-x" in args or kwargs.get("label") == "label-x"
 
@@ -318,7 +318,7 @@ def test_on_recovery_fires_only_on_next_successful_connect_after_kickstart(
     """Kickstart does NOT itself call on_recovery — only the next
     successful `_ensure_connected` connect that follows it does, with the
     "kickstarted <label>" message. A bare `kickstart_stt_server`/
-    `asyncio.to_thread` return is not confirmation of health."""
+    `run_in_own_thread` return is not confirmation of health."""
     monkeypatch.setattr(launchd, "kickstart_stt_server", lambda label, **kw: True)
 
     exc_holder = {"exc": _always_refused}

@@ -1,8 +1,8 @@
 """``launchctl kickstart`` self-healing for the STT server + shared cooldown.
 
-Leaf module: no ``runtime``/``status``/``dual`` imports (``onoats.config``,
-which itself imports nothing from ``onoats``, is the one exception and is
-imported at module scope like any other). Both the preflight
+Leaf module: no ``runtime``/``status``/``dual`` imports (``onoats.config``
+and ``onoats._event_loop``, which import nothing from ``onoats`` themselves, are
+the exceptions and are imported at module scope like any other). Both the preflight
 path (``onoats.runtime._preflight_stt_ws``) and the live reconnect path
 (``onoats.stt.websocket_stt_service.WebSocketSTTService``) import from here
 without either importing the other — this module is the shared meeting
@@ -12,8 +12,9 @@ point for the process-wide, label-keyed kickstart cooldown.
 subprocess-shellout convention as ``runtime._own_ps_cmdline``:
 ``subprocess.run(argv, capture_output=True, text=True, timeout=N,
 check=False)`` wrapped in a broad, non-raising ``except``. Every async call
-site invokes it via ``asyncio.to_thread`` so a wedged ``launchd`` job never
-blocks the event loop.
+site invokes it via ``_event_loop.run_in_own_thread`` so a wedged ``launchd`` job
+blocks neither the event loop nor a Stop. A Stop does not end the ``launchctl`` that
+runs: launchd may still restart the server, which is harmless.
 
 **Where the kickstart recovery state machine lives** (it is deliberately
 split across three layers; this is the map, since no single module owns it):
@@ -72,7 +73,6 @@ launchd's GUI-domain model, not something this module can fix.
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import os
 import plistlib
@@ -87,6 +87,7 @@ from pathlib import Path
 
 from loguru import logger
 
+from onoats._event_loop import run_in_own_thread
 from onoats.config import validate_launchd_label
 
 _KICKSTART_TIMEOUT_SEC = 5
@@ -470,7 +471,9 @@ class KickstartRegistry:
         if not self.cooldown_elapsed(label):
             return False
         self.stamp_cooldown(label)
-        return await asyncio.to_thread(kickstart_stt_server, label)
+        # Not asyncio.to_thread: launchctl can take seconds, and a Stop in that time
+        # would read as a failed exit.
+        return await run_in_own_thread(kickstart_stt_server, label)
 
     # -- per-instance health -------------------------------------------
 

@@ -38,6 +38,7 @@ def _real_check(monkeypatch):
 @pytest.fixture
 def warnings():
     """What is logged at WARNING and above, as a sink gets it."""
+    import onoats.__main__  # noqa: F401  its first import removes every sink
     from loguru import logger
 
     lines = []
@@ -244,6 +245,69 @@ def test_a_key_pasted_as_the_model_is_never_shown(
     assert KEY not in runtime.stt_banner(snapshot)  # the status record's STT label
 
 
+@pytest.mark.parametrize("entry", ["supervisor", "dual", "single"])
+@pytest.mark.parametrize("fails", ["packages", "download", "load"])
+def test_a_key_pasted_as_the_whisper_model_is_never_shown(
+    monkeypatch, tmp_path, capsys, warnings, entry, fails
+):
+    """Not in a note, a refusal, the log or on the terminal of any entrypoint."""
+    from onoats import __main__ as single
+    from onoats import dual
+
+    data_dir = tmp_path / "data"
+    monkeypatch.setenv("ONOATS_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("STT_SERVICE", "whisper")
+    monkeypatch.setenv("STT_MODEL", f"org/{KEY}")
+    monkeypatch.setenv("ONOATS_CAPTURER_BIN", "/nonexistent")
+    monkeypatch.setenv("AUDIO_SOURCE", "socket" if entry == "supervisor" else "")
+    monkeypatch.delenv("ONOATS_DIARIZATION", raising=False)
+    monkeypatch.setattr(runtime, "_mlx_available", lambda: False)
+    monkeypatch.setattr(
+        runtime,
+        "_whisper_packages_missing",
+        lambda: f"no {KEY}." if fails == "packages" else None,
+    )
+    notes = []
+
+    async def ensure(model, *, mlx, on_download):
+        assert model == f"org/{KEY}"
+        on_download()
+        notes.append(status.read_status(data_dir).warning)
+        if fails == "download":
+            raise WhisperModelError(
+                whisper_download._download_failure(model, "OSError")
+            )
+
+    async def record(*_a, **_k):  # a text of the recorder's own, before it records
+        raise runtime.SttPreflightError(f"The model org/{KEY} could not be loaded.")
+
+    monkeypatch.setattr(whisper_download, "ensure_whisper_model", ensure)
+    monkeypatch.setattr(dual, "_record_dual", record)
+    monkeypatch.setattr(single, "_record_single", record)
+    if entry == "supervisor":
+        monkeypatch.setattr(cli, "_run_recorder_with_capturer", record)
+        monkeypatch.setattr(cli, "_wait_for_sockets", _passes)
+        monkeypatch.setenv("ONOATS_CAPTURER_BIN", "/usr/bin/true")
+    run = {
+        "supervisor": cli._run_socket_supervisor,
+        "dual": dual.main,
+        "single": single.main,
+    }[entry]
+    assert run([]) == 1
+    if fails != "packages":
+        assert "Downloading the Whisper model org/[REDACTED] before" in notes[0]
+    held = status.status_path(data_dir).read_text()
+    printed = capsys.readouterr()
+    assert "[REDACTED]" in held and "[REDACTED]" in printed.err
+    shown = [*notes, held, printed.out, printed.err, *warnings]
+    assert not [text for text in shown if KEY in text]
+
+
+async def _passes(*_args, **_kwargs):
+    return True
+
+
 def test_language_and_vocabulary_are_resolved_once_per_service(monkeypatch):
     calls = []
     language, vocabulary = runtime._resolve_stt_language, runtime._vocabulary_bias
@@ -269,34 +333,44 @@ def test_a_missing_deepgram_key_stops_the_start(monkeypatch):
 # --- Whisper packages --------------------------------------------------------
 
 
-@pytest.mark.parametrize("mlx_missing", [False, True])
-@pytest.mark.parametrize("cpu_missing", [False, True])
+@pytest.mark.parametrize("mlx", ["works", "missing", "broken"])
+@pytest.mark.parametrize("cpu", ["works", "missing", "broken"])
 @pytest.mark.parametrize("apple", [False, True])
 @pytest.mark.parametrize("pipecat_needs_them", [False, True])
-def test_a_missing_whisper_package_stops_the_start(
-    monkeypatch, tmp_path, apple, mlx_missing, cpu_missing, pipecat_needs_them
+def test_a_whisper_package_that_cannot_be_imported_stops_the_start(
+    monkeypatch, tmp_path, apple, mlx, cpu, pipecat_needs_them
 ):
-    """pipecat 1.3 imports without them; 1.19 does not."""
+    """pipecat 1.3 imports without them; 1.19 does not.
+
+    A broken package is there, but a package that it needs is not.
+    """
     name = "pipecat.services.whisper.stt"
-    absent = {"faster_whisper": cpu_missing, "mlx_whisper": mlx_missing}
+    states = {"faster_whisper": cpu, "mlx_whisper": mlx}
     monkeypatch.setattr(sys, "platform", "darwin" if apple else "linux")
-    monkeypatch.setattr(runtime.platform, "machine", lambda: "arm64")
-    for package, gone in absent.items():
-        # None: an import fails, as for a package that is not installed.
-        module = None if gone else types.ModuleType(package)
-        monkeypatch.setitem(sys.modules, package, module)
-    needed = [cpu_missing, apple and mlx_missing]
+    monkeypatch.setattr(
+        runtime.platform, "machine", lambda: "arm64" if apple else "x86_64"
+    )
+    for package, state in states.items():
+        monkeypatch.delitem(sys.modules, package, raising=False)
+        if state != "broken":
+            # None: an import fails, as for a package that is not installed.
+            module = types.ModuleType(package) if state == "works" else None
+            monkeypatch.setitem(sys.modules, package, module)
+        folder = tmp_path / package
+        folder.mkdir()
+        (folder / "__init__.py").write_text("import not_installed_dependency\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    needed = [cpu] + [mlx] * apple
     real_import = runtime.importlib.import_module
 
     def import_module(module, *args):
         if module != name:
             return real_import(module, *args)
-        if pipecat_needs_them and any(needed):
+        if pipecat_needs_them and needed != ["works"] * len(needed):
             raise ModuleNotFoundError("Missing module: http://user:SECRET@host")
         return types.ModuleType(name)
 
     monkeypatch.setattr(runtime.importlib, "import_module", import_module)
-    monkeypatch.setattr(runtime, "_mlx_available", lambda: apple and not mlx_missing)
     checked = []
 
     async def model_is_here(model, *, mlx, on_download):
@@ -304,9 +378,12 @@ def test_a_missing_whisper_package_stops_the_start(
 
     monkeypatch.setattr(whisper_download, "ensure_whisper_model", model_is_here)
     monkeypatch.setattr(runtime, "_whisper_model", lambda cfg: ("org/model", apple))
-    # Without the package pipecat 1.3 uses the CPU service, which needs its own.
+    # Where MLX Whisper does not work, pipecat 1.3 uses the CPU service.
+    uses_mlx = apple and mlx == "works"
     refused = (
-        any(needed) if pipecat_needs_them else needed[0] and (needed[1] or not apple)
+        needed != ["works"] * len(needed)
+        if pipecat_needs_them
+        else not uses_mlx and cpu != "works"
     )
     if not refused:
         asyncio.run(runtime.check_stt_at_start(_config("whisper")))
@@ -316,8 +393,12 @@ def test_a_missing_whisper_package_stops_the_start(
         asyncio.run(runtime.check_stt_at_start(_config("whisper")))
     said = str(info.value)
     assert checked == [] and "SECRET" not in said
-    assert ("faster-whisper" in said) == cpu_missing
-    assert ("mlx-whisper" in said) == ("onoats[macos]" in said) == needed[1]
+    assert ("faster-whisper" in said) == (cpu == "missing")
+    no_mlx = apple and mlx == "missing"
+    assert ("mlx-whisper" in said) == ("onoats[macos]" in said) == no_mlx
+    assert ("cannot be loaded (ModuleNotFoundError)" in said) == (
+        cpu != "missing" and not no_mlx
+    )
     assert "uv tool install" in said and "internet" not in said
 
 
@@ -794,28 +875,105 @@ def _tiny_whisper(folder, multilingual, file):
         (folder / file).write_text("\n".join(words) + "\n")
 
 
+@pytest.mark.parametrize("fails", ["", "model", "tokenizer"])
 @pytest.mark.parametrize("given", ["name", "folder"])
-@pytest.mark.parametrize("has_tokenizer", [False, True])
-def test_the_download_fetches_a_missing_tokenizer(
-    monkeypatch, tmp_path, given, has_tokenizer
+@pytest.mark.parametrize("multilingual", [False, True])
+@pytest.mark.parametrize("here", ["in the folder", "needed", "other", "none"])
+def test_only_a_tokenizer_that_the_model_needs_is_downloaded(
+    monkeypatch, tmp_path, given, multilingual, here, fails
 ):
-    if has_tokenizer:
-        (tmp_path / "tokenizer.json").write_text("{}")
-    asked = []
+    """``here``: which tokenizer is on this computer. No other can refuse the Start."""
+    needed, other = "openai/whisper-tiny.en", "openai/whisper-tiny"
+    if multilingual:
+        needed, other = other, needed
+    folder, cache, asked = tmp_path / "model", tmp_path / "cache", tmp_path / "asked"
+    folder.mkdir()
+    cache.mkdir()
+    asked.write_text("")
+    (folder / "vocabulary.txt").write_text("a\n\nb\n" if multilingual else "a\nb\n")
+    if given == "folder":
+        (folder / "model.bin").write_text("")
+    if here == "in the folder":
+        (folder / "tokenizer.json").write_text("{}")
+    if here in ("needed", "other"):
+        repo = needed if here == "needed" else other
+        (cache / repo.replace("/", "--")).write_text("{}")
+
+    def download_model(model, *, local_files_only):
+        assert (model, local_files_only) == ("org/model", True)
+        return str(folder)
+
     faster = types.ModuleType("faster_whisper")
-    faster.download_model = lambda name: asked.append(name) or str(tmp_path)
+    faster.download_model = download_model
     hub = types.ModuleType("huggingface_hub")
-    hub.hf_hub_download = lambda repo, name: asked.append((repo, name))
+    hub.try_to_load_from_cache = lambda repo, name: (
+        str(path) if (path := cache / repo.replace("/", "--")).exists() else None
+    )
     monkeypatch.setitem(sys.modules, "faster_whisper", faster)
     monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
-    model = "base" if given == "name" else str(tmp_path)
-    monkeypatch.setattr(sys, "argv", ["-c", model])
-    exec(whisper_download._DOWNLOAD_CPU, {})
-    tokenizers = [
-        ("openai/whisper-tiny", "tokenizer.json"),
-        ("openai/whisper-tiny.en", "tokenizer.json"),
-    ]
-    assert asked == ["base"] * (given == "name") + tokenizers * (not has_tokenizer)
+    # The real child, with a file in place of each download.
+    script = (
+        "import sys\nname = sys.argv[1]\n"
+        f"open({str(asked)!r}, 'a').write(name + '\\n')\n"
+        "if {fail}: raise OSError('no')\n"
+        "open({path}, 'w').close()\n"
+    )
+    monkeypatch.setattr(
+        whisper_download,
+        "_DOWNLOAD_CPU",
+        script.format(fail=fails == "model", path=repr(str(folder / "model.bin"))),
+    )
+    monkeypatch.setattr(
+        whisper_download,
+        "_DOWNLOAD_TOKENIZER",
+        script.format(
+            fail=fails == "tokenizer",
+            path=f"{str(cache)!r} + '/' + name.replace('/', '--')",
+        ),
+    )
+    model = "org/model" if given == "name" else str(folder)
+    expected = ["org/model"] * (given == "name")
+    refused = fails == "model" and given == "name"
+    if here in ("other", "none") and not refused:
+        expected.append(needed)
+        refused = fails == "tokenizer"
+    run = ensure_whisper_model(model, mlx=False, on_download=lambda: None)
+    if refused:
+        with pytest.raises(WhisperModelError, match="disk space"):
+            asyncio.run(run)
+    else:
+        asyncio.run(run)
+    assert asked.read_text().split() == expected
+
+
+def test_the_downloads_ask_for_what_they_are_given(monkeypatch):
+    asked = []
+    faster = types.ModuleType("faster_whisper")
+    faster.download_model = lambda *args: asked.append(args)
+    hub = types.ModuleType("huggingface_hub")
+    hub.hf_hub_download = lambda *args: asked.append(args)
+    hub.snapshot_download = lambda *, repo_id: asked.append((repo_id,))
+    monkeypatch.setitem(sys.modules, "faster_whisper", faster)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+    monkeypatch.setattr(sys, "argv", ["-c", "org/x"])
+    for name in ("_DOWNLOAD_CPU", "_DOWNLOAD_MLX", "_DOWNLOAD_TOKENIZER"):
+        exec(getattr(whisper_download, name), {})
+    assert asked == [("org/x",), ("org/x",), ("org/x", "tokenizer.json")]
+
+
+def test_all_downloads_of_a_model_share_one_limit(monkeypatch):
+    monkeypatch.setattr(whisper_download, "DOWNLOAD_LIMIT_SEC", 4.0)
+    monkeypatch.setattr(whisper_download, "model_folder", lambda *a, **k: None)
+    monkeypatch.setattr(
+        whisper_download, "_tokenizer_to_download", lambda model: "org/t"
+    )
+    script = "import time; time.sleep(2.5)"
+    monkeypatch.setattr(whisper_download, "_DOWNLOAD_CPU", script)
+    monkeypatch.setattr(whisper_download, "_DOWNLOAD_TOKENIZER", script)
+    began = time.monotonic()
+    with pytest.raises(WhisperModelError, match="longer than an hour"):
+        asyncio.run(ensure_whisper_model("org/m", mlx=False, on_download=lambda: None))
+    assert 3.5 < time.monotonic() - began < 15
 
 
 # --- The supervisor ----------------------------------------------------------

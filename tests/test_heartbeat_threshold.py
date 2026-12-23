@@ -181,3 +181,42 @@ def test_dual_passes_the_session_value_to_the_detector():
 
     src = inspect.getsource(dual._record_dual)
     assert "heartbeat_threshold=cfg.heartbeat_sec" in src
+
+
+def test_a_stop_during_a_slow_notification_stays_clean():
+    """osascript may take 5 s; the loop's own threads get 1 s at the end."""
+    import threading
+
+    from onoats._event_loop import run_bounded_event_loop
+
+    release, started = threading.Event(), threading.Event()
+    exits = []
+
+    def notify(message):
+        started.set()
+        release.wait(20)
+
+    async def stop_meanwhile():
+        async def nothing():
+            return None
+
+        detector = DualSilenceDetector(
+            on_silence_timeout=nothing, heartbeat_notifier=notify
+        )
+        call = asyncio.create_task(detector._dispatch_heartbeat("silent"))
+        while not started.is_set():
+            await asyncio.sleep(0.01)
+        call.cancel()
+        await asyncio.wait({call})
+        return 0
+
+    try:
+        rc = run_bounded_event_loop(
+            stop_meanwhile(),
+            cancel_timeout=1.0,
+            hard_exit=exits.append,
+            on_cleanup_failure=lambda: None,
+        )
+    finally:
+        release.set()
+    assert (rc, exits) == (0, [])

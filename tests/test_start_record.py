@@ -56,6 +56,11 @@ def _write_specific(data_dir):
     )
 
 
+def _write_graceful(data_dir):
+    _write_recorder(data_dir)
+    status.write_stopped(data_dir)
+
+
 def _edit(data_dir, **changes):
     from dataclasses import replace
 
@@ -112,16 +117,72 @@ def test_a_start_ends_with_a_stopped_record_of_its_own(tmp_path, write, end, exp
     assert "SECRET" not in (after.last_error or "")
 
 
+NOTES = {
+    "plain": NOTE,
+    "word and colon": "Downloading the Whisper model /m/Meeting: English before",
+    "semicolon": "Downloading the Whisper model /m/a; b before",
+    "both, twice": "Downloading /m/a: b; c: d;; e:: f before",
+    "newline": "Downloading the Whisper model /m/a\nb: c before",
+    "very long": "Downloading the Whisper model /m/" + "x: y; " * 2000,
+    "with a secret": "Downloading the Whisper model org/SECRETKEY: a before",
+}
+CAPTURE = "system: no signal"
+
+
+@pytest.mark.parametrize("note", NOTES)
 @pytest.mark.parametrize(
-    ("warning", "left"), [(NOTE, None), ("system: no signal", "system: no signal")]
+    "now", ["the note", "a capture warning", "both", "nothing", "another session"]
 )
-def test_the_end_of_a_wait_removes_only_its_note(tmp_path, warning, left):
+def test_the_end_of_a_wait_removes_only_its_note(tmp_path, monkeypatch, note, now):
+    """Whatever the note says: a folder's name can look like a capture warning."""
+    monkeypatch.setattr(runtime, "_log_secrets", {"SECRETKEY"})
     record = start_record.StartRecord(tmp_path, audio_source="socket")
-    _write_waiting(tmp_path)
-    _edit(tmp_path, warning=warning)
+    record.wait(NOTES[note])
+    shown = status.read_status(tmp_path).warning
+    assert shown.startswith("Downloading") and "SECRETKEY" not in shown
+    assert status.parse_warning_branches(shown) == {}
+    if now == "a capture warning":  # as the supervisor writes it
+        status.set_warning_branch(tmp_path, "system", "no signal")
+    elif now != "the note":
+        warning = {"both": f"{shown}; {CAPTURE}", "nothing": None}.get(now, shown)
+        _edit(tmp_path, warning=warning)
+    if now == "another session":
+        _edit(tmp_path, pid=os.getpid() + 1)
     record.wait_is_over()
     after = status.read_status(tmp_path)
-    assert (after.running, after.warning) == (True, left)
+    left = {"a capture warning": CAPTURE, "both": CAPTURE, "another session": shown}
+    assert (after.running, after.warning) == (True, left.get(now))
+    if now == "a capture warning":
+        assert list(after.warning_at) == ["system"]
+
+
+@pytest.mark.parametrize("note", NOTES)
+def test_a_note_never_reaches_the_recording(tmp_path, note):
+    """Also when the write that takes it away failed."""
+    record = start_record.StartRecord(tmp_path, audio_source="socket")
+    record.wait(NOTES[note])
+    _write_recorder(tmp_path)
+    assert status.read_status(tmp_path).warning is None
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        lambda r, text: r.wait(text),
+        lambda r, text: r.settle(1, error=text),
+        lambda r, text: r.settle_exception(runtime.SttPreflightError(text)),
+        lambda r, text: r.add_verdict(1, exit_reason="why", error=text),
+        lambda r, text: (
+            _write_recorder(r._data_dir),
+            r.add_verdict(1, exit_reason="why", error=text),
+        ),
+    ],
+)
+def test_every_text_of_a_start_is_masked(tmp_path, monkeypatch, write):
+    monkeypatch.setattr(runtime, "_log_secrets", {"SECRETKEY"})
+    write(start_record.StartRecord(tmp_path, audio_source="socket"), "a SECRETKEY b")
+    text = status.status_path(tmp_path).read_text()
+    assert "a [REDACTED] b" in text and "SECRETKEY" not in text
 
 
 def test_an_unwritable_status_never_stops_the_start(tmp_path, monkeypatch):
@@ -389,8 +450,64 @@ def test_a_start_that_loses_the_lock_later_writes_nothing(start, monkeypatch, mo
     assert start.read() == start.older
 
 
+# What the file holds when the capturer cannot be stopped -> the reason it then gives.
+TEARDOWN = {
+    "none": (_write_nothing, "capturer-teardown-failed"),
+    "another session": (_write_older, None),
+    "waiting": (_write_waiting, "capturer-teardown-failed"),
+    "running": (_write_recorder, "capturer-teardown-failed"),
+    "graceful": (_write_graceful, "capturer-teardown-failed"),
+    "failed": (_write_specific, "mic-denied"),
+}
+
+
+@pytest.mark.parametrize("before", ["rc 0", "rc 1", "cancelled", "raised"])
+@pytest.mark.parametrize("held", TEARDOWN)
+def test_a_failed_teardown_is_the_reason_unless_there_is_one(
+    start, monkeypatch, held, before
+):
+    """In the file for the app, and always in the exit code."""
+    data_dir = Path(os.environ["ONOATS_DATA_DIR"])
+    write, reason = TEARDOWN[held]
+    real = cli._stop_capturer
+
+    async def survives(*args, **kwargs):
+        await real(*args, **kwargs)
+        return False
+
+    async def recorded(*_a, **_k):
+        write(data_dir)
+        if before == "cancelled":
+            os.kill(os.getpid(), signal.SIGTERM)
+            await asyncio.sleep(20)
+        if before == "raised":
+            raise LookupError("boom")
+        return int(before == "rc 1")
+
+    monkeypatch.setattr(cli, "_stop_capturer", survives)
+    monkeypatch.setattr(cli, "_run_recorder_with_capturer", recorded)
+    monkeypatch.setattr(runtime, "_running_status_tried_at", float("-inf"))
+    ended = start("supervisor", None, False, None)
+    record = start.read()
+    assert ended == (LookupError if before == "raised" else 1)
+    if before == "raised":  # its own reason, as before; the teardown is in the log
+        reason = {"graceful": "graceful", "failed": "mic-denied"}.get(
+            held, "start-failed"
+        )
+    assert (record.running, record.exit_reason) == (
+        False,
+        reason or "capturer-teardown-failed",
+    )
+    assert record.pid == os.getpid() and record.warning is None
+    if reason == "capturer-teardown-failed":
+        assert record.supervisor_rc == 1
+        assert record.last_error == "the capturer could not be stopped"
+
+
 @posix
-def test_a_stop_whose_teardown_fails_is_on_record(start, monkeypatch):
+@pytest.mark.parametrize("phase", ["sockets", "recording"])
+@pytest.mark.parametrize("waited", [False, True])
+def test_a_stop_whose_teardown_fails_is_on_record(start, monkeypatch, phase, waited):
     real = cli._stop_capturer
 
     async def survives(*args, **kwargs):
@@ -398,10 +515,11 @@ def test_a_stop_whose_teardown_fails_is_on_record(start, monkeypatch):
         raise OSError("still there")
 
     monkeypatch.setattr(cli, "_stop_capturer", survives)
-    assert start("supervisor", "sockets", False, "stop") == 1
+    assert start("supervisor", phase, waited, "stop") == 1
     record = start.read()
     assert (record.running, record.exit_reason) == (False, "capturer-teardown-failed")
     assert record.supervisor_rc == 1 and record.last_error
+    assert record.stt_label == ("whisper" if phase == "recording" else "")
 
 
 def test_a_missing_capturer_is_refused_before_a_download(start, monkeypatch):
@@ -579,14 +697,18 @@ sys.exit(code)
 
 @posix
 @pytest.mark.parametrize("entry", ["bot socket", "bot portaudio", "bot-single", "-m"])
-@pytest.mark.parametrize("call", ["cache", "lookup", "devices", "load"])
+@pytest.mark.parametrize(
+    "call",
+    ["packages", "cache", "cache again", "lookup", "devices", "load", "kickstart"],
+)
 def test_a_stop_during_a_stuck_native_call_ends_the_process(tmp_path, entry, call):
     """The interpreter would wait for the call; the app gives up on Quit at 15 s.
 
-    cache: is the Whisper model here. lookup: the address of Deepgram. devices: the
-    question which microphone to use. load: a CPU Whisper model.
+    packages: the import of Whisper. cache: is its model here, asked by the check at
+    Start and again for the service. lookup: the address of Deepgram. devices: the
+    question which microphone to use. load: a CPU Whisper model. kickstart: launchctl.
     """
-    if entry == "bot socket" and call in ("devices", "load"):
+    if entry == "bot socket" and call not in ("packages", "cache", "lookup"):
         pytest.skip("needs a capturer; the recorder is the one of `bot portaudio`")
     if call == "lookup":
         require_own_websocket()
@@ -599,10 +721,16 @@ from onoats.stt import whisper_download
 libc = ctypes.CDLL(None)
 def stuck(*args, **kwargs):
     print("in the call", flush=True)
-    libc.sleep(60)
+    while True:  # a signal ends one sleep in the main thread
+        libc.sleep(60)
 entry, call = sys.argv[1:]
-whisper_download.model_folder = stuck if call == "cache" else lambda *a, **k: "/m"
-runtime._whisper_packages_missing = lambda: None
+answers = iter(["/m"] if call == "cache again" else [])
+def model_folder(*args, **kwargs):
+    if call.startswith("cache"):
+        return next(answers, None) or stuck()
+    return "/m"
+whisper_download.model_folder = model_folder
+runtime._whisper_packages_missing = stuck if call == "packages" else lambda: None
 runtime._whisper_model = lambda cfg: ("org/model", False)
 if call == "lookup":
     socket.getaddrinfo = stuck
@@ -611,6 +739,10 @@ if call == "devices":
 if call == "load":
     import faster_whisper
     faster_whisper.WhisperModel = stuck
+if call == "kickstart":
+    from onoats.stt import launchd
+    launchd.kickstart_stt_server = stuck
+if call in ("cache again", "load", "kickstart"):
     dual._build_portaudio_transports = lambda cfg: (None, None, 0, 0)
     audio_devices.select_input_device = lambda **k: 0
 if entry == "-m":
@@ -623,7 +755,12 @@ else:
         call,
         env={
             "AUDIO_SOURCE": "socket" if entry == "bot socket" else "portaudio",
-            "STT_SERVICE": "deepgram" if call == "lookup" else "whisper",
+            "STT_SERVICE": {"lookup": "deepgram", "kickstart": "websocket"}.get(
+                call, "whisper"
+            ),
+            "STT_WS_HOST": "127.0.0.1",
+            "STT_WS_PORT": "9",  # nothing listens there
+            "STT_LAUNCHD_LABEL": "onoats.test",
             "DEEPGRAM_API_KEY": "k" * 40,
             "ONOATS_DIARIZATION": "0",
             "ONOATS_DATA_DIR": str(tmp_path / "data"),

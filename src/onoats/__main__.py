@@ -78,6 +78,7 @@ from onoats.runtime import (  # noqa: E402
     _create_stt_service,
     _install_signal_handlers,
     _mark_graceful_shutdown_requested,
+    _mask_log_text,
     _mint_start_epoch,
     _pipeline_ended_by_error,
     _remove_pid_file,
@@ -595,7 +596,7 @@ def main(argv: list[str] | None = None) -> int:
             run_onoats(interactive=args.interactive, locked_category=args.category)
         )
     except (SttPreflightError, RecorderAlreadyRunningError) as exc:
-        print(f"\n{exc}\n", file=sys.stderr)
+        print(_mask_log_text(f"\n{exc}\n"), file=sys.stderr)
         return 1
 
 
