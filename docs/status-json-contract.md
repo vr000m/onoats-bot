@@ -258,8 +258,8 @@ matches `stt-system`; match keys exactly. An unknown key is reported as-is with
 | `mic` | capturer zero-run |
 | `system` | capturer zero-run |
 | `stt` | shared startup-preflight STT recovery |
-| `stt-mic` | live mic STT recovery |
-| `stt-system` | live system STT recovery |
+| `stt-mic` | live mic STT recovery, or Deepgram disconnected or refused |
+| `stt-system` | live system STT recovery, or Deepgram disconnected or refused |
 
 ## Error locations
 

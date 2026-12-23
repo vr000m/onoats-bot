@@ -1749,6 +1749,19 @@ class SttServiceResult:
     preflight_recovery_message: str | None = None
 
 
+# Status-file warning per `DeepgramState` value; connected has none.
+_DEEPGRAM_WARNINGS = {
+    "reconnecting": (
+        "Deepgram is disconnected, reconnecting — speech is not transcribed until then"
+    ),
+    "rejected": (
+        "Deepgram stopped — it refused the connection or could not be reached. "
+        "Speech is not transcribed. Check the API key, model and network, then "
+        "stop and start recording"
+    ),
+}
+
+
 async def _create_stt_service(
     *,
     config: OnoatsConfig | RecorderSessionConfig | None = None,
@@ -1833,6 +1846,29 @@ async def _create_stt_service(
             f"Unknown STT_SERVICE {service!r} — valid values: "
             f"{', '.join(VALID_STT_SERVICES)}"
         )
+
+    def _branch_writer(branch: str) -> Callable[[str | None], None]:
+        def _write(msg: str | None) -> None:
+            # Best-effort, like every other status write in this module.
+            # For websocket it fires from inside `_preflight_stt_ws`'s and
+            # `_ensure_connected`'s own exception handlers, on the one code
+            # path that just recovered — a status-file failure must not
+            # turn a successful self-heal into an uncaught crash, and must
+            # not be misread by `_ensure_connected` as a failed connect.
+            if (
+                status_publication_enabled is not None
+                and not status_publication_enabled()
+            ):
+                return
+            try:
+                _status_mod.set_warning_branch(data_dir, branch, msg)
+            except Exception as exc:
+                logger.warning(
+                    f"STT: could not write connection status ({safe_exc_text(exc)})"
+                )
+
+        return _write
+
     if service == "websocket":
         try:
             from onoats.stt.websocket_stt_service import (
@@ -1857,28 +1893,6 @@ async def _create_stt_service(
         # seam is overwritten the moment `_write_status_running` next builds a
         # fresh record, since no running record exists yet at preflight time.
         recovery_holder: dict[str, str | None] = {}
-
-        def _branch_writer(branch: str) -> Callable[[str | None], None]:
-            def _write(msg: str | None) -> None:
-                # Best-effort, like every other status write in this module.
-                # This fires from inside `_preflight_stt_ws`'s and
-                # `_ensure_connected`'s own exception handlers, on the one code
-                # path that just recovered — a status-file failure must not
-                # turn a successful self-heal into an uncaught crash, and must
-                # not be misread by `_ensure_connected` as a failed connect.
-                if (
-                    status_publication_enabled is not None
-                    and not status_publication_enabled()
-                ):
-                    return
-                try:
-                    _status_mod.set_warning_branch(data_dir, branch, msg)
-                except Exception as exc:
-                    logger.warning(
-                        f"STT: could not write recovery status ({safe_exc_text(exc)})"
-                    )
-
-            return _write
 
         preflight_on_recovery: Callable[[str | None], None] | None = None
         live_on_recovery: Callable[[str | None], None] | None = None
@@ -1977,9 +1991,11 @@ async def _create_stt_service(
         return SttServiceResult(service, recovery_holder.get("message"))
 
     if service == "deepgram":
-        from pipecat.services.deepgram.stt import DeepgramSTTService
-
         from onoats.config import looks_like_bearer_token
+        from onoats.stt.deepgram_service import (
+            DeepgramState,
+            RecorderDeepgramSTTService,
+        )
 
         api_key = cfg.require_secret(
             "DEEPGRAM_API_KEY",
@@ -1994,10 +2010,31 @@ async def _create_stt_service(
             f"language={dg_settings['language']}, "
             f"vocabulary_bias={len(bias)} term(s))"
         )
+        write_warning = (
+            _branch_writer(_status_mod.stt_branch(branch_instance))
+            if data_dir is not None
+            else None
+        )
+
+        def _on_deepgram_state(state: DeepgramState) -> None:
+            # Fixed text: a connection error can quote the request.
+            message = _DEEPGRAM_WARNINGS.get(state.value)
+            if state is DeepgramState.CONNECTED:
+                if on_ready is not None:
+                    on_ready()
+            elif state is DeepgramState.RECONNECTING:
+                if on_recovering is not None:
+                    on_recovering()
+            elif on_failed is not None:
+                on_failed(message or "Deepgram failed")
+            if write_warning is not None:
+                write_warning(message)
+
         return SttServiceResult(
-            DeepgramSTTService(
+            RecorderDeepgramSTTService(
                 api_key=api_key,
-                settings=DeepgramSTTService.Settings(**dg_settings),
+                settings=RecorderDeepgramSTTService.Settings(**dg_settings),
+                on_state=_on_deepgram_state,
             )
         )
 

@@ -520,6 +520,17 @@ which would hand the abandoned task more turns — and the process hard-exits.
   `_whisper_language` gives local Whisper a code from `_WHISPER_LANGUAGES` or none
   (none for Cantonese on a model older than large-v3). Pinned by
   `tests/test_stt_config_wiring.py`.
+- **Deepgram reconnects for as long as the recording runs.** pipecat 1.19 gives up
+  after 3 reconnects, 4 handshakes or 3 quick drops and ends its receive loop.
+  `onoats.stt.deepgram_service.RecorderDeepgramSTTService` overrides two private
+  methods: `_report_error` drops the "out of attempts" flag, and
+  `_receive_task_handler` starts the loop again after `RETRY_PAUSE_SEC`. Both are
+  needed. An error with a permanent category (a refused key or model) still makes
+  the service unusable and ends the retries. `runtime` maps each state to the panel's
+  STT row and to the instance's `stt-mic` / `stt-system` warning, with fixed text,
+  because a connection error can quote the request. Every failed attempt writes the
+  warning again. `bot-single` retries but has no status record to warn in. Before 1.19
+  the overrides are never called. Pinned by `tests/test_deepgram_reconnect.py`.
 - **The Deepgram key is masked in every log sink.** pipecat logs connection
   errors. Before pipecat 1.19 they came from the Deepgram SDK, which puts the
   request headers, key included, in them. 1.19 connects without the SDK, but the
