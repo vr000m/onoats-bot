@@ -373,10 +373,13 @@ at Start.
 
 ## Shutdown timing
 
-Two runtime-only environment values bound graceful shutdown:
+Two runtime-only environment values control graceful shutdown:
 
 - `SHUTDOWN_DRAIN_TIMEOUT_SEC` defaults to `8.0`; and
 - `SHUTDOWN_CANCEL_TIMEOUT_SEC` defaults to `2.0`.
 
 The first signal drains the pipeline so a final in-flight transcript can land
-before rotation. If draining stalls, onoats cancels within the second bound.
+before rotation. If draining stalls, onoats asks the pipeline to cancel. Speech
+already queued may still be transcribed first, so the stop can take longer than
+the two values together. The second value limits only the cancel step itself. In
+the menu-bar app, a stop that is still running after 30 s ends with exit code 1.

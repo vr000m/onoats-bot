@@ -348,8 +348,11 @@ def _env_float(
 #      pipecat then waits up to ``cancel_timeout_secs`` for that frame to reach
 #      the pipeline end; the local-audio transport tends to block it, so this is
 #      capped at SHUTDOWN_CANCEL_TIMEOUT_SEC instead of pipecat's 20s default to
-#      avoid a hung-feeling exit. A CancelFrame *aborts* in-flight STT, so this
-#      fallback is best-effort teardown, not a transcript-preserving path.
+#      avoid a hung-feeling exit. That cap starts only once pipecat handles the
+#      CancelFrame. An EndFrame that is still draining comes first, with no time
+#      limit in pipecat, so queued segments may still be transcribed; with no
+#      EndFrame ahead (a fatal ErrorFrame) the CancelFrame aborts in-flight STT.
+#      Either way this is best-effort teardown, not a transcript-preserving path.
 #
 # Both are env-only operator escape hatches (no config.toml [tuning] key), read
 # raw from the environment without loading config. (The silence timeout and the
@@ -441,9 +444,10 @@ async def stop_pipeline_for_shutdown(
     pending) returns promptly.
 
     Phase 2 (fallback): if the drain stalls past its timeout or is force-exited,
-    hard-cancel with ``task.cancel()`` (a CancelFrame, internally capped at the
-    task's ``cancel_timeout_secs`` = SHUTDOWN_CANCEL_TIMEOUT_SEC). A CancelFrame
-    aborts in-flight STT, so this is best-effort teardown only.
+    hard-cancel with ``task.cancel()``. The CancelFrame waits behind the unfinished
+    EndFrame, and the task's ``cancel_timeout_secs`` (SHUTDOWN_CANCEL_TIMEOUT_SEC)
+    does not bound that wait. Queued segments may still be transcribed, but nothing
+    guarantees it: best-effort teardown only.
 
     The caller flushes (rotates the buffer into pending/) AFTER this returns —
     in the drained case that flush captures the final segment.
@@ -2015,6 +2019,11 @@ async def _create_stt_service(
     # lives inside this branch so the off-mac baseline never imports it.
     if _mlx_available():
         from pipecat.services.whisper.stt import MLXModel, WhisperSTTServiceMLX
+
+        from onoats.stt.whisper_mlx import serialize_mlx_whisper
+
+        # Mic and system audio each get a service; MLX cannot decode both at once.
+        serialize_mlx_whisper()
 
         mlx_key = _MLX_MODEL_MAP.get(
             model_name or "large-v3-turbo", "LARGE_V3_TURBO"

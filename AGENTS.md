@@ -1122,8 +1122,9 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
 `uv.lock` pin one pipecat, but users float to the newest release in range, and
 `segmented_stt_orders_spans` fails closed on any shape it cannot read. The
 workflow runs Monday and Thursday, on manual dispatch, and on PRs touching the
-probe, `pyproject.toml`, the STT service or their tests: `uv sync
---upgrade-package pipecat-ai`, a named probe step, then the full suite. A red run means pipecat refactored
+probe, `pyproject.toml`, `websocket_stt_service.py`, `whisper_mlx.py` or their
+tests: `uv sync --upgrade-package pipecat-ai`, a named probe step, then the full
+suite. A red run means pipecat refactored
 something we depend on; extend the probe or adapter and keep it fail-closed.
 It reports by failing the run only (no issue is opened), so check the Actions tab.
 
@@ -1236,6 +1237,14 @@ its scope; this list is a pointer, not the contract itself.
   `processor_config.hop_length` exactly `int` 160 = `ROW_HOP_SAMPLES`, pinned
   equal to the timeline's `FRAME_SAMPLES`) shared by the worker's load-time
   guard and the release-time contract test.
+- `src/onoats/stt/whisper_mlx.py` — `serialize_mlx_whisper()`, the one
+  process-wide lock around `mlx_whisper.transcribe`. The recorder's mic and
+  system services share one MLX model, and two decodes at once crash the
+  process or corrupt every later transcript. The lock is held in the worker
+  thread because cancelling `run_stt` does not stop its thread; do not replace
+  it with an asyncio lock. It drops nothing: a decode waiting for its turn runs
+  even after a forced or failed stop (see the Review Checklist). Pinned by
+  `tests/test_whisper_mlx_serialized.py`.
 - `src/onoats/stt/diarization_timeline.py` — the them-channel diarization
   correlation clock (`SampleCounter`), the thread-safe coverage ring
   (`DiarizationTimeline`; the worker is its sole coverage writer) and the
@@ -1473,3 +1482,5 @@ should NOT re-flag go here, one per line:
 - **[Architecture] won't-fix**: `AppViewProbe.notes` is written but `status_json` reads only `sources` and the failure notes. It stays a diagnostic field pinned by `tests/test_app_view.py`. (2026-12-15)
 - **[Architecture] won't-fix**: `status_json` redacts a URI again (`_display_uri`, `_display_host`, `_display_socket_path`) on top of `_redact.display_uri`. The extra layer is deliberate: it cuts at the last `@`, so an `@` inside a path is over-redacted rather than risk a leaked credential. Never edit `_redact.py` to fold the two together. (2026-12-15)
 - **[Logic] won't-fix**: `status --json` does not model the package `.env` that the recorder loads at import, nor resolve a relative `[storage].data_dir` or `cliPath` against anything but the caller's cwd. Both are documented in `docs/status-json-contract.md`. (2026-12-15)
+- **[Documentation] analysis-error**: the leaf entry's "share one MLX model" is right, because `mlx_whisper.transcribe.ModelHolder` keeps the model at class level. (2026-12-21)
+- **[Logic] won't-fix**: an MLX Whisper decode waiting for the lock still runs after the recorder gave up (drain timeout, second Ctrl+C, cancellation or a fatal error), so such a stop can take longer. pipecat puts no time limit on it; one that outlasts the socket supervisor's 30 s drain grace or the event loop's executor deadline ends with rc=1. Dropping waiting decodes was built three ways and removed: each version missed a path or lost wanted speech, and the last one lost speech on an ordinary Stop whose backlog outlasted the 8 s drain, which pipecat otherwise transcribes and the final rotation saves. (2026-12-22)
