@@ -1,6 +1,6 @@
 # Task: Diarization for every STT service (`them` channel)
 
-**Status**: Not Started
+**Status**: In Progress
 **Component**: recorder, stt
 **Plan format**: 2
 **Assigned to**: Claude (separate worktree session)
@@ -24,26 +24,26 @@ How labelling works today, from the code:
 - `segmented_stt_orders_spans()` takes no argument and inspects only the base class. Its walker reads `vars(cls)`, so it returns False for any subclass, including today's `WebSocketSTTService`. It cannot be pointed at a concrete class as it stands.
 - A frame with no span passes through unlabelled (`unstamped`).
 
-What the other services are (pipecat 1.18.0 in `uv.lock`):
+What the other services are (pipecat 1.19.0 in `uv.lock`, `main` at `00ac764`):
 
-- Whisper: on Apple Silicon onoats builds `WhisperSTTServiceMLX`, a `SegmentedSTTService` subclass that yields at most one `TranscriptionFrame` per segment and no word timestamps. It decodes in the recorder process through `asyncio.to_thread`. The CPU class `WhisperSTTService` is built only when MLX is unavailable, where the diarizer cannot run either.
-- Deepgram: today's `DeepgramSTTService` is a streaming `STTService` with no VAD-stop segments. No onoats surface shows its interim text. pipecat 1.17.0 added `DeepgramSegmentedSTTService(SegmentedSTTService)`, which sends one pre-recorded request per segment, needs an `aiohttp.ClientSession` it does not close, and takes a `settings` object.
-- Today's Deepgram branch fails at Start when a model or vocabulary is set: `runtime.py` imports `LiveOptions` from `deepgram`, which `deepgram-sdk` 7.3.1 no longer exports. It also never passes the configured language. That is an existing bug, fixed separately (see Dependencies).
+- Whisper: on Apple Silicon onoats builds `RecorderWhisperSTTServiceMLX` (`src/onoats/stt/whisper_service.py`), a `WhisperSTTServiceMLX` subclass that loads its model at the start and reports each decode. It is a `SegmentedSTTService`, yields at most one `TranscriptionFrame` per segment and has no word timestamps. It decodes in the recorder process on another thread; `serialize_mlx_whisper` puts one process-wide lock around `mlx_whisper.transcribe`, because two decodes at once crash the process or corrupt the text. The CPU class `RecorderWhisperSTTService` is built only when MLX is unavailable, where the diarizer cannot run either.
+- Deepgram: onoats builds `RecorderDeepgramSTTService` (`src/onoats/stt/deepgram_service.py`), a streaming `DeepgramSTTService` subclass that keeps reconnecting and reports its connection. It has no VAD-stop segments, and no onoats surface shows its interim text. pipecat 1.17.0 added `DeepgramSegmentedSTTService(SegmentedSTTService)`, which sends one pre-recorded request per segment, needs an `aiohttp.ClientSession` it does not close, takes a `settings` object and has none of the recorder class's reporting.
+- Model, language and vocabulary for Deepgram come from one mapping, `runtime._deepgram_options`, which also masks the key in the logs. `runtime.check_stt_at_start` tests the key and model with the streaming request before capture starts.
 
-Assumption, not verified: MLX Whisper and the MLX diarizer can run at the same time on different threads of one process. With `websocket` the STT decodes in another process, so this load has never existed. A native Metal abort would end the recording, and Python fail-open code cannot catch it. Phase 0 tests it before Phase 2 starts.
+Measured in Phase 0 (see `## Findings`): MLX Whisper and the MLX diarizer run side by side in one process without crashing when only Whisper is locked. Python fail-open code cannot catch a native Metal abort, so this rests on one 30-minute run and 8 short runs on one Mac.
 
 ## Requirements
 
 1. **One stamping owner.** The span-queue logic leaves `WebSocketSTTService` and lives in one mixin in one leaf module that every stamped service uses. The mixin also writes the span onto the frames. No second copy.
-2. **Whisper.** With diarization on, `WhisperSTTServiceMLX` stamps spans and the labeler labels its frames. Constructing it stays lazy: no `faster_whisper`, `mlx_whisper` or `mlx_audio` import at module import time. The CPU `WhisperSTTService` is refused by name when diarization is on. Whisper is accepted only if the Phase 0 soak passes; otherwise it stays refused.
+2. **Whisper.** With diarization on, `RecorderWhisperSTTServiceMLX` stamps spans and the labeler labels its frames. Constructing it stays lazy: no `faster_whisper`, `mlx_whisper` or `mlx_audio` import at module import time. The CPU `RecorderWhisperSTTService` is refused by name when diarization is on. Whisper is accepted under the Phase 0 soak rule (p95 window time under 0.8x of audio time, no crash, no degrade, no queue drops) with the Whisper-only lock that is on `main`.
 3. **Deepgram.** With diarization on, the `them` arm uses a stamped `DeepgramSegmentedSTTService`, so the same VAD-stop ordering applies. This is conditional on D1: the owner approves the Phase 0 latency, limit and price numbers. If D1 is rejected, Deepgram with diarization stays refused by name, Phase 3 is skipped, and this plan still merges. Mapping Deepgram word times onto the sample clock is out of scope and would need its own plan.
 4. **Preflight.** One resolver returns the class for a service, and both `_preflight_diarization` and `_create_stt_service` use it. Preflight accepts a service only when the order check passes for that concrete class. Otherwise it refuses with a message naming the service. Refusal stays fatal (rc=1) before any capture side effect. With the flag on, preflight may import only the selected service's pipecat module; it never imports `mlx_audio`, loads a model or uses the network, and an `ImportError` becomes a named `DiarizationPreflightError` with an install hint. With the flag off it is not called.
 5. **Fail open is unchanged.** A diarizer failure never loses a transcript. A frame the labeler cannot place is passed through unlabelled with a reason code.
 6. **Off means absent, and `me` stays untouched.** The flag-off pipeline, the utterance JSONL and the `me` arm are byte-identical to today. The class choice depends on the per-arm `stamp_segment_samples` argument, never on the config flag, so the mic arm and `bot-single` keep today's classes when diarization is on.
 7. **Overlap contract unchanged.** Labels stay per frame (`speakers`, `overlap`). This plan does not split a segment by speaker within a frame. Deepgram's own `diarize` setting stays off, so one segment yields at most one transcript frame.
 8. **Word-timestamp matrix (record only).** Record, for each local-stt-server backend the toolbar exposes (`cohere`, `kyutai`, `mlx_whisper`, `moonshine`, `nemotron`, `parakeet`), whether the protocol or backend can return word timings. No implementation; the result decides whether a later plan is worth writing.
-9. **Pipecat floor.** `pipecat-ai>=1.17.0,<2.0.0` for everyone, because `DeepgramSegmentedSTTService` first appears in 1.17.0. The 1.9.0 plan's Phase 2 makes this change, since it already edits `pyproject.toml` and `uv.lock`; this branch edits neither file.
-10. **No new dependencies.** The diarizer is already in the 1.9.0 default runtime layer; the Whisper add-on is expected to need nothing extra (checked in Phase 4). The runtime dependency groups are created by the 1.9.0 plan and do not exist in `pyproject.toml` until that work merges. Once they exist, `uv export --only-group` output for them does not change because of this plan.
+9. **Pipecat floor.** `pipecat-ai>=1.19.0,<2.0.0` for everyone. `DeepgramSegmentedSTTService` first appears in 1.17.0, and the recorder's Deepgram reporting and start check, and the managed runtime (`docs/decisions/20261223-deepgram-needs-no-runtime-add-on.md`), need 1.19.0. This branch makes the change in Phase 3, because it now lands before the 1.9.0 plan's Phase 2, and that plan never recorded it.
+10. **No new dependencies.** The diarizer is already in the 1.9.0 default runtime layer, and Whisper is its only add-on. The three runtime dependency groups (`runtime-base`, `runtime-diarization`, `runtime-whisper`) are created later, by the 1.9.0 plan; this plan adds no package that they would need. That plan checks its groups when it creates them.
 11. **Drift watch.** `.github/workflows/pipecat-drift.yml` and its probe cover each newly stamped class, and its `paths:` filter covers each new module.
 12. **Docs move with the PR.** `AGENTS.md`, `CHANGELOG.md` (user-first, per the repo rule), `README.md`, `docs/configuration.md` and the decision record are updated in Phase 4, before the PR merges.
 
@@ -62,19 +62,19 @@ Order and gates:
 | Phase | May start when |
 |-------|----------------|
 | 1 | now |
-| 2 | the Whisper order check and the MLX soak pass (Phase 0), and the 1.9.0 plan's Phase 2 (including the pipecat floor) is on `main` with this branch rebased onto it and green (both edit the Whisper branch of `_create_stt_service`) |
-| 3 | the owner has approved D1 (Phase 0) and the Deepgram bugfix PR is on `main` |
+| 2 | this plan is reviewed again (the soak and order check are done, and the Whisper lock is on `main`) |
+| 3 | the owner has approved D1 (Phase 0); the Deepgram fixes it needs are on `main` |
 | 4 | Phases 2 and 3 are done or recorded as refused, and the word-timestamp matrix is recorded |
 
-Phase 0 is hand-run research (not `/conduct`-driven). Each item blocks only the phase it names; tick Phase 0 in `## Progress` when all are recorded. Run `/conduct` from Phase 1. This plan merges after the 1.9.0 plan's Native step and before its release PR.
+Phase 0 is hand-run research (not `/conduct`-driven). Each item blocks only the phase it names; tick Phase 0 in `## Progress` when all are recorded. Run `/conduct` from Phase 1. This plan merges before the 1.9.0 plan's Phase 2 starts, so the installer work builds on it.
 
 ### Phase 0: Resolve open facts (by hand)
 
 **Goal:** Settle the MLX soak and D1 from measurements, not guesses.
 
-- Blocks Phase 2 - order check: confirm that no class between `WhisperSTTServiceMLX` and `SegmentedSTTService` overrides the queue methods named in the Integration Seams table, and that the class can be read on Linux without MLX (for the drift job).
-- Blocks Phase 2 - MLX soak: in one process, run `diar-worker` and two `WhisperSTTServiceMLX` instances (default model) decoding overlapping real speech for 30 minutes on the reference Mac. Reference Mac: the maintainer's M4 Max, 128 GB. Pass means no crash, no MLX stream or thread error, no diarizer degrade WARNING, and p95 window time under 0.6x of audio time (the worker degrades at 0.8x). Record peak RSS, p95 window ratio, Whisper decode latency and the longest segment queue delay.
-- If the soak fails, put all MLX work in the process behind one lock and re-run it. If that also fails, Whisper with diarization stays refused and Phase 2 keeps only the resolver, order check and refusal.
+- Done - order check (Whisper): no class between `RecorderWhisperSTTServiceMLX` and `SegmentedSTTService` overrides the queue methods named in the Integration Seams table. Checked on pipecat 1.18.0 and again on 1.19.0. Linux was simulated, not run.
+- Done - MLX soak: `diar-worker` and two MLX Whisper services on real speech for 30 minutes on the reference Mac (the maintainer's M4 Max, 128 GB). Pass means no crash, no MLX stream or thread error, no diarizer degrade WARNING, no queue drops, and p95 window time under 0.8x of audio time. The worker shuts itself off after five windows in a row over 0.8x. With the Whisper-only lock the result was 0.697x with no crash, degrade or drop.
+- The first rule was p95 under 0.6x, which both lock scopes missed. One lock around all MLX work was worse (0.971x), so it is not used.
 - Blocks Phase 3 - D1: read how `DeepgramSegmentedSTTService` is constructed and which settings it takes (model, language, `keywords` or `keyterm` for the chosen model). With a live key, time the final text for short segments and for segments of several minutes. Read Deepgram's request limits and price against streaming. The owner approves or rejects the numbers.
 - Due by Phase 4 - word-timestamp matrix for the six local-stt-server backends (Requirement 8): read each backend's source and the protocol; record yes/no/unknown with `file:line`.
 - Write all results under `## Findings`. If a result changes a requirement, edit the contract above the marker and re-run `/review-plan` before the phase it blocks.
@@ -95,50 +95,52 @@ Phase 0 is hand-run research (not `/conduct`-driven). Each item blocks only the 
 
 ### Phase 2: Whisper stamping and a service-aware preflight
 
-**Impl files:** `src/onoats/stt/diarization_timeline.py, src/onoats/stt/whisper_stamped.py, src/onoats/runtime.py, src/onoats/dual.py`
+**Impl files:** `src/onoats/stt/diarization_timeline.py, src/onoats/stt/whisper_service.py, src/onoats/runtime.py, src/onoats/dual.py`
 **Test files:** `tests/test_whisper_stamping.py, tests/test_runtime_preflight.py, tests/test_stt_config_wiring.py, tests/test_dual_socket_source.py, tests/test_diarization_timeline.py, tests/test_onoats_imports.py, tests/test_diarization_integration.py`
 **Test command:** `uv run pytest tests/test_whisper_stamping.py tests/test_runtime_preflight.py tests/test_stt_config_wiring.py tests/test_dual_socket_source.py tests/test_diarization_timeline.py tests/test_onoats_imports.py -q`
 **Goal:** Whisper users get labels, and preflight refuses only services it cannot prove ordered.
 
 - First step: give `segmented_stt_orders_spans` a class argument, with the meaning fixed in the Integration Seams table.
 - Add the class resolver and use it in both `_create_stt_service` and `_preflight_diarization`. Run the per-class check on every call, before the extra-and-weights memo, so a memoized `websocket` success does not skip it.
-- Stamped `WhisperSTTServiceMLX` built from the Phase 1 mixin, created lazily so the module imports no Whisper package. No second copy of the wiring.
+- `RecorderWhisperSTTServiceMLX` gains `SegmentSpanMixin` as its first base, with stamping off by default, as `WebSocketSTTService` has it. The mixin wraps the outermost `run_stt`, so a decode is still reported exactly once. The model load at the start does not go through `run_stt` and must not consume a span. `whisper_service.py` is already imported only when Whisper is chosen.
 - `dual.py`: pass `stamp_segment_samples` to the Whisper service the way it does for `websocket` today (`diarization_on` stays the single flag for stamping and labeler).
 - Rewrite the refusal tests for the per-class rule: `test_diarization_preflight_hooks_rejects_non_websocket`, `test_diarization_preflight_memo_does_not_skip_backend_check`, and in `tests/test_stt_config_wiring.py` `test_diarization_with_non_websocket_backend_fails_loud` and `test_diarization_flag_with_non_websocket_backend_fails_loud`. Until Phase 3, Deepgram is the refused case.
 - Tests: a missing Whisper package gives the named refusal; the preflight never loads `mlx_audio`; a Whisper class that overrides a queue method fails closed; the mic arm and `bot-single` get today's class and arguments with the flag on; a segment that yields nothing, yields an `ErrorFrame` or raises is followed by a segment that carries its own span and leaves the queue empty.
-- Import tests: add `faster_whisper` to `_FORBIDDEN` and cover `onoats.stt.whisper_stamped`.
+- Import tests: add `faster_whisper` to `_FORBIDDEN` and keep `onoats.stt.whisper_service` out of every flag-off and non-Whisper import.
 - Add a local-only integration case (`-m diarization_integration`, `ONOATS_DIARIZATION_FIXTURE`) that runs Silero VAD, the feeder, the real stamped Whisper class and the labeler. It asserts that every transcript carries a span, that spans are in order and that at least two labels appear. Record the run in `### Test Results`.
-- The order probe's older inline shape (pipecat below 1.9) is left alone, although the 1.17.0 floor makes it unreachable.
+- The order probe's older inline shape (pipecat below 1.9) is left alone, although the 1.19.0 floor makes it unreachable.
 
 ### Phase 3: Deepgram, if D1 is approved
 
-**Impl files:** `src/onoats/stt/deepgram_stamped.py, src/onoats/runtime.py, src/onoats/dual.py`
+**Impl files:** `src/onoats/stt/deepgram_stamped.py, src/onoats/stt/decode_reports.py, src/onoats/stt/whisper_service.py, src/onoats/runtime.py, src/onoats/dual.py, pyproject.toml, uv.lock`
 **Test files:** `tests/test_deepgram_stamping.py, tests/test_runtime_preflight.py, tests/test_stt_config_wiring.py, tests/test_dual_socket_source.py, tests/test_onoats_imports.py`
 **Test command:** `uv run pytest tests/test_deepgram_stamping.py tests/test_runtime_preflight.py tests/test_stt_config_wiring.py tests/test_dual_socket_source.py tests/test_onoats_imports.py -q`
 **Goal:** Deepgram users get labels with the same correctness bar as `websocket`; anything weaker is refused.
 
 - If D1 was rejected, skip this phase and keep the named refusal.
 - When `stamp_segment_samples` is true, `_create_stt_service` builds a stamped `DeepgramSegmentedSTTService`. Otherwise it builds today's streaming class. With diarization on, `me` streams and `them` uses pre-recorded requests; that mix is accepted.
-- Both classes get model, language and vocabulary from one shared settings mapping, the one the bugfix PR introduces. Use the vocabulary field the chosen model supports, as recorded in Phase 0.
+- Both classes get key, model, language and vocabulary from `runtime._deepgram_options`. Phase 0 checks that every model it accepts also works on the pre-recorded endpoint.
+- Reporting: move `_ReportsDecodes` out of `whisper_service.py` into the leaf `decode_reports.py`, and use it on the stamped class, so a failed request shows in the panel and the `stt-system` warning. The class sends nothing until the first segment, so `_initial_stt_state` returns `unknown` for that arm; `starting` would promise an event that may never come.
+- Raise the pipecat floor to 1.19.0 (range, `uv lock`, the `pyproject.toml` comment, one changelog bullet).
 - The stamped class creates its `aiohttp.ClientSession` and closes it only after `super().stop()` has drained queued segments. `cancel()` and `cleanup()` close it too.
-- Tests: a segment queued at stop is transcribed before the session closes; cancel closes the session; both arms get the right class with the flag on and off; construction with a model, language and vocabulary for both classes; the no-yield, `ErrorFrame` and raise cases from Phase 2; `onoats.stt.deepgram_stamped` imports clean.
+- Tests: a segment queued at stop is transcribed before the session closes; cancel closes the session; both arms get the right class with the flag on and off; construction with a model, language and vocabulary for both classes; the key stays masked in the log when a request fails; a failed request is reported and the next good one clears it; the no-yield, `ErrorFrame` and raise cases from Phase 2; `onoats.stt.deepgram_stamped` imports clean.
 - Preflight accepts Deepgram only when the resolved class is the stamped segmented one.
 
 ### Phase 4: Docs, drift watch and close
 
-**Impl files:** `AGENTS.md, CHANGELOG.md, README.md, docs/configuration.md, .github/workflows/pipecat-drift.yml, src/onoats/stt/diarization_timeline.py, docs/decisions/20261221-managed-runtime-base-plus-diarizer.md, docs/dev_plans/20261007-feature-them-channel-diarization.md`
+**Impl files:** `AGENTS.md, CHANGELOG.md, README.md, docs/configuration.md, .github/workflows/pipecat-drift.yml, src/onoats/stt/diarization_timeline.py, docs/decisions/20261223-deepgram-needs-no-runtime-add-on.md, docs/dev_plans/20261007-feature-them-channel-diarization.md`
 **Test files:** `tests/test_release_meta.py, tests/test_diarization_timeline.py`
 **Test command:** `uv run pytest tests/test_release_meta.py tests/test_diarization_timeline.py tests/test_runtime_preflight.py -q`
 **Goal:** The invariants, user docs, changelog and decision record describe what the code now does.
 
-- `AGENTS.md`: rewrite the "Them-channel diarization invariants" bullets that say `websocket`-only (the stamping flag, the one-flag-two-consumers bullet) to the per-class rule. Narrow "Preflight is hoisted, import-free and non-downloading" to Requirement 4. Update the review-checklist entry about the pipecat floor if the 1.9.0 plan's Phase 2 has not. Add `segment_spans.py` to "Leaf modules".
+- `AGENTS.md`: rewrite the "Them-channel diarization invariants" bullets that say `websocket`-only (the stamping flag, the one-flag-two-consumers bullet) to the per-class rule. Narrow "Preflight is hoisted, import-free and non-downloading" to Requirement 4. Update the review-checklist entry about the pipecat floor. Add `segment_spans.py` to "Leaf modules".
 - `docs/configuration.md` ("Diarization requires websocket STT") and `README.md` (the same statement): state the supported services, what is refused, and that Whisper with diarization was measured only on an M4 Max.
 - `CHANGELOG.md`: one user-first bullet naming the services that shipped, and for Deepgram the change from streaming to one request per segment on the `them` channel. Maintainer detail in sub-bullets, no hard-wrap.
 - Drift workflow: run the check against each real stamped class on Linux without loading a model, add the new modules and their tests to `paths:`, and add the same per-class loop as a normal test so CI runs it. Record one `workflow_dispatch` run.
 - The coverage ring is sized from websocket limits. State at `RING_CAPACITY_SEC` that for other services a transcript later than the ring goes out unlabelled by design, compare it with the queue delay from the soak, and add one test of an evicted span.
-- Decision record: replace "until it lands the startup preflight keeps refusing diarization for other services" with the shipped state; link this plan; record the word-timestamp matrix result and whether a follow-up plan is warranted.
+- Decision record: replace "until it lands the startup preflight keeps refusing diarization for other services" with the shipped state, and correct its line that Deepgram needs word timings mapped onto the timeline (this plan uses segments instead); link this plan; record the word-timestamp matrix result and whether a follow-up plan is warranted.
 - Them-channel plan: add this plan's path and the outcome to its "Follow-up: diarization for Whisper and Deepgram" note.
-- Runtime checks, on a branch that has the 1.9.0 groups: diff `uv export --only-group` output for each runtime group against `main`, and run the Whisper integration case in a venv built from `runtime-base`, `runtime-diarization` and `runtime-whisper`.
+- Run the Whisper integration case once in a fresh venv with only the `macos` and `diarization` extras.
 
 ## Technical Specifications
 
@@ -146,6 +148,8 @@ Phase 0 is hand-run research (not `/conduct`-driven). Each item blocks only the 
 
 - `src/onoats/stt/websocket_stt_service.py` - delegate span stamping to the mixin.
 - `src/onoats/stt/diarization_timeline.py` - class argument for `segmented_stt_orders_spans`; ring comment.
+- `src/onoats/stt/whisper_service.py` - span mixin on the MLX class; reporting mixin moves out.
+- `pyproject.toml`, `uv.lock` - pipecat floor (Phase 3).
 - `src/onoats/processors/diarization_labeler.py` - import the frame attribute names.
 - `src/onoats/runtime.py` - class resolver, `_create_stt_service` (whisper, deepgram branches), `_preflight_diarization`.
 - `src/onoats/dual.py` - stamping flag for the system STT.
@@ -154,32 +158,29 @@ Phase 0 is hand-run research (not `/conduct`-driven). Each item blocks only the 
 ### New Files to Create
 
 - `src/onoats/stt/segment_spans.py` - the one stamping mixin (leaf module).
-- `src/onoats/stt/whisper_stamped.py` - lazily built stamped `WhisperSTTServiceMLX`.
+- `src/onoats/stt/decode_reports.py` - the decode-reporting mixin, moved from `whisper_service.py` (Phase 3).
 - `src/onoats/stt/deepgram_stamped.py` - stamped Deepgram segmented class (if D1 is approved).
 - `tests/test_segment_spans.py`, `tests/test_whisper_stamping.py`, `tests/test_deepgram_stamping.py`.
 
 ### Architecture Decisions
 
-- Decision (grilled): the MLX soak gates Phase 2, with one process-wide MLX lock as the fallback and refusal as the last resort. Fail-open code cannot catch a native abort, so it has to be ruled out first.
+- Decision: only `mlx_whisper.transcribe` is locked, not all MLX work. The soak gated Phase 2 because fail-open code cannot catch a native abort; the wider lock slowed the diarizer more and prevented no extra crash.
 - Decision (grilled): one mixin owns the span queue and stamps the frames. Whisper and Deepgram build their frames inside pipecat, so only a wrapper around `run_stt` can stamp them.
 - Decision (grilled): one resolver picks the class for preflight and construction, and a flag-on preflight may import the selected service's module. The recorder runs in the same process and imports that module moments later; a check after that point would come after the capturer has started.
 - Decision (grilled), D1 (Deepgram): segmented Deepgram on the `them` arm only, if the owner approves the Phase 0 numbers. One correlation mechanism (VAD-stop order) then serves all three services. No word-time fallback in this plan: the streaming class cannot pass the order check, and a second mechanism would need its own correctness check. Deepgram's own `.speaker` is rejected because the owner wants one diarizer everywhere.
 - Decision (grilled): the stamped Deepgram class owns its HTTP session and closes it after the parent drain, matching the `WebSocketSTTService.stop()` rule. Closing earlier would drop the final transcripts.
-- Decision (grilled): the pipecat floor rises to 1.17.0 for everyone, instead of a per-service refusal on older versions. The change lands in the 1.9.0 plan's Phase 2.
+- Decision: the pipecat floor rises to 1.19.0 for everyone, in Phase 3 of this plan, instead of a per-service refusal on older versions.
 - Decision (grilled): Phase 0 items gate only the phase that needs them, so the Phase 1 refactor is not held up.
 - Decision (grilled): docs change in Phase 4, before the PR merges. The branch ships as one PR, so `main` never carries stale docs.
-- Decision (grilled): Requirement 10 is about the runtime dependency groups, not the published extras, because the groups are what the app installs.
+- Decision: diarization lands before the 1.9.0 plan's Phase 2, not after it. Both edit the Whisper branch of `_create_stt_service`, so one has to go first.
 - One flag, two consumers stays: `dual` derives one `diarization_on` for stamping and the labeler.
 - Part B is its own plan file. `/conduct --autonomous` walks every unfinished phase of a plan, so one file would carry a run past Phase 4 onto the wrong branch.
 
 ### Dependencies
 
-No new dependencies. Versions in use: `pipecat-ai` 1.18.0 (range becomes `>=1.17.0,<2.0.0`), `pipecat-local-stt-server` 0.7.2, `mlx-audio` 0.5.8, `mlx-whisper` 0.4.3, `faster-whisper` 1.2.1, `deepgram-sdk` 7.3.1.
+No new dependencies. Versions in use: `pipecat-ai` 1.19.0 (range becomes `>=1.19.0,<2.0.0`), `pipecat-local-stt-server` 0.7.2, `mlx` 0.31.2, `mlx-audio` 0.5.8, `mlx-whisper` 0.4.3, `faster-whisper` 1.2.1. pipecat 1.19 does not use `deepgram-sdk`.
 
-Prerequisite PRs, not part of this branch:
-
-- Decision (grilled): a separate bugfix PR to `main` fixes the `LiveOptions` import, passes the configured language, puts model, language and vocabulary in one settings mapping, and adds a test that constructs the service with all three. It blocks Phase 3.
-- The 1.9.0 plan's Phase 2, which also raises the pipecat floor (range, `uv lock`, the `pyproject.toml` comment and its changelog bullet), blocks Phase 2 here.
+Prerequisites already on `main`: PR #69 and PR #71 (Deepgram settings, reconnect and reporting), PR #70 (the MLX Whisper lock), PR #72 (the check at Start, the Whisper download and reporting).
 
 ### Integration Seams
 
@@ -256,15 +257,15 @@ Context lifecycle:
 
 ## Acceptance Criteria
 
-- With diarization on, `them` utterances from `whisper` (if the soak passed) and `deepgram` (if D1 was approved) carry `speakers` labels under the same rules as `websocket`, shown by pipeline-shape tests and the local real-model run for Whisper. A service whose gate failed is refused by name instead, and the docs say so.
+- With diarization on, `them` utterances from `whisper` and `deepgram` (if D1 was approved) carry `speakers` labels under the same rules as `websocket`, shown by pipeline-shape tests and the local real-model run for Whisper. A service whose gate failed is refused by name instead, and the docs say so.
 - With diarization off, the pipeline, the JSONL and `import onoats.cli` weight are unchanged (`tests/test_onoats_imports.py`, the flag-off matrix). With it on, the `me` arm and `bot-single` are unchanged.
 - `_preflight_diarization` accepts `websocket` and each service that passed its gate, and refuses every other one by name, including the CPU Whisper class.
-- No Whisper, `deepgram`, `mlx` or `mlx_audio` import at import of `onoats.cli` or the three new modules.
+- No Whisper, `deepgram`, `mlx` or `mlx_audio` import at import of `onoats.cli` or `segment_spans`.
 - The MLX soak numbers, the D1 numbers with the owner's answer, and the word-timestamp matrix are recorded in `## Findings`.
 - `AGENTS.md`, `CHANGELOG.md`, `README.md`, `docs/configuration.md` and the decision record match the code.
 - Full local suite, `ruff format` and `ruff check` clean; code reviewed.
 
-<!-- reviewed: 2026-12-21 @ 46ceb420c07c37c4515099312d8d26be62f4564d -->
+<!-- reviewed: YYYY-MM-DD @ <hash> -->
 
 <!-- /review-plan writes the marker line above. Everything below is the workspace: edits here do NOT invalidate the marker. -->
 
@@ -302,6 +303,8 @@ Context lifecycle:
 
   By the contract, Whisper with diarization stays refused and Phase 2 keeps only the resolver, order check and refusal, unless the owner changes the lock scope and the pass rule and re-reviews the plan.
 - 2026-12-21 The Whisper crash is confirmed in the real recorder on `main` at `9d0ab09` (stand-in capturer, different synthetic speech on each side, starting together): 1 of 3 runs crashed and the other 2 wrote "you" for every line. Mic only was correct. The trigger is both sides making the first MLX Whisper call together; after a warm-up call, concurrent decodes were correct in the short runs tried. Fixed on `bug/whisper-mlx-concurrency` with a process-wide lock around `mlx_whisper.transcribe` (4 of 4 runs correct). Phase 2 should build on that lock.
+- 2026-12-23 Rebased onto `main` at `00ac764` (PRs #69-#72, pipecat 1.19.0). Full suite green, and the order probe accepts 1.19.0. Real recorder with a stand-in capturer and synthetic speech starting together on both sides: Whisper 12 of 12 lines correct per side in 3 of 3 runs; `websocket` with diarization 12 of 12 per side, every `them` line labelled.
+- 2026-12-23 Contract brought in line with those PRs, so the review marker is removed until `/review-plan` runs again. Three points change earlier owner decisions and need the owner's answer: the soak rule (0.6x to 0.8x), the pipecat floor (1.17.0 in the 1.9.0 plan to 1.19.0 here) and the order (this plan now lands before the 1.9.0 plan's Phase 2).
 
 ## Promoted Decisions
 
