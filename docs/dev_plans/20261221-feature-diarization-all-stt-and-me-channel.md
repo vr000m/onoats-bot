@@ -23,10 +23,10 @@ How labelling works today, from the code:
 - Only `WebSocketSTTService` sets them. It appends one span per VAD stop to an ordered `_span_queue` before delegating to pipecat, and pops the head at the top of `run_stt`. That only works because pipecat's `SegmentedSTTService` hands segments to `run_stt` in VAD-stop order; `segmented_stt_orders_spans` checks that shape at startup.
 - A frame with no span passes through unlabelled (`unstamped`).
 
-What the other services are (pipecat 1.18.0 in `uv.lock`):
+What the other services are (pipecat 1.19.0 in `uv.lock`):
 
 - Whisper (`WhisperSTTServiceMLX`, `WhisperSTTService`) are `SegmentedSTTService` subclasses that yield one `TranscriptionFrame` per segment and no word timestamps. The same stamping mechanism applies once something sets the span.
-- Deepgram as built today (`DeepgramSTTService`) is a streaming `STTService` with interim frames and no VAD-stop segments. Its words carry Deepgram's own `.speaker`. pipecat also ships `DeepgramSegmentedSTTService(SegmentedSTTService)`, which onoats does not use.
+- Deepgram as built today (`RecorderDeepgramSTTService`, a `DeepgramSTTService` subclass that keeps reconnecting and reports its connection) is a streaming `STTService` with interim frames and no VAD-stop segments. Its words carry Deepgram's own `.speaker`. pipecat also ships `DeepgramSegmentedSTTService(SegmentedSTTService)`, which onoats does not use.
 
 ## Requirements
 
@@ -157,13 +157,13 @@ Order: Phase 0 is hand-run research (not `/conduct`-driven); tick it in `## Prog
 
 ### Architecture Decisions
 
-- D1 (Deepgram): proposed `DeepgramSegmentedSTTService` under diarization, so one correlation mechanism (VAD-stop order) serves all three services. Alternatives: map Deepgram word times onto the sample clock (second mechanism, streaming kept); use Deepgram's own `.speaker` (does not give the diarizer's labels, and the owner wants one diarizer everywhere). To be confirmed in Phase 0.
+- D1 (Deepgram): proposed `DeepgramSegmentedSTTService` under diarization, so one correlation mechanism (VAD-stop order) serves all three services. Alternatives: map Deepgram word times onto the sample clock (second mechanism, streaming kept); use Deepgram's own `.speaker` (does not give the diarizer's labels, and the owner wants one diarizer everywhere). To be confirmed in Phase 0. The segmented class does not inherit `RecorderDeepgramSTTService`'s connection reporting, so either add it or have `runtime._initial_stt_state` return `unknown` for that build; otherwise the panel's STT row stays at starting.
 - One flag, many consumers stays: `dual` derives one `diarization_on` for stamping and the labeler. Part B adds a second flag for the mic arm, never reusing the first.
 - Part A and Part B ship as separate branches and PRs so Part A can gate 1.9.0 alone.
 
 ### Dependencies
 
-No new dependencies. Versions in use: `pipecat-ai` 1.18.0 (`>=1.3.0,<2.0.0`), `pipecat-local-stt-server` 0.7.2, `mlx-audio` 0.5.8, `mlx-whisper` 0.4.3, `faster-whisper` 1.2.1, `deepgram-sdk` 7.3.1.
+No new dependencies. Versions in use: `pipecat-ai` 1.19.0 (`>=1.3.0,<2.0.0`), `pipecat-local-stt-server` 0.7.2, `mlx-audio` 0.5.8, `mlx-whisper` 0.4.3, `faster-whisper` 1.2.1. pipecat 1.19 no longer uses `deepgram-sdk`.
 
 ### Integration Seams
 
