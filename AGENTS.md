@@ -520,8 +520,40 @@ which would hand the abandoned task more turns — and the process hard-exits.
   `_whisper_language` gives local Whisper a code from `_WHISPER_LANGUAGES` or none
   (none for Cantonese on a model older than large-v3). Pinned by
   `tests/test_stt_config_wiring.py`.
-- **The Deepgram key is masked in every log sink.** The SDK puts the request
-  headers, key included, in its connection errors, and pipecat logs those errors.
+- **Deepgram reconnects for as long as the recording runs.** pipecat 1.19 gives up
+  after 3 reconnects, 4 handshakes or 3 quick drops and ends its receive loop.
+  `onoats.stt.deepgram_service.RecorderDeepgramSTTService` overrides three private
+  names, all needed: `_report_error` drops the "out of attempts" flag,
+  `_receive_task_handler` starts the loop again after `RETRY_PAUSE_SEC`, and
+  `_connect_max_failures` is infinite, because at its limit pipecat stops recording
+  the wait (backoff or `Retry-After`) before the next handshake. The next attempt
+  starts at most 10 s after a failed one, or 30 s (pipecat's cap) after a
+  `Retry-After` given in seconds; pipecat ignores one given as a date. An error with
+  a permanent category (a refused key or model) still makes the service unusable and ends the retries. `runtime` maps each
+  `SttConnectionEvent` to the panel's STT row and to the instance's `stt-mic` /
+  `stt-system` warning, with fixed text, because a connection error can quote the
+  request. A drop is reported before the first reconnect attempt, which can hang for
+  10 s, and every failed attempt writes the warning again. Ready is reported only once
+  the connection has lasted `SETTLE_SEC`, because a server can accept a connection and
+  close it at once, and never after a newer drop. A refusal for lack of credit (HTTP
+  402) is retried too, since added credit ends it, but has its own warning; pipecat's
+  retry loop repeats each failure without its cause, so `_report_error` keeps that
+  report from replacing the cause. An event names a cause in its typed `reason`; its
+  `detail` is display text, never a key. Only ready clears a warning. `bot-single`
+  writes its warnings to the plain `stt` branch, once its own status record is on
+  disk. The panel's STT row begins at "starting" only for a service that reports its
+  connection (`runtime._initial_stt_state`: websocket, and Deepgram from 1.19 on);
+  otherwise no event would ever end it. `tests/test_dual_socket_source.py` pins that.
+  Before 1.19 the overrides are never called: 1.3.0 retries for ever, even a
+  refused key, and reports nothing; 1.18.0 gives up after three failures in a row or a
+  refusal, and only that is reported. The tests skip by pipecat version, never by
+  looking for a private name, so a rename fails them (`tests/_deepgram.py`). Pinned by
+  `tests/test_deepgram_reconnect.py` and `tests/test_bot_single_warnings.py`.
+- **The Deepgram key is masked in every log sink.** pipecat logs connection
+  errors. Before pipecat 1.19 they came from the Deepgram SDK, which puts the
+  request headers, key included, in them. 1.19 connects without the SDK, but the
+  masking stays: older versions are allowed, and pipecat's own redaction catches
+  only a labelled key (`Authorization: ...`).
   `runtime._keep_out_of_logs` sets loguru's one global patcher before the service
   is built. `logger.configure(patcher=...)` anywhere else would replace it. It masks
   the message and `record["extra"]` (keyword arguments, `bind()`,
@@ -946,8 +978,8 @@ feature rather than failing a test you'd notice:
   clobber anything. Live-session recoveries are per-instance
   (`stt-mic`/`stt-system`, `status.stt_branch("mic")`) because the two
   instances recover independently and a shared key let one's clear erase the
-  other's still-unconfirmed warning. Branch keys are owned by `status.py`, not
-  `launchd.py`.
+  other's still-unconfirmed warning. `bot-single` has one instance and uses `stt`
+  for both. Branch keys are owned by `status.py`, not `launchd.py`.
 - **"Recovered" means a confirmed handshake, never `launchctl`'s exit code.**
   `kickstart_stt_server` returning `True` only means launchd accepted the
   restart request. `on_recovery(<message>)` fires only after a post-kickstart
@@ -1122,8 +1154,12 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
 `uv.lock` pin one pipecat, but users float to the newest release in range, and
 `segmented_stt_orders_spans` fails closed on any shape it cannot read. The
 workflow runs Monday and Thursday, on manual dispatch, and on PRs touching the
-probe, `pyproject.toml`, `websocket_stt_service.py`, `whisper_mlx.py` or their
-tests: `uv sync --upgrade-package pipecat-ai`, a named probe step, then the full
+probe, `pyproject.toml`, `runtime.py`, `deepgram_service.py`,
+`websocket_stt_service.py`, `whisper_mlx.py` or their tests
+(`test_stt_config_wiring.py` for `runtime.py`, `test_deepgram_reconnect.py`,
+`test_bot_single_warnings.py` and `_deepgram.py` for `deepgram_service.py`), and
+on PRs touching the workflow itself:
+`uv sync --upgrade-package pipecat-ai`, a named probe step, then the full
 suite. A red run means pipecat refactored
 something we depend on; extend the probe or adapter and keep it fail-closed.
 It reports by failing the run only (no issue is opened), so check the Actions tab.
@@ -1212,6 +1248,11 @@ its scope; this list is a pointer, not the contract itself.
   `stt_server` is imported lazily inside `select_endpoint`.
 - `src/onoats/stt/deepgram_models.py` — Deepgram's published model names and each
   one's languages, shared by `config` (whose model a name is) and `runtime`.
+- `src/onoats/stt/connection_events.py` — `SttConnectionState`,
+  `SttConnectionReason` and `SttConnectionEvent`, the connection health that `websocket_stt_service` and
+  `deepgram_service` report and `runtime._connection_event_adapter` turns into the
+  panel's STT row. Separate so that the Deepgram path does not import
+  `websocket_stt_service` and `stt_server`.
 - `src/onoats/_redact.py` — `safe_exc_text()`/`redact_uri()`, stripping
   `user:pass@` userinfo out of a third-party exception's `str()` (or a raw
   connect URI) before it reaches a log line or user-visible error message,
@@ -1484,3 +1525,9 @@ should NOT re-flag go here, one per line:
 - **[Logic] won't-fix**: `status --json` does not model the package `.env` that the recorder loads at import, nor resolve a relative `[storage].data_dir` or `cliPath` against anything but the caller's cwd. Both are documented in `docs/status-json-contract.md`. (2026-12-15)
 - **[Documentation] analysis-error**: the leaf entry's "share one MLX model" is right, because `mlx_whisper.transcribe.ModelHolder` keeps the model at class level. (2026-12-21)
 - **[Logic] won't-fix**: an MLX Whisper decode waiting for the lock still runs after the recorder gave up (drain timeout, second Ctrl+C, cancellation or a fatal error), so such a stop can take longer. pipecat puts no time limit on it; one that outlasts the socket supervisor's 30 s drain grace or the event loop's executor deadline ends with rc=1. Dropping waiting decodes was built three ways and removed: each version missed a path or lost wanted speech, and the last one lost speech on an ordinary Stop whose backlog outlasted the 8 s drain, which pipecat otherwise transcribes and the final rotation saves. (2026-12-22)
+- **[Logic] won't-fix**: Deepgram accepting each connection and then closing it (for example with code 1008) is retried for as long as the recording runs, never treated as a refusal. pipecat cannot tell it from a flaky server, and the owner chose to keep retrying; the warning stays up because ready needs a connection that lasts `SETTLE_SEC`. Only an error with a permanent category stops the retries. (2026-12-22)
+- **[Logic] won't-fix**: a failed status write when Deepgram reconnects can leave the warning up for the rest of the recording. Status writes are best-effort on every path, the websocket service included, a failure is logged, and the panel's STT row comes from telemetry, not from this file. (2026-12-22)
+- **[Security] won't-fix**: `websockets` logs request headers, the Deepgram key included, when its stdlib logger is at DEBUG, outside the loguru mask. Nothing in onoats or pipecat's Deepgram path enables stdlib DEBUG logging. (2026-12-22)
+- **[Documentation] analysis-error**: the failed warning's "or could not be reached" is right, because pipecat 1.18 gives up after an outage and reports it with the same text. (2026-12-22)
+- **[Logic] won't-fix**: a `Retry-After` that Deepgram sends as an HTTP date is ignored and the ordinary backoff (at most 10 s) applies. pipecat's `_retry_after` reads only a number of seconds, and overriding its parser would add another private name to keep in step. (2026-12-22)
+- **[Architecture] won't-fix**: `runtime._initial_stt_state` checks for pipecat 1.19 itself instead of asking a leaf module next to `deepgram_service.py`. It is the only place that needs the answer, it sits beside the event wiring, and `tests/test_dual_socket_source.py` pins both sides of the boundary. (2026-12-22)

@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 
 import pytest
+from _deepgram import OWN_WEBSOCKET, require_own_websocket
 
 from onoats import runtime
 from onoats.config import OnoatsConfig, validate_launchd_label
@@ -656,22 +657,13 @@ def test_create_stt_service_adapts_ui_callbacks_to_neutral_connection_events(
     monkeypatch,
 ):
     raw = {"stt": {"service": "websocket", "ws_socket": "/tmp/x.sock"}}
-
-    def ready():
-        pass
-
-    def recovering():
-        pass
-
-    def failed(_detail):
-        pass
-
+    seen: list[str] = []
     svc = _ws_service(
         monkeypatch,
         raw=raw,
-        on_ready=ready,
-        on_recovering=recovering,
-        on_failed=failed,
+        on_ready=lambda: seen.append("ready"),
+        on_recovering=lambda: seen.append("recovering"),
+        on_failed=seen.append,
     )
 
     assert callable(svc._on_connection_event)
@@ -683,8 +675,36 @@ def test_create_stt_service_adapts_ui_callbacks_to_neutral_connection_events(
     svc._on_connection_event(SttConnectionEvent(SttConnectionState.READY))
     svc._on_connection_event(SttConnectionEvent(SttConnectionState.RECOVERING))
     svc._on_connection_event(SttConnectionEvent(SttConnectionState.FAILED, "failed"))
+    assert seen == ["ready", "recovering", "failed"]
+    assert _ws_service(monkeypatch, raw=raw)._on_connection_event is None
     svc = _ws_service(monkeypatch, raw=raw, branch_instance="system")
     assert svc._stamp_segment_samples is False
+
+
+@pytest.mark.parametrize("wired", [False, True])
+@pytest.mark.parametrize("detail", [None, "why"])
+@pytest.mark.parametrize("state", ["starting", "ready", "recovering", "failed"])
+def test_connection_event_adapter_calls_one_callback_per_state(state, detail, wired):
+    from onoats.stt import connection_events, websocket_stt_service
+
+    # One type for both services, still importable from the websocket module.
+    event_type = connection_events.SttConnectionEvent
+    assert websocket_stt_service.SttConnectionEvent is event_type
+    seen: list[tuple] = []
+    callbacks = [
+        lambda: seen.append(("ready",)),
+        lambda: seen.append(("recovering",)),
+        lambda text: seen.append(("failed", text)),
+    ]
+    adapt = runtime._connection_event_adapter(*(callbacks if wired else [None] * 3))
+    adapt(event_type(connection_events.SttConnectionState(state), detail))
+    expected = {
+        "starting": [],
+        "ready": [("ready",)],
+        "recovering": [("recovering",)],
+        "failed": [("failed", detail or "STT connection failed")],
+    }
+    assert seen == (expected[state] if wired else [])
 
 
 def test_websocket_service_has_no_ui_specific_callback_contract():
@@ -849,8 +869,22 @@ def test_dual_passes_stamp_false_on_both_arms_when_flag_off(monkeypatch, tmp_pat
 
 
 def _build_deepgram(monkeypatch, **kwargs):
-    """Build the real Deepgram service and return its connect parameters."""
-    return _build_deepgram_service(monkeypatch, **kwargs)._build_connect_kwargs()
+    """Build the real Deepgram service and return its connect parameters.
+
+    pipecat 1.19 dropped the Deepgram SDK and lists the query as pairs, one per
+    vocabulary term; older versions build keyword arguments for the SDK.
+    """
+    service = _build_deepgram_service(monkeypatch, **kwargs)
+    if not hasattr(service, "_query_params"):
+        return service._build_connect_kwargs()
+    sent: dict = {}
+    for name, value in service._query_params():
+        if name in ("keyterm", "keywords"):
+            sent.setdefault(name, []).append(value)
+        else:
+            assert name not in sent
+            sent[name] = value
+    return sent
 
 
 def _build_deepgram_service(monkeypatch, *, vocabulary=(), api_key="k" * 40, **stt):
@@ -1375,13 +1409,47 @@ def test_building_deepgram_twice_does_not_stack_log_masking(monkeypatch):
     assert logger._core.patcher is runtime._mask_log_secrets
 
 
-def test_refused_deepgram_handshake_does_not_log_the_key(monkeypatch):
-    """The real pipecat and SDK path: the SDK puts the request headers, with the
-    key, in its error, and pipecat logs that error."""
+def test_failed_deepgram_connection_does_not_log_the_key(monkeypatch):
+    """pipecat 1.19+ opens the websocket itself, key in a header, and logs any
+    error from it. pipecat redacts only a labelled key (`Authorization: ...`), so
+    the error here quotes the header's value alone."""
     import asyncio
 
-    from deepgram.listen.v1 import client as dg_client
     from loguru import logger
+
+    require_own_websocket()
+    service = _build_deepgram_service(monkeypatch, api_key=_DG_KEY)
+    sent: list[dict] = []
+
+    async def _refused(url, *, additional_headers, **kwargs):
+        sent.append(additional_headers)
+        raise ConnectionError(f"refused {additional_headers['Authorization']}")
+
+    monkeypatch.setattr(service, "_websocket_connect", _refused)
+    out: list[str] = []
+    sink = logger.add(lambda m: out.append(str(m)), level=0)
+    try:
+        asyncio.run(service._connect_websocket())
+    finally:
+        logger.remove(sink)
+    text = "".join(out)
+    assert sent == [{"Authorization": f"Token {_DG_KEY}"}]
+    assert "refused Token [REDACTED]" in text
+    assert _DG_KEY not in text
+
+
+def test_refused_deepgram_handshake_does_not_log_the_key(monkeypatch):
+    """The real pipecat and SDK path before pipecat 1.19: the SDK puts the request
+    headers, with the key, in its error, and pipecat logs that error."""
+    import asyncio
+
+    from loguru import logger
+
+    # Not "is the SDK installed": `uv run` keeps it when it upgrades pipecat.
+    if OWN_WEBSOCKET:
+        pytest.skip("pipecat 1.19+ does not use the SDK")
+    service = _build_deepgram_service(monkeypatch, api_key=_DG_KEY)
+    from deepgram.listen.v1 import client as dg_client
 
     class _Refused:
         def __init__(self, *a, **k):
@@ -1394,7 +1462,6 @@ def test_refused_deepgram_handshake_does_not_log_the_key(monkeypatch):
             return None
 
     monkeypatch.setattr(dg_client, "websockets_client_connect", _Refused)
-    service = _build_deepgram_service(monkeypatch, api_key=_DG_KEY)
     out: list[str] = []
     sink = logger.add(lambda m: out.append(str(m)), level="DEBUG")
 

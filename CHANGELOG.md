@@ -36,6 +36,13 @@ Annotated tags exist from `v0.9.0` forward.
   - deepgram-sdk v6 removed `LiveOptions`; `_deepgram_settings` now builds `DeepgramSTTService.Settings`.
   - Vocabulary goes to `keyterm` on Nova-3 and `keywords` on older models, capped below Deepgram's limits, with a WARNING when terms are dropped.
   - `auto` sends `multi` where the model supports it. A language the chosen model does not list gets English and a WARNING.
+  - Tested with pipecat 1.19, now the locked version, which no longer uses the Deepgram SDK. The model, language, vocabulary and key masking work as they do on 1.18.
+- **Deepgram comes back after a network drop, and the menu bar says when it is down.** With pipecat 1.19, an outage of about ten seconds ended transcription for the rest of the recording and nothing showed it. The recorder now keeps reconnecting and shows a warning until it succeeds; speech during the outage is still lost.
+  - If your Deepgram account runs out of credit, the warning says so and the recorder keeps trying. If Deepgram refuses your key or model, the recorder stops trying and the panel shows it as failed.
+  - The panel's STT row now shows Deepgram as starting, then ready, instead of "status not reported". This needs pipecat 1.19.
+  - `onoats bot-single` now records STT warnings too, under the `stt` branch of its status record: these ones, and automatic restarts of the websocket STT server.
+  - `onoats.stt.deepgram_service.RecorderDeepgramSTTService` treats pipecat's "out of attempts" as temporary. Only an error pipecat classes as permanent (400, 401, 403 and similar) ends the retries. State goes to the `stt-mic` / `stt-system` warning branches and the panel's STT row. The warning clears once a connection has lasted a second, so a server that accepts and drops each connection does not make it flicker. A `Retry-After` from Deepgram given in seconds is honoured on every attempt, up to 30 s.
+  - Before pipecat 1.19 a drop is not reported and pipecat's own retry rule applies: 1.18 gives up, which is reported; 1.3 retries for ever, even with a refused key.
 - **A language set for one speech-to-text service no longer breaks another.** Whisper detects the language, with a WARNING, when the model you use does not have the one you set (Cantonese needs a large-v3 model). Names such as `German` now work on CPU Whisper too.
 - **Your Deepgram API key no longer appears in the run log.** When Deepgram refused a connection, for example because of a wrong model name, the error in the log could include the key.
   - `runtime._keep_out_of_logs` masks it in every loguru sink. Tracebacks in a Deepgram session no longer show local variable values.

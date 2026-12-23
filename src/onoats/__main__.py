@@ -266,19 +266,16 @@ async def run_onoats(
     # ----------------------------------------------------------------
     # Step 6: Build transport (input-only for silent mode)
     # ----------------------------------------------------------------
-    # `data_dir=None`: self-healing kickstart itself doesn't need it —
-    # `_create_stt_service` resolves `cfg.stt_launchd_label` unconditionally
-    # (kickstart works from a configured label alone). Passing the real
-    # `data_dir` here would additionally build a live `on_recovery`
-    # callback wired into the STT service for the rest of the session
-    # (`_create_stt_service`'s docstring: "None ... means build no
-    # callback"). This path never calls `write_running`/writes a status
-    # record of its own — unlike dual.py, no fresh record exists to claim
-    # `data_dir`'s status file — so that callback would just annotate
-    # whatever record happens to already be on disk (e.g. a stale, stopped
-    # record left by an earlier dual/socket-mode session on the same
-    # data_dir), misattributing an `stt:` warning to an unrelated session.
-    stt = (await _create_stt_service(config=session_config, data_dir=None)).service
+    # Warnings wait until this run's own status record is on disk (Step 9), so a
+    # record another session left is never annotated. No connection event is lost
+    # to that: the service connects when the pipeline runs, after the write.
+    status_published = False
+    stt_result = await _create_stt_service(
+        config=session_config,
+        data_dir=data_dir,
+        status_publication_enabled=lambda: status_published,
+    )
+    stt = stt_result.service
 
     transport = LocalAudioTransport(
         LocalAudioTransportParams(
@@ -370,6 +367,7 @@ async def run_onoats(
         audio_source="portaudio",
         stt_label=stt_banner(session_config),
         start_epoch=start_epoch,
+        warning=stt_result.preflight_recovery_message,
     )
     _shutdown_started = False
     _shutdown_complete = asyncio.Event()

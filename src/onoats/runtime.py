@@ -31,7 +31,8 @@ import threading
 import time
 import traceback
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from importlib.metadata import version as _package_version
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, NamedTuple
@@ -64,6 +65,11 @@ from onoats._vendor.pid import (
 )
 from onoats.stt import diarization_model as _diarization_model
 from onoats.stt import endpoint as _endpoint
+from onoats.stt.connection_events import (
+    SttConnectionEvent,
+    SttConnectionReason,
+    SttConnectionState,
+)
 from onoats.stt.deepgram_models import (
     DEEPGRAM_ANY_LANGUAGE,
     deepgram_model_languages,
@@ -1716,8 +1722,8 @@ def _mask_log_secrets(record: dict) -> None:
 def _keep_out_of_logs(secret: str) -> None:
     """Mask ``secret`` in everything logged from now on, by any library.
 
-    When Deepgram refuses a connection, its SDK's error holds the request headers,
-    API key included, and pipecat logs that error.
+    pipecat logs connection errors. Before pipecat 1.19 they came from Deepgram's
+    SDK, which puts the request headers, API key included, in the error.
     """
     _log_secrets.add(secret)
     logger.configure(patcher=_mask_log_secrets)
@@ -1747,6 +1753,63 @@ class SttServiceResult:
 
     service: STTService
     preflight_recovery_message: str | None = None
+
+
+# Status-file warning per state and reason. A reason without its own text gets the
+# text of its state.
+_DEEPGRAM_WARNINGS: dict[tuple[SttConnectionState, SttConnectionReason | None], str] = {
+    (SttConnectionState.RECOVERING, None): (
+        "Deepgram is disconnected, reconnecting — speech is not transcribed until then"
+    ),
+    (SttConnectionState.RECOVERING, SttConnectionReason.NO_CREDIT): (
+        "Deepgram refused the connection — the account is out of credit. Speech is "
+        "not transcribed. Add credit and it reconnects by itself"
+    ),
+    (SttConnectionState.FAILED, None): (
+        "Deepgram stopped — it refused the connection or could not be reached. "
+        "Speech is not transcribed. Check the API key, model and network, then "
+        "stop and start recording"
+    ),
+}
+
+
+def _connection_event_adapter(
+    on_ready: Callable[[], None] | None,
+    on_recovering: Callable[[], None] | None,
+    on_failed: Callable[[str], None] | None,
+) -> Callable[[SttConnectionEvent], None]:
+    """Turn a service's connection events into the display callbacks.
+
+    The runtime/UI boundary: a service owns its connection's health and does not
+    know which presentation state consumes it.
+    """
+
+    def _adapt(event: SttConnectionEvent) -> None:
+        if event.state is SttConnectionState.READY:
+            if on_ready is not None:
+                on_ready()
+        elif event.state is SttConnectionState.RECOVERING:
+            if on_recovering is not None:
+                on_recovering()
+        elif event.state is SttConnectionState.FAILED and on_failed is not None:
+            on_failed(event.detail or "STT connection failed")
+
+    return _adapt
+
+
+def _initial_stt_state(service: str) -> str:
+    """The panel's STT state before the service's first connection event.
+
+    ``starting`` promises that an event follows, so it is only for a service that
+    reports its connection: websocket always, Deepgram from pipecat 1.19 on. Read
+    from the version, because the Deepgram module is imported only when it is built.
+    """
+    if service == "deepgram":
+        release = re.match(r"(\d+)\.(\d+)", _package_version("pipecat-ai"))
+        reports = release is not None and tuple(map(int, release.groups())) >= (1, 19)
+    else:
+        reports = service == "websocket"
+    return "starting" if reports else "unknown"
 
 
 async def _create_stt_service(
@@ -1833,13 +1896,32 @@ async def _create_stt_service(
             f"Unknown STT_SERVICE {service!r} — valid values: "
             f"{', '.join(VALID_STT_SERVICES)}"
         )
+
+    def _branch_writer(branch: str) -> Callable[[str | None], None]:
+        def _write(msg: str | None) -> None:
+            # Best-effort, like every other status write in this module.
+            # For websocket it fires from inside `_preflight_stt_ws`'s and
+            # `_ensure_connected`'s own exception handlers, on the one code
+            # path that just recovered — a status-file failure must not
+            # turn a successful self-heal into an uncaught crash, and must
+            # not be misread by `_ensure_connected` as a failed connect.
+            if (
+                status_publication_enabled is not None
+                and not status_publication_enabled()
+            ):
+                return
+            try:
+                _status_mod.set_warning_branch(data_dir, branch, msg)
+            except Exception as exc:
+                logger.warning(
+                    f"STT: could not write connection status ({safe_exc_text(exc)})"
+                )
+
+        return _write
+
     if service == "websocket":
         try:
-            from onoats.stt.websocket_stt_service import (
-                SttConnectionEvent,
-                SttConnectionState,
-                WebSocketSTTService,
-            )
+            from onoats.stt.websocket_stt_service import WebSocketSTTService
         except ImportError as exc:
             raise RuntimeError(
                 "STT_SERVICE=websocket requires the 'websockets' package, "
@@ -1852,33 +1934,11 @@ async def _create_stt_service(
         # this instance's own live-session reconnect recoveries.
         preflight_branch = _status_mod.stt_branch(None)
         live_branch = _status_mod.stt_branch(branch_instance)
-        # Captures the display-ready message so the caller (dual.py) can
-        # thread it into `write_running(warning=...)` — a plain callback-only
+        # Captures the display-ready message so the caller can thread it
+        # into `write_running(warning=...)` — a plain callback-only
         # seam is overwritten the moment `_write_status_running` next builds a
         # fresh record, since no running record exists yet at preflight time.
         recovery_holder: dict[str, str | None] = {}
-
-        def _branch_writer(branch: str) -> Callable[[str | None], None]:
-            def _write(msg: str | None) -> None:
-                # Best-effort, like every other status write in this module.
-                # This fires from inside `_preflight_stt_ws`'s and
-                # `_ensure_connected`'s own exception handlers, on the one code
-                # path that just recovered — a status-file failure must not
-                # turn a successful self-heal into an uncaught crash, and must
-                # not be misread by `_ensure_connected` as a failed connect.
-                if (
-                    status_publication_enabled is not None
-                    and not status_publication_enabled()
-                ):
-                    return
-                try:
-                    _status_mod.set_warning_branch(data_dir, branch, msg)
-                except Exception as exc:
-                    logger.warning(
-                        f"STT: could not write recovery status ({safe_exc_text(exc)})"
-                    )
-
-            return _write
 
         preflight_on_recovery: Callable[[str | None], None] | None = None
         live_on_recovery: Callable[[str | None], None] | None = None
@@ -1937,21 +1997,11 @@ async def _create_stt_service(
         # the warning.
         recovered_in_preflight = recovery_holder.get("message") is not None
 
-        # Adapt framework-neutral connection events to the display callbacks at
-        # the runtime/UI boundary. WebSocketSTTService owns transport health;
-        # it does not know which presentation state consumes that health.
         on_connection_event: Callable[[SttConnectionEvent], None] | None = None
         if any((on_ready, on_recovering, on_failed)):
-
-            def on_connection_event(event: SttConnectionEvent) -> None:
-                if event.state is SttConnectionState.READY:
-                    if on_ready is not None:
-                        on_ready()
-                elif event.state is SttConnectionState.RECOVERING:
-                    if on_recovering is not None:
-                        on_recovering()
-                elif event.state is SttConnectionState.FAILED and on_failed is not None:
-                    on_failed(event.detail or "STT connection failed")
+            on_connection_event = _connection_event_adapter(
+                on_ready, on_recovering, on_failed
+            )
 
         service = WebSocketSTTService(
             language=language,
@@ -1977,9 +2027,8 @@ async def _create_stt_service(
         return SttServiceResult(service, recovery_holder.get("message"))
 
     if service == "deepgram":
-        from pipecat.services.deepgram.stt import DeepgramSTTService
-
         from onoats.config import looks_like_bearer_token
+        from onoats.stt.deepgram_service import RecorderDeepgramSTTService
 
         api_key = cfg.require_secret(
             "DEEPGRAM_API_KEY",
@@ -1994,10 +2043,31 @@ async def _create_stt_service(
             f"language={dg_settings['language']}, "
             f"vocabulary_bias={len(bias)} term(s))"
         )
+        write_warning = (
+            _branch_writer(_status_mod.stt_branch(branch_instance))
+            if data_dir is not None
+            else None
+        )
+
+        display = _connection_event_adapter(on_ready, on_recovering, on_failed)
+
+        def _on_deepgram_event(event: SttConnectionEvent) -> None:
+            # Fixed text: a connection error can quote the request.
+            message = _DEEPGRAM_WARNINGS.get(
+                (event.state, event.reason)
+            ) or _DEEPGRAM_WARNINGS.get((event.state, None))
+            display(replace(event, detail=message))
+            # No text is not proof of a connection: only ready clears a warning.
+            if write_warning is not None and (
+                message is not None or event.state is SttConnectionState.READY
+            ):
+                write_warning(message)
+
         return SttServiceResult(
-            DeepgramSTTService(
+            RecorderDeepgramSTTService(
                 api_key=api_key,
-                settings=DeepgramSTTService.Settings(**dg_settings),
+                settings=RecorderDeepgramSTTService.Settings(**dg_settings),
+                on_connection_event=_on_deepgram_event,
             )
         )
 

@@ -51,11 +51,9 @@ reconnected session sees its first ``transcript.completed``/
 from __future__ import annotations
 
 import asyncio
-import enum
 import time
 from collections import deque
 from collections.abc import AsyncGenerator, Callable
-from dataclasses import dataclass
 
 from loguru import logger
 from pipecat.frames.frames import (
@@ -95,6 +93,7 @@ from stt_server import protocol as P
 from onoats import _closing
 from onoats._redact import display_uri, safe_exc_text
 from onoats.stt import launchd
+from onoats.stt.connection_events import SttConnectionEvent, SttConnectionState
 from onoats.stt.diarization_timeline import DECODE_TIMEOUT_RATIO, SampleCounter
 
 # Wait at most this long for a decode round trip before surfacing an
@@ -140,21 +139,6 @@ _CONNECT_TIMEOUT_SECONDS = 5.0
 # restart. The final entry is the delay *before* the last attempt — if
 # that attempt also fails, ``_ensure_connected`` re-raises.
 _RECONNECT_BACKOFF_SECONDS: tuple[float, ...] = (0.5, 1.0, 2.0, 4.0, 8.0)
-
-
-class SttConnectionState(enum.StrEnum):
-    """Framework-neutral connection lifecycle states."""
-
-    STARTING = "starting"
-    READY = "ready"
-    RECOVERING = "recovering"
-    FAILED = "failed"
-
-
-@dataclass(frozen=True)
-class SttConnectionEvent:
-    state: SttConnectionState
-    detail: str | None = None
 
 
 class WebSocketSTTService(SegmentedSTTService):
