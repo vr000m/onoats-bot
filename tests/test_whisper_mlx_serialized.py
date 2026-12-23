@@ -79,7 +79,7 @@ async def _recorder_services():
     services = [
         (await runtime._create_stt_service(config=cfg)).service for _ in range(2)
     ]
-    assert {type(s).__name__ for s in services} == {"WhisperSTTServiceMLX"}
+    assert {type(s).__name__ for s in services} == {"RecorderWhisperSTTServiceMLX"}
     return services
 
 
@@ -192,6 +192,8 @@ def test_a_stop_keeps_the_segment_waiting_for_its_turn(fake_mlx, drain_timeout):
     started: list[str] = []
 
     def transcribe(audio, **kwargs):
+        if not audio.any():  # the service loading its model
+            return {"segments": []}
         text = str(round(float(audio[audio.nonzero()][-1]) * 32768))
         started.append(text)
         assert release.wait(HUNG)

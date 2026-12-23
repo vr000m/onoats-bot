@@ -256,7 +256,7 @@ When `AUDIO_SOURCE=socket`, `onoats bot` runs the supervisor
    the TCC-prompting call, which a pending Screen & System Audio Recording
    prompt blocks) and the base budget expires, the wait is extended **once**
    (default +120 s) and the pending prompt is surfaced in the status file
-   (`write_prestart_waiting`: fresh `running=true` record, note in `warning`).
+   (`write_prestart_waiting`, through `onoats.start_record`: fresh `running=true` record, note in `warning`).
    Without the event the base `capturer-start-timeout` behaviour is unchanged;
 6. on shutdown stops the recorder, then the capturer's **entire process group**
    (SIGTERM → bounded wait → SIGKILL); on capturer death tears down cleanly.

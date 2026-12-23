@@ -567,7 +567,11 @@ def _run_socket_supervisor(rest: list[str], *, config=None) -> int:
     from loguru import logger
 
     from onoats._event_loop import run_bounded_event_loop
-    from onoats.runtime import RecorderAlreadyRunningError, SttPreflightError
+    from onoats.runtime import (
+        RecorderAlreadyRunningError,
+        SttPreflightError,
+        _mask_log_text,
+    )
     from onoats.transports import SocketHandshakeError
 
     async def _run_handled() -> int:
@@ -575,7 +579,7 @@ def _run_socket_supervisor(rest: list[str], *, config=None) -> int:
             return await _supervise_socket_session(rest, config=config)
         except (SttPreflightError, RecorderAlreadyRunningError) as exc:
             # Mirror dual.main: actionable hint, not a traceback.
-            print(f"\n{exc}\n", file=sys.stderr)
+            print(_mask_log_text(f"\n{exc}\n"), file=sys.stderr)
             return 1
         except (
             SocketHandshakeError,
@@ -610,45 +614,45 @@ def _run_socket_supervisor(rest: list[str], *, config=None) -> int:
 
 
 async def _supervise_socket_session(rest: list[str], *, config=None) -> int:
-    """Own startup signals until the recorder installs its drain handlers."""
-    import asyncio
-    import signal
-    import threading
+    """Run one socket Start; ``start_record`` owns its signals and its status."""
+    from onoats.dual import _apply_recorder_args, _parse_args
+    from onoats.runtime import _acquire_instance_lock
+    from onoats.start_record import run_start
 
-    from onoats import runtime
+    # As in dual.main, and before the lock: the same warning and category check.
+    args = _parse_args(rest)
+    rc = _apply_recorder_args(args)
+    if rc is not None:
+        return rc
 
-    loop = asyncio.get_running_loop()
-    task = asyncio.current_task()
-    requested = False
-    previous = {}
+    # One canonical data-dir resolution per session. Every status write (the
+    # Start's records and the recorder's own stamps, passed down through
+    # _run_recorder_with_capturer to run_onoats_dual) uses this single value, so
+    # an env-configured non-default dir can never land the early-exit status in a
+    # different place than the session records.
+    data_dir = _resolve_data_dir()
 
-    def stop_startup():
-        nonlocal requested
-        if not requested:
-            requested = True
-            runtime._mark_graceful_shutdown_requested()
-            task.cancel()
-
-    if (
-        sys.platform != "win32"
-        and threading.current_thread() is threading.main_thread()
-    ):
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            previous[sig] = signal.getsignal(sig)
-            loop.add_signal_handler(sig, stop_startup)
-    try:
-        return await _supervise_socket_session_inner(rest, config=config)
-    except asyncio.CancelledError:
-        if not requested:
-            raise
-        return 0  # inner finally has reaped the entire capturer group
-    finally:
-        for sig, handler in previous.items():
-            loop.remove_signal_handler(sig)
-            signal.signal(sig, handler)
+    # The single-instance slot is claimed BEFORE spawning the capturer. The capturer
+    # is the expensive, externally-visible side effect (a CoreAudio process tap, a
+    # TCC prompt, device acquisition); a losing concurrent start must refuse here,
+    # raising RecorderAlreadyRunningError (caught by _run_socket_supervisor: rc=1),
+    # rather than spawn a second capturer and only fail after touching hardware.
+    # Idempotent + held for the process lifetime; the recorder's later acquires
+    # (run_onoats_dual / _write_pid_file) are no-ops, and the kernel frees the lock
+    # on exit (so the slot stays ours through the capturer teardown).
+    return await run_start(
+        lambda start_record: _supervise_socket_session_inner(
+            args, data_dir, start_record, config=config
+        ),
+        data_dir,
+        audio_source="socket",
+        acquire_lock=lambda: _acquire_instance_lock(data_dir / ".active"),
+    )
 
 
-async def _supervise_socket_session_inner(rest: list[str], *, config=None) -> int:
+async def _supervise_socket_session_inner(
+    args, data_dir, start_record, *, config=None
+) -> int:
     """Mint sockets + nonce, spawn the capturer, run the recorder, tear down.
 
     Runs the recorder and a capturer-exit watcher concurrently in one event
@@ -665,19 +669,10 @@ async def _supervise_socket_session_inner(rest: list[str], *, config=None) -> in
     import secrets
     import shutil
     import tempfile
-    import time
 
     from loguru import logger
 
     from onoats._closing import CancellationLedger
-    from onoats.runtime import _acquire_instance_lock
-
-    # 0. One canonical data-dir resolution per session. Every status write in
-    # this supervisor — the early-failure records below AND the recorder's own
-    # stamps (passed down through _run_recorder_with_capturer → run_onoats_dual)
-    # — uses this single value, so an env-configured non-default dir can never
-    # land the early-exit status in a different place than the session records.
-    data_dir = _resolve_data_dir()
 
     capturer_bin = os.environ.get("ONOATS_CAPTURER_BIN", "").strip()
     if not capturer_bin:
@@ -686,17 +681,12 @@ async def _supervise_socket_session_inner(rest: list[str], *, config=None) -> in
             "capturer that writes framed PCM16 to the two branch sockets). It is "
             "unset; refusing to start. See docs/audio-socket-contract.md."
         )
+        start_record.settle(
+            1,
+            exit_reason="capturer-start-failed",
+            error="ONOATS_CAPTURER_BIN does not name the capturer",
+        )
         return 1
-
-    # Claim the single-instance slot BEFORE spawning the capturer. The capturer is
-    # the expensive, externally-visible side effect (a CoreAudio process tap, a TCC
-    # prompt, device acquisition); a losing concurrent start must refuse here —
-    # raising RecorderAlreadyRunningError (caught by _run_socket_supervisor → rc=1)
-    # — rather than spawn a second capturer and only fail after touching hardware.
-    # Idempotent + held for the process lifetime; the recorder's later acquires
-    # (run_onoats_dual / _write_pid_file) are no-ops, and the kernel frees the lock
-    # on exit (so the slot stays ours through the capturer teardown in `finally`).
-    _acquire_instance_lock(data_dir / ".active")
 
     # 1. Private, supervisor-owned socket dir (0700). mkdtemp already creates the
     # dir 0700 and owner-only; a fresh per-generation dir means any stale socket
@@ -751,6 +741,8 @@ async def _supervise_socket_session_inner(rest: list[str], *, config=None) -> in
         session_config = RecorderSessionConfig.capture(config)
         if session_config.diarization:
             _preflight_diarization(session_config)
+
+        await start_record.check_stt(session_config)
 
         # 3b. Spawn the capturer pointed at both sockets. Pass the socket paths +
         # nonce via BOTH env and argv (documented in the contract doc) so a
@@ -815,6 +807,11 @@ async def _supervise_socket_session_inner(rest: list[str], *, config=None) -> in
                 "AUDIO_SOURCE=socket cannot capture without it. "
                 "See docs/audio-socket-contract.md."
             )
+            start_record.settle(
+                1,
+                exit_reason="capturer-start-failed",
+                error=f"could not start the capturer ({exc.strerror or exc})",
+            )
             rc = 1
             return rc
 
@@ -837,17 +834,11 @@ async def _supervise_socket_session_inner(rest: list[str], *, config=None) -> in
         # 4. Wait (bounded) for BOTH sockets to appear. If the capturer dies or
         # is too slow, fail loud rather than hang the recorder on a connect that
         # never succeeds.
-        # Every status record this Start writes (the prompt-pending waiting
-        # record, then the recorder's own) is stamped at/after this instant, so
-        # it is the floor for the supervisor's failure stamps. It is deliberately
-        # earlier than _run_recorder_with_capturer's `session_floor`, which only
-        # recognises the recorder's running record.
-        stamp_floor = time.time()
         ready = await _wait_for_sockets(
             capturer_proc,
             (mic_sock, system_sock),
             logger,
-            data_dir=data_dir,
+            on_wait=start_record.wait,
             permission_event=permission_event,
         )
         if not ready:
@@ -857,13 +848,11 @@ async def _supervise_socket_session_inner(rest: list[str], *, config=None) -> in
             # (a start-timeout) with the SIGTERM exit code as
             # "capturer-start-failed" instead of "capturer-start-timeout".
             rc_cap = capturer_proc.returncode
-            await _stop_capturer(capturer_proc, logger)
-            # The recorder never started, so nothing else will write the status
-            # file — without this, a stale record from the PREVIOUS session is
-            # what `onoats status` / the menu bar would read (observed live:
-            # a mic-denial start rendered as "failed: graceful").
-            from onoats import status as status_file
-
+            # A stop signal that lands here waits: the Start has failed already, and
+            # a cancellation would turn that into a clean stop.
+            await CancellationLedger().run_to_completion(
+                _stop_capturer(capturer_proc, logger)
+            )
             if rc_cap is not None:
                 exit_reason = _CAPTURER_RC_REASONS.get(rc_cap, "capturer-start-failed")
                 last_error = (
@@ -883,25 +872,21 @@ async def _supervise_socket_session_inner(rest: list[str], *, config=None) -> in
                         "▸ Screen & System Audio Recording — or macOS audio is "
                         "slow to respond)"
                     )
-            status_file.write_prestart_failure(
-                data_dir,
-                audio_source="socket",
-                exit_reason=exit_reason,
-                last_error=last_error,
-            )
+            start_record.settle(1, exit_reason=exit_reason, error=last_error)
             rc = 1
             return rc
+        start_record.wait_is_over()  # the permission prompt, if it was shown
 
         # 5. Run the recorder against the sockets, watching the capturer
         # concurrently so its death tears the session down.
         rc = await _run_recorder_with_capturer(
-            rest,
+            args,
             capturer_proc,
             logger,
             data_dir,
             device_state,
             session_config=session_config,
-            stamp_floor=stamp_floor,
+            start_record=start_record,
         )
     except asyncio.CancelledError:
         startup_cancelled = True
@@ -960,6 +945,15 @@ async def _supervise_socket_session_inner(rest: list[str], *, config=None) -> in
                     os.environ.pop(key, None)
                 else:
                     os.environ[key] = prior
+            # A stop is clean only if the teardown was. A body that failed has a
+            # reason of its own, which run_start records.
+            if teardown_failed and not body_failed:
+                start_record.add_verdict(
+                    1,
+                    exit_reason="capturer-teardown-failed",
+                    error="the capturer could not be stopped",
+                    keep_failure=True,
+                )
         if startup_cancelled and teardown_failed:
             # The outer startup-signal owner normally maps cancellation to rc=0.
             # A surviving capturer group is stronger evidence, but report it only
@@ -1043,7 +1037,7 @@ async def _await_stderr_reader(stderr_task) -> None:
 
 
 async def _wait_for_sockets(
-    capturer_proc, socket_paths, logger, *, data_dir=None, permission_event=None
+    capturer_proc, socket_paths, logger, *, on_wait=None, permission_event=None
 ) -> bool:
     """Wait (bounded) for every path in ``socket_paths`` to exist.
 
@@ -1052,12 +1046,12 @@ async def _wait_for_sockets(
     bounded timeout elapses. A short poll loop is used rather than inotify so the
     behaviour is identical on macOS / Linux and trivially testable.
 
-    Two modes, selected by the keyword args: with ``data_dir`` and
+    Two modes, selected by the keyword args: with ``on_wait`` and
     ``permission_event`` both ``None`` (the default) this is a pure,
     side-effect-free poller; with both supplied it additionally coordinates the
     Phase 7 permission-wait below (reads the event, may extend the deadline
-    once, and writes a status record). The ``is not None`` guards are this
-    interface seam, not defensive checks.
+    once, and passes the note about it to ``on_wait``). The ``is not None``
+    guards are this interface seam, not defensive checks.
 
     Phase 7 (tap preflight): the capturer makes the TCC-prompting tap call
     BEFORE binding its sockets, announced by ``ONOATS-EVENT
@@ -1104,20 +1098,8 @@ async def _wait_for_sockets(
                     f"permission prompt is likely pending; extending the wait by "
                     f"{_PERMISSION_WAIT_EXTRA_SEC:.0f}s."
                 )
-                if data_dir is not None:
-                    from onoats import status as status_file
-
-                    try:
-                        status_file.write_prestart_waiting(
-                            data_dir,
-                            audio_source="socket",
-                            note=_PERMISSION_WAIT_NOTE,
-                        )
-                    except OSError as exc:
-                        logger.warning(
-                            f"Socket supervisor: could not write the "
-                            f"waiting-for-permission status record ({exc})"
-                        )
+                if on_wait is not None:
+                    on_wait(_PERMISSION_WAIT_NOTE)
                 continue
             missing = [p for p in socket_paths if not os.path.exists(p)]
             budget = _SOCKET_WAIT_TIMEOUT_SEC + (
@@ -1160,7 +1142,7 @@ async def _drain_recorder_bounded(recorder_task, logger, cause: str) -> bool:
     return False
 
 
-def _settle_recorder_rc(rc, logger, data_dir, stamp_floor=None) -> int:
+def _settle_recorder_rc(rc, logger, start_record) -> int:
     """Map a finished recorder's return code to the supervisor rc (fail-loud).
 
     Shared by both paths on which the recorder finishes by itself — it won the
@@ -1168,8 +1150,6 @@ def _settle_recorder_rc(rc, logger, data_dir, stamp_floor=None) -> int:
     outran — so a non-zero recorder rc (a fatal ErrorFrame) is logged and stamped
     identically on both.
     """
-    from onoats import status as status_file
-
     rc = rc if rc is not None else 0
     if rc != 0:
         logger.error(
@@ -1180,32 +1160,26 @@ def _settle_recorder_rc(rc, logger, data_dir, stamp_floor=None) -> int:
         # The recorder already wrote running=false + a fatal_error_frame
         # reason; enrich it with the supervisor's final rc so `onoats status`
         # / the menu bar can show the exit code.
-        status_file.stamp_supervisor_failure(
-            data_dir,
-            exit_reason="fatal_error_frame",
-            supervisor_rc=rc,
-            not_before=stamp_floor,
-        )
+        start_record.add_verdict(rc, exit_reason="fatal_error_frame")
     else:
         logger.info("Socket supervisor: recorder exited; stopping capturer")
     return rc
 
 
 async def _run_recorder_with_capturer(
-    rest,
+    args,
     capturer_proc,
     logger,
     data_dir,
     device_state=None,
     *,
     session_config,
-    stamp_floor=None,
+    start_record,
 ) -> int:
     """Run the recorder + a capturer-death watcher; return the supervisor rc.
 
-    ``stamp_floor`` is the instant before this Start's first status write; the
-    supervisor's failure stamps never touch an older record. ``None`` falls back
-    to ``session_floor`` (only the recorder's own record qualifies).
+    ``args`` are the parsed and checked recorder arguments. ``start_record`` takes
+    the supervisor's verdicts; it never touches an older session's record.
 
     ``session_config`` is the supervisor's per-Start ``RecorderSessionConfig``
     and is required: ``run_onoats_dual`` re-loads configuration when handed
@@ -1228,16 +1202,7 @@ async def _run_recorder_with_capturer(
     import time
 
     from onoats import runtime
-    from onoats import status as status_file
-    from onoats.dual import _apply_recorder_args, _parse_args, run_onoats_dual
-
-    # Parse + validate the same args dual.main would, through the shared helper,
-    # so `onoats bot --live-terminal --category X` behaves identically in socket
-    # mode (interactive-mode warning + category validation can never drift).
-    args = _parse_args(rest)
-    rc = _apply_recorder_args(args)
-    if rc is not None:
-        return rc
+    from onoats.dual import run_onoats_dual
 
     # A stop flag left over from an earlier in-process run must not make a
     # capturer death during this session's long startup look like a requested stop.
@@ -1246,8 +1211,6 @@ async def _run_recorder_with_capturer(
     # Any write_running at/after this instant belongs to THIS session — the
     # deferred device-apply task keys on it so it never stamps a stale record.
     session_floor = time.time()
-    if stamp_floor is None:
-        stamp_floor = session_floor
     # The per-Start snapshot is required (keyword-only, no default, never None)
     # and passed unconditionally: a caller that omits it, or a recorder that
     # cannot accept it, fails loudly (TypeError) rather than silently
@@ -1277,6 +1240,17 @@ async def _run_recorder_with_capturer(
         if device_state is not None
         else None
     )
+
+    # Set once the capturer died, which is a failure whatever happens next.
+    death_reason = None
+
+    def capturer_died() -> int:
+        start_record.add_verdict(
+            1,
+            exit_reason=death_reason,
+            error="capturer exited mid-session; partial recording rotated to pending/",
+        )
+        return 1
 
     try:
         done, _pending = await asyncio.wait(
@@ -1308,15 +1282,13 @@ async def _run_recorder_with_capturer(
                         f"just before capturer rc={late_capturer_rc}; preserving "
                         f"the distinct {exit_reason} reason."
                     )
-                    status_file.stamp_supervisor_failure(
-                        data_dir,
+                    start_record.add_verdict(
+                        1,
                         exit_reason=exit_reason,
-                        supervisor_rc=1,
-                        last_error=(
+                        error=(
                             "capturer exited during recorder error drain; partial "
                             "recording rotated to pending/"
                         ),
-                        not_before=stamp_floor,
                     )
                     return 1
             capturer_task.cancel()
@@ -1327,8 +1299,7 @@ async def _run_recorder_with_capturer(
             return _settle_recorder_rc(
                 recorder_rc,
                 logger,
-                data_dir,
-                stamp_floor,
+                start_record,
             )
 
         # Capturer finished first → it died mid-session. The recorder's own
@@ -1363,26 +1334,30 @@ async def _run_recorder_with_capturer(
                 # Same as the capturer-death path below: a force-cancelled
                 # recorder may never have written its stopped record, so flip the
                 # lingering running=true one and name the cause.
-                status_file.stamp_supervisor_failure(
-                    data_dir,
+                start_record.add_verdict(
+                    1,
                     exit_reason="recorder-drain-timeout",
-                    supervisor_rc=1,
-                    last_error=(
+                    error=(
                         "recorder did not finish draining after the stop request; "
                         "force-cancelled"
                     ),
-                    not_before=stamp_floor,
                 )
                 return 1
-            return _settle_recorder_rc(
-                recorder_task.result(), logger, data_dir, stamp_floor
-            )
+            return _settle_recorder_rc(recorder_task.result(), logger, start_record)
         logger.error(
             f"Socket supervisor: capturer exited mid-session (rc={rc}); the recorder "
             "branch surfaced an ErrorFrame and is rotating the partial session. "
             "Supervisor will exit non-zero (capturer-exit-before-recorder is always "
             "fail-loud, even on rc=0)."
         )
+        # The supervisor alone knows this was a capturer-death (not the recorder's own
+        # ErrorFrame). Stamp the specific reason: the capturer's exit-code contract
+        # (Support.swift ExitCode: 10=mic denied, 11=system-audio failed) is the only
+        # way the menu bar / `onoats status` can show WHY a start failed, not just
+        # that it crashed. Anything else — including rc=0 — is "capturer-crash".
+        # If the recorder was force-cancelled before writing its stopped record,
+        # this also flips the lingering running=true start record to stopped.
+        death_reason = _CAPTURER_RC_REASONS.get(rc, "capturer-crash")
         try:
             await _drain_recorder_bounded(recorder_task, logger, "after capturer death")
         except asyncio.CancelledError:
@@ -1391,22 +1366,7 @@ async def _run_recorder_with_capturer(
             # The recorder may surface its own teardown error; we already log + exit
             # non-zero for the capturer death, so just record it.
             logger.warning(f"Socket supervisor: recorder drain raised: {exc}")
-        # The supervisor alone knows this was a capturer-death (not the recorder's own
-        # ErrorFrame). Stamp the specific reason: the capturer's exit-code contract
-        # (Support.swift ExitCode: 10=mic denied, 11=system-audio failed) is the only
-        # way the menu bar / `onoats status` can show WHY a start failed, not just
-        # that it crashed. Anything else — including rc=0 — is "capturer-crash".
-        # If the recorder was force-cancelled before writing its stopped record,
-        # this also flips the lingering running=true start record to stopped.
-        exit_reason = _CAPTURER_RC_REASONS.get(rc, "capturer-crash")
-        status_file.stamp_supervisor_failure(
-            data_dir,
-            exit_reason=exit_reason,
-            supervisor_rc=1,
-            last_error="capturer exited mid-session; partial recording rotated to pending/",
-            not_before=stamp_floor,
-        )
-        return 1
+        return capturer_died()
     except asyncio.CancelledError:
         # Startup signals cancel the supervisor before the recorder has its
         # own drain handlers. Retire the preflight/recorder task before the
@@ -1417,18 +1377,18 @@ async def _run_recorder_with_capturer(
             {recorder_task, capturer_task}, timeout=_RECORDER_DRAIN_GRACE_SEC
         )
         if recorder_task in pending:
-            status_file.stamp_supervisor_failure(
-                data_dir,
+            start_record.add_verdict(
+                1,
                 exit_reason="recorder-drain-timeout",
-                supervisor_rc=1,
-                last_error=(
+                error=(
                     "recorder suppressed startup cancellation past its bounded "
                     "drain grace; supervisor forced process exit"
                 ),
-                not_before=stamp_floor,
             )
             await _stop_capturer(capturer_proc, logger)
             _SUPERVISOR_HARD_EXIT(1)
+        if death_reason is not None:
+            return capturer_died()
         raise
     finally:
         if device_flush_task is not None:
@@ -1935,6 +1895,10 @@ def main(argv: list[str] | None = None) -> int:
     _PRE_APPLY_ENV = dict(os.environ)
     if command != "init" and not _is_status_json(command, rest):
         _apply_config_data_dir()
+    if command in ("bot", "bot-single"):
+        from onoats._event_loop import exit_code_of
+
+        return exit_code_of(lambda: handler(rest))
     return handler(rest)
 
 

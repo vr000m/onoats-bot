@@ -19,6 +19,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import enum
+import importlib
+import importlib.util
 import math
 import os
 import platform
@@ -32,7 +34,6 @@ import time
 import traceback
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
-from importlib.metadata import version as _package_version
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, NamedTuple
@@ -55,6 +56,7 @@ from onoats import _closing
 # four function-local imports these replaced were deferring a cycle that
 # does not exist — the same finding that hoisted `launchd.py`'s.
 from onoats import status as _status_mod
+from onoats._event_loop import run_in_own_thread
 from onoats._redact import display_uri, safe_exc_text
 from onoats._vendor.pid import (  # noqa: F401
     PID_FILENAME,
@@ -73,6 +75,7 @@ from onoats.stt.connection_events import (
 from onoats.stt.deepgram_models import (
     DEEPGRAM_ANY_LANGUAGE,
     deepgram_model_languages,
+    pipecat_connects_to_deepgram,
 )
 
 # termios/tty/fcntl are Unix-only — guard for Windows compatibility
@@ -212,6 +215,10 @@ class RecorderSessionConfig:
             from onoats.config import load_config
 
             config = load_config()
+        # First: the key can be pasted into any other setting by mistake, and what
+        # follows logs settings and puts them in the status file.
+        _keep_deepgram_key_out_of_logs(config)
+        _keep_proxy_passwords_out_of_logs()
         # Backend-specific validation belongs to the selected backend.  A stale
         # or malformed websocket-only setting must not abort a whisper or
         # Deepgram session that will never consume it.
@@ -243,7 +250,7 @@ class RecorderSessionConfig:
             stt_launchd_label=config.stt_launchd_label,
             diarization=bool(config.diarization),
             diarization_idle_remint_sec=config.diarization_idle_remint_sec,
-            display_label=_stt_banner_for_config(config),
+            display_label=stt_banner(config),
             secrets=secrets,
             heartbeat_sec=resolve_heartbeat_sec(config),
             silence_timeout_sec=resolve_silence_timeout_sec(config),
@@ -278,6 +285,10 @@ class SttPreflightError(RuntimeError):
     the user sees the actionable hint — not a Python traceback — when the
     LaunchAgent isn't loaded.
     """
+
+
+class SttStartCheckError(SttPreflightError):
+    """Raised by :func:`check_stt_at_start`, before any capture side effect."""
 
 
 class DiarizationPreflightError(SttPreflightError):
@@ -617,7 +628,9 @@ def _display_target(kwargs: dict) -> str:
     uri = kwargs.get("uri")
     if uri:
         return display_uri(uri)
-    return kwargs.get("socket_path") or f"{kwargs.get('host')}:{kwargs.get('port')}"
+    # No host name has an "@": what is before it is a login typed there.
+    host = str(kwargs.get("host")).rpartition("@")[2]
+    return kwargs.get("socket_path") or f"{host}:{kwargs.get('port')}"
 
 
 # `safe_exc_text`/`redact_uri` live in `onoats._redact` — a leaf module with
@@ -656,7 +669,9 @@ def stt_banner(config: OnoatsConfig | RecorderSessionConfig | None = None) -> st
         from onoats.config import load_config
 
         config = load_config()
-    return _stt_banner_for_config(config)
+    _keep_deepgram_key_out_of_logs(config)
+    # The model name is in it, and the key can be pasted there by mistake.
+    return _mask_log_text(_stt_banner_for_config(config))
 
 
 def _ws_env(cfg) -> dict[str, str]:
@@ -1203,8 +1218,10 @@ async def _preflight_stt_ws(
     port = kwargs.get("port")
     if not (uri or sock_path):
         if (host and port is None) or (port is not None and not host):
+            # Never the host itself: a login can be typed into it.
+            missing = "STT_WS_PORT" if host else "STT_WS_HOST"
             raise SttPreflightError(
-                f"STT: incomplete endpoint config (host={host!r}, port={port!r}). "
+                f"STT: incomplete endpoint config ({missing} is not set). "
                 "Set both STT_WS_HOST and STT_WS_PORT, or use STT_WS_URI / "
                 f"STT_WS_SOCKET. {hint}"
             )
@@ -1561,7 +1578,9 @@ _WHISPER_LANGUAGES = {
 _WHISPER_WITHOUT_CANTONESE = re.compile(r"\b(tiny|base|small|medium|large-v[12])\b")
 
 
-def _whisper_language(language: str | None, model: str) -> str | None:
+def _whisper_language(
+    language: str | None, model: str, *, english_only: bool = False
+) -> str | None:
     """``language`` as a code Whisper's ``model`` has, or ``None`` to detect it.
 
     Whisper fails every segment in anything else, and the services share one
@@ -1577,6 +1596,13 @@ def _whisper_language(language: str | None, model: str) -> str | None:
     name = model.rstrip("/").rpartition("/")[2].lower()
     if code == "yue" and _WHISPER_WITHOUT_CANTONESE.search(name):
         code = None
+    if english_only and code != "en":
+        logger.warning(
+            "STT: this Whisper model transcribes only English, so the configured "
+            "language is not used. For another language set STT_MODEL or "
+            "[stt.whisper].model to a model without .en in its name."
+        )
+        return None
     if code is None:
         logger.warning(
             "STT: this Whisper model does not have the configured language; "
@@ -1657,7 +1683,8 @@ _log_secrets: set[str] = set()
 
 
 def _mask_log_text(text: str) -> str:
-    for secret in _log_secrets:
+    # Longest first: one can hold another, and what is around that would stay.
+    for secret in sorted(_log_secrets, key=len, reverse=True):
         text = text.replace(secret, "[REDACTED]")
     return text
 
@@ -1725,8 +1752,36 @@ def _keep_out_of_logs(secret: str) -> None:
     pipecat logs connection errors. Before pipecat 1.19 they came from Deepgram's
     SDK, which puts the request headers, API key included, in the error.
     """
-    _log_secrets.add(secret)
+    # repr() doubles a backslash in it, for example.
+    _log_secrets.update((secret, repr(secret)[1:-1]))
     logger.configure(patcher=_mask_log_secrets)
+
+
+def _keep_deepgram_key_out_of_logs(config: OnoatsConfig) -> None:
+    """Mask the key of ``config``, whichever service is chosen."""
+    from onoats.config import looks_like_bearer_token
+
+    key = (config.get_secret("DEEPGRAM_API_KEY") or "").strip()
+    # Anything else in the setting is not a key, and could be a common word.
+    if looks_like_bearer_token(key):
+        _keep_out_of_logs(key)
+
+
+def _keep_proxy_passwords_out_of_logs() -> None:
+    """Mask the user and password of every proxy URL in the environment.
+
+    The error for a malformed one quotes it: websockets whole, urllib only the part
+    before the first ``/``, ``?`` or ``#``, which can end inside a password.
+    """
+    for name, value in os.environ.items():
+        if not name.lower().endswith("_proxy") or "@" not in value:
+            continue
+        address = value.partition("://")[2] or value
+        _keep_out_of_logs(address.rpartition("@")[0] + "@")
+        start = re.split("[/?#]", address, maxsplit=1)[0]
+        # urllib checks, and quotes, only a part that is not plain ASCII.
+        if "@" not in start and not start.isascii():
+            _keep_out_of_logs(start)
 
 
 # Canonical set of STT_SERVICE values dispatched by _create_stt_service below
@@ -1773,6 +1828,13 @@ _DEEPGRAM_WARNINGS: dict[tuple[SttConnectionState, SttConnectionReason | None], 
 }
 
 
+# A colon or semicolon would split the text in the status file's warning grammar.
+_WHISPER_FAILED_WARNING = (
+    "Whisper is not transcribing. What was said since it failed is lost, and it "
+    "tries again with each new line. The run log has the reason"
+)
+
+
 def _connection_event_adapter(
     on_ready: Callable[[], None] | None,
     on_recovering: Callable[[], None] | None,
@@ -1800,16 +1862,172 @@ def _connection_event_adapter(
 def _initial_stt_state(service: str) -> str:
     """The panel's STT state before the service's first connection event.
 
-    ``starting`` promises that an event follows, so it is only for a service that
-    reports its connection: websocket always, Deepgram from pipecat 1.19 on. Read
-    from the version, because the Deepgram module is imported only when it is built.
+    ``starting`` promises that an event follows, which every service keeps except
+    Deepgram before pipecat 1.19.
     """
-    if service == "deepgram":
-        release = re.match(r"(\d+)\.(\d+)", _package_version("pipecat-ai"))
-        reports = release is not None and tuple(map(int, release.groups())) >= (1, 19)
+    if service == "deepgram" and not pipecat_connects_to_deepgram():
+        return "unknown"
+    return "starting"
+
+
+def _deepgram_options(
+    cfg, language: str | None, vocabulary: list[str]
+) -> tuple[str, dict]:
+    """The API key, masked in the logs from here on, and the ``Settings`` arguments."""
+    from onoats.config import looks_like_bearer_token
+
+    api_key = cfg.require_secret(
+        "DEEPGRAM_API_KEY",
+        validate=looks_like_bearer_token,
+        hint="Get one at https://console.deepgram.com",
+    )
+    _keep_out_of_logs(api_key)
+    _keep_proxy_passwords_out_of_logs()
+    return api_key, _deepgram_settings(cfg.stt_model, language, vocabulary)
+
+
+def _whisper_model(cfg) -> tuple[str, bool]:
+    """The model to load, and whether it runs on MLX (Apple Silicon) or the CPU."""
+    name = cfg.stt_model
+    if not _mlx_available():
+        return name or "base", False
+    from pipecat.services.whisper.stt import MLXModel
+
+    key = _MLX_MODEL_MAP.get(name or "large-v3-turbo", "LARGE_V3_TURBO").upper()
+    model = getattr(MLXModel, key, None)
+    if model is None:
+        logger.warning(
+            f"Unknown MLX model name '{name}', falling back to large-v3-turbo"
+        )
+        model = MLXModel.LARGE_V3_TURBO
+    return model.value, True
+
+
+async def check_stt_at_start(
+    cfg, *, on_wait: Callable[[str], None] | None = None
+) -> None:
+    """Refuse a Start whose Deepgram or Whisper could never transcribe a line.
+
+    Called right after the instance lock, before any capture side effect. onoats
+    keeps no audio, so what is said into such a recording is lost. Websocket has its
+    own check (:func:`_preflight_stt_ws`).
+
+    Whisper: its packages must import, and a model that is not downloaded is
+    downloaded first; ``on_wait`` gets a sentence to show meanwhile. Deepgram: only
+    a refusal that no retry can clear stops the Start.
+
+    Raises :class:`SttStartCheckError`.
+    """
+    if cfg.stt_service == "deepgram":
+        from onoats.stt.deepgram_service import refused_at_start
+
+        try:
+            api_key, settings = _deepgram_options(
+                cfg, _resolve_stt_language(cfg), _vocabulary_bias()
+            )
+        except RuntimeError as exc:  # no key, or not one; the text says which
+            logger.error(str(exc))
+            raise SttStartCheckError(str(exc)) from None
+        status = await refused_at_start(
+            api_key=api_key, settings=settings, sample_rate=PIPELINE_SAMPLE_RATE
+        )
+        if status is None:
+            return
+        # Fixed text: the connection error can quote the request.
+        if status == 401:
+            cause = "Deepgram rejected the API key. Check DEEPGRAM_API_KEY"
+        elif status == 403:
+            cause = (
+                f"Deepgram does not allow model {cfg.stt_model!r} with this API key. "
+                "Check the model name and the key's access"
+            )
+        else:
+            cause = (
+                f"Deepgram rejected the request (HTTP {status}). Check the model "
+                f"({cfg.stt_model!r}), the language and the dictionary"
+            )
+        message = f"{cause}."
+    elif cfg.stt_service == "whisper":
+        # A stop must not have to wait for an import that takes long.
+        message = await run_in_own_thread(_whisper_packages_missing)
+        if message is None:
+            message = await _whisper_model_missing(cfg, on_wait)
+        if message is None:
+            return
     else:
-        reports = service == "websocket"
-    return "starting" if reports else "unknown"
+        return
+    # The key can be in the text: pasted into the setting for the model.
+    message = _mask_log_text(f"{message} Recording did not start.")
+    logger.error(message)
+    # No chained cause: a traceback would show the request.
+    raise SttStartCheckError(message) from None
+
+
+def _whisper_packages_missing() -> str | None:
+    """Why the Whisper service cannot be imported, or None if it can.
+
+    pipecat's module is what the service imports, and which packages it needs changed
+    between versions: 1.3 needs neither, 1.19 both on Apple Silicon. So the imports
+    decide, and the lookups name the culprit. Neither loads a model.
+    """
+
+    def installed(module: str) -> bool:
+        if module in sys.modules:
+            return sys.modules[module] is not None
+        return importlib.util.find_spec(module) is not None
+
+    absent = [] if installed("faster_whisper") else ["faster-whisper"]
+    apple = sys.platform == "darwin" and platform.machine() == "arm64"
+    if apple and not installed("mlx_whisper"):
+        absent.append("mlx-whisper")
+    kind = None
+    try:
+        importlib.import_module("pipecat.services.whisper.stt")
+        if not _mlx_available():
+            # pipecat 1.3 imports it only to load the model, and then goes on
+            # without a model if it cannot.
+            importlib.import_module("faster_whisper")
+    except Exception as exc:  # a package that is there but broken, too
+        kind = type(exc).__name__
+    if kind is None:
+        return None
+    if not absent:
+        return (
+            f"Whisper is installed but cannot be loaded ({kind}). Install onoats "
+            "again: `uv tool install --reinstall onoats`, with the extras you use."
+        )
+    packages = " and ".join(absent)
+    extra = "'onoats[macos]'" if "mlx-whisper" in absent else "onoats"
+    checkout = "uv sync --extra macos" if "mlx-whisper" in absent else "uv sync"
+    return (
+        f"Whisper needs {packages}, which is not installed. Install it with "
+        f"`uv tool install --reinstall {extra}` (add any extras you already have), or "
+        f"`{checkout}` in a checkout."
+    )
+
+
+async def _whisper_model_missing(
+    cfg, on_wait: Callable[[str], None] | None
+) -> str | None:
+    """Download the model if it is not here. Why it still is not, or None."""
+    from onoats.stt.whisper_download import WhisperModelError, ensure_whisper_model
+
+    model, mlx = _whisper_model(cfg)
+
+    def _downloading() -> None:
+        note = _mask_log_text(
+            f"Downloading the Whisper model {model} before recording starts. "
+            "This happens once and can take several minutes"
+        )
+        logger.info(note)
+        if on_wait is not None:
+            on_wait(note)
+
+    try:
+        await ensure_whisper_model(model, mlx=mlx, on_download=_downloading)
+    except WhisperModelError as exc:
+        return str(exc)
+    return None
 
 
 async def _create_stt_service(
@@ -1893,8 +2111,8 @@ async def _create_stt_service(
     # used to silently fall through to the whisper branch — fail loud instead.
     if service not in VALID_STT_SERVICES:
         raise RuntimeError(
-            f"Unknown STT_SERVICE {service!r} — valid values: "
-            f"{', '.join(VALID_STT_SERVICES)}"
+            _mask_log_text(f"Unknown STT_SERVICE {service!r} — valid values: ")
+            + ", ".join(VALID_STT_SERVICES)
         )
 
     def _branch_writer(branch: str) -> Callable[[str | None], None]:
@@ -2027,16 +2245,9 @@ async def _create_stt_service(
         return SttServiceResult(service, recovery_holder.get("message"))
 
     if service == "deepgram":
-        from onoats.config import looks_like_bearer_token
         from onoats.stt.deepgram_service import RecorderDeepgramSTTService
 
-        api_key = cfg.require_secret(
-            "DEEPGRAM_API_KEY",
-            validate=looks_like_bearer_token,
-            hint="Get one at https://console.deepgram.com",
-        )
-        _keep_out_of_logs(api_key)
-        dg_settings = _deepgram_settings(model_name, language, vocabulary)
+        api_key, dg_settings = _deepgram_options(cfg, language, vocabulary)
         bias = dg_settings.get("keyterm") or dg_settings.get("keywords") or []
         logger.info(
             f"STT: deepgram (model={model_name}, "
@@ -2087,51 +2298,99 @@ async def _create_stt_service(
 
     # Default: Whisper (MLX on Apple Silicon, CPU otherwise). The MLX import
     # lives inside this branch so the off-mac baseline never imports it.
-    if _mlx_available():
-        from pipecat.services.whisper.stt import MLXModel, WhisperSTTServiceMLX
+    from onoats.stt.whisper_service import (
+        RecorderWhisperSTTService,
+        RecorderWhisperSTTServiceMLX,
+    )
 
+    write_warning = (
+        _branch_writer(_status_mod.stt_branch(branch_instance))
+        if data_dir is not None
+        else None
+    )
+    display = _connection_event_adapter(on_ready, on_recovering, on_failed)
+    last_state: SttConnectionState | None = None
+
+    def _on_whisper_event(event: SttConnectionEvent) -> None:
+        # One event per spoken line: act on a change only.
+        nonlocal last_state
+        if event.state is last_state:
+            return
+        failed = event.state is SttConnectionState.FAILED
+        message = _WHISPER_FAILED_WARNING if failed else None
+        display(replace(event, detail=message))
+        if write_warning is not None:
+            write_warning(message)
+        last_state = event.state
+
+    from onoats.stt.whisper_download import (
+        WhisperModelError,
+        english_only,
+        model_folder,
+    )
+
+    model, mlx = _whisper_model(cfg)
+
+    def find() -> tuple[str, bool]:
+        # The check at Start found it. If it went away since, the load reports it.
+        try:
+            folder = model_folder(model, mlx=mlx) or model
+        except (WhisperModelError, OSError):
+            folder = model
+        # faster-whisper does not load an English-only model for another language.
+        # The models for MLX all know more than one.
+        return folder, not mlx and english_only(folder)
+
+    folder, only_english = await run_in_own_thread(find)
+    language = _whisper_language(language, model, english_only=only_english)
+    if mlx:
         from onoats.stt.whisper_mlx import serialize_mlx_whisper
 
         # Mic and system audio each get a service; MLX cannot decode both at once.
         serialize_mlx_whisper()
 
-        mlx_key = _MLX_MODEL_MAP.get(
-            model_name or "large-v3-turbo", "LARGE_V3_TURBO"
-        ).upper()
-        mlx_model = getattr(MLXModel, mlx_key, None)
-        if mlx_model is None:
-            logger.warning(
-                f"Unknown MLX model name '{model_name}', falling back to large-v3-turbo"
-            )
-            mlx_model = MLXModel.LARGE_V3_TURBO
-        language = _whisper_language(language, mlx_model.value)
         logger.info(
-            f"STT: whisper-mlx (model={mlx_model.name}, device=Apple Silicon, "
+            f"STT: whisper-mlx (model={model}, device=Apple Silicon, "
             f"language={language or 'auto'})"
         )
         # language=None reaches mlx_whisper.transcribe unchanged, which then
         # auto-detects per segment.
         return SttServiceResult(
-            WhisperSTTServiceMLX(
-                settings=WhisperSTTServiceMLX.Settings(
-                    model=mlx_model.value, language=language
-                )
+            RecorderWhisperSTTServiceMLX(
+                settings=RecorderWhisperSTTServiceMLX.Settings(
+                    model=folder, language=language
+                ),
+                on_connection_event=_on_whisper_event,
             )
         )
-    else:
-        from pipecat.services.whisper.stt import WhisperSTTService
+    logger.info(f"STT: whisper-cpu (model={model}, language={language or 'auto'})")
 
-        model = model_name or "base"
-        language = _whisper_language(language, model)
-        logger.info(f"STT: whisper-cpu (model={model}, language={language or 'auto'})")
-        # device/compute_type are WhisperSTTService constructor kwargs, NOT
-        # Settings fields — passing device into Settings raises TypeError.
-        return SttServiceResult(
-            WhisperSTTService(
-                device="cpu",
-                settings=WhisperSTTService.Settings(model=model, language=language),
-            )
+    # device/compute_type are WhisperSTTService constructor kwargs, NOT
+    # Settings fields — passing device into Settings raises TypeError.
+    def load() -> STTService:
+        return RecorderWhisperSTTService(
+            device="cpu",
+            settings=RecorderWhisperSTTService.Settings(
+                model=folder, language=language
+            ),
+            on_connection_event=_on_whisper_event,
         )
+
+    try:
+        # Building it loads the model, which a stop must not have to wait for.
+        service = await run_in_own_thread(load)
+    except RuntimeError:  # CTranslate2, about the model's files
+        raise
+    except Exception as exc:
+        # The type only: a folder without tokenizer.json makes faster-whisper ask
+        # Hugging Face, whose errors can quote a proxy password.
+        raise SttPreflightError(
+            f"The Whisper model could not be loaded ({type(exc).__name__})."
+        ) from None
+    # It is loaded. No status record exists yet to hold a warning.
+    if on_ready is not None:
+        on_ready()
+    return SttServiceResult(service)
 
 
 # ---------------------------------------------------------------------------
@@ -2487,17 +2746,9 @@ _DIARIZATION_INSTALL_HINT = (
 )
 _DIARIZATION_DOWNLOAD_HINT = _diarization_model.DOWNLOAD_HINT
 
-# Repo ids whose config-independent probes (extra installed + weights cached)
-# passed, so the socket-mode double call (supervisor, then ``run_onoats_dual``)
-# skips them. The cfg-dependent backend check is never memoized: config is
-# reloaded between the two calls.
-_diarization_preflight_done: set[str] = set()
-
 
 def _diarization_extra_installed() -> bool:
     """``find_spec`` only: never imports ``mlx_audio`` (no MLX state)."""
-    import importlib.util
-
     try:
         return importlib.util.find_spec("mlx_audio") is not None
     except (ImportError, ValueError):
@@ -2514,9 +2765,7 @@ def _preflight_diarization(cfg) -> None:
     Import-free and non-downloading: ``find_spec`` for the extra plus a local
     cache probe for the weights; no ``mlx_audio`` import, no model held, no
     network. Called right after ``_acquire_instance_lock`` and ONLY when the
-    flag is on. The backend check reads ``cfg`` and runs on every call; the
-    extra + weights probes are memoized on success. The worker does the real
-    model load.
+    flag is on, once per Start. The worker does the real model load.
 
     Raises :class:`DiarizationPreflightError` (an ``SttPreflightError``, so
     callers map it to rc=1) after logging an ERROR with the remedy.
@@ -2534,8 +2783,6 @@ def _preflight_diarization(cfg) -> None:
             "STT_SERVICE=websocket or disable ONOATS_DIARIZATION / "
             "[stt].diarization."
         )
-    if DIARIZATION_REPO_ID in _diarization_preflight_done:
-        return
     # First, so a user on an unrecognised pipecat is not sent off to install the
     # extra and download the weights only to hit this wall. Lazy import: the
     # leaf pulls pipecat in only when the flag is on.
@@ -2560,7 +2807,6 @@ def _preflight_diarization(cfg) -> None:
             f"diarization is enabled but the model weights ({DIARIZATION_REPO_ID}) "
             f"are not downloaded; run: {_DIARIZATION_DOWNLOAD_HINT}"
         )
-    _diarization_preflight_done.add(DIARIZATION_REPO_ID)
 
 
 def _acquire_instance_lock(active_dir: Path) -> None:
@@ -2869,6 +3115,17 @@ def _remove_pid_file(
 # take down a recording, so each wrapper swallows + logs and carries on.
 # ---------------------------------------------------------------------------
 
+# When this process last tried to write a recorder's running record.
+_running_status_tried_at = float("-inf")
+
+
+def recorder_wrote_status_since(floor: float) -> bool:
+    """True once the recorder of the Start that began at ``floor`` has reported.
+
+    Also when that write failed: the recording goes on without a status file then.
+    """
+    return _running_status_tried_at >= floor
+
 
 def _write_status_running(
     data_dir: Path,
@@ -2884,6 +3141,8 @@ def _write_status_running(
     into the fresh record (see ``status.write_running``'s docstring) — the
     live-path equivalent still goes through ``status.set_warning_branch``.
     """
+    global _running_status_tried_at
+    _running_status_tried_at = time.time()
     try:
         result = _status_mod.write_running(
             data_dir,

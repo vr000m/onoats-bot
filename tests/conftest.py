@@ -20,3 +20,17 @@ def _release_instance_lock_after_each():
     from onoats.runtime import _release_instance_lock
 
     _release_instance_lock()
+
+
+@pytest.fixture(autouse=True)
+def _no_stt_check_at_start(monkeypatch):
+    """The check contacts Deepgram or downloads a model; a test must do neither.
+
+    ``tests/test_stt_start_check.py`` puts the real one back.
+    """
+    from onoats import runtime
+
+    async def passed(cfg, *, on_wait=None):
+        return None
+
+    monkeypatch.setattr(runtime, "check_stt_at_start", passed)

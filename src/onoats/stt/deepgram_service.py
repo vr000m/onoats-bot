@@ -25,6 +25,7 @@ from collections.abc import Callable
 
 from loguru import logger
 from pipecat.services.deepgram.stt import DeepgramSTTService
+from websockets import exceptions as _ws_exceptions
 from websockets.protocol import State
 
 from onoats.stt.connection_events import (
@@ -32,6 +33,10 @@ from onoats.stt.connection_events import (
     SttConnectionReason,
     SttConnectionState,
 )
+from onoats.stt.deepgram_models import pipecat_connects_to_deepgram
+
+# websockets before 15, which pipecat allows, has no proxy support.
+_PROXY_ERROR = getattr(_ws_exceptions, "ProxyError", ())
 
 # Pause between rounds of pipecat's own attempts, which back off by 4-10 s each.
 # It also paces a server that accepts each connection and drops it at once.
@@ -39,6 +44,9 @@ RETRY_PAUSE_SEC = 5.0
 
 # How long a new connection must last before it is reported as ready.
 SETTLE_SEC = 1.0
+
+# How long the check at Start waits for Deepgram before recording starts anyway.
+CHECK_TIMEOUT_SEC = 5.0
 
 
 class RecorderDeepgramSTTService(DeepgramSTTService):
@@ -138,3 +146,70 @@ class RecorderDeepgramSTTService(DeepgramSTTService):
             self._quick_failure_tracker.reset()
             # No connection: the loop above starts with a reconnect.
             self._websocket = None
+
+
+class _CheckDeepgramSTTService(DeepgramSTTService):
+    """Opens one connection outside a pipeline and keeps the error."""
+
+    failure: Exception | None = None
+
+    async def push_error(self, error_msg, exception=None, **_kwargs):
+        self.failure = exception
+
+
+async def refused_at_start(
+    *, api_key: str, settings: dict, sample_rate: int
+) -> int | None:
+    """The HTTP status if Deepgram refuses this key or request for good, else None.
+
+    It sends the request the recording will send. None also covers everything that
+    can clear up by itself (no network, no answer in time, no credit, a busy
+    server) and an HTTP proxy that refuses, which is not Deepgram's answer: the
+    recording starts, and its own retries and warning take over.
+    Before pipecat 1.19 nothing is checked, because the SDK owns the connection.
+    """
+    if not pipecat_connects_to_deepgram():
+        return None
+    from pipecat.utils.errors import (
+        classify_http_exception,
+        extract_http_status_code,
+    )
+
+    probe = None
+    try:
+        probe = _CheckDeepgramSTTService(
+            api_key=api_key, settings=DeepgramSTTService.Settings(**settings)
+        )
+        # A pipeline sets this when it starts.
+        probe._sample_rate = sample_rate
+        async with asyncio.timeout(CHECK_TIMEOUT_SEC):
+            await probe._connect_websocket()
+            if probe._websocket is not None:
+                await probe._websocket.close()
+            elif probe.failure is None:  # the base class's method, which does nothing
+                raise AttributeError("_connect_websocket")
+        if isinstance(probe.failure, (AttributeError, TypeError)):
+            raise probe.failure  # pipecat caught it: a renamed name, no answer
+    except TimeoutError:
+        return None
+    except Exception as exc:
+        # A pipecat that renamed a private name used here is no refusal: the
+        # recording starts, and its own retries and warning take over. The type
+        # only, since the text can quote the request.
+        logger.warning(
+            f"Deepgram: the check at Start could not run ({type(exc).__name__}); "
+            "starting the recording anyway"
+        )
+        return None
+    finally:
+        # A close that was cut short (out of time, a Stop) leaves the connection open.
+        transport = getattr(getattr(probe, "_websocket", None), "transport", None)
+        if transport is not None:
+            transport.abort()
+    if (
+        probe.failure is None
+        or isinstance(probe.failure, _PROXY_ERROR)
+        or not classify_http_exception(probe.failure).is_permanent
+    ):
+        return None
+    return extract_http_status_code(probe.failure)

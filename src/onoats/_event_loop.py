@@ -1,13 +1,29 @@
-"""One bounded event-loop owner for recorder process boundaries."""
+"""One bounded event-loop owner for recorder process boundaries.
+
+Also :func:`run_in_own_thread`, for a blocking call that a Stop may abandon, and
+:func:`exit_code_of`, which keeps such a call from delaying the exit of the process.
+"""
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
+import os
+import signal
+import socket
+import sys
+import threading
+import time
 from collections.abc import Awaitable, Callable
 from typing import TypeVar
 
 T = TypeVar("T")
+
+# How long the process waits, at its exit, for calls a Stop left running.
+OWN_CALL_GRACE_SECONDS = 1.0
+_HARD_EXIT = os._exit
+_own_threads: set[threading.Thread] = set()
 
 # Each loop-owned finalizer (``shutdown_asyncgens``, then
 # ``shutdown_default_executor``) gets this budget of its own. It is separate
@@ -71,8 +87,26 @@ def run_bounded_event_loop(
     is never converted into rc=1. Worst-case teardown time before
     ``hard_exit``: ``cancel_timeout + 2 * FINALIZER_TIMEOUT_SECONDS`` (plus the
     duration of any single blocking, non-awaiting step already running).
+
+    A call left behind by :func:`run_in_own_thread` is no stage: it neither delays
+    nor fails this teardown. :func:`exit_code_of` handles it at the end of the
+    process:
+
+    ===========================  ===============================================
+    call when the entrypoint     how the process ends
+    returns (or raises)
+    ===========================  ===============================================
+    none, or it returns within   as without the call: the entrypoint's exit code
+      the grace                  or exception
+    still running                hard exit with that same code (an exception: its
+                                 traceback, then 1), ``OWN_CALL_GRACE_SECONDS``
+                                 later
+    ===========================  ===============================================
     """
     loop = asyncio.new_event_loop()
+    # asyncio looks names up in the default executor. A lookup can take as long as the
+    # network does, and a Stop in that time would fail stage 3.
+    loop.getaddrinfo = _getaddrinfo
     asyncio.set_event_loop(loop)
     result: T | None = None
     failure: tuple[BaseException, object] | None = None
@@ -160,3 +194,109 @@ def _run_finalizer(
     except BaseException:
         return False
     return True
+
+
+async def run_in_own_thread(function: Callable[..., T], *args, **kwargs) -> T:
+    """Call ``function`` in a thread of its own, not the loop's default executor.
+
+    As with ``asyncio.to_thread``, a cancelled wait leaves the call running. The
+    difference is at exit: a call still running in the default executor fails stage 3
+    of :func:`run_bounded_event_loop` (rc 1), so a Stop during a slow model load
+    would read as a failure. The process must end through :func:`exit_code_of`.
+    """
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future = loop.create_future()
+
+    def settle(ok: bool, value) -> None:
+        if future.done():  # the wait was cancelled
+            return
+        if ok:
+            future.set_result(value)
+        else:
+            future.set_exception(value)
+
+    def run() -> None:
+        try:
+            outcome = (True, function(*args, **kwargs))
+        except BaseException as exc:
+            outcome = (False, exc)
+        _own_threads.discard(threading.current_thread())
+        # The loop may have closed meanwhile: nobody waits for the outcome then.
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(settle, *outcome)
+
+    # A daemon, so that a process that does not end through exit_code_of still ends:
+    # the interpreter waits for any other thread.
+    thread = threading.Thread(
+        target=run, name=f"onoats-{getattr(function, '__name__', 'call')}", daemon=True
+    )
+    _own_threads.add(thread)
+    thread.start()
+    return await future
+
+
+async def _getaddrinfo(host, port, *, family=0, type=0, proto=0, flags=0):
+    return await run_in_own_thread(
+        socket.getaddrinfo, host, port, family, type, proto, flags
+    )
+
+
+def exit_code_of(entrypoint: Callable[[], int]) -> int:
+    """``entrypoint()``, for the last call of a process that may record.
+
+    A daemon thread in native code can abort the interpreter's own shutdown: a Stop
+    during an MLX call ended with SIGABRT (rc 134) in 1 of 45 runs. So when a call
+    from :func:`run_in_own_thread` is still running, the process ends here instead,
+    with the exit code it would have had. See the table in
+    :func:`run_bounded_event_loop`. A stop signal in the grace changes nothing: the
+    process is on its way out, and its exit code is known.
+    """
+    failure = None
+    try:
+        code = entrypoint()
+    except Exception as exc:
+        failure, code = exc, 1
+    if _own_threads:
+        with _stop_signals_ignored():
+            if _own_calls_still_run():
+                if failure is not None:
+                    sys.excepthook(type(failure), failure, failure.__traceback__)
+                _flush_output()
+                _HARD_EXIT(code)
+    if failure is not None:
+        raise failure
+    return code
+
+
+@contextlib.contextmanager
+def _stop_signals_ignored():
+    if threading.current_thread() is not threading.main_thread():
+        yield  # only the main thread may set a handler
+        return
+    previous = {
+        sig: signal.signal(sig, signal.SIG_IGN)
+        for sig in (signal.SIGINT, signal.SIGTERM)
+    }
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            # None: a handler that was not set from Python.
+            signal.signal(sig, signal.SIG_DFL if handler is None else handler)
+
+
+def _own_calls_still_run() -> bool:
+    deadline = time.monotonic() + OWN_CALL_GRACE_SECONDS
+    for thread in list(_own_threads):
+        thread.join(max(0.0, deadline - time.monotonic()))
+    return bool(_own_threads)
+
+
+def _flush_output() -> None:
+    from loguru import logger
+
+    logger.complete()
+    for stream in (sys.stdout, sys.stderr):
+        # None without a console; closed, or a pipe whose reader is gone.
+        with contextlib.suppress(AttributeError, OSError, ValueError):
+            stream.flush()

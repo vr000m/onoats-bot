@@ -243,7 +243,7 @@ def test_kickstart_attempted_only_after_handshake_unreachable_exhaustion(monkeyp
     is attempted exactly once."""
     kickstart_calls = []
 
-    async def fake_to_thread(fn, *args, **kwargs):
+    async def fake_own_thread(fn, *args, **kwargs):
         kickstart_calls.append(args)
         return fn(*args, **kwargs)
 
@@ -258,7 +258,7 @@ def test_kickstart_attempted_only_after_handshake_unreachable_exhaustion(monkeyp
         "onoats.stt.launchd.REGISTRY.stamp_cooldown",
         lambda label, **kw: stamped.append(label),
     )
-    monkeypatch.setattr(asyncio, "to_thread", fake_to_thread)
+    monkeypatch.setattr("onoats.stt.launchd.run_in_own_thread", fake_own_thread)
 
     _install_fake_client(
         monkeypatch, connect_raises=lambda: ConnectionRefusedError("refused")
@@ -278,7 +278,7 @@ def test_kickstart_attempted_only_after_handshake_unreachable_exhaustion(monkeyp
 
 def test_cooldown_stamped_before_kickstart_await_not_after(monkeypatch):
     """Review-gauntlet fix: `_kickstart_and_retry` must stamp the cooldown
-    BEFORE `await`ing `asyncio.to_thread(kickstart_stt_server, ...)`, not
+    BEFORE `await`ing `run_in_own_thread(kickstart_stt_server, ...)`, not
     after — matching `WebSocketSTTService._maybe_kickstart`'s ordering. An
     `await` yields control back to the event loop, so stamping first (with
     no `await` between the cooldown check and the stamp) is what closes the
@@ -286,7 +286,7 @@ def test_cooldown_stamped_before_kickstart_await_not_after(monkeypatch):
     same label."""
     events: list[str] = []
 
-    async def fake_to_thread(fn, *args, **kwargs):
+    async def fake_own_thread(fn, *args, **kwargs):
         events.append("kickstart_started")
         return fn(*args, **kwargs)
 
@@ -300,7 +300,7 @@ def test_cooldown_stamped_before_kickstart_await_not_after(monkeypatch):
         "onoats.stt.launchd.REGISTRY.stamp_cooldown",
         lambda label, **kw: events.append("stamped"),
     )
-    monkeypatch.setattr(asyncio, "to_thread", fake_to_thread)
+    monkeypatch.setattr("onoats.stt.launchd.run_in_own_thread", fake_own_thread)
     _install_fake_client(
         monkeypatch, connect_raises=lambda: ConnectionRefusedError("refused")
     )
@@ -527,18 +527,18 @@ def test_on_recovery_not_called_when_no_kickstart_was_needed(monkeypatch):
     assert recovered == []
 
 
-def test_kickstart_call_uses_asyncio_to_thread(monkeypatch):
+def test_kickstart_call_runs_in_a_thread_of_its_own(monkeypatch):
     """Every call site that invokes `kickstart_stt_server` from an async
-    context does so via `await asyncio.to_thread(kickstart_stt_server,
+    context does so via `await run_in_own_thread(kickstart_stt_server,
     label)` — assert the preflight path is no exception."""
-    to_thread_calls = []
-    real_to_thread = asyncio.to_thread
+    calls = []
+    real = launchd.run_in_own_thread
 
-    async def spy_to_thread(fn, *args, **kwargs):
-        to_thread_calls.append((fn, args, kwargs))
-        return await real_to_thread(fn, *args, **kwargs)
+    async def spy(fn, *args, **kwargs):
+        calls.append((fn, args, kwargs))
+        return await real(fn, *args, **kwargs)
 
-    monkeypatch.setattr(asyncio, "to_thread", spy_to_thread)
+    monkeypatch.setattr(launchd, "run_in_own_thread", spy)
     monkeypatch.setattr(
         "onoats.stt.launchd.kickstart_stt_server", lambda label, **kw: True
     )
@@ -560,14 +560,12 @@ def test_kickstart_call_uses_asyncio_to_thread(monkeypatch):
             )
         )
 
-    assert len(to_thread_calls) == 1
-    # First positional arg to asyncio.to_thread must BE kickstart_stt_server
+    assert len(calls) == 1
+    # First positional arg to run_in_own_thread must BE kickstart_stt_server
     # (imported into runtime's module namespace), not a wrapping lambda —
     # otherwise the "kickstart_stt_server" patch target above wouldn't have
     # taken effect for this call.
-    assert to_thread_calls[0][0].__name__ == "kickstart_stt_server" or callable(
-        to_thread_calls[0][0]
-    )
+    assert calls[0][0].__name__ == "kickstart_stt_server" or callable(calls[0][0])
 
 
 # ---------------------------------------------------------------------------
@@ -2320,14 +2318,13 @@ def test_failed_preflight_teardown_does_not_outlast_the_quoted_budget(monkeypatc
     assert elapsed < 2.0, elapsed
 
 
-# --- Diarization preflight (import-free, non-downloading, memoized) ----------
+# --- Diarization preflight (import-free, non-downloading) ----------
 
 
 @pytest.fixture
 def _diar_cfg(monkeypatch):
     from onoats.config import OnoatsConfig
 
-    monkeypatch.setattr(runtime, "_diarization_preflight_done", set())
     return OnoatsConfig(raw={"stt": {"service": "websocket", "diarization": True}})
 
 
@@ -2345,7 +2342,7 @@ def test_diarization_preflight_missing_extra_fails_loud(_diar_cfg, monkeypatch):
 
 def test_diarization_preflight_refuses_unordered_segmented_stt(_diar_cfg, monkeypatch):
     """A pipecat that may reorder segments: refuse before probing the extra/weights
-    (no point sending the user to download gigabytes first), and do not memoize."""
+    (no point sending the user to download gigabytes first)."""
     monkeypatch.setattr(
         "onoats.stt.diarization_timeline.segmented_stt_orders_spans", lambda: False
     )
@@ -2358,7 +2355,6 @@ def test_diarization_preflight_refuses_unordered_segmented_stt(_diar_cfg, monkey
         runtime._preflight_diarization(_diar_cfg)
     msg = str(ei.value)
     assert "pipecat" in msg and "VAD-stop order" in msg
-    assert runtime.DIARIZATION_REPO_ID not in runtime._diarization_preflight_done
 
 
 def test_diarization_preflight_cold_cache_names_download_and_never_downloads(
@@ -2403,7 +2399,7 @@ def test_diarization_weights_probe_requires_both_files(monkeypatch):
     assert runtime._diarization_weights_cached("r/m") is True
 
 
-def test_diarization_preflight_is_memoized_and_import_free(_diar_cfg, monkeypatch):
+def test_diarization_preflight_is_import_free(_diar_cfg, monkeypatch):
     import sys
 
     calls = {"spec": 0, "weights": 0}
@@ -2419,7 +2415,6 @@ def test_diarization_preflight_is_memoized_and_import_free(_diar_cfg, monkeypatc
     monkeypatch.setattr(runtime, "_diarization_extra_installed", _spec)
     monkeypatch.setattr(runtime, "_diarization_weights_cached", _weights)
     runtime._preflight_diarization(_diar_cfg)
-    runtime._preflight_diarization(_diar_cfg)  # socket-mode double call
     assert calls == {"spec": 1, "weights": 1}
     assert "mlx_audio" not in sys.modules
 
@@ -2435,7 +2430,7 @@ def test_diarization_extra_probe_does_not_import(monkeypatch):
 
 # ---------------------------------------------------------------------------
 # Phase 1 (them-channel diarization): `_preflight_diarization` — import-free,
-# non-downloading, memoized. find_spec and the cache probe are monkeypatched so
+# non-downloading. find_spec and the cache probe are monkeypatched so
 # the result is identical in CI (extra absent) and on a dev Mac (extra present).
 # ---------------------------------------------------------------------------
 
@@ -2448,7 +2443,6 @@ def diar_env(monkeypatch):
 
     import huggingface_hub
 
-    runtime._diarization_preflight_done.clear()
     state: dict = {
         "spec_present": True,
         "spec_calls": [],
@@ -2478,7 +2472,6 @@ def diar_env(monkeypatch):
     monkeypatch.setattr(huggingface_hub, "snapshot_download", _no_download)
     state["modules_before"] = "mlx_audio" in sys.modules
     yield state
-    runtime._diarization_preflight_done.clear()
 
 
 def _ws_cfg():
@@ -2539,39 +2532,6 @@ def test_diarization_preflight_hooks_rejects_non_websocket(diar_env):
     cfg = OnoatsConfig(raw={"stt": {"service": "whisper", "diarization": True}})
     with pytest.raises(SttPreflightError, match="websocket"):
         runtime._preflight_diarization(cfg)
-
-
-def test_diarization_preflight_hooks_memoized_second_call_is_noop(diar_env):
-    runtime._preflight_diarization(_ws_cfg())
-    spec_calls, probed = len(diar_env["spec_calls"]), len(diar_env["probed"])
-    assert spec_calls >= 1 and probed >= 1
-    # Second call (socket-mode: supervisor then run_onoats_dual) does no work,
-    # even if the environment has since degraded.
-    diar_env["spec_present"] = False
-    diar_env["cached"] = set()
-    runtime._preflight_diarization(_ws_cfg())
-    assert len(diar_env["spec_calls"]) == spec_calls
-    assert len(diar_env["probed"]) == probed
-
-
-def test_diarization_preflight_memo_does_not_skip_backend_check(diar_env):
-    """M1: the memo covers only the config-independent probes (extra + weights);
-    a later call whose config switched off the websocket backend (socket mode
-    reloads config after the capturer wait) must still fail loud."""
-    from onoats.config import OnoatsConfig
-
-    runtime._preflight_diarization(_ws_cfg())
-    cfg = OnoatsConfig(raw={"stt": {"service": "whisper", "diarization": True}})
-    with pytest.raises(runtime.DiarizationPreflightError, match="websocket"):
-        runtime._preflight_diarization(cfg)
-
-
-def test_diarization_preflight_hooks_failure_is_not_memoized(diar_env):
-    diar_env["cached"] = set()
-    with pytest.raises(SttPreflightError):
-        runtime._preflight_diarization(_ws_cfg())
-    diar_env["cached"] = {"config.json", "model.safetensors"}
-    runtime._preflight_diarization(_ws_cfg())  # recovers once weights exist
 
 
 @pytest.fixture
@@ -2705,7 +2665,7 @@ def test_a_lone_port_is_kept_and_rejected_not_replaced_by_the_default(
     error, not be silently swapped for the default 127.0.0.1:9565."""
     kwargs = runtime._resolve_stt_ws_target({"STT_WS_PORT": "9865"})
     assert kwargs["host"] is None and kwargs["port"] == 9865
-    with pytest.raises(SttPreflightError, match="incomplete endpoint"):
+    with pytest.raises(SttPreflightError, match="incomplete endpoint.*STT_WS_HOST is"):
         asyncio.run(_preflight_stt_ws(kwargs, "tcp:9865"))
 
 
@@ -2728,3 +2688,31 @@ def test_default_socket_env_escape_hatch_beats_the_tcp_default():
     )
     assert kwargs["socket_path"] == os.path.expanduser("~/pipecat-stt/stt.sock")
     assert kwargs["host"] is None and kwargs["port"] is None
+
+
+@pytest.mark.parametrize("port", [None, 1])
+def test_a_login_typed_into_the_host_is_never_shown(port):
+    """Not in the error, which is also saved in the status file, nor in a target."""
+    from onoats.stt.websocket_stt_service import WebSocketSTTService
+
+    kwargs = {"host": "user:SECRET@127.0.0.1", "port": port}
+    with pytest.raises(SttPreflightError) as info:
+        target = runtime._display_target(kwargs)
+        asyncio.run(runtime._preflight_stt_ws(kwargs, target))
+    assert "SECRET" not in str(info.value)
+    assert ("STT_WS_PORT is not set" in str(info.value)) == (port is None)
+    service = object.__new__(WebSocketSTTService)
+    service._connect_kwargs = kwargs
+    assert "SECRET" not in service._endpoint_label()
+
+
+@pytest.mark.parametrize("service", ["websocket", "whisper", "deepgram"])
+def test_a_proxy_password_is_masked_for_every_service(monkeypatch, service):
+    from onoats.config import OnoatsConfig
+
+    monkeypatch.setattr(runtime, "_log_secrets", set())
+    monkeypatch.setenv("https_proxy", "http://my user:SECRET@proxy:1/path")
+    runtime.RecorderSessionConfig.capture(
+        OnoatsConfig(raw={"stt": {"service": service}})
+    )
+    assert "SECRET" not in runtime._mask_log_text("http://my user:SECRET@proxy:1/path")

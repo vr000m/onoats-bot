@@ -93,7 +93,7 @@ def test_entrypoints_pass_the_session_value_to_the_detectors():
 
     from onoats import dual
 
-    dual_src = inspect.getsource(dual.run_onoats_dual)
+    dual_src = inspect.getsource(dual._record_dual)
     single_src = (Path(dual.__file__).parent / "__main__.py").read_text()
     for src in (dual_src, single_src):
         assert "silence_timeout_sec = cfg.silence_timeout_sec" in src
@@ -157,7 +157,7 @@ def test_hint_snapshot_and_entrypoints():
         runtime.RecorderSessionConfig.capture(_hint_cfg(60)).segment_hint_threshold
         == 60.0
     )
-    dual_src = inspect.getsource(dual.run_onoats_dual)
+    dual_src = inspect.getsource(dual._record_dual)
     single_src = (Path(dual.__file__).parent / "__main__.py").read_text()
     for src in (dual_src, single_src):
         assert "segment_hint_threshold=cfg.segment_hint_threshold" in src

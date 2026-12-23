@@ -150,7 +150,7 @@ def test_control_callbacks_and_both_entrypoints_share_force_exit_contract() -> N
     import onoats.dual as dual
 
     for source in (
-        inspect.getsource(single.run_onoats),
-        inspect.getsource(dual.run_onoats_dual),
+        inspect.getsource(single._record_single),
+        inspect.getsource(dual._record_dual),
     ):
         assert "close(force_exit_event=force_exit_event)" in source

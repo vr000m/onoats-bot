@@ -238,8 +238,8 @@ def _configure_stt_interactive(
 def _run_preflight(stt: dict, secrets: dict) -> None:
     """Run the existing STT reachability/preflight (best-effort, non-fatal).
 
-    Only the websocket backend has a real network preflight; whisper/deepgram
-    have no startup handshake. A preflight failure is reported but does not
+    Only the websocket backend is probed here; whisper and deepgram are checked at
+    each Start (``runtime.check_stt_at_start``). A preflight failure is reported but does not
     abort init — the user can fix the endpoint and re-run.
     """
     service = stt.get("service")

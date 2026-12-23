@@ -46,6 +46,7 @@ stale-socket/nonce test below also drives the *real* transport directly.
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import os
 import signal
@@ -70,6 +71,9 @@ from test_socket_audio_transport import (  # noqa: E402
 )
 
 from onoats import cli
+from onoats.start_record import StartRecord
+
+RECORDER_ARGS = argparse.Namespace(live_terminal=False, category=None)
 
 # Bounded ceiling for blocking (subprocess / loop) waits in this suite. The
 # supervisor's own internal timeouts (socket-wait, drain grace) are larger, so
@@ -2307,8 +2311,8 @@ def test_waiting_for_permission_extends_socket_wait_to_success(
     blocks past the BASE socket budget (the pending prompt), then binds and
     streams. The supervisor must extend the wait (instead of declaring
     capturer-start-timeout) and run the session to a clean rc=0 — and the
-    prompt-pending state must have been surfaced in the status file (the fake
-    recorder here writes no status, so the waiting record survives to assert)."""
+    prompt-pending state must have been surfaced in the status file, and gone
+    from it once the prompt was answered."""
     from onoats import status as status_file
 
     data_dir, _ = sup_env
@@ -2329,10 +2333,20 @@ def test_waiting_for_permission_extends_socket_wait_to_success(
     )
 
     state: dict = {"frames_read": 0}
+    waiting = []
+    real_waiting = status_file.write_prestart_waiting
+
+    def _record_waiting(*args, **kwargs):
+        path = real_waiting(*args, **kwargs)
+        waiting.append(status_file.read_status(data_dir))
+        return path
+
+    monkeypatch.setattr(status_file, "write_prestart_waiting", _record_waiting)
 
     async def _fake_run_onoats_dual(
         *, live_terminal=False, locked_category=None, data_dir=None, session_config=None
     ):
+        state["at_recorder_start"] = status_file.read_status(data_dir)
         mic = os.environ["ONOATS_MIC_SOCKET"]
         reader, writer = await asyncio.open_unix_connection(mic)
         try:
@@ -2355,12 +2369,16 @@ def test_waiting_for_permission_extends_socket_wait_to_success(
         "extension did not apply"
     )
     assert state["frames_read"] > 0, "recorder read no frames after the extension"
-    rec = status_file.read_status(data_dir)
-    assert rec is not None and rec.warning is not None
-    assert "permission prompt" in rec.warning, (
+    (rec,) = waiting
+    assert rec.running and "permission prompt" in rec.warning, (
         "the prompt-pending state must be surfaced in the status file while "
         f"the wait is extended; got warning={rec.warning!r}"
     )
+    rec = state["at_recorder_start"]
+    assert rec.running and rec.warning is None, "the note outlived the prompt"
+    # This fake recorder wrote no record of its own to replace the waiting one.
+    rec = status_file.read_status(data_dir)
+    assert (rec.running, rec.exit_reason, rec.supervisor_rc) == (False, "graceful", 0)
 
 
 def test_waiting_for_permission_timeout_names_the_prompt(
@@ -2428,7 +2446,7 @@ async def test_wait_for_sockets_extension_writes_waiting_record(
                 _FakeProc(),
                 (str(sock),),
                 logger,
-                data_dir=data_dir,
+                on_wait=StartRecord(data_dir, audio_source="socket").wait,
                 permission_event=permission_event,
             ),
             timeout=SUP_TIMEOUT,
@@ -2805,7 +2823,7 @@ def test_run_shutdown_uses_bounded_telemetry_stop_before_finalization():
 
     from onoats import dual
 
-    source = inspect.getsource(dual.run_onoats_dual)
+    source = inspect.getsource(dual._record_dual)
     stop_at = source.index("await _stop_telemetry_publisher(")
     finalize_at = source.index("_finalize_shutdown_status(", stop_at)
     assert stop_at < finalize_at
@@ -3572,7 +3590,12 @@ def test_simultaneous_recorder_and_capturer_completion_is_fail_loud(
     logger = Logger()
     rc = asyncio.run(
         cli._run_recorder_with_capturer(
-            [], Capturer(), logger, tmp_path, session_config=object()
+            RECORDER_ARGS,
+            Capturer(),
+            logger,
+            tmp_path,
+            session_config=object(),
+            start_record=StartRecord(tmp_path, audio_source="socket"),
         )
     )
     assert rc == 1
@@ -3604,25 +3627,25 @@ def test_capturer_death_before_write_running_stamps_only_this_starts_record(
         tmp_path, audio_source="socket", note="waiting for the system-audio prompt"
     )
     written = status_file.read_status(tmp_path).start_time
-    floor = written - 5.0 if record_age == "this-start" else written + 5.0
+    before = status_file.read_status(tmp_path)
+    start_record = StartRecord(tmp_path, audio_source="socket")
+    start_record.floor = written + (-5.0 if record_age == "this-start" else 0.001)
     rc = asyncio.run(
         cli._run_recorder_with_capturer(
-            [],
+            RECORDER_ARGS,
             Capturer(),
             logging.getLogger("test"),
             tmp_path,
             session_config=object(),
-            stamp_floor=floor,
+            start_record=start_record,
         )
     )
     after = status_file.read_status(tmp_path)
     assert rc == 1
-    if record_age == "this-start":
-        assert after.running is False
-        assert after.exit_reason == "capturer-crash"
-        assert after.supervisor_rc == 1
-    else:
-        assert after.running is True and after.exit_reason is None
+    assert (after.running, after.exit_reason) == (False, "capturer-crash")
+    assert after.supervisor_rc == 1
+    # An older record is not changed: this Start gets one of its own.
+    assert (after.start_time == before.start_time) == (record_age == "this-start")
 
 
 class _NeverExitingCapturer:
@@ -3651,11 +3674,12 @@ def test_supervisor_passes_the_per_start_snapshot_unconditionally(
     monkeypatch.setattr(runtime, "_graceful_shutdown_requested", False)
     rc = asyncio.run(
         cli._run_recorder_with_capturer(
-            [],
+            RECORDER_ARGS,
             _NeverExitingCapturer(),
             logging.getLogger("test"),
             tmp_path,
             session_config=snapshot,
+            start_record=None,
         )
     )
     assert rc == 0
@@ -3681,10 +3705,11 @@ def test_supervisor_recorder_runner_requires_the_snapshot(
     with pytest.raises(TypeError, match="session_config"):
         asyncio.run(
             cli._run_recorder_with_capturer(
-                [],
+                RECORDER_ARGS,
                 _NeverExitingCapturer(),
                 logging.getLogger("test"),
                 tmp_path,
+                start_record=None,
                 **kwargs,
             )
         )
@@ -3722,11 +3747,12 @@ def test_recorder_that_cannot_take_the_snapshot_fails_loudly(
     with pytest.raises(TypeError, match="session_config"):
         asyncio.run(
             cli._run_recorder_with_capturer(
-                [],
+                RECORDER_ARGS,
                 _NeverExitingCapturer(),
                 logging.getLogger("test"),
                 tmp_path,
                 session_config=object(),
+                start_record=None,
             )
         )
     assert calls == []

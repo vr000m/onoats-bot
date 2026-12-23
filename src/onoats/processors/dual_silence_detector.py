@@ -13,6 +13,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
+from onoats._event_loop import run_in_own_thread
 from onoats.frames import resolve_frame_source
 from onoats.processors.heartbeat_notifier import fire_desktop_notification
 
@@ -255,9 +256,9 @@ class DualSilenceDetector(FrameProcessor):
 
     async def _dispatch_heartbeat(self, message: str) -> None:
         """Call the (synchronous) notifier off the event loop thread."""
-        loop = asyncio.get_running_loop()
         try:
-            await loop.run_in_executor(None, self._heartbeat_notifier, message)
+            # osascript may take 5 s, and a Stop in that time must stay a clean one.
+            await run_in_own_thread(self._heartbeat_notifier, message)
         except Exception as exc:  # noqa: BLE001 — notifier failures must not crash the bot
             logger.error(f"DualSilenceDetector: heartbeat notifier raised: {exc}")
 

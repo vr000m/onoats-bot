@@ -764,7 +764,7 @@ def test_socket_telemetry_uses_the_exact_transcript_buffer_run_id():
     """One recorder-minted token must attest telemetry and every JSONL header."""
     import onoats.dual as dual_mod
 
-    source = inspect.getsource(dual_mod.run_onoats_dual)
+    source = inspect.getsource(dual_mod._record_dual)
     buffer_pos = source.index("TranscriptBuffer(")
     telemetry_pos = source.index("UITelemetryState(")
 
@@ -826,23 +826,24 @@ def test_transcript_storage_uses_the_resolved_session_data_dir(
         ("deepgram", "1.100.0", "starting"),
         ("deepgram", "unreadable", "unknown"),
         ("deepgram", None, "starting" if OWN_WEBSOCKET else "unknown"),
-        ("whisper", "1.3.0", "unknown"),
-        ("whisper", "1.18.0", "unknown"),
-        ("whisper", "1.19.0", "unknown"),
+        ("whisper", "1.3.0", "starting"),
+        ("whisper", "1.18.0", "starting"),
+        ("whisper", "1.19.0", "starting"),
     ],
 )
 def test_stt_row_starts_at_starting_only_if_an_event_will_follow(
     source, service, pipecat, expected, tmp_path, monkeypatch
 ):
     """``pipecat`` None is the installed one. PortAudio runs have no panel row."""
-    from onoats import runtime, ui_telemetry
+    from onoats import ui_telemetry
+    from onoats.stt import deepgram_models
 
     monkeypatch.setenv("AUDIO_SOURCE", source)
     monkeypatch.setenv("ONOATS_DIARIZATION", "0")
     dual_mod, calls = _dual_spies(monkeypatch, tmp_path, preflight_raises=False)
     monkeypatch.setenv("STT_SERVICE", service)
     if pipecat is not None:
-        monkeypatch.setattr(runtime, "_package_version", lambda _name: pipecat)
+        monkeypatch.setattr(deepgram_models, "_package_version", lambda _name: pipecat)
     # The state is set before any service is built: importing one here fails.
     for name in ("onoats.stt.deepgram_service", "pipecat.services.deepgram.stt"):
         monkeypatch.setitem(sys.modules, name, None)

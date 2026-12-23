@@ -88,6 +88,13 @@ name that is not clearly one service's, such as `base` or a custom name, applies
 both. Rerunning `onoats init` replaces the key with the two tables, giving each
 service the model it already uses, so an unclear name is written to both.
 
+A Whisper model that is not on this computer is downloaded before recording starts.
+This can take several minutes, and Onoats stops it after an hour. To stop it earlier,
+press **Cancel** in the menu bar or Ctrl+C in the terminal. If the download fails, no
+recording starts and you see the reason. A CPU model that comes without a
+`tokenizer.json` also needs a small tokenizer file, from `openai/whisper-tiny` or, for
+an English-only model, `openai/whisper-tiny.en`. It is downloaded in the same way.
+
 `onoats init --stt-model` sets the model of the service named by `--stt`, else by
 `STT_SERVICE`, else in the file. It is ignored for the websocket server.
 
@@ -101,16 +108,22 @@ such as `"German"`, but Deepgram does not. Each Deepgram model has its own
 With a name, or a language that the chosen model does not support, Deepgram gets
 English and the run log has a warning. The other way round, `"multi"` on Whisper or
 the websocket server means detection, and local Whisper detects the language, with a
-warning, when it does not have the one you set. For a model onoats does not know, such as a
+warning, when it does not have the one you set. An English-only Whisper model on a CPU,
+such as `base.en`, transcribes English whatever you set, also with a warning. For a model onoats does not know, such as a
 custom one, any language that some Deepgram model supports is sent.
+
+Before it records, onoats connects to Deepgram once. If Deepgram refuses for good,
+because of a wrong key, an unknown model or a request it rejects, no recording starts
+and you see the reason. If Deepgram cannot be reached, the recording starts and
+onoats keeps trying.
 
 If the connection to Deepgram drops, onoats keeps reconnecting for as long as the
 recording runs and shows a warning until it is back. Speech during the outage is
 not transcribed. If your Deepgram account is out of credit, the warning says so;
 onoats keeps trying and reconnects once you add credit. It also keeps trying when
-Deepgram is busy or down. If Deepgram refuses the connection for good, because of a
-wrong key, an unknown model or a request it rejects, onoats stops trying: fix the
-setting, then stop and start the recording. This needs pipecat 1.19 or newer. Older
+Deepgram is busy or down. If Deepgram refuses the connection for good during a
+recording, for example because the key was revoked, onoats stops trying: fix the
+setting, then stop and start the recording. All of this needs pipecat 1.19 or newer. Older
 versions follow their own rule and show no warning while they reconnect: some give up
 after a few failed attempts, and 1.3.0 keeps trying even when the key is wrong.
 

@@ -549,7 +549,6 @@ def test_validate_launchd_label_rejects_trailing_newline():
 def test_diarization_with_non_websocket_backend_fails_loud(monkeypatch):
     from onoats.runtime import DiarizationPreflightError, SttPreflightError
 
-    monkeypatch.setattr(runtime, "_diarization_preflight_done", set())
     # Even with the extra + weights "present", the backend check must refuse.
     monkeypatch.setattr(runtime, "_diarization_extra_installed", lambda: True)
     monkeypatch.setattr(runtime, "_diarization_weights_cached", lambda repo: True)
@@ -562,7 +561,6 @@ def test_diarization_with_non_websocket_backend_fails_loud(monkeypatch):
 
 
 def test_diarization_with_websocket_backend_passes(monkeypatch):
-    monkeypatch.setattr(runtime, "_diarization_preflight_done", set())
     monkeypatch.setattr(runtime, "_diarization_extra_installed", lambda: True)
     monkeypatch.setattr(runtime, "_diarization_weights_cached", lambda repo: True)
     cfg = OnoatsConfig(raw={"stt": {"service": "websocket", "diarization": True}})
@@ -581,7 +579,6 @@ def test_diarization_flag_with_non_websocket_backend_fails_loud(monkeypatch):
 
     import huggingface_hub
 
-    runtime._diarization_preflight_done.clear()
     monkeypatch.setattr(importlib.util, "find_spec", lambda *a, **k: object())
     monkeypatch.setattr(
         huggingface_hub, "try_to_load_from_cache", lambda *a, **k: "/cached/path"
@@ -597,14 +594,12 @@ def test_diarization_flag_with_websocket_backend_passes(monkeypatch):
 
     import huggingface_hub
 
-    runtime._diarization_preflight_done.clear()
     monkeypatch.setattr(importlib.util, "find_spec", lambda *a, **k: object())
     monkeypatch.setattr(
         huggingface_hub, "try_to_load_from_cache", lambda *a, **k: "/cached/path"
     )
     cfg = OnoatsConfig(raw={"stt": {"service": "websocket", "diarization": True}})
     runtime._preflight_diarization(cfg)  # must not raise
-    runtime._diarization_preflight_done.clear()
 
 
 # --- Phase 4: stamp_segment_samples kwarg wiring ----------------------------
@@ -1180,6 +1175,30 @@ def test_cantonese_only_reaches_a_whisper_model_that_has_it(
     assert len(messages) == (sent is None)
 
 
+@pytest.mark.parametrize("english", [False, True])
+@pytest.mark.parametrize("name", ["base.en", "models/my-model"])
+@pytest.mark.parametrize("language", ["en", "English", "de", "pt-BR", "auto"])
+def test_an_english_only_whisper_model_gets_no_other_language(
+    monkeypatch, tmp_path, language, name, english
+):
+    """faster-whisper refuses to load it for another language. Its files decide."""
+    from onoats.stt import whisper_download
+
+    words = ["a", "<|endoftext|>"] if english else ["a", "", "<|endoftext|>"]
+    (tmp_path / "vocabulary.txt").write_text("\n".join(words) + "\n")
+    monkeypatch.setattr(whisper_download, "model_folder", lambda *a, **k: str(tmp_path))
+    got, messages = _build_whisper(
+        monkeypatch, mlx=False, language=language, model=name
+    )
+    code = {"English": "en", "pt-BR": "pt", "auto": None}.get(language, language)
+    refused = english and code not in (None, "en")
+    assert got == (None if refused else code)
+    assert len(messages) == refused
+    assert (
+        not refused or "English" in messages[0] and language not in messages[0].split()
+    )
+
+
 @pytest.fixture(autouse=True)
 def _restore_log_masking(monkeypatch):
     """Building the Deepgram service masks its key process-wide."""
@@ -1400,6 +1419,51 @@ def test_log_masking_never_raises_into_the_log_call(monkeypatch, log):
     assert len(out) == 1 and out[0].startswith("lost")
 
 
+class _Quotes:
+    def __init__(self, text):
+        self.text = text
+
+    def __repr__(self):
+        return f"<{self.text!r}>"
+
+
+@pytest.mark.parametrize("seed", ["0", "1", "2", "3"])
+@pytest.mark.parametrize("order", [1, -1])
+def test_overlapping_secrets_are_masked_whole(seed, order):
+    """The order of a set changes with the hash seed of each process."""
+    import subprocess
+    import sys
+
+    script = f"""
+from onoats import runtime
+secrets = ["user:p\u00e4", "user:p\u00e4/S3C@", "p\u00e4/S3C"][::{order}]
+for secret in secrets:
+    runtime._keep_out_of_logs(secret)
+url = "http://user:p\u00e4/S3C@host:9"
+print(ascii([runtime._mask_log_text(url), runtime._mask_log_value({{"a": [url]}})]))
+"""
+    run = subprocess.run(
+        [sys.executable, "-c", script],
+        env=os.environ | {"PYTHONHASHSEED": seed},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    masked = "http://[REDACTED]host:9"
+    assert run.stdout.strip() == ascii([masked, {"a": [masked]}])
+
+
+def test_a_secret_is_masked_as_repr_writes_it_too():
+    r"""``!r`` of an error doubles each backslash of a password in it."""
+    secret = "user:p\\w\u200b@"
+    runtime._keep_out_of_logs(secret)
+    error = ValueError(f"bad proxy http://{secret}host")
+    for text in (f"{error}", f"{error!r}"):
+        assert runtime._mask_log_text(text).count("[REDACTED]host") == 1
+    masked = runtime._mask_log_value({"error": _Quotes(secret)})
+    assert masked == {"error": "<'[REDACTED]'>"}
+
+
 def test_building_deepgram_twice_does_not_stack_log_masking(monkeypatch):
     from loguru import logger
 
@@ -1501,3 +1565,34 @@ def test_deepgram_vocabulary_is_capped_in_order(model, field, sent_count):
         logger.remove(sink)
     assert len(messages) == 1
     assert f"first {sent_count} of 150" in messages[0]
+
+
+@pytest.mark.parametrize("service", ["whisper", "websocket", "deepgram"])
+def test_a_deepgram_key_pasted_elsewhere_is_never_shown(monkeypatch, service):
+    """Whatever the service: the key is in the settings, so it can be in the wrong one."""
+    from loguru import logger
+
+    from onoats.config import OnoatsConfig
+
+    monkeypatch.setenv("STT_SERVICE", service)
+    monkeypatch.setenv("DEEPGRAM_API_KEY", _DG_KEY + " ")
+    monkeypatch.setenv("STT_MODEL", _DG_KEY)
+    monkeypatch.setenv("STT_WS_URI", f"ws://localhost:1/{_DG_KEY}")
+    # This one is quoted in a warning before the label is built.
+    monkeypatch.setenv("ONOATS_DIARIZATION", _DG_KEY)
+    monkeypatch.setattr("onoats.config._warned_diarization_values", set())
+    monkeypatch.setattr(runtime, "_mlx_available", lambda: True)
+    monkeypatch.setitem(runtime._MLX_MODEL_MAP, _DG_KEY, "not in this pipecat")
+    out: list[str] = []
+    sink = logger.add(lambda m: out.append(str(m)), level=0)
+    try:
+        snapshot = runtime.RecorderSessionConfig.capture(OnoatsConfig(raw={}))
+        out.append(snapshot.display_label)
+        out.append(runtime.stt_banner(snapshot))
+        out.append(runtime.stt_banner(OnoatsConfig(raw={})))
+        if service == "whisper":
+            runtime._whisper_model(snapshot)
+            assert any("Unknown MLX model name" in text for text in out)
+    finally:
+        logger.remove(sink)
+    assert not [text for text in out if _DG_KEY in text]

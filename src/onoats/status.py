@@ -646,6 +646,8 @@ def stt_branch(instance: str | None = None) -> str:
 def sanitize_warning_branch(branch: str) -> str:
     """Make `branch` safe to use as a key in the merged ``warning`` grammar.
 
+    Also what keeps the note of :func:`write_prestart_waiting` out of that grammar.
+
     Both delimiters, one replacement. :func:`format_warning_branch` writes the
     key and :func:`set_warning_branch` looks it up, and they have to agree on
     the *output*, not just on which substrings are illegal — a key sanitized
@@ -735,6 +737,17 @@ def unparsed_warning_text(warning: str | None) -> str | None:
     unparsed = _split_warning_entries(warning)[1]
     text = WARNING_ENTRY_DELIMITER.join(unparsed)
     return text or None
+
+
+def branch_warnings(warning: str | None) -> str | None:
+    """``warning`` without what is not branch grammar, or ``None``."""
+    branches = _parse_warning_branches(warning)
+    return (
+        WARNING_ENTRY_DELIMITER.join(
+            format_warning_branch(b, branches[b]) for b in sorted(branches)
+        )
+        or None
+    )
 
 
 def _is_well_formed_warning(warning: str) -> bool:
@@ -953,10 +966,10 @@ def write_prestart_failure(
     *,
     audio_source: str,
     exit_reason: str,
-    last_error: str,
+    last_error: str | None,
     supervisor_rc: int = 1,
 ) -> Path:
-    """Write a FRESH stopped record for a session that died before the recorder ran.
+    """Write a FRESH stopped record for a session that ended before the recorder ran.
 
     Unlike :func:`write_stopped`, this never preserves an existing record's
     pid/start_time: the recorder never started, so whatever is on disk belongs
@@ -982,14 +995,16 @@ def write_prestart_failure(
 
 
 def write_prestart_waiting(data_dir: Path, *, audio_source: str, note: str) -> Path:
-    """Write a FRESH record for the prompt-pending window before the recorder runs.
+    """Write a FRESH record for a Start that waits before the recorder runs.
 
-    Release-plan Phase 7: the capturer's tap preflight makes the TCC-prompting
-    call before its sockets exist, so a first start can legitimately sit for
-    tens of seconds waiting on the Screen & System Audio Recording dialog. The
-    supervisor calls this (once, when it extends its socket wait) so
-    ``onoats status`` / the menu bar show *why* nothing is recording yet
-    instead of a stale previous-session record.
+    ``onoats status`` / the menu bar then show *why* nothing is recording yet
+    instead of a stale previous-session record. The one caller is
+    ``onoats.start_record.StartRecord.wait``, for two waits: the check of the
+    STT service at Start, when it downloads a Whisper model, and the
+    supervisor's extended socket wait. That one is release-plan Phase 7: the
+    capturer's tap preflight makes the TCC-prompting call before its sockets
+    exist, so a first start can legitimately sit for tens of seconds waiting on
+    the Screen & System Audio Recording dialog.
 
     The record is ``running=True`` with ``note`` in the v2 ``warning`` field —
     the session is genuinely in progress (the supervisor pid is live), just not
@@ -997,7 +1012,8 @@ def write_prestart_waiting(data_dir: Path, *, audio_source: str, note: str) -> P
     :class:`StatusRecord`): the recorder, which owns STT resolution, has not
     started. Every successor overwrites it: the recorder's
     :func:`write_running` builds a fresh record once the prompt is answered,
-    and :func:`write_prestart_failure` replaces it if the wait times out.
+    and :func:`write_prestart_failure` replaces it on every other way out
+    (``onoats.start_record``).
 
     **`note` is deliberately NOT branch-grammar content** — see the module
     docstring's "two entry points ... one is exempt" note. There is no
@@ -1005,10 +1021,11 @@ def write_prestart_waiting(data_dir: Path, *, audio_source: str, note: str) -> P
     pre-recorder sentinel), so there is nothing for :func:`set_warning_branch`
     to merge against and no concurrent-branch clobbering to protect; `note`
     is a plain, full sentence for the human reading ``onoats status``/the
-    menu bar (``cli._PERMISSION_WAIT_NOTE``, its single caller's text), and it
-    must contain neither ``": "`` nor ``"; "``: with one, the parser would read
-    it as a branch entry and ``write_running``'s carry-forward would keep it in
-    the running session's ``warning`` for good. Routing it through
+    menu bar (``cli._PERMISSION_WAIT_NOTE``, or that a model downloads). Both
+    delimiters are taken out of it here, because it can name a folder of the
+    user's: with a ``": "`` in it, the parser would read it as a branch entry and
+    ``write_running``'s carry-forward would keep it in the running session's
+    ``warning`` for good. Routing it through
     :func:`format_warning_branch` would fabricate a branch key for a
     message that has none, changing what ships to the Swift menu bar for no
     behavioral gain. If a branch write lands on this record before its
@@ -1025,7 +1042,7 @@ def write_prestart_waiting(data_dir: Path, *, audio_source: str, note: str) -> P
             audio_source=audio_source,
             stt_label="",
             running=True,
-            warning=note,
+            warning=sanitize_warning_branch(note),
         ),
     )
 
