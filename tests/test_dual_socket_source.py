@@ -49,9 +49,11 @@ from __future__ import annotations
 import asyncio
 import inspect
 import os
+import sys
 from pathlib import Path
 
 import pytest
+from _deepgram import OWN_WEBSOCKET
 from pipecat.frames.frames import TranscriptionFrame
 from pipecat.processors.frame_processor import FrameProcessor
 from pipecat.tests.utils import SleepFrame, run_test
@@ -547,8 +549,6 @@ def test_socket_mode_skips_portaudio_device_enumeration(two_paths, monkeypatch):
     never invoked. Mirrors the Review-Focus "no PortAudio on the socket path"
     criterion. No native binary is required for any of this.
     """
-    import sys
-
     _base, mic, system = two_paths
 
     called = {"select_dual_input_devices": False}
@@ -810,6 +810,57 @@ def test_transcript_storage_uses_the_resolved_session_data_dir(
         asyncio.run(dual_mod.run_onoats_dual(data_dir=selected if explicit else None))
 
     assert captured == [selected]
+
+
+@pytest.mark.parametrize("source", ["portaudio", "socket"])
+@pytest.mark.parametrize(
+    ("service", "pipecat", "expected"),
+    [
+        ("websocket", "1.3.0", "starting"),
+        ("websocket", "1.18.0", "starting"),
+        ("websocket", "1.19.0", "starting"),
+        ("deepgram", "1.3.0", "unknown"),
+        ("deepgram", "1.18.0", "unknown"),
+        ("deepgram", "1.19.0", "starting"),
+        ("deepgram", "1.20.0rc1", "starting"),
+        ("deepgram", "1.100.0", "starting"),
+        ("deepgram", "unreadable", "unknown"),
+        ("deepgram", None, "starting" if OWN_WEBSOCKET else "unknown"),
+        ("whisper", "1.3.0", "unknown"),
+        ("whisper", "1.18.0", "unknown"),
+        ("whisper", "1.19.0", "unknown"),
+    ],
+)
+def test_stt_row_starts_at_starting_only_if_an_event_will_follow(
+    source, service, pipecat, expected, tmp_path, monkeypatch
+):
+    """``pipecat`` None is the installed one. PortAudio runs have no panel row."""
+    from onoats import runtime, ui_telemetry
+
+    monkeypatch.setenv("AUDIO_SOURCE", source)
+    monkeypatch.setenv("ONOATS_DIARIZATION", "0")
+    dual_mod, calls = _dual_spies(monkeypatch, tmp_path, preflight_raises=False)
+    monkeypatch.setenv("STT_SERVICE", service)
+    if pipecat is not None:
+        monkeypatch.setattr(runtime, "_package_version", lambda _name: pipecat)
+    # The state is set before any service is built: importing one here fails.
+    for name in ("onoats.stt.deepgram_service", "pipecat.services.deepgram.stt"):
+        monkeypatch.setitem(sys.modules, name, None)
+    states: list[tuple[str, str]] = []
+
+    class _State(ui_telemetry.UITelemetryState):
+        def set_stt_state(self, branch, state, detail=None):
+            states.append((branch, state))
+            super().set_stt_state(branch, state, detail)
+
+    monkeypatch.setattr(ui_telemetry, "UITelemetryState", _State)
+    with pytest.raises(_Stop):
+        asyncio.run(dual_mod.run_onoats_dual(data_dir=tmp_path / "data"))
+
+    assert source in calls or "select_devices" in calls
+    assert states == (
+        [("me", expected), ("them", expected)] if source == "socket" else []
+    )
 
 
 def _dual_spies(monkeypatch, tmp_path, *, preflight_raises: bool):

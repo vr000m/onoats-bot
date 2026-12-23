@@ -32,6 +32,7 @@ import time
 import traceback
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
+from importlib.metadata import version as _package_version
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, NamedTuple
@@ -1794,6 +1795,21 @@ def _connection_event_adapter(
             on_failed(event.detail or "STT connection failed")
 
     return _adapt
+
+
+def _initial_stt_state(service: str) -> str:
+    """The panel's STT state before the service's first connection event.
+
+    ``starting`` promises that an event follows, so it is only for a service that
+    reports its connection: websocket always, Deepgram from pipecat 1.19 on. Read
+    from the version, because the Deepgram module is imported only when it is built.
+    """
+    if service == "deepgram":
+        release = re.match(r"(\d+)\.(\d+)", _package_version("pipecat-ai"))
+        reports = release is not None and tuple(map(int, release.groups())) >= (1, 19)
+    else:
+        reports = service == "websocket"
+    return "starting" if reports else "unknown"
 
 
 async def _create_stt_service(

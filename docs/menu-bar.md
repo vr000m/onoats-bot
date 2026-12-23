@@ -156,10 +156,13 @@ Audio activity states mean:
 | Unavailable | telemetry is missing, stale, malformed, unsupported, or from another run |
 
 Websocket STT and Deepgram are ready only when both branches report ready.
-While Deepgram is disconnected or out of credit the row shows it as recovering and
+Until its first connection is up, each shows as starting. While Deepgram is
+disconnected, busy or out of credit the row shows it as recovering and
 the panel shows a warning, until a new connection has lasted for a second; if
-Deepgram refuses the connection for another reason it shows as failed. Whisper displays
-**status not reported** because it does not publish a health signal.
+Deepgram refuses the connection for good (a wrong key, an unknown model or a request
+it rejects) it shows as failed. Whisper displays
+**status not reported** because it does not publish a health signal, and so does
+Deepgram with pipecat older than 1.19, unless it gives up.
 
 Telemetry is fail-open. A telemetry or rich-status publication failure never
 stops capture, control, or transcript persistence. The app falls back to the

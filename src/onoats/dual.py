@@ -56,6 +56,7 @@ from onoats.runtime import (  # noqa: E402
     _acquire_instance_lock,
     _build_pid_record,
     _create_stt_service,
+    _initial_stt_state,
     _install_signal_handlers,
     _mark_graceful_shutdown_requested,
     _mark_status_rotation,
@@ -550,7 +551,7 @@ async def run_onoats_dual(
             transcript_buffer.run_id,
             locked_category=locked_category,
         )
-        initial_stt_state = "starting" if cfg.stt_service == "websocket" else "unknown"
+        initial_stt_state = _initial_stt_state(cfg.stt_service)
         telemetry_state.set_stt_state("me", initial_stt_state)
         telemetry_state.set_stt_state("them", initial_stt_state)
 
