@@ -16,6 +16,7 @@ from http import HTTPStatus
 import pytest
 
 from onoats import cli, runtime, status
+from onoats._event_loop import run_in_own_thread
 from onoats.config import OnoatsConfig
 from onoats.stt import whisper_download
 from onoats.stt.whisper_download import WhisperModelError, ensure_whisper_model
@@ -34,6 +35,17 @@ def _real_check(monkeypatch):
     monkeypatch.setattr(runtime, "_vocabulary_bias", lambda: ["onoats"])
 
 
+@pytest.fixture
+def warnings():
+    """What is logged at WARNING and above, as a sink gets it."""
+    from loguru import logger
+
+    lines = []
+    sink = logger.add(lines.append, level="WARNING", format="{message}")
+    yield lines
+    logger.remove(sink)
+
+
 def _config(service, **stt):
     return OnoatsConfig(raw={"stt": {"service": service, **stt}})
 
@@ -41,8 +53,11 @@ def _config(service, **stt):
 # --- Deepgram ---------------------------------------------------------------
 
 
-async def _check_against(monkeypatch, answer):
-    """Run the check against a local server; returns the requests it got."""
+async def _check_against(monkeypatch, answer, check=None):
+    """Run ``check`` (default: the check at Start) against a local server.
+
+    Returns the requests it got.
+    """
     from _deepgram import require_own_websocket
 
     require_own_websocket()
@@ -73,7 +88,7 @@ async def _check_against(monkeypatch, answer):
 
         monkeypatch.setattr(DeepgramSTTService, "__init__", init)
         try:
-            await runtime.check_stt_at_start(_config("deepgram"))
+            await (check or runtime.check_stt_at_start)(_config("deepgram"))
         finally:
             done.set()
             srv.close(close_connections=True)
@@ -138,6 +153,96 @@ def test_a_check_that_cannot_run_does_not_stop_the_start(monkeypatch):
     asyncio.run(runtime.check_stt_at_start(_config("deepgram")))
 
 
+def test_a_renamed_private_name_gives_a_warning(monkeypatch, warnings):
+    """Whether pipecat can be checked is read from its version, not from the name."""
+    from pipecat.services.deepgram.stt import DeepgramSTTService
+
+    async def check(config):
+        for name in ("_query_params", "_connect_websocket"):
+            with monkeypatch.context() as patch:
+                patch.delattr(DeepgramSTTService, name)
+                await runtime.check_stt_at_start(config)
+            assert "the check at Start could not run" in warnings.pop()
+
+    asyncio.run(_check_against(monkeypatch, 401, check))
+
+
+@pytest.mark.parametrize("answer", [None, 403, 407, 502])
+def test_a_proxys_refusal_does_not_stop_the_start(monkeypatch, answer, warnings):
+    """``None`` is a proxy URL that is malformed; websockets quotes it whole."""
+    from _deepgram import require_own_websocket
+
+    require_own_websocket()
+    pytest.importorskip("websockets", minversion="15")
+    from pipecat.services.deepgram.stt import DeepgramSTTService
+
+    real = DeepgramSTTService.__init__
+
+    def init(self, **kwargs):
+        real(self, **kwargs)
+        self._url = "ws://deepgram.invalid/v1/listen"
+
+    monkeypatch.setattr(DeepgramSTTService, "__init__", init)
+    asked = []
+
+    async def refuse(reader, writer):
+        asked.append(await reader.readline())
+        writer.write(f"HTTP/1.1 {answer} No\r\nContent-Length: 0\r\n\r\n".encode())
+        await writer.drain()
+        writer.close()
+
+    async def check():
+        server = await asyncio.start_server(refuse, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        url = f"http://user:PASSWORD@127.0.0.1:{port}"
+        for name in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
+            monkeypatch.setenv(name, url if answer else f"{url}/path")
+        for name in ("no_proxy", "NO_PROXY", "all_proxy", "ALL_PROXY"):
+            monkeypatch.delenv(name, raising=False)
+        async with server:
+            await runtime.check_stt_at_start(_config("deepgram"))
+
+    asyncio.run(check())
+    assert [line.split()[0] for line in asked] == ([b"CONNECT"] if answer else [])
+    assert not [line for line in warnings if "PASSWORD" in line]
+
+
+@pytest.mark.parametrize("answer", [401, 403, 400])
+def test_a_key_pasted_as_the_model_is_never_shown(
+    monkeypatch, tmp_path, capsys, answer, warnings
+):
+    from onoats.start_record import StartRecord
+
+    config = _config("deepgram", deepgram={"model": KEY})
+
+    async def check(_config):
+        await StartRecord(tmp_path, audio_source="socket").check_stt(config)
+
+    with pytest.raises(runtime.SttStartCheckError) as info:
+        asyncio.run(_check_against(monkeypatch, answer, check))
+    shown = [str(info.value), status.read_status(tmp_path).last_error, *warnings]
+    shown += capsys.readouterr()
+    assert len(warnings) >= 1
+    assert not [text for text in shown if KEY in text]
+    snapshot = runtime.RecorderSessionConfig.capture(config)
+    assert KEY not in runtime.stt_banner(snapshot)  # the status record's STT label
+
+
+def test_language_and_vocabulary_are_resolved_once_per_service(monkeypatch):
+    calls = []
+    language, vocabulary = runtime._resolve_stt_language, runtime._vocabulary_bias
+    monkeypatch.setattr(
+        runtime,
+        "_resolve_stt_language",
+        lambda cfg: calls.append("language") or language(cfg),
+    )
+    monkeypatch.setattr(
+        runtime, "_vocabulary_bias", lambda: calls.append("vocabulary") or vocabulary()
+    )
+    asyncio.run(runtime._create_stt_service(config=_config("deepgram")))
+    assert sorted(calls) == ["language", "vocabulary"]
+
+
 def test_a_missing_deepgram_key_stops_the_start(monkeypatch):
     monkeypatch.delenv("DEEPGRAM_API_KEY")
     monkeypatch.setattr(OnoatsConfig, "get_secret", lambda self, name: None)
@@ -145,11 +250,78 @@ def test_a_missing_deepgram_key_stops_the_start(monkeypatch):
         asyncio.run(runtime.check_stt_at_start(_config("deepgram")))
 
 
+# --- Whisper packages --------------------------------------------------------
+
+
+@pytest.mark.parametrize("mlx_missing", [False, True])
+@pytest.mark.parametrize("cpu_missing", [False, True])
+@pytest.mark.parametrize("apple", [False, True])
+@pytest.mark.parametrize("pipecat_needs_them", [False, True])
+def test_a_missing_whisper_package_stops_the_start(
+    monkeypatch, tmp_path, apple, mlx_missing, cpu_missing, pipecat_needs_them
+):
+    """pipecat 1.3 imports without them; 1.19 does not."""
+    name = "pipecat.services.whisper.stt"
+    absent = {"faster_whisper": cpu_missing, "mlx_whisper": mlx_missing}
+    monkeypatch.setattr(sys, "platform", "darwin" if apple else "linux")
+    monkeypatch.setattr(runtime.platform, "machine", lambda: "arm64")
+    for package, gone in absent.items():
+        # None: an import fails, as for a package that is not installed.
+        module = None if gone else types.ModuleType(package)
+        monkeypatch.setitem(sys.modules, package, module)
+    needed = [cpu_missing, apple and mlx_missing]
+    real_import = runtime.importlib.import_module
+
+    def import_module(module, *args):
+        if module != name:
+            return real_import(module, *args)
+        if pipecat_needs_them and any(needed):
+            raise ModuleNotFoundError("Missing module: http://user:SECRET@host")
+        return types.ModuleType(name)
+
+    monkeypatch.setattr(runtime.importlib, "import_module", import_module)
+    monkeypatch.setattr(runtime, "_mlx_available", lambda: apple and not mlx_missing)
+    checked = []
+
+    async def model_is_here(model, *, mlx, on_download):
+        checked.append(model)
+
+    monkeypatch.setattr(whisper_download, "ensure_whisper_model", model_is_here)
+    monkeypatch.setattr(runtime, "_whisper_model", lambda cfg: ("org/model", apple))
+    # Without the package pipecat 1.3 uses the CPU service, which needs its own.
+    refused = (
+        any(needed) if pipecat_needs_them else needed[0] and (needed[1] or not apple)
+    )
+    if not refused:
+        asyncio.run(runtime.check_stt_at_start(_config("whisper")))
+        assert checked == ["org/model"]
+        return
+    with pytest.raises(runtime.SttStartCheckError) as info:
+        asyncio.run(runtime.check_stt_at_start(_config("whisper")))
+    said = str(info.value)
+    assert checked == [] and "SECRET" not in said
+    assert ("faster-whisper" in said) == cpu_missing
+    assert ("mlx-whisper" in said) == ("onoats[macos]" in said) == needed[1]
+    assert "uv tool install" in said and "internet" not in said
+
+
+def test_a_broken_whisper_package_stops_the_start(monkeypatch, needs_whisper):
+    def broken(name, *args):
+        raise OSError("dlopen failed")
+
+    monkeypatch.setattr(runtime.importlib, "import_module", broken)
+    monkeypatch.setattr(runtime.importlib.util, "find_spec", lambda name: object())
+    with pytest.raises(runtime.SttStartCheckError, match="cannot be loaded .OSError"):
+        asyncio.run(runtime.check_stt_at_start(_config("whisper")))
+
+
 # --- Whisper model download --------------------------------------------------
 
 
-def _ensure(monkeypatch, script, *, downloaded=False):
-    monkeypatch.setattr(whisper_download, "_is_downloaded", lambda *a: downloaded)
+def _ensure(monkeypatch, script, *, before=None, after="folder"):
+    """``before`` and ``after`` the download: what is on this computer."""
+    found = iter([before, after])
+    monkeypatch.setattr(whisper_download, "model_folder", lambda *a, **k: next(found))
     monkeypatch.setattr(whisper_download, "_DOWNLOAD_MLX", script)
     notes = []
     coro = ensure_whisper_model(
@@ -159,7 +331,7 @@ def _ensure(monkeypatch, script, *, downloaded=False):
 
 
 def test_a_downloaded_model_starts_no_download(monkeypatch):
-    coro, notes = _ensure(monkeypatch, "raise SystemExit(3)", downloaded=True)
+    coro, notes = _ensure(monkeypatch, "raise SystemExit(3)", before="folder")
     asyncio.run(coro)
     assert notes == []
 
@@ -180,10 +352,131 @@ def test_a_missing_model_is_downloaded(monkeypatch, tmp_path):
     assert "DEEPGRAM_API_KEY" not in env
 
 
-def test_a_failed_download_gives_its_last_line(monkeypatch):
-    coro, _ = _ensure(monkeypatch, "raise ValueError('hub unreachable')")
-    with pytest.raises(WhisperModelError, match="^ValueError: hub unreachable$"):
+@pytest.mark.parametrize(
+    ("error", "says"),
+    [
+        ("RepositoryNotFoundError", "STT_MODEL"),
+        ("GatedRepoError", "HF_TOKEN"),
+        ("HFValidationError", "STT_MODEL"),
+        ("InvalidURL", "HTTPS_PROXY"),
+        ("UnsupportedProtocol", "HF_ENDPOINT"),
+        ("ValueError", "HTTPS_PROXY"),
+        ("LocalEntryNotFoundError", "internet connection"),
+        ("ConnectError", "internet connection"),
+        ("OSError", "disk space"),
+        (None, "exit code 3"),  # ended without a Python error
+    ],
+)
+def test_a_failed_download_says_what_to_do_and_never_quotes_the_error(
+    monkeypatch, error, says
+):
+    script = "raise SystemExit(3)"
+    if error is not None:
+        script = f"raise type({error!r}, (Exception,), {{}})('http://user:SECRET@host')"
+    coro, _ = _ensure(monkeypatch, script)
+    with pytest.raises(WhisperModelError) as info:
         asyncio.run(coro)
+    said = str(info.value)
+    assert says in said and "SECRET" not in said
+    failed = says in ("internet connection", "disk space", "exit code 3")
+    assert ("internet connection" in said) == failed
+
+
+def test_a_model_that_is_still_incomplete_after_the_download_is_refused(monkeypatch):
+    coro, notes = _ensure(monkeypatch, "pass", after=None)
+    with pytest.raises(WhisperModelError, match="still missing after the download"):
+        asyncio.run(coro)
+    assert notes == [1]
+
+
+def _ensure_in_a_new_process(model, mlx, env):
+    """The real check and the real Hugging Face library; returns all it prints."""
+    import subprocess
+
+    script = (
+        "import asyncio, sys\n"
+        "from onoats.stt.whisper_download import *\n"
+        "from onoats.stt.whisper_download import WhisperModelError\n"
+        "try:\n"
+        "    asyncio.run(ensure_whisper_model(sys.argv[1], mlx=sys.argv[2] == '1',"
+        " on_download=lambda: print('downloading')))\n"
+        "    print('passed')\n"
+        "except WhisperModelError as exc: print('refused:', exc)\n"
+    )
+    keep = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
+    run = subprocess.run(
+        [sys.executable, "-c", script, model, "1" if mlx else "0"],
+        env=keep | {"HF_HUB_OFFLINE": "1"} | env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    return run.stdout + run.stderr
+
+
+@pytest.mark.parametrize("mlx", [True, False])
+@pytest.mark.parametrize("complete", [False, True])
+def test_a_partly_downloaded_model_does_not_pass_offline(tmp_path, mlx, complete):
+    """Offline the library returns an incomplete folder and reports no error."""
+    pytest.importorskip("huggingface_hub" if mlx else "faster_whisper")
+    repo = tmp_path / "hub" / "models--org--model"
+    snapshot = repo / "snapshots" / ("a" * 40)
+    snapshot.mkdir(parents=True)
+    (repo / "refs").mkdir()
+    (repo / "refs" / "main").write_text("a" * 40)
+    (snapshot / "config.json").write_text("{}")
+    if complete:
+        for name in ("weights.npz",) if mlx else ("model.bin", "vocabulary.txt"):
+            (snapshot / name).write_text("")
+    said = _ensure_in_a_new_process("org/model", mlx, {"HF_HOME": str(tmp_path)})
+    if complete:
+        assert said == "passed\n"
+    else:
+        assert said.startswith("downloading\nrefused: Files of the Whisper model")
+
+
+@pytest.mark.parametrize("mlx", [True, False])
+@pytest.mark.parametrize(
+    "proxy", ["http://user:S3C/RET@127.0.0.1:9", "foo://user:S3C@127.0.0.1:9"]
+)
+def test_a_malformed_proxy_url_is_not_quoted(tmp_path, mlx, proxy):
+    """httpx says "Invalid port: 'S3C'". Nothing is contacted: the URL is refused."""
+    pytest.importorskip("huggingface_hub" if mlx else "faster_whisper")
+    said = _ensure_in_a_new_process(
+        "org/model",
+        mlx,
+        {"HF_HOME": str(tmp_path), "HF_HUB_OFFLINE": "0"}
+        | dict.fromkeys(("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"), proxy),
+    )
+    assert "refused:" in said and "HTTPS_PROXY" in said
+    assert "S3C" not in said and "internet" not in said
+
+
+@pytest.mark.parametrize("exited", [True, False])
+def test_a_download_that_cannot_be_signalled_is_ignored_only_if_it_exited(
+    monkeypatch, exited
+):
+    """macOS answers EPERM for an exited child that is not reaped yet."""
+    if not hasattr(os, "killpg"):
+        pytest.skip("POSIX process groups")
+
+    class Child:
+        pid = 1
+
+        async def wait(self):
+            if not exited:
+                await asyncio.Event().wait()
+
+    def refuse(pid, sig):
+        raise PermissionError
+
+    monkeypatch.setattr(whisper_download.os, "killpg", refuse)
+    monkeypatch.setattr(whisper_download, "_REAP_SEC", 5 if exited else 0.01)
+    if exited:
+        asyncio.run(whisper_download._kill(Child()))
+    else:
+        with pytest.raises(PermissionError):
+            asyncio.run(whisper_download._kill(Child()))
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
@@ -240,7 +533,7 @@ def test_the_download_ends_when_the_recorder_is_killed(tmp_path):
             "-c",
             "import asyncio, sys\n"
             "from onoats.stt import whisper_download as w\n"
-            "w._is_downloaded = lambda *a: False\n"
+            "w.model_folder = lambda *a, **k: None\n"
             "w._DOWNLOAD_MLX = sys.argv[1]\n"
             "asyncio.run(w.ensure_whisper_model('org/m', mlx=True, "
             "on_download=lambda: None))\n",
@@ -284,10 +577,11 @@ def test_a_cpu_model_not_in_an_older_hubs_cache_is_downloaded(monkeypatch):
     module = types.ModuleType("faster_whisper")
     module.download_model = download_model
     monkeypatch.setitem(sys.modules, "faster_whisper", module)
-    assert whisper_download._is_downloaded("org/model", False) is False
+    assert whisper_download.model_folder("org/model", mlx=False) is None
     error[0] = ValueError("Invalid model size 'huge'")
-    with pytest.raises(ValueError, match="Invalid model size"):
-        whisper_download._is_downloaded("huge", False)
+    with pytest.raises(WhisperModelError, match="STT_MODEL") as info:
+        whisper_download.model_folder("huge", mlx=False)
+    assert "huge" not in str(info.value)  # it can be a secret
 
 
 def test_a_stop_during_a_model_load_still_exits_cleanly():
@@ -301,9 +595,7 @@ def test_a_stop_during_a_model_load_still_exits_cleanly():
     exits = []
 
     async def stop_during_the_call():
-        call = asyncio.ensure_future(
-            whisper_download.run_in_own_thread(release.wait, 30)
-        )
+        call = asyncio.ensure_future(run_in_own_thread(release.wait, 30))
         await asyncio.sleep(0.05)
         call.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -324,7 +616,7 @@ def test_a_stop_during_a_model_load_still_exits_cleanly():
 
 def test_a_call_in_its_own_thread_gives_its_result_or_error():
     async def both():
-        assert await whisper_download.run_in_own_thread(divmod, 7, b=2) == (3, 1)
+        assert await run_in_own_thread(divmod, 7, b=2) == (3, 1)
 
     def divmod(a, *, b):
         return a // b, a % b
@@ -332,24 +624,53 @@ def test_a_call_in_its_own_thread_gives_its_result_or_error():
     asyncio.run(both())
 
     async def fails():
-        await whisper_download.run_in_own_thread(int, "x")
+        await run_in_own_thread(int, "x")
 
     with pytest.raises(ValueError):
         asyncio.run(fails())
 
 
-@pytest.mark.parametrize("weights", ["weights.safetensors", "weights.npz"])
-def test_an_mlx_model_counts_as_downloaded_with_config_and_weights(
-    monkeypatch, weights
+MLX_FILES = ("config.json", "weights.safetensors", "weights.npz")
+CPU_FILES = ("model.bin", "vocabulary.txt", "vocabulary.json", "config.json")
+
+
+@pytest.mark.parametrize("local", [False, True], ids=["cached", "folder"])
+@pytest.mark.parametrize("mlx", [True, False])
+def test_a_model_is_here_only_with_all_the_files_it_needs(
+    monkeypatch, tmp_path, mlx, local
 ):
-    hub = pytest.importorskip("huggingface_hub")
-    have = {"config.json", weights}
-    monkeypatch.setattr(
-        hub, "try_to_load_from_cache", lambda repo, name: "p" if name in have else None
-    )
-    assert whisper_download._is_downloaded("org/model", True)
-    have.remove(weights)
-    assert not whisper_download._is_downloaded("org/model", True)
+    """Every set of files, in the cache and in a folder named in the setting."""
+    from itertools import product
+
+    names = MLX_FILES if mlx else CPU_FILES
+    for n, present in enumerate(product([False, True], repeat=len(names))):
+        folder = tmp_path / str(n)
+        folder.mkdir()
+        have = {name for name, there in zip(names, present, strict=True) if there}
+        for name in have:
+            (folder / name).write_text("")
+        hub = types.ModuleType("huggingface_hub")
+        hub.try_to_load_from_cache = lambda repo, name, folder=folder: (
+            str(folder / name) if (folder / name).exists() else None
+        )
+        faster = types.ModuleType("faster_whisper")
+        faster.download_model = lambda model, local_files_only, folder=folder: str(
+            folder
+        )
+        monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+        monkeypatch.setitem(sys.modules, "faster_whisper", faster)
+        if mlx:
+            complete = "config.json" in have and len(have) > 1
+        else:
+            complete = "model.bin" in have and any("vocab" in name for name in have)
+        model = str(folder) if local else "org/model"
+        if complete:
+            assert whisper_download.model_folder(model, mlx=mlx) == str(folder)
+        elif local:  # a download cannot help
+            with pytest.raises(WhisperModelError, match="complete model"):
+                whisper_download.model_folder(model, mlx=mlx)
+        else:
+            assert whisper_download.model_folder(model, mlx=mlx) is None
 
 
 # --- The supervisor ----------------------------------------------------------
@@ -359,7 +680,7 @@ def test_a_refused_start_never_spawns_the_capturer(monkeypatch, tmp_path):
     async def refuse(model, *, mlx, on_download):
         on_download()
         seen.append(status.read_status(tmp_path))
-        raise WhisperModelError("offline")
+        raise WhisperModelError("The model could not be downloaded.")
 
     seen = []
     spawned = tmp_path / "spawned"
@@ -367,6 +688,7 @@ def test_a_refused_start_never_spawns_the_capturer(monkeypatch, tmp_path):
     capturer.write_text(f"#!/bin/sh\ntouch {spawned}\n")
     capturer.chmod(0o755)
     monkeypatch.setattr(whisper_download, "ensure_whisper_model", refuse)
+    monkeypatch.setattr(runtime, "_whisper_packages_missing", lambda: None)
     monkeypatch.setattr(cli, "_resolve_data_dir", lambda: tmp_path)
     monkeypatch.setenv("ONOATS_CAPTURER_BIN", str(capturer))
     monkeypatch.setenv("AUDIO_SOURCE", "socket")
@@ -393,6 +715,7 @@ def test_stopping_a_download_leaves_a_clean_stopped_record(monkeypatch, tmp_path
             await asyncio.Event().wait()
 
         monkeypatch.setattr(whisper_download, "ensure_whisper_model", hang)
+        monkeypatch.setattr(runtime, "_whisper_packages_missing", lambda: None)
         run = asyncio.create_task(
             cli._supervise_socket_session_inner([], config=_config("whisper"))
         )
@@ -470,6 +793,46 @@ def _warning(data_dir):
 @pytest.fixture
 def needs_whisper():
     pytest.importorskip("faster_whisper")
+
+
+@pytest.mark.parametrize("mlx", [True, False])
+def test_whisper_loads_from_the_folder_that_was_checked(
+    monkeypatch, tmp_path, needs_whisper, mlx
+):
+    """Given a name, the packages contact Hugging Face at every load."""
+    from pipecat.services.whisper.stt import WhisperSTTService
+
+    monkeypatch.setattr(WhisperSTTService, "_load", lambda self: None)
+    monkeypatch.setattr(runtime, "_whisper_model", lambda cfg: ("org/model", mlx))
+    monkeypatch.setattr(whisper_download, "model_folder", lambda *a, **k: "/folder")
+    service = asyncio.run(
+        runtime._create_stt_service(config=_config("whisper"))
+    ).service
+    assert service._settings.model == "/folder"
+
+
+@pytest.mark.parametrize("own", [True, False])
+def test_a_failed_cpu_load_quotes_only_the_models_own_errors(
+    monkeypatch, needs_whisper, own
+):
+    from pipecat.services.whisper.stt import WhisperSTTService
+
+    error = RuntimeError("Unable to open file 'model.bin'") if own else None
+
+    def load(self):
+        raise error or LookupError("Invalid port: 'S3C'")
+
+    monkeypatch.setattr(WhisperSTTService, "_load", load)
+    monkeypatch.setattr(runtime, "_whisper_model", lambda cfg: ("org/model", False))
+    monkeypatch.setattr(whisper_download, "model_folder", lambda *a, **k: "/folder")
+    with pytest.raises(RuntimeError) as info:
+        asyncio.run(runtime._create_stt_service(config=_config("whisper")))
+    if own:
+        assert info.value is error
+    else:
+        assert isinstance(info.value, runtime.SttPreflightError)
+        assert "LookupError" in str(info.value) and "S3C" not in str(info.value)
+        assert info.value.__suppress_context__
 
 
 def test_whisper_shows_failed_until_a_line_works(monkeypatch, tmp_path, needs_whisper):

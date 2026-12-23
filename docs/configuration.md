@@ -104,13 +104,18 @@ the websocket server means detection, and local Whisper detects the language, wi
 warning, when it does not have the one you set. For a model onoats does not know, such as a
 custom one, any language that some Deepgram model supports is sent.
 
+Before it records, onoats connects to Deepgram once. If Deepgram refuses for good,
+because of a wrong key, an unknown model or a request it rejects, no recording starts
+and you see the reason. If Deepgram cannot be reached, the recording starts and
+onoats keeps trying.
+
 If the connection to Deepgram drops, onoats keeps reconnecting for as long as the
 recording runs and shows a warning until it is back. Speech during the outage is
 not transcribed. If your Deepgram account is out of credit, the warning says so;
 onoats keeps trying and reconnects once you add credit. It also keeps trying when
-Deepgram is busy or down. If Deepgram refuses the connection for good, because of a
-wrong key, an unknown model or a request it rejects, onoats stops trying: fix the
-setting, then stop and start the recording. This needs pipecat 1.19 or newer. Older
+Deepgram is busy or down. If Deepgram refuses the connection for good during a
+recording, for example because the key was revoked, onoats stops trying: fix the
+setting, then stop and start the recording. All of this needs pipecat 1.19 or newer. Older
 versions follow their own rule and show no warning while they reconnect: some give up
 after a few failed attempts, and 1.3.0 keeps trying even when the key is wrong.
 

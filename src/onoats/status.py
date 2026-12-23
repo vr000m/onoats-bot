@@ -997,7 +997,8 @@ def write_prestart_waiting(data_dir: Path, *, audio_source: str, note: str) -> P
     :class:`StatusRecord`): the recorder, which owns STT resolution, has not
     started. Every successor overwrites it: the recorder's
     :func:`write_running` builds a fresh record once the prompt is answered,
-    and :func:`write_prestart_failure` replaces it if the wait times out.
+    and :func:`write_prestart_failure` replaces it on every other way out
+    (``onoats.start_record``).
 
     **`note` is deliberately NOT branch-grammar content** — see the module
     docstring's "two entry points ... one is exempt" note. There is no
@@ -1005,7 +1006,7 @@ def write_prestart_waiting(data_dir: Path, *, audio_source: str, note: str) -> P
     pre-recorder sentinel), so there is nothing for :func:`set_warning_branch`
     to merge against and no concurrent-branch clobbering to protect; `note`
     is a plain, full sentence for the human reading ``onoats status``/the
-    menu bar (``cli._PERMISSION_WAIT_NOTE``, its single caller's text), and it
+    menu bar (``cli._PERMISSION_WAIT_NOTE``, or that a model downloads), and it
     must contain neither ``": "`` nor ``"; "``: with one, the parser would read
     it as a branch entry and ``write_running``'s carry-forward would keep it in
     the running session's ``warning`` for good. Routing it through

@@ -8,34 +8,43 @@ read, and audio spoken meanwhile is captured and waits.
 The download runs in a child process because nothing can stop one in a thread:
 Stop would wait for it, or end in a forced exit that reads as a failure.
 
-A leaf: no ``onoats`` imports. The Whisper packages are imported only when called.
+No error text of the download is shown or logged, only the type of the error: with a
+malformed proxy or endpoint URL the text can hold part of a password.
+
+The Whisper packages are imported only when called.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import glob
 import os
+import re
 import signal
 import sys
-import threading
 from collections.abc import Callable
-from typing import TypeVar
 
-_T = TypeVar("_T")
+from onoats._event_loop import run_in_own_thread
 
 # The child has its own session, so a signal that ends this process before its
 # cleanup can run (SIGTERM or SIGHUP before a recorder installs its handlers,
 # SIGKILL) never reaches it. It ends itself once its parent is gone. argv[2] is
-# the parent's pid.
-_WATCH_PARENT = (
+# the parent's pid. Of an error it reports only the type (see above).
+_ERROR_MARK = "onoats-download-error "
+_CHILD_SETUP = (
     "import os, sys, threading, time\n"
     "def _watch_parent(parent=int(sys.argv[2])):\n"
     "    while os.getppid() == parent:\n"
     "        time.sleep(0.5)\n"
     "    os._exit(1)\n"
     "threading.Thread(target=_watch_parent, daemon=True).start()\n"
+    "sys.excepthook = lambda kind, *_: print("
+    f"'\\n{_ERROR_MARK}' + kind.__name__, file=sys.stderr)\n"
 )
+
+# How long an exited child may take to be reaped.
+_REAP_SEC = 5.0
 
 _DOWNLOAD_MLX = (
     "import sys; from huggingface_hub import snapshot_download; "
@@ -71,8 +80,35 @@ _ENV_NAMES = frozenset(
 )
 
 
+_CHECK_NAME = "Check STT_MODEL and [stt.whisper].model."
+
+# What the user can do about an error of the download, by its type. First
+# huggingface_hub's names, then those its HTTP library (httpx, before 1.0 requests)
+# has for a malformed address (ValueError: an unknown scheme) or for a SOCKS proxy
+# without the package it needs (ImportError).
+_NOT_A_MODEL = frozenset(
+    {
+        "GatedRepoError",
+        "HFValidationError",
+        "RepositoryNotFoundError",
+        "RevisionNotFoundError",
+    }
+)
+_BAD_ADDRESS = frozenset(
+    {
+        "ImportError",
+        "InvalidProxyURL",
+        "InvalidSchema",
+        "InvalidURL",
+        "MissingSchema",
+        "UnsupportedProtocol",
+        "ValueError",
+    }
+)
+
+
 class WhisperModelError(RuntimeError):
-    """The model could not be downloaded; the cause is ``str(self)``."""
+    """The model cannot be used; ``str(self)`` says why and what to do."""
 
 
 def _download_env() -> dict[str, str]:
@@ -85,67 +121,56 @@ def _download_env() -> dict[str, str]:
     return env
 
 
-def _is_downloaded(model: str, mlx: bool) -> bool:
+def _has_model_files(folder: str, mlx: bool) -> bool:
+    """Whether ``folder`` has the files without which the model cannot load."""
+
+    def has(name: str) -> bool:
+        return os.path.isfile(os.path.join(folder, name))
+
+    if mlx:
+        return has("config.json") and (has("weights.safetensors") or has("weights.npz"))
+    vocabulary = glob.glob(os.path.join(glob.escape(folder), "vocabulary.*"))
+    return has("model.bin") and any(map(os.path.isfile, vocabulary))
+
+
+def model_folder(model: str, *, mlx: bool) -> str | None:
+    """The folder on this computer that holds all of ``model``, or None.
+
+    A download that was stopped leaves a folder with some of the files. A recorder
+    loads the model from this folder: given a name, the Whisper packages contact
+    Hugging Face at every load, even for a model that is here.
+
+    Raises :class:`WhisperModelError` if a download cannot help.
+    """
     if os.path.isdir(model):
-        return True
+        if not _has_model_files(model, mlx):
+            raise WhisperModelError(
+                "The configured Whisper model folder does not hold a complete "
+                f"model. {_CHECK_NAME}"
+            )
+        return model
     if mlx:
         from huggingface_hub import try_to_load_from_cache
 
-        def cached(name: str) -> bool:
-            return isinstance(try_to_load_from_cache(model, name), str)
+        config = try_to_load_from_cache(model, "config.json")
+        folder = os.path.dirname(config) if isinstance(config, str) else None
+    else:
+        from faster_whisper import download_model
 
-        # What mlx_whisper.load_models reads.
-        return cached("config.json") and (
-            cached("weights.safetensors") or cached("weights.npz")
-        )
-    from faster_whisper import download_model
-
-    try:
-        path = download_model(model, local_files_only=True)
-    except FileNotFoundError:
-        # Not in the cache. Before huggingface_hub 1.0 this error is also a
-        # ValueError, so it must be caught first.
-        return False
-    except ValueError:
-        raise  # not a model name: a download cannot fix it
-    except Exception:
-        return False
-    return os.path.isfile(os.path.join(path, "model.bin"))
-
-
-async def run_in_own_thread(function: Callable[..., _T], *args, **kwargs) -> _T:
-    """Call ``function`` in a thread of its own, not the loop's default executor.
-
-    As with ``asyncio.to_thread``, a cancelled wait leaves the call running. The
-    difference is at exit: the recorders' bounded loop teardown gives the default
-    executor one second and reads a call still running there as a failed cleanup
-    (rc 1), so a Stop just after Start would read as a failure. This thread is not
-    a daemon: the process exits once the call returns, with its own exit code.
-    """
-    loop = asyncio.get_running_loop()
-    future: asyncio.Future = loop.create_future()
-
-    def settle(ok: bool, value) -> None:
-        if future.done():  # the wait was cancelled
-            return
-        if ok:
-            future.set_result(value)
-        else:
-            future.set_exception(value)
-
-    def run() -> None:
         try:
-            outcome = (True, function(*args, **kwargs))
-        except BaseException as exc:
-            outcome = (False, exc)
-        # The loop may have closed meanwhile: nobody waits for the outcome then.
-        with contextlib.suppress(RuntimeError):
-            loop.call_soon_threadsafe(settle, *outcome)
-
-    threading.Thread(
-        target=run, name=f"onoats-{getattr(function, '__name__', 'call')}"
-    ).start()
-    return await future
+            folder = download_model(model, local_files_only=True)
+        except FileNotFoundError:
+            # Not in the cache. Before huggingface_hub 1.0 this error is also a
+            # ValueError, so it must be caught first.
+            return None
+        except ValueError:
+            # Not the name: it can be a secret pasted into the wrong setting.
+            raise WhisperModelError(
+                f"There is no Whisper model with the configured name. {_CHECK_NAME}"
+            ) from None
+    if folder is None or not _has_model_files(folder, mlx):
+        return None
+    return folder
 
 
 async def _download(model: str, mlx: bool) -> None:
@@ -153,7 +178,7 @@ async def _download(model: str, mlx: bool) -> None:
         sys.executable,
         "-I",
         "-c",
-        _WATCH_PARENT + (_DOWNLOAD_MLX if mlx else _DOWNLOAD_CPU),
+        _CHILD_SETUP + (_DOWNLOAD_MLX if mlx else _DOWNLOAD_CPU),
         model,
         str(os.getpid()),
         stdin=asyncio.subprocess.DEVNULL,
@@ -167,20 +192,56 @@ async def _download(model: str, mlx: bool) -> None:
         _, err = await child.communicate()
     finally:
         if child.returncode is None:
-            # Not reaped yet as far as this loop knows. The child watcher can
-            # have reaped an exiting child before it tells the loop, and then
-            # nothing is left to signal: that must not replace a cancellation.
-            with contextlib.suppress(ProcessLookupError):
-                if hasattr(os, "killpg"):
-                    os.killpg(child.pid, signal.SIGKILL)
-                else:
-                    child.kill()
-            await child.wait()
+            await _kill(child)
     if child.returncode:
-        lines = err.decode(errors="replace").strip().splitlines()
+        names = re.findall(rf"^{_ERROR_MARK}(\w+)$", err.decode(errors="replace"), re.M)
         raise WhisperModelError(
-            lines[-1] if lines else f"download exited with {child.returncode}"
+            _download_failure(
+                model, names[-1] if names else f"exit code {child.returncode}"
+            )
         )
+
+
+async def _kill(child: asyncio.subprocess.Process) -> None:
+    """End the child and its helpers, and wait until it is reaped.
+
+    The loop can learn late that the child has exited, and then there is nothing
+    left to signal. That must not replace the cancellation that led here.
+    """
+    try:
+        if hasattr(os, "killpg"):
+            os.killpg(child.pid, signal.SIGKILL)
+        else:
+            child.kill()
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        # macOS says this of an exited child that is not reaped yet, which is about
+        # to be. A child that stays is alive, and that is an error.
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(child.wait(), _REAP_SEC)
+            return
+        raise
+    await child.wait()
+
+
+def _download_failure(model: str, kind: str) -> str:
+    if kind in _NOT_A_MODEL:
+        return (
+            f"Hugging Face has no model with the configured name, or it needs a "
+            f"token (HF_TOKEN). {_CHECK_NAME}"
+        )
+    if kind in _BAD_ADDRESS:
+        return (
+            f"The Whisper model {model} could not be downloaded, because the proxy "
+            "or Hugging Face address cannot be used. Check HTTPS_PROXY, "
+            "HTTP_PROXY, ALL_PROXY and HF_ENDPOINT."
+        )
+    return (
+        f"The Whisper model {model} is not on this computer and could not be "
+        f"downloaded ({kind}). Check the internet connection and the free disk space, "
+        "and start again."
+    )
 
 
 async def ensure_whisper_model(
@@ -191,10 +252,20 @@ async def ensure_whisper_model(
     ``on_download`` is called before a download, which can take minutes.
     """
     try:
-        if not await run_in_own_thread(_is_downloaded, model, mlx):
-            on_download()
-            await _download(model, mlx)
+        if await run_in_own_thread(model_folder, model, mlx=mlx):
+            return
+        on_download()
+        await _download(model, mlx)
+        # Offline, huggingface_hub returns an incomplete folder without an error.
+        if await run_in_own_thread(model_folder, model, mlx=mlx):
+            return
     except WhisperModelError:
         raise
     except Exception as exc:
-        raise WhisperModelError(f"{type(exc).__name__}: {exc}") from exc
+        kind = type(exc).__name__
+        raise WhisperModelError(_download_failure(model, kind)) from None
+    raise WhisperModelError(
+        f"Files of the Whisper model {model} are still missing after the download. "
+        "Check the internet connection and start again. If it is up, this is not a "
+        f"model that Whisper can load here. {_CHECK_NAME}"
+    )

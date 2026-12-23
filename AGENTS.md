@@ -281,6 +281,16 @@ GitHub renders a newline inside a release body as a line break. So new entries:
   The recorder's `session_floor` (device apply) is later and deliberately
   separate. Pinned by `tests/test_socket_supervisor.py`
   (`capturer_death_before_write_running`) and `tests/test_status_file.py`.
+- **A waiting record never outlives its Start.** `onoats.start_record` owns the status
+  from a Start's first waiting record (a model download, the permission prompt) to the
+  recorder's own: the note goes when the wait is over, and every other way out leaves a
+  stopped record. `StartRecord.settle` reads the file back and replaces only this
+  Start's waiting record (own pid, not older than `floor`, empty STT label), so it never
+  overwrites a more specific stamp. The supervisor settles last in its `finally`, when it
+  knows whether teardown worked. `dual` and `bot-single` use `run_checked_recorder`, which
+  also owns SIGINT/SIGTERM during the check and hands them back without losing one.
+  Between that and the recorder's own handlers a direct recorder has the default signal
+  behaviour, as before. Pinned by `tests/test_start_record.py`.
 - `onoats flush` and `onoats stop` share `cli._send_generation_bound_command`, so
   argument checks, generation verification and stale-pid cleanup cannot drift.
 - Shared recorder arg handling lives in `dual._apply_recorder_args` — both
@@ -345,6 +355,16 @@ Load-bearing invariants (pinned by `tests/test_cli.py`):
   async-generator shutdown can starve the executor; a clean run is never turned
   into rc=1. Worst case to `hard_exit`: grace + 2 × finalizer budget. The
   contract table is the function docstring; `tests/test_event_loop.py` pins it.
+- **A blocking call left running does not hold the process.** A call that a Stop may
+  abandon (an MLX model load, a cache lookup) runs through
+  `_event_loop.run_in_own_thread`, and every process that may record ends through
+  `_event_loop.exit_code_of`: the `onoats` command for `bot` and `bot-single`, and the
+  two `if __name__ == "__main__"` blocks. If such a call is still running it waits
+  `OWN_CALL_GRACE_SECONDS`, flushes the logs and ends the process with the code it
+  already had. Do not use a plain daemon thread instead: a daemon in MLX aborted the
+  interpreter's own shutdown (rc 134) in 1 of 45 stops. Nor a non-daemon one: Python
+  waits for it, and the app gives up on Quit after 15 s. Pinned by
+  `tests/test_start_record.py`.
 
 Single-instance + pid-file ownership (`runtime.py`, pinned by
 `tests/test_status_file.py` + `tests/test_socket_supervisor.py`):
@@ -542,7 +562,8 @@ which would hand the abandoned task more turns — and the process hard-exits.
   `detail` is display text, never a key. Only ready clears a warning. `bot-single`
   writes its warnings to the plain `stt` branch, once its own status record is on
   disk. The panel's STT row begins at "starting" only for a service that reports its
-  connection (`runtime._initial_stt_state`: websocket, and Deepgram from 1.19 on);
+  connection (`runtime._initial_stt_state`: websocket, and Deepgram from 1.19 on, which
+  `deepgram_models.pipecat_connects_to_deepgram` decides from the version);
   otherwise no event would ever end it. `tests/test_dual_socket_source.py` pins that.
   Before 1.19 the overrides are never called: 1.3.0 retries for ever, even a
   refused key, and reports nothing; 1.18.0 gives up after three failures in a row or a
@@ -554,11 +575,19 @@ which would hand the abandoned task more turns — and the process hard-exits.
   capturer, in `run_onoats_dual` when no supervisor passed a session config, and in
   `bot-single`. Deepgram: only a refusal pipecat classes as permanent stops the Start;
   an outage, no credit or a check that cannot run (a renamed pipecat private name)
-  starts the recording, whose own retries and warning take over.
-  Whisper: only that the model is downloaded. Do not load it there: a cold 1.6 GB model
+  starts the recording, whose own retries and warning take over. An error from an HTTP
+  proxy is not Deepgram's answer and never stops it. The message goes through
+  `_mask_log_text`, because the key can be pasted as the model name.
+  Whisper: only that its packages import and that the model's required files are here,
+  looked for again after a download, because huggingface_hub offline returns a partial
+  folder without an error. The service then loads that folder, not the model name: given
+  a name, `mlx_whisper` contacts Hugging Face at every load. No error text from the
+  download is shown, only its type, since it can hold part of a proxy password.
+  Do not load the model there: a cold 1.6 GB model
   took 21 s once, and speech in that time would not be captured, whereas segments wait
   for `RecorderWhisperSTTServiceMLX`'s load. The download is a child process so that Stop
-  can kill it. Pinned by `tests/test_stt_start_check.py`.
+  can kill it. Pinned by `tests/test_stt_start_check.py`; what the status file says
+  meanwhile is `onoats.start_record`'s (see "A waiting record never outlives its Start").
 - **The Deepgram key is masked in every log sink.** pipecat logs connection
   errors. Before pipecat 1.19 they came from the Deepgram SDK, which puts the
   request headers, key included, in them. 1.19 connects without the SDK, but the
@@ -582,7 +611,11 @@ which would hand the abandoned task more turns — and the process hard-exits.
   malformed epochs and changed commands/epochs invalidate the entry. An owned
   process exit is clean only at status `0`; a requested Stop never masks a
   non-zero exit, and status diagnostics are accepted only from the matching
-  generation, spawn floor, and active data directory.
+  generation, spawn floor, and active data directory. A child that exits before it
+  published a PID has no generation: its stopped record is accepted when it has the
+  child's PID and is not older than the spawn, for display only, and never admits
+  automatic recovery (`testExitDiagnosticIdentityStateSpace`). While such a child waits
+  for something it named, the panel offers Cancel (`RecorderModel.canCancelStart`).
 - **The menu bar never calls CoreAudio on the main actor.** Every CoreAudio
   read there is a round trip to `coreaudiod` and can stall for seconds.
   `AudioDeviceMonitor` (in `AudioDevices.swift`) owns the device snapshot: one
@@ -1166,7 +1199,8 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
 workflow runs Monday and Thursday, on manual dispatch, and on PRs touching the
 probe, `pyproject.toml`, `runtime.py`, `deepgram_service.py`,
 `websocket_stt_service.py`, `whisper_mlx.py`, `whisper_service.py` or their tests
-(`test_stt_config_wiring.py` for `runtime.py`, `test_deepgram_reconnect.py`,
+(`test_stt_config_wiring.py` and `test_stt_start_check.py` for `runtime.py`,
+`test_deepgram_reconnect.py`,
 `test_bot_single_warnings.py` and `_deepgram.py` for `deepgram_service.py`), and
 on PRs touching the workflow itself:
 `uv sync --upgrade-package pipecat-ai`, a named probe step, then the full
@@ -1257,7 +1291,9 @@ its scope; this list is a pointer, not the contract itself.
   imports; the legacy socket path and default host/port are parameters, and
   `stt_server` is imported lazily inside `select_endpoint`.
 - `src/onoats/stt/deepgram_models.py` — Deepgram's published model names and each
-  one's languages, shared by `config` (whose model a name is) and `runtime`.
+  one's languages, shared by `config` (whose model a name is) and `runtime`. Also
+  `pipecat_connects_to_deepgram()`, the one test for pipecat 1.19, shared by `runtime`
+  and `deepgram_service`.
 - `src/onoats/stt/connection_events.py` — `SttConnectionState`,
   `SttConnectionReason` and `SttConnectionEvent`, the connection health that `websocket_stt_service` and
   `deepgram_service` report and `runtime._connection_event_adapter` turns into the
@@ -1288,13 +1324,11 @@ its scope; this list is a pointer, not the contract itself.
   `processor_config.hop_length` exactly `int` 160 = `ROW_HOP_SAMPLES`, pinned
   equal to the timeline's `FRAME_SAMPLES`) shared by the worker's load-time
   guard and the release-time contract test.
-- `src/onoats/stt/whisper_download.py` — `ensure_whisper_model()`: whether the Whisper
-  model is on this computer, and its download in a child process with a deny-by-default
+- `src/onoats/stt/whisper_download.py` — `model_folder()`: where the complete Whisper
+  model is on this computer. `ensure_whisper_model()`: its download in a child process with a deny-by-default
   environment and its own process group, which ends itself if its parent dies without
-  cleanup (SIGTERM before the recorder's handlers, SIGKILL). Also `run_in_own_thread()`,
-  for a blocking call a Stop may abandon (the cache probe, the MLX model load): the
-  default executor gets one second at exit (`_event_loop`), so a call still running
-  there would turn a clean Stop into rc 1.
+  cleanup (SIGTERM before the recorder's handlers, SIGKILL). Its one `onoats` import is
+  the leaf `_event_loop`.
 - `src/onoats/stt/whisper_mlx.py` — `serialize_mlx_whisper()`, the one
   process-wide lock around `mlx_whisper.transcribe`. The recorder's mic and
   system services share one MLX model, and two decodes at once crash the
@@ -1328,7 +1362,10 @@ its scope; this list is a pointer, not the contract itself.
   and supervisor process boundaries. Pending-task cancellation uses the caller's
   grace; each loop finalizer uses its own positive deadline so zero remains a
   valid immediate-cancel configuration. The first failed stage ends teardown with
-  no further loop turns (see the recorder-control bullet above).
+  no further loop turns (see the recorder-control bullet above). Also
+  `run_in_own_thread()`, for a blocking call a Stop may abandon: in the default executor
+  it would outlast the finalizer budget and turn a clean Stop into rc 1. And
+  `exit_code_of()`, which ends the process despite such a call.
 - `src/onoats/ui_telemetry.py` — the stdlib-only, display-only live snapshot
   contract and its in-memory state/publisher. Telemetry is fail-open: producer,
   persistence, and cleanup failures may degrade the menu-bar panel but must not
@@ -1547,4 +1584,3 @@ should NOT re-flag go here, one per line:
 - **[Security] won't-fix**: `websockets` logs request headers, the Deepgram key included, when its stdlib logger is at DEBUG, outside the loguru mask. Nothing in onoats or pipecat's Deepgram path enables stdlib DEBUG logging. (2026-12-22)
 - **[Documentation] analysis-error**: the failed warning's "or could not be reached" is right, because pipecat 1.18 gives up after an outage and reports it with the same text. (2026-12-22)
 - **[Logic] won't-fix**: a `Retry-After` that Deepgram sends as an HTTP date is ignored and the ordinary backoff (at most 10 s) applies. pipecat's `_retry_after` reads only a number of seconds, and overriding its parser would add another private name to keep in step. (2026-12-22)
-- **[Architecture] won't-fix**: `runtime._initial_stt_state` checks for pipecat 1.19 itself instead of asking a leaf module next to `deepgram_service.py`. It is the only place that needs the answer, it sits beside the event wiring, and `tests/test_dual_socket_source.py` pins both sides of the boundary. (2026-12-22)

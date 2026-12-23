@@ -167,9 +167,11 @@ once one works. Deepgram with pipecat older than 1.19 displays **status not
 reported**, unless it gives up.
 
 Before it records, Onoats checks that transcription can work, and refuses to start
-with the reason if it cannot: Deepgram rejects the key, model or request, or the
-Whisper model is missing and cannot be downloaded. While a Whisper model downloads,
-the panel stays at starting and says so; Stop cancels the download. If Deepgram
+with the reason if it cannot: Deepgram rejects the key, model or request, Whisper
+is not installed, or its model is missing and cannot be downloaded. While a Whisper
+model downloads, the panel stays at starting, says so and offers **Cancel**, which
+ends the download. Cancel is also there while macOS waits for you to answer a
+permission prompt. If Deepgram
 cannot be reached, or the account is out of credit, recording starts and the
 STT row shows recovering.
 

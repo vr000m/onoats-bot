@@ -179,5 +179,5 @@ def test_dual_passes_the_session_value_to_the_detector():
 
     from onoats import dual
 
-    src = inspect.getsource(dual.run_onoats_dual)
+    src = inspect.getsource(dual._record_dual)
     assert "heartbeat_threshold=cfg.heartbeat_sec" in src

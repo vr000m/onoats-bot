@@ -665,7 +665,6 @@ async def _supervise_socket_session_inner(rest: list[str], *, config=None) -> in
     import secrets
     import shutil
     import tempfile
-    import time
 
     from loguru import logger
 
@@ -726,6 +725,7 @@ async def _supervise_socket_session_inner(rest: list[str], *, config=None) -> in
     startup_cancelled = False
     body_failed = False
     teardown_failed = False
+    start_record = None
     sock_dir = tempfile.mkdtemp(prefix="onoats-sock-")
     try:
         os.chmod(sock_dir, 0o700)
@@ -746,57 +746,19 @@ async def _supervise_socket_session_inner(rest: list[str], *, config=None) -> in
         # Capture the one immutable recorder configuration only after the
         # generation socket values exist, but before any capture side effect. The
         # same object crosses supervisor preflight and the recorder entrypoint.
-        from onoats import status as status_file
-        from onoats.runtime import (
-            RecorderSessionConfig,
-            SttStartCheckError,
-            _preflight_diarization,
-            check_stt_at_start,
-        )
+        from onoats.runtime import RecorderSessionConfig, _preflight_diarization
+        from onoats.start_record import StartRecord
 
         session_config = RecorderSessionConfig.capture(config)
         if session_config.diarization:
             _preflight_diarization(session_config)
 
-        # Every status record this Start writes (a download or prompt-pending
-        # waiting record, then the recorder's own) is stamped at/after this instant, so
-        # it is the floor for the supervisor's failure stamps. It is deliberately
+        # Its floor is the instant before this Start's first status write, so it is
+        # also the floor for the supervisor's failure stamps. It is deliberately
         # earlier than _run_recorder_with_capturer's `session_floor`, which only
         # recognises the recorder's running record.
-        stamp_floor = time.time()
-
-        waiting_shown = False
-
-        def _write_status(write, **fields) -> None:
-            try:
-                write(data_dir, audio_source="socket", **fields)
-            except OSError as exc:
-                logger.warning(f"Socket supervisor: could not write the status ({exc})")
-
-        def _show_wait(note: str) -> None:
-            nonlocal waiting_shown
-            waiting_shown = True
-            _write_status(status_file.write_prestart_waiting, note=note)
-
-        try:
-            await check_stt_at_start(session_config, on_wait=_show_wait)
-        except SttStartCheckError as exc:
-            # No recorder will write a record, so an older session's would show.
-            _write_status(
-                status_file.write_prestart_failure,
-                exit_reason="stt-check-failed",
-                last_error=str(exc),
-            )
-            raise
-        except asyncio.CancelledError:
-            if waiting_shown:  # else it would go on saying that it downloads
-                _write_status(
-                    status_file.write_prestart_failure,
-                    exit_reason="graceful",
-                    last_error=None,
-                    supervisor_rc=0,
-                )
-            raise
+        start_record = StartRecord(data_dir, audio_source="socket")
+        await start_record.check_stt(session_config)
 
         # 3b. Spawn the capturer pointed at both sockets. Pass the socket paths +
         # nonce via BOTH env and argv (documented in the contract doc) so a
@@ -862,6 +824,11 @@ async def _supervise_socket_session_inner(rest: list[str], *, config=None) -> in
                 "See docs/audio-socket-contract.md."
             )
             rc = 1
+            start_record.settle(
+                rc,
+                exit_reason="capturer-start-failed",
+                error=f"could not start the capturer ({exc.strerror or exc})",
+            )
             return rc
 
         # 3c. Start the always-drain stderr reader IMMEDIATELY — before any
@@ -931,6 +898,7 @@ async def _supervise_socket_session_inner(rest: list[str], *, config=None) -> in
             )
             rc = 1
             return rc
+        start_record.wait_is_over()  # the permission prompt, if it was shown
 
         # 5. Run the recorder against the sockets, watching the capturer
         # concurrently so its death tears the session down.
@@ -941,13 +909,15 @@ async def _supervise_socket_session_inner(rest: list[str], *, config=None) -> in
             data_dir,
             device_state,
             session_config=session_config,
-            stamp_floor=stamp_floor,
+            stamp_floor=start_record.floor,
         )
     except asyncio.CancelledError:
         startup_cancelled = True
         raise
-    except BaseException:
+    except BaseException as exc:
         body_failed = True
+        if start_record is not None:
+            start_record.settle_exception(exc)
         raise
     finally:
         # Authoritative teardown. Contract: see _run_teardown_step. Every
@@ -1000,6 +970,16 @@ async def _supervise_socket_session_inner(rest: list[str], *, config=None) -> in
                     os.environ.pop(key, None)
                 else:
                     os.environ[key] = prior
+            # Last, so that a stop is on record as clean only if teardown was.
+            if start_record is not None:
+                if teardown_failed:
+                    start_record.settle(
+                        1,
+                        exit_reason="capturer-teardown-failed",
+                        error="the capturer could not be stopped",
+                    )
+                else:
+                    start_record.settle(rc)
         if startup_cancelled and teardown_failed:
             # The outer startup-signal owner normally maps cancellation to rc=0.
             # A surviving capturer group is stronger evidence, but report it only
@@ -1975,6 +1955,10 @@ def main(argv: list[str] | None = None) -> int:
     _PRE_APPLY_ENV = dict(os.environ)
     if command != "init" and not _is_status_json(command, rest):
         _apply_config_data_dir()
+    if command in ("bot", "bot-single"):
+        from onoats._event_loop import exit_code_of
+
+        return exit_code_of(lambda: handler(rest))
     return handler(rest)
 
 

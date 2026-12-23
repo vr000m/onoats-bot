@@ -2307,8 +2307,8 @@ def test_waiting_for_permission_extends_socket_wait_to_success(
     blocks past the BASE socket budget (the pending prompt), then binds and
     streams. The supervisor must extend the wait (instead of declaring
     capturer-start-timeout) and run the session to a clean rc=0 — and the
-    prompt-pending state must have been surfaced in the status file (the fake
-    recorder here writes no status, so the waiting record survives to assert)."""
+    prompt-pending state must have been surfaced in the status file, and gone
+    from it once the prompt was answered."""
     from onoats import status as status_file
 
     data_dir, _ = sup_env
@@ -2329,10 +2329,20 @@ def test_waiting_for_permission_extends_socket_wait_to_success(
     )
 
     state: dict = {"frames_read": 0}
+    waiting = []
+    real_waiting = status_file.write_prestart_waiting
+
+    def _record_waiting(*args, **kwargs):
+        path = real_waiting(*args, **kwargs)
+        waiting.append(status_file.read_status(data_dir))
+        return path
+
+    monkeypatch.setattr(status_file, "write_prestart_waiting", _record_waiting)
 
     async def _fake_run_onoats_dual(
         *, live_terminal=False, locked_category=None, data_dir=None, session_config=None
     ):
+        state["at_recorder_start"] = status_file.read_status(data_dir)
         mic = os.environ["ONOATS_MIC_SOCKET"]
         reader, writer = await asyncio.open_unix_connection(mic)
         try:
@@ -2355,12 +2365,16 @@ def test_waiting_for_permission_extends_socket_wait_to_success(
         "extension did not apply"
     )
     assert state["frames_read"] > 0, "recorder read no frames after the extension"
-    rec = status_file.read_status(data_dir)
-    assert rec is not None and rec.warning is not None
-    assert "permission prompt" in rec.warning, (
+    (rec,) = waiting
+    assert rec.running and "permission prompt" in rec.warning, (
         "the prompt-pending state must be surfaced in the status file while "
         f"the wait is extended; got warning={rec.warning!r}"
     )
+    rec = state["at_recorder_start"]
+    assert rec.running and rec.warning is None, "the note outlived the prompt"
+    # This fake recorder wrote no record of its own to replace the waiting one.
+    rec = status_file.read_status(data_dir)
+    assert (rec.running, rec.exit_reason, rec.supervisor_rc) == (False, "graceful", 0)
 
 
 def test_waiting_for_permission_timeout_names_the_prompt(
@@ -2805,7 +2819,7 @@ def test_run_shutdown_uses_bounded_telemetry_stop_before_finalization():
 
     from onoats import dual
 
-    source = inspect.getsource(dual.run_onoats_dual)
+    source = inspect.getsource(dual._record_dual)
     stop_at = source.index("await _stop_telemetry_publisher(")
     finalize_at = source.index("_finalize_shutdown_status(", stop_at)
     assert stop_at < finalize_at

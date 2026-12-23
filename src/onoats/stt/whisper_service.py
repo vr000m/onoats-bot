@@ -20,9 +20,9 @@ from loguru import logger
 from pipecat.frames.frames import ErrorFrame, Frame, StartFrame
 from pipecat.services.whisper.stt import WhisperSTTService, WhisperSTTServiceMLX
 
+from onoats._event_loop import run_in_own_thread
 from onoats._redact import safe_exc_text
 from onoats.stt.connection_events import SttConnectionEvent, SttConnectionState
-from onoats.stt.whisper_download import run_in_own_thread
 
 
 class _ReportsDecodes:

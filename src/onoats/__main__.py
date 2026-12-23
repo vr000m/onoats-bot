@@ -33,6 +33,7 @@ import argparse
 import asyncio
 import os
 import sys
+from pathlib import Path
 
 from dotenv import load_dotenv
 from loguru import logger
@@ -159,16 +160,36 @@ async def run_onoats(
     # anything here. A warning, not a fail-loud: nothing capture-side is
     # mis-configured.
     from onoats.config import load_config as _load_config
-    from onoats.runtime import check_stt_at_start
+    from onoats.start_record import run_checked_recorder
 
     session_config = RecorderSessionConfig.capture(_load_config())
-    cfg = session_config
-    if cfg.diarization:
+    if session_config.diarization:
         logger.warning(
             "diarization is enabled but ignored in single-input mode "
             "(`onoats bot-single`): there is no 'them' arm to diarize."
         )
-    await check_stt_at_start(session_config)
+    return await run_checked_recorder(
+        session_config,
+        data_dir,
+        audio_source="portaudio",
+        recorder=lambda: _record_single(
+            session_config,
+            data_dir,
+            interactive=interactive,
+            locked_category=locked_category,
+        ),
+    )
+
+
+async def _record_single(
+    session_config: RecorderSessionConfig,
+    data_dir: Path,
+    *,
+    interactive: bool,
+    locked_category: str | None,
+) -> int:
+    """Record the session, with the lock held and its STT service checked."""
+    cfg = session_config
 
     from pipecat.audio.vad.silero import SileroVADAnalyzer
     from pipecat.pipeline.runner import PipelineRunner
@@ -571,4 +592,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    from onoats._event_loop import exit_code_of
+
+    raise SystemExit(exit_code_of(main))

@@ -25,6 +25,7 @@ from collections.abc import Callable
 
 from loguru import logger
 from pipecat.services.deepgram.stt import DeepgramSTTService
+from websockets import exceptions as _ws_exceptions
 from websockets.protocol import State
 
 from onoats.stt.connection_events import (
@@ -32,6 +33,10 @@ from onoats.stt.connection_events import (
     SttConnectionReason,
     SttConnectionState,
 )
+from onoats.stt.deepgram_models import pipecat_connects_to_deepgram
+
+# websockets before 15, which pipecat allows, has no proxy support.
+_PROXY_ERROR = getattr(_ws_exceptions, "ProxyError", ())
 
 # Pause between rounds of pipecat's own attempts, which back off by 4-10 s each.
 # It also paces a server that accepts each connection and drops it at once.
@@ -159,10 +164,11 @@ async def refused_at_start(
 
     It sends the request the recording will send. None also covers everything that
     can clear up by itself (no network, no answer in time, no credit, a busy
-    server): the recording starts, and its own retries and warning take over.
+    server) and an HTTP proxy that refuses, which is not Deepgram's answer: the
+    recording starts, and its own retries and warning take over.
     Before pipecat 1.19 nothing is checked, because the SDK owns the connection.
     """
-    if not hasattr(DeepgramSTTService, "_query_params"):
+    if not pipecat_connects_to_deepgram():
         return None
     from pipecat.utils.errors import (
         classify_http_exception,
@@ -179,6 +185,10 @@ async def refused_at_start(
             await probe._connect_websocket()
             if probe._websocket is not None:
                 await probe._websocket.close()
+            elif probe.failure is None:  # the base class's method, which does nothing
+                raise AttributeError("_connect_websocket")
+        if isinstance(probe.failure, (AttributeError, TypeError)):
+            raise probe.failure  # pipecat caught it: a renamed name, no answer
     except TimeoutError:
         return None
     except Exception as exc:
@@ -190,6 +200,10 @@ async def refused_at_start(
             "starting the recording anyway"
         )
         return None
-    if probe.failure is None or not classify_http_exception(probe.failure).is_permanent:
+    if (
+        probe.failure is None
+        or isinstance(probe.failure, _PROXY_ERROR)
+        or not classify_http_exception(probe.failure).is_permanent
+    ):
         return None
     return extract_http_status_code(probe.failure)

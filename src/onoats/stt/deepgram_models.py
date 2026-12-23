@@ -1,12 +1,14 @@
 """Deepgram's published streaming models and the languages each one has.
 
 The one list of them: ``onoats.config`` reads it to tell whose model a name is, and
-``onoats.runtime`` to check ``[stt].language``. A leaf module (stdlib only).
+``onoats.runtime`` to check ``[stt].language``. Also which pipecat connects to
+Deepgram itself. A leaf module (stdlib only).
 """
 
 from __future__ import annotations
 
 import re
+from importlib.metadata import version as _package_version
 
 # The languages Deepgram lists for each streaming model, without regions, from
 # https://developers.deepgram.com/docs/models-languages-overview (2026-12-21).
@@ -62,3 +64,14 @@ def is_published_deepgram_model(name: str) -> bool:
 def deepgram_model_languages(model: str) -> frozenset[str] | None:
     """The languages ``model`` has, or ``None`` when they are not known."""
     return DEEPGRAM_LANGUAGES.get(model.lower().removesuffix("-general"))
+
+
+def pipecat_connects_to_deepgram() -> bool:
+    """Whether pipecat opens Deepgram's websocket itself (1.19 on), not the SDK.
+
+    Only then does it report the connection, and only then can a Start check it. Read
+    from the version, never from a private name: a pipecat that renamed the name would
+    look like an old one.
+    """
+    release = re.match(r"(\d+)\.(\d+)", _package_version("pipecat-ai"))
+    return release is not None and tuple(map(int, release.groups())) >= (1, 19)

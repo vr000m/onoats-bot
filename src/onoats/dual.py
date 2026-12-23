@@ -28,6 +28,7 @@ import argparse
 import asyncio
 import os
 import sys
+from collections.abc import Awaitable
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -452,14 +453,7 @@ async def run_onoats_dual(
     session_config=None,
     config=None,
 ) -> int:
-    from pipecat.audio.vad.silero import SileroVADAnalyzer
-    from pipecat.pipeline.runner import PipelineRunner
-    from pipecat.pipeline.task import PipelineParams, PipelineTask
-    from pipecat.processors.audio.vad_processor import VADProcessor
-
     from onoats._vendor.store import onoats_data_dir
-    from onoats.processors.dual_silence_detector import DualSilenceDetector
-    from onoats.processors.transcript_buffer import TranscriptBuffer
 
     # One canonical derivation per session: the socket supervisor resolves the
     # data dir once and passes it in, so its failure stamps and the recorder's
@@ -475,16 +469,49 @@ async def run_onoats_dual(
     # an audio device. Held for the process lifetime (kernel releases on exit).
     _acquire_instance_lock(data_dir / ".active")
 
-    from onoats.config import load_config
-    from onoats.runtime import RecorderSessionConfig, check_stt_at_start
-
-    if session_config is None:
-        session_config = RecorderSessionConfig.capture(
-            config if config is not None else load_config()
+    def record() -> Awaitable[int]:
+        return _record_dual(
+            session_config,
+            data_dir,
+            live_terminal=live_terminal,
+            locked_category=locked_category,
         )
-        # The socket supervisor passes a session it has already checked, before it
-        # spawned the capturer.
-        await check_stt_at_start(session_config)
+
+    if session_config is not None:
+        # From the socket supervisor, which checked it before it spawned the capturer.
+        return await record()
+
+    from onoats.config import load_config
+    from onoats.runtime import RecorderSessionConfig
+    from onoats.start_record import run_checked_recorder
+
+    session_config = RecorderSessionConfig.capture(
+        config if config is not None else load_config()
+    )
+    return await run_checked_recorder(
+        session_config,
+        data_dir,
+        audio_source=session_config.audio_source,
+        recorder=record,
+    )
+
+
+async def _record_dual(
+    session_config,
+    data_dir: Path,
+    *,
+    live_terminal: bool,
+    locked_category: str | None,
+) -> int:
+    """Record the session, with the lock held and its STT service checked."""
+    from pipecat.audio.vad.silero import SileroVADAnalyzer
+    from pipecat.pipeline.runner import PipelineRunner
+    from pipecat.pipeline.task import PipelineParams, PipelineTask
+    from pipecat.processors.audio.vad_processor import VADProcessor
+
+    from onoats.processors.dual_silence_detector import DualSilenceDetector
+    from onoats.processors.transcript_buffer import TranscriptBuffer
+
     cfg = session_config
     audio_source = cfg.audio_source
     start_epoch = _mint_start_epoch()
@@ -1076,4 +1103,6 @@ def main(argv: list[str] | None = None, *, session_config=None, config=None) -> 
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    from onoats._event_loop import exit_code_of
+
+    raise SystemExit(exit_code_of(main))

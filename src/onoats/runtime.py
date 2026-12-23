@@ -19,6 +19,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import enum
+import importlib
+import importlib.util
 import math
 import os
 import platform
@@ -32,7 +34,6 @@ import time
 import traceback
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
-from importlib.metadata import version as _package_version
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, NamedTuple
@@ -73,6 +74,7 @@ from onoats.stt.connection_events import (
 from onoats.stt.deepgram_models import (
     DEEPGRAM_ANY_LANGUAGE,
     deepgram_model_languages,
+    pipecat_connects_to_deepgram,
 )
 
 # termios/tty/fcntl are Unix-only — guard for Windows compatibility
@@ -655,7 +657,8 @@ def stt_banner(config: OnoatsConfig | RecorderSessionConfig | None = None) -> st
     logged on connect by ``WebSocketSTTService._ensure_connected``.
     """
     if isinstance(config, RecorderSessionConfig):
-        return config.display_label
+        # The model name is in it, and the key can be pasted there by mistake.
+        return _mask_log_text(config.display_label)
     if config is None:
         from onoats.config import load_config
 
@@ -1812,17 +1815,16 @@ def _initial_stt_state(service: str) -> str:
     """The panel's STT state before the service's first connection event.
 
     ``starting`` promises that an event follows, which every service keeps except
-    Deepgram before pipecat 1.19. Read from the version, because the Deepgram module
-    is imported only when it is built.
+    Deepgram before pipecat 1.19.
     """
-    if service != "deepgram":
-        return "starting"
-    release = re.match(r"(\d+)\.(\d+)", _package_version("pipecat-ai"))
-    reports = release is not None and tuple(map(int, release.groups())) >= (1, 19)
-    return "starting" if reports else "unknown"
+    if service == "deepgram" and not pipecat_connects_to_deepgram():
+        return "unknown"
+    return "starting"
 
 
-def _deepgram_options(cfg) -> tuple[str, dict]:
+def _deepgram_options(
+    cfg, language: str | None, vocabulary: list[str]
+) -> tuple[str, dict]:
     """The API key, masked in the logs from here on, and the ``Settings`` arguments."""
     from onoats.config import looks_like_bearer_token
 
@@ -1832,9 +1834,11 @@ def _deepgram_options(cfg) -> tuple[str, dict]:
         hint="Get one at https://console.deepgram.com",
     )
     _keep_out_of_logs(api_key)
-    return api_key, _deepgram_settings(
-        cfg.stt_model, _resolve_stt_language(cfg), _vocabulary_bias()
-    )
+    for name, value in os.environ.items():
+        # websockets quotes a malformed proxy URL whole, password included.
+        if name.lower().endswith("_proxy") and "@" in value:
+            _keep_out_of_logs(value)
+    return api_key, _deepgram_settings(cfg.stt_model, language, vocabulary)
 
 
 def _whisper_model(cfg) -> tuple[str, bool]:
@@ -1863,9 +1867,9 @@ async def check_stt_at_start(
     keeps no audio, so what is said into such a recording is lost. Websocket has its
     own check (:func:`_preflight_stt_ws`).
 
-    Whisper: a model that is not downloaded is downloaded first, and ``on_wait`` gets
-    a sentence to show meanwhile. Deepgram: only a refusal that no
-    retry can clear stops the Start.
+    Whisper: its packages must import, and a model that is not downloaded is
+    downloaded first; ``on_wait`` gets a sentence to show meanwhile. Deepgram: only
+    a refusal that no retry can clear stops the Start.
 
     Raises :class:`SttStartCheckError`.
     """
@@ -1873,7 +1877,9 @@ async def check_stt_at_start(
         from onoats.stt.deepgram_service import refused_at_start
 
         try:
-            api_key, settings = _deepgram_options(cfg)
+            api_key, settings = _deepgram_options(
+                cfg, _resolve_stt_language(cfg), _vocabulary_bias()
+            )
         except RuntimeError as exc:  # no key, or not one; the text says which
             logger.error(str(exc))
             raise SttStartCheckError(str(exc)) from None
@@ -1895,38 +1901,84 @@ async def check_stt_at_start(
                 f"Deepgram rejected the request (HTTP {status}). Check the model "
                 f"({cfg.stt_model!r}), the language and the dictionary"
             )
-        message = f"{cause}. Recording did not start."
+        # The key can be in the text: pasted into the setting for the model.
+        message = _mask_log_text(f"{cause}. Recording did not start.")
     elif cfg.stt_service == "whisper":
-        from onoats.stt.whisper_download import (
-            WhisperModelError,
-            ensure_whisper_model,
-        )
-
-        model, mlx = _whisper_model(cfg)
-
-        def _downloading() -> None:
-            note = (
-                f"Downloading the Whisper model {model} before recording starts. "
-                "This happens once and can take several minutes"
-            )
-            logger.info(note)
-            if on_wait is not None:
-                on_wait(note)
-
-        try:
-            await ensure_whisper_model(model, mlx=mlx, on_download=_downloading)
+        message = _whisper_packages_missing()
+        if message is None:
+            message = await _whisper_model_missing(cfg, on_wait)
+        if message is None:
             return
-        except WhisperModelError as exc:
-            message = (
-                f"The Whisper model {model} is not on this computer and could not be "
-                "downloaded, so recording did not start. Check the internet "
-                f"connection and start again. ({safe_exc_text(exc)})"
-            )
+        message += " Recording did not start."
     else:
         return
     logger.error(message)
     # No chained cause: a traceback would show the request.
     raise SttStartCheckError(message) from None
+
+
+def _whisper_packages_missing() -> str | None:
+    """Why the Whisper service cannot be imported, or None if it can.
+
+    pipecat's module is what the service imports, and which packages it needs changed
+    between versions: 1.3 needs neither, 1.19 both on Apple Silicon. So it decides,
+    and the lookups name the culprit. Neither loads a model.
+    """
+
+    def installed(module: str) -> bool:
+        if module in sys.modules:
+            return sys.modules[module] is not None
+        return importlib.util.find_spec(module) is not None
+
+    absent = [] if installed("faster_whisper") else ["faster-whisper"]
+    apple = sys.platform == "darwin" and platform.machine() == "arm64"
+    if apple and not installed("mlx_whisper"):
+        absent.append("mlx-whisper")
+    kind = None
+    try:
+        importlib.import_module("pipecat.services.whisper.stt")
+    except Exception as exc:  # a package that is there but broken, too
+        kind = type(exc).__name__
+    # Before pipecat needed it at import, the CPU service needed it to load.
+    if kind is None and (_mlx_available() or "faster-whisper" not in absent):
+        return None
+    if not absent:
+        return (
+            f"Whisper is installed but cannot be loaded ({kind}). Install onoats "
+            "again: `uv tool install --reinstall onoats`, with the extras you use."
+        )
+    packages = " and ".join(absent)
+    extra = "'onoats[macos]'" if "mlx-whisper" in absent else "onoats"
+    checkout = "uv sync --extra macos" if "mlx-whisper" in absent else "uv sync"
+    return (
+        f"Whisper needs {packages}, which is not installed. Install it with "
+        f"`uv tool install --reinstall {extra}` (add any extras you already have), or "
+        f"`{checkout}` in a checkout."
+    )
+
+
+async def _whisper_model_missing(
+    cfg, on_wait: Callable[[str], None] | None
+) -> str | None:
+    """Download the model if it is not here. Why it still is not, or None."""
+    from onoats.stt.whisper_download import WhisperModelError, ensure_whisper_model
+
+    model, mlx = _whisper_model(cfg)
+
+    def _downloading() -> None:
+        note = (
+            f"Downloading the Whisper model {model} before recording starts. "
+            "This happens once and can take several minutes"
+        )
+        logger.info(note)
+        if on_wait is not None:
+            on_wait(note)
+
+    try:
+        await ensure_whisper_model(model, mlx=mlx, on_download=_downloading)
+    except WhisperModelError as exc:
+        return str(exc)
+    return None
 
 
 async def _create_stt_service(
@@ -2146,7 +2198,7 @@ async def _create_stt_service(
     if service == "deepgram":
         from onoats.stt.deepgram_service import RecorderDeepgramSTTService
 
-        api_key, dg_settings = _deepgram_options(cfg)
+        api_key, dg_settings = _deepgram_options(cfg, language, vocabulary)
         bias = dg_settings.get("keyterm") or dg_settings.get("keywords") or []
         logger.info(
             f"STT: deepgram (model={model_name}, "
@@ -2222,8 +2274,15 @@ async def _create_stt_service(
             write_warning(message)
         last_state = event.state
 
+    from onoats.stt.whisper_download import WhisperModelError, model_folder
+
     model, mlx = _whisper_model(cfg)
     language = _whisper_language(language, model)
+    # The check at Start found it. If it went away since, the load itself reports it.
+    try:
+        folder = model_folder(model, mlx=mlx) or model
+    except (WhisperModelError, OSError):
+        folder = model
     if mlx:
         from onoats.stt.whisper_mlx import serialize_mlx_whisper
 
@@ -2239,7 +2298,7 @@ async def _create_stt_service(
         return SttServiceResult(
             RecorderWhisperSTTServiceMLX(
                 settings=RecorderWhisperSTTServiceMLX.Settings(
-                    model=model, language=language
+                    model=folder, language=language
                 ),
                 on_connection_event=_on_whisper_event,
             )
@@ -2247,11 +2306,22 @@ async def _create_stt_service(
     logger.info(f"STT: whisper-cpu (model={model}, language={language or 'auto'})")
     # device/compute_type are WhisperSTTService constructor kwargs, NOT
     # Settings fields — passing device into Settings raises TypeError.
-    service = RecorderWhisperSTTService(
-        device="cpu",
-        settings=RecorderWhisperSTTService.Settings(model=model, language=language),
-        on_connection_event=_on_whisper_event,
-    )
+    try:
+        service = RecorderWhisperSTTService(
+            device="cpu",
+            settings=RecorderWhisperSTTService.Settings(
+                model=folder, language=language
+            ),
+            on_connection_event=_on_whisper_event,
+        )
+    except RuntimeError:  # CTranslate2, about the model's files
+        raise
+    except Exception as exc:
+        # The type only: a folder without tokenizer.json makes faster-whisper ask
+        # Hugging Face, whose errors can quote a proxy password.
+        raise SttPreflightError(
+            f"The Whisper model could not be loaded ({type(exc).__name__})."
+        ) from None
     # Building it loaded the model. No status record exists yet to hold a warning.
     if on_ready is not None:
         on_ready()
@@ -2620,8 +2690,6 @@ _diarization_preflight_done: set[str] = set()
 
 def _diarization_extra_installed() -> bool:
     """``find_spec`` only: never imports ``mlx_audio`` (no MLX state)."""
-    import importlib.util
-
     try:
         return importlib.util.find_spec("mlx_audio") is not None
     except (ImportError, ValueError):
