@@ -1424,9 +1424,13 @@ def test_refused_deepgram_handshake_does_not_log_the_key(monkeypatch):
     headers, with the key, in its error, and pipecat logs that error."""
     import asyncio
 
-    pytest.importorskip("deepgram", reason="pipecat 1.19+ does not use the SDK")
-    from deepgram.listen.v1 import client as dg_client
     from loguru import logger
+
+    service = _build_deepgram_service(monkeypatch, api_key=_DG_KEY)
+    # Not "is the SDK installed": `uv run` keeps it when it upgrades pipecat.
+    if not hasattr(service, "_build_connect_kwargs"):
+        pytest.skip("pipecat 1.19+ does not use the SDK")
+    from deepgram.listen.v1 import client as dg_client
 
     class _Refused:
         def __init__(self, *a, **k):
@@ -1439,7 +1443,6 @@ def test_refused_deepgram_handshake_does_not_log_the_key(monkeypatch):
             return None
 
     monkeypatch.setattr(dg_client, "websockets_client_connect", _Refused)
-    service = _build_deepgram_service(monkeypatch, api_key=_DG_KEY)
     out: list[str] = []
     sink = logger.add(lambda m: out.append(str(m)), level="DEBUG")
 
