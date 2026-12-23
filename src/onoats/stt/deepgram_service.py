@@ -40,6 +40,9 @@ RETRY_PAUSE_SEC = 5.0
 # How long a new connection must last before it is reported as ready.
 SETTLE_SEC = 1.0
 
+# How long the check at Start waits for Deepgram before recording starts anyway.
+CHECK_TIMEOUT_SEC = 5.0
+
 
 class RecorderDeepgramSTTService(DeepgramSTTService):
     """``DeepgramSTTService`` that retries for as long as the session runs.
@@ -138,3 +141,46 @@ class RecorderDeepgramSTTService(DeepgramSTTService):
             self._quick_failure_tracker.reset()
             # No connection: the loop above starts with a reconnect.
             self._websocket = None
+
+
+class _CheckDeepgramSTTService(DeepgramSTTService):
+    """Opens one connection outside a pipeline and keeps the error."""
+
+    failure: Exception | None = None
+
+    async def push_error(self, error_msg, exception=None, **_kwargs):
+        self.failure = exception
+
+
+async def refused_at_start(
+    *, api_key: str, settings: dict, sample_rate: int
+) -> int | None:
+    """The HTTP status if Deepgram refuses this key or request for good, else None.
+
+    It sends the request the recording will send. None also covers everything that
+    can clear up by itself (no network, no answer in time, no credit, a busy
+    server): the recording starts, and its own retries and warning take over.
+    Before pipecat 1.19 nothing is checked, because the SDK owns the connection.
+    """
+    if not hasattr(DeepgramSTTService, "_query_params"):
+        return None
+    from pipecat.utils.errors import (
+        classify_http_exception,
+        extract_http_status_code,
+    )
+
+    probe = _CheckDeepgramSTTService(
+        api_key=api_key, settings=DeepgramSTTService.Settings(**settings)
+    )
+    # A pipeline sets this when it starts.
+    probe._sample_rate = sample_rate
+    try:
+        async with asyncio.timeout(CHECK_TIMEOUT_SEC):
+            await probe._connect_websocket()
+            if probe._websocket is not None:
+                await probe._websocket.close()
+    except TimeoutError:
+        return None
+    if probe.failure is None or not classify_http_exception(probe.failure).is_permanent:
+        return None
+    return extract_http_status_code(probe.failure)

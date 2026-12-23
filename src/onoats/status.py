@@ -953,10 +953,10 @@ def write_prestart_failure(
     *,
     audio_source: str,
     exit_reason: str,
-    last_error: str,
+    last_error: str | None,
     supervisor_rc: int = 1,
 ) -> Path:
-    """Write a FRESH stopped record for a session that died before the recorder ran.
+    """Write a FRESH stopped record for a session that ended before the recorder ran.
 
     Unlike :func:`write_stopped`, this never preserves an existing record's
     pid/start_time: the recorder never started, so whatever is on disk belongs

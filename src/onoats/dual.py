@@ -476,12 +476,15 @@ async def run_onoats_dual(
     _acquire_instance_lock(data_dir / ".active")
 
     from onoats.config import load_config
-    from onoats.runtime import RecorderSessionConfig
+    from onoats.runtime import RecorderSessionConfig, check_stt_at_start
 
     if session_config is None:
         session_config = RecorderSessionConfig.capture(
             config if config is not None else load_config()
         )
+        # The socket supervisor passes a session it has already checked, before it
+        # spawned the capturer.
+        await check_stt_at_start(session_config)
     cfg = session_config
     audio_source = cfg.audio_source
     start_epoch = _mint_start_epoch()

@@ -30,6 +30,8 @@ _PRIVATE_NAMES = (
     "_reconnect_backoff_min_wait",
     "_reconnect_backoff_max_wait",
     "_url",
+    "_query_params",
+    "_sample_rate",
 )
 
 

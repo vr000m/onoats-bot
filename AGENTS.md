@@ -549,6 +549,15 @@ which would hand the abandoned task more turns — and the process hard-exits.
   refusal, and only that is reported. The tests skip by pipecat version, never by
   looking for a private name, so a rename fails them (`tests/_deepgram.py`). Pinned by
   `tests/test_deepgram_reconnect.py` and `tests/test_bot_single_warnings.py`.
+- **A Start that could never transcribe is refused before capture.** `runtime.check_stt_at_start`
+  runs right after the instance lock: in the socket supervisor before it spawns the
+  capturer, in `run_onoats_dual` when no supervisor passed a session config, and in
+  `bot-single`. Deepgram: only a refusal pipecat classes as permanent stops the Start;
+  an outage or no credit starts the recording, whose own retries and warning take over.
+  Whisper: only that the model is downloaded. Do not load it there: a cold 1.6 GB model
+  took 21 s once, and speech in that time would not be captured, whereas segments wait
+  for `RecorderWhisperSTTServiceMLX`'s load. The download is a child process so that Stop
+  can kill it. Pinned by `tests/test_stt_start_check.py`.
 - **The Deepgram key is masked in every log sink.** pipecat logs connection
   errors. Before pipecat 1.19 they came from the Deepgram SDK, which puts the
   request headers, key included, in them. 1.19 connects without the SDK, but the
@@ -1155,7 +1164,7 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
 `segmented_stt_orders_spans` fails closed on any shape it cannot read. The
 workflow runs Monday and Thursday, on manual dispatch, and on PRs touching the
 probe, `pyproject.toml`, `runtime.py`, `deepgram_service.py`,
-`websocket_stt_service.py`, `whisper_mlx.py` or their tests
+`websocket_stt_service.py`, `whisper_mlx.py`, `whisper_service.py` or their tests
 (`test_stt_config_wiring.py` for `runtime.py`, `test_deepgram_reconnect.py`,
 `test_bot_single_warnings.py` and `_deepgram.py` for `deepgram_service.py`), and
 on PRs touching the workflow itself:
@@ -1278,6 +1287,9 @@ its scope; this list is a pointer, not the contract itself.
   `processor_config.hop_length` exactly `int` 160 = `ROW_HOP_SAMPLES`, pinned
   equal to the timeline's `FRAME_SAMPLES`) shared by the worker's load-time
   guard and the release-time contract test.
+- `src/onoats/stt/whisper_download.py` — `ensure_whisper_model()`: whether the Whisper
+  model is on this computer, and its download in a child process with a deny-by-default
+  environment and its own process group.
 - `src/onoats/stt/whisper_mlx.py` — `serialize_mlx_whisper()`, the one
   process-wide lock around `mlx_whisper.transcribe`. The recorder's mic and
   system services share one MLX model, and two decodes at once crash the

@@ -280,6 +280,10 @@ class SttPreflightError(RuntimeError):
     """
 
 
+class SttStartCheckError(SttPreflightError):
+    """Raised by :func:`check_stt_at_start`, before any capture side effect."""
+
+
 class DiarizationPreflightError(SttPreflightError):
     """Raised at startup when ``diarization`` is on but cannot work.
 
@@ -1773,6 +1777,13 @@ _DEEPGRAM_WARNINGS: dict[tuple[SttConnectionState, SttConnectionReason | None], 
 }
 
 
+# A colon or semicolon would split the text in the status file's warning grammar.
+_WHISPER_FAILED_WARNING = (
+    "Whisper is not transcribing. What was said since it failed is lost, and it "
+    "tries again with each new line. The run log has the reason"
+)
+
+
 def _connection_event_adapter(
     on_ready: Callable[[], None] | None,
     on_recovering: Callable[[], None] | None,
@@ -1800,16 +1811,122 @@ def _connection_event_adapter(
 def _initial_stt_state(service: str) -> str:
     """The panel's STT state before the service's first connection event.
 
-    ``starting`` promises that an event follows, so it is only for a service that
-    reports its connection: websocket always, Deepgram from pipecat 1.19 on. Read
-    from the version, because the Deepgram module is imported only when it is built.
+    ``starting`` promises that an event follows, which every service keeps except
+    Deepgram before pipecat 1.19. Read from the version, because the Deepgram module
+    is imported only when it is built.
     """
-    if service == "deepgram":
-        release = re.match(r"(\d+)\.(\d+)", _package_version("pipecat-ai"))
-        reports = release is not None and tuple(map(int, release.groups())) >= (1, 19)
-    else:
-        reports = service == "websocket"
+    if service != "deepgram":
+        return "starting"
+    release = re.match(r"(\d+)\.(\d+)", _package_version("pipecat-ai"))
+    reports = release is not None and tuple(map(int, release.groups())) >= (1, 19)
     return "starting" if reports else "unknown"
+
+
+def _deepgram_options(cfg) -> tuple[str, dict]:
+    """The API key, masked in the logs from here on, and the ``Settings`` arguments."""
+    from onoats.config import looks_like_bearer_token
+
+    api_key = cfg.require_secret(
+        "DEEPGRAM_API_KEY",
+        validate=looks_like_bearer_token,
+        hint="Get one at https://console.deepgram.com",
+    )
+    _keep_out_of_logs(api_key)
+    return api_key, _deepgram_settings(
+        cfg.stt_model, _resolve_stt_language(cfg), _vocabulary_bias()
+    )
+
+
+def _whisper_model(cfg) -> tuple[str, bool]:
+    """The model to load, and whether it runs on MLX (Apple Silicon) or the CPU."""
+    name = cfg.stt_model
+    if not _mlx_available():
+        return name or "base", False
+    from pipecat.services.whisper.stt import MLXModel
+
+    key = _MLX_MODEL_MAP.get(name or "large-v3-turbo", "LARGE_V3_TURBO").upper()
+    model = getattr(MLXModel, key, None)
+    if model is None:
+        logger.warning(
+            f"Unknown MLX model name '{name}', falling back to large-v3-turbo"
+        )
+        model = MLXModel.LARGE_V3_TURBO
+    return model.value, True
+
+
+async def check_stt_at_start(
+    cfg, *, on_wait: Callable[[str], None] | None = None
+) -> None:
+    """Refuse a Start whose Deepgram or Whisper could never transcribe a line.
+
+    Called right after the instance lock, before any capture side effect. onoats
+    keeps no audio, so what is said into such a recording is lost. Websocket has its
+    own check (:func:`_preflight_stt_ws`).
+
+    Whisper: a model that is not downloaded is downloaded first, and ``on_wait`` gets
+    a sentence to show meanwhile. Deepgram: only a refusal that no
+    retry can clear stops the Start.
+
+    Raises :class:`SttStartCheckError`.
+    """
+    if cfg.stt_service == "deepgram":
+        from onoats.stt.deepgram_service import refused_at_start
+
+        try:
+            api_key, settings = _deepgram_options(cfg)
+        except RuntimeError as exc:  # no key, or not one; the text says which
+            logger.error(str(exc))
+            raise SttStartCheckError(str(exc)) from None
+        status = await refused_at_start(
+            api_key=api_key, settings=settings, sample_rate=PIPELINE_SAMPLE_RATE
+        )
+        if status is None:
+            return
+        # Fixed text: the connection error can quote the request.
+        if status == 401:
+            cause = "Deepgram rejected the API key. Check DEEPGRAM_API_KEY"
+        elif status == 403:
+            cause = (
+                f"Deepgram does not allow model {cfg.stt_model!r} with this API key. "
+                "Check the model name and the key's access"
+            )
+        else:
+            cause = (
+                f"Deepgram rejected the request (HTTP {status}). Check the model "
+                f"({cfg.stt_model!r}), the language and the dictionary"
+            )
+        message = f"{cause}. Recording did not start."
+    elif cfg.stt_service == "whisper":
+        from onoats.stt.whisper_download import (
+            WhisperModelError,
+            ensure_whisper_model,
+        )
+
+        model, mlx = _whisper_model(cfg)
+
+        def _downloading() -> None:
+            note = (
+                f"Downloading the Whisper model {model} before recording starts. "
+                "This happens once and can take several minutes"
+            )
+            logger.info(note)
+            if on_wait is not None:
+                on_wait(note)
+
+        try:
+            await ensure_whisper_model(model, mlx=mlx, on_download=_downloading)
+            return
+        except WhisperModelError as exc:
+            message = (
+                f"The Whisper model {model} is not on this computer and could not be "
+                "downloaded, so recording did not start. Check the internet "
+                f"connection and start again. ({safe_exc_text(exc)})"
+            )
+    else:
+        return
+    logger.error(message)
+    # No chained cause: a traceback would show the request.
+    raise SttStartCheckError(message) from None
 
 
 async def _create_stt_service(
@@ -2027,16 +2144,9 @@ async def _create_stt_service(
         return SttServiceResult(service, recovery_holder.get("message"))
 
     if service == "deepgram":
-        from onoats.config import looks_like_bearer_token
         from onoats.stt.deepgram_service import RecorderDeepgramSTTService
 
-        api_key = cfg.require_secret(
-            "DEEPGRAM_API_KEY",
-            validate=looks_like_bearer_token,
-            hint="Get one at https://console.deepgram.com",
-        )
-        _keep_out_of_logs(api_key)
-        dg_settings = _deepgram_settings(model_name, language, vocabulary)
+        api_key, dg_settings = _deepgram_options(cfg)
         bias = dg_settings.get("keyterm") or dg_settings.get("keywords") or []
         logger.info(
             f"STT: deepgram (model={model_name}, "
@@ -2087,51 +2197,65 @@ async def _create_stt_service(
 
     # Default: Whisper (MLX on Apple Silicon, CPU otherwise). The MLX import
     # lives inside this branch so the off-mac baseline never imports it.
-    if _mlx_available():
-        from pipecat.services.whisper.stt import MLXModel, WhisperSTTServiceMLX
+    from onoats.stt.whisper_service import (
+        RecorderWhisperSTTService,
+        RecorderWhisperSTTServiceMLX,
+    )
 
+    write_warning = (
+        _branch_writer(_status_mod.stt_branch(branch_instance))
+        if data_dir is not None
+        else None
+    )
+    display = _connection_event_adapter(on_ready, on_recovering, on_failed)
+    last_state: SttConnectionState | None = None
+
+    def _on_whisper_event(event: SttConnectionEvent) -> None:
+        # One event per spoken line: act on a change only.
+        nonlocal last_state
+        if event.state is last_state:
+            return
+        failed = event.state is SttConnectionState.FAILED
+        message = _WHISPER_FAILED_WARNING if failed else None
+        display(replace(event, detail=message))
+        if write_warning is not None:
+            write_warning(message)
+        last_state = event.state
+
+    model, mlx = _whisper_model(cfg)
+    language = _whisper_language(language, model)
+    if mlx:
         from onoats.stt.whisper_mlx import serialize_mlx_whisper
 
         # Mic and system audio each get a service; MLX cannot decode both at once.
         serialize_mlx_whisper()
 
-        mlx_key = _MLX_MODEL_MAP.get(
-            model_name or "large-v3-turbo", "LARGE_V3_TURBO"
-        ).upper()
-        mlx_model = getattr(MLXModel, mlx_key, None)
-        if mlx_model is None:
-            logger.warning(
-                f"Unknown MLX model name '{model_name}', falling back to large-v3-turbo"
-            )
-            mlx_model = MLXModel.LARGE_V3_TURBO
-        language = _whisper_language(language, mlx_model.value)
         logger.info(
-            f"STT: whisper-mlx (model={mlx_model.name}, device=Apple Silicon, "
+            f"STT: whisper-mlx (model={model}, device=Apple Silicon, "
             f"language={language or 'auto'})"
         )
         # language=None reaches mlx_whisper.transcribe unchanged, which then
         # auto-detects per segment.
         return SttServiceResult(
-            WhisperSTTServiceMLX(
-                settings=WhisperSTTServiceMLX.Settings(
-                    model=mlx_model.value, language=language
-                )
+            RecorderWhisperSTTServiceMLX(
+                settings=RecorderWhisperSTTServiceMLX.Settings(
+                    model=model, language=language
+                ),
+                on_connection_event=_on_whisper_event,
             )
         )
-    else:
-        from pipecat.services.whisper.stt import WhisperSTTService
-
-        model = model_name or "base"
-        language = _whisper_language(language, model)
-        logger.info(f"STT: whisper-cpu (model={model}, language={language or 'auto'})")
-        # device/compute_type are WhisperSTTService constructor kwargs, NOT
-        # Settings fields — passing device into Settings raises TypeError.
-        return SttServiceResult(
-            WhisperSTTService(
-                device="cpu",
-                settings=WhisperSTTService.Settings(model=model, language=language),
-            )
-        )
+    logger.info(f"STT: whisper-cpu (model={model}, language={language or 'auto'})")
+    # device/compute_type are WhisperSTTService constructor kwargs, NOT
+    # Settings fields — passing device into Settings raises TypeError.
+    service = RecorderWhisperSTTService(
+        device="cpu",
+        settings=RecorderWhisperSTTService.Settings(model=model, language=language),
+        on_connection_event=_on_whisper_event,
+    )
+    # Building it loaded the model. No status record exists yet to hold a warning.
+    if on_ready is not None:
+        on_ready()
+    return SttServiceResult(service)
 
 
 # ---------------------------------------------------------------------------

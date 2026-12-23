@@ -159,6 +159,7 @@ async def run_onoats(
     # anything here. A warning, not a fail-loud: nothing capture-side is
     # mis-configured.
     from onoats.config import load_config as _load_config
+    from onoats.runtime import check_stt_at_start
 
     session_config = RecorderSessionConfig.capture(_load_config())
     cfg = session_config
@@ -167,6 +168,7 @@ async def run_onoats(
             "diarization is enabled but ignored in single-input mode "
             "(`onoats bot-single`): there is no 'them' arm to diarize."
         )
+    await check_stt_at_start(session_config)
 
     from pipecat.audio.vad.silero import SileroVADAnalyzer
     from pipecat.pipeline.runner import PipelineRunner

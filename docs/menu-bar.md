@@ -160,9 +160,18 @@ Until its first connection is up, each shows as starting. While Deepgram is
 disconnected, busy or out of credit the row shows it as recovering and
 the panel shows a warning, until a new connection has lasted for a second; if
 Deepgram refuses the connection for good (a wrong key, an unknown model or a request
-it rejects) it shows as failed. Whisper displays
-**status not reported** because it does not publish a health signal, and so does
-Deepgram with pipecat older than 1.19, unless it gives up.
+it rejects) it shows as failed. Whisper on Apple Silicon shows as starting while
+its model loads; speech in that time is kept and transcribed afterwards. Whisper
+shows as failed, with a warning, when it cannot transcribe a line, and as ready again
+once one works. Deepgram with pipecat older than 1.19 displays **status not
+reported**, unless it gives up.
+
+Before it records, Onoats checks that transcription can work, and refuses to start
+with the reason if it cannot: Deepgram rejects the key, model or request, or the
+Whisper model is missing and cannot be downloaded. While a Whisper model downloads,
+the panel stays at starting and says so; Stop cancels the download. If Deepgram
+cannot be reached, or the account is out of credit, recording starts and the
+STT row shows recovering.
 
 Telemetry is fail-open. A telemetry or rich-status publication failure never
 stops capture, control, or transcript persistence. The app falls back to the

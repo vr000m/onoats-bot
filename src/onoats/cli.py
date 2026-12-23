@@ -746,11 +746,57 @@ async def _supervise_socket_session_inner(rest: list[str], *, config=None) -> in
         # Capture the one immutable recorder configuration only after the
         # generation socket values exist, but before any capture side effect. The
         # same object crosses supervisor preflight and the recorder entrypoint.
-        from onoats.runtime import RecorderSessionConfig, _preflight_diarization
+        from onoats import status as status_file
+        from onoats.runtime import (
+            RecorderSessionConfig,
+            SttStartCheckError,
+            _preflight_diarization,
+            check_stt_at_start,
+        )
 
         session_config = RecorderSessionConfig.capture(config)
         if session_config.diarization:
             _preflight_diarization(session_config)
+
+        # Every status record this Start writes (a download or prompt-pending
+        # waiting record, then the recorder's own) is stamped at/after this instant, so
+        # it is the floor for the supervisor's failure stamps. It is deliberately
+        # earlier than _run_recorder_with_capturer's `session_floor`, which only
+        # recognises the recorder's running record.
+        stamp_floor = time.time()
+
+        waiting_shown = False
+
+        def _write_status(write, **fields) -> None:
+            try:
+                write(data_dir, audio_source="socket", **fields)
+            except OSError as exc:
+                logger.warning(f"Socket supervisor: could not write the status ({exc})")
+
+        def _show_wait(note: str) -> None:
+            nonlocal waiting_shown
+            waiting_shown = True
+            _write_status(status_file.write_prestart_waiting, note=note)
+
+        try:
+            await check_stt_at_start(session_config, on_wait=_show_wait)
+        except SttStartCheckError as exc:
+            # No recorder will write a record, so an older session's would show.
+            _write_status(
+                status_file.write_prestart_failure,
+                exit_reason="stt-check-failed",
+                last_error=str(exc),
+            )
+            raise
+        except asyncio.CancelledError:
+            if waiting_shown:  # else it would go on saying that it downloads
+                _write_status(
+                    status_file.write_prestart_failure,
+                    exit_reason="graceful",
+                    last_error=None,
+                    supervisor_rc=0,
+                )
+            raise
 
         # 3b. Spawn the capturer pointed at both sockets. Pass the socket paths +
         # nonce via BOTH env and argv (documented in the contract doc) so a
@@ -837,12 +883,6 @@ async def _supervise_socket_session_inner(rest: list[str], *, config=None) -> in
         # 4. Wait (bounded) for BOTH sockets to appear. If the capturer dies or
         # is too slow, fail loud rather than hang the recorder on a connect that
         # never succeeds.
-        # Every status record this Start writes (the prompt-pending waiting
-        # record, then the recorder's own) is stamped at/after this instant, so
-        # it is the floor for the supervisor's failure stamps. It is deliberately
-        # earlier than _run_recorder_with_capturer's `session_floor`, which only
-        # recognises the recorder's running record.
-        stamp_floor = time.time()
         ready = await _wait_for_sockets(
             capturer_proc,
             (mic_sock, system_sock),

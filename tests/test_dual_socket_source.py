@@ -826,9 +826,9 @@ def test_transcript_storage_uses_the_resolved_session_data_dir(
         ("deepgram", "1.100.0", "starting"),
         ("deepgram", "unreadable", "unknown"),
         ("deepgram", None, "starting" if OWN_WEBSOCKET else "unknown"),
-        ("whisper", "1.3.0", "unknown"),
-        ("whisper", "1.18.0", "unknown"),
-        ("whisper", "1.19.0", "unknown"),
+        ("whisper", "1.3.0", "starting"),
+        ("whisper", "1.18.0", "starting"),
+        ("whisper", "1.19.0", "starting"),
     ],
 )
 def test_stt_row_starts_at_starting_only_if_an_event_will_follow(
