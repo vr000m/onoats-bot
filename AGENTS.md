@@ -528,7 +528,8 @@ which would hand the abandoned task more turns — and the process hard-exits.
   needed. An error with a permanent category (a refused key or model) still makes
   the service unusable and ends the retries. `runtime` maps each state to the panel's
   STT row and to the instance's `stt-mic` / `stt-system` warning, with fixed text,
-  because a connection error can quote the request. Every failed attempt writes the
+  because a connection error can quote the request. A drop is reported before the first
+  reconnect attempt, which can hang for 10 s, and every failed attempt writes the
   warning again. `bot-single` retries but has no status record to warn in. Before 1.19
   the overrides are never called. Pinned by `tests/test_deepgram_reconnect.py`.
 - **The Deepgram key is masked in every log sink.** pipecat logs connection

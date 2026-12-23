@@ -37,8 +37,8 @@ class DeepgramState(Enum):
 class RecorderDeepgramSTTService(DeepgramSTTService):
     """``DeepgramSTTService`` that retries for as long as the session runs.
 
-    ``on_state`` gets a :class:`DeepgramState` for each connection, failed attempt
-    and permanent rejection. A state repeats: every failed attempt reports.
+    ``on_state`` gets a :class:`DeepgramState` for each connection, drop, failed
+    attempt and permanent rejection. A state repeats: every failed attempt reports.
     """
 
     def __init__(
@@ -54,6 +54,12 @@ class RecorderDeepgramSTTService(DeepgramSTTService):
             usable = getattr(service, "is_usable", True)
             on_state(DeepgramState.RECONNECTING if usable else DeepgramState.REJECTED)
 
+        def _disconnected(service, *_args) -> None:
+            # pipecat fires this before each reconnect attempt, which can hang for
+            # 10 s on a dead network, and also when the session ends.
+            if not getattr(service, "_disconnecting", False):
+                _down(service)
+
         def _connected(*_args) -> None:
             on_state(DeepgramState.CONNECTED)
 
@@ -62,6 +68,7 @@ class RecorderDeepgramSTTService(DeepgramSTTService):
                 _down(service)
 
         self.add_event_handler("on_connected", _connected)
+        self.add_event_handler("on_disconnected", _disconnected)
         self.add_event_handler("on_connection_error", _down)
         if hasattr(self, "set_usable"):  # pipecat 1.3 has neither
             self.add_event_handler("on_usable_changed", _usable_changed)

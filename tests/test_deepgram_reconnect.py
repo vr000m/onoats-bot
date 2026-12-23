@@ -22,15 +22,19 @@ WARNING = runtime._DEEPGRAM_WARNINGS
 
 
 class _FakeDeepgram:
-    """``mode``: ``ok``, ``drop`` (accept, then close) or an HTTP refusal status."""
+    """``mode``: ``ok``, ``drop`` (accept, then close), ``hang`` (no answer to the
+    handshake until ``answer`` is set) or an HTTP refusal status."""
 
     def __init__(self, mode):
         self.mode = mode
         self.attempts = 0
         self.open = set()
+        self.answer = asyncio.Event()
 
-    def process_request(self, connection, request):
+    async def process_request(self, connection, request):
         self.attempts += 1
+        if self.mode == "hang":
+            await self.answer.wait()
         if isinstance(self.mode, int):
             return connection.respond(self.mode, "refused\n")
         return None
@@ -162,6 +166,28 @@ def test_deepgram_comes_back_after_a_long_outage(monkeypatch, tmp_path, down, at
             await server.say("back again")
             await _until(lambda: out == ["back again"], "the next line")
             assert svc.is_usable
+
+    asyncio.run(_run())
+
+
+def test_dropped_deepgram_is_reported_before_the_reconnect_fails(monkeypatch, tmp_path):
+    """On a dead network the handshake hangs until its timeout (10 s)."""
+
+    async def _run():
+        async with _session(monkeypatch, tmp_path, "ok") as (server, _svc, states, _):
+            await _until(lambda: "ready" in states, "the first connection")
+            await server.go_down("hang")
+            await _until(lambda: server.attempts == 2, "the reconnect attempt")
+            try:
+                assert states == ["ready", "recovering"]
+                assert _warning(tmp_path) == WARNING["reconnecting"]
+            finally:
+                server.answer.set()
+            await _until(lambda: states[-1] == "ready", "the ready state")
+            await _until(lambda: _warning(tmp_path) is None, "the warning to clear")
+        # Stopping also disconnects; that is not an outage.
+        assert states == ["ready", "recovering", "ready"]
+        assert _warning(tmp_path) is None
 
     asyncio.run(_run())
 
