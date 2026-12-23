@@ -492,6 +492,8 @@ Not a `/conduct` phase. Runs after the Phase 3 PR is merged, on a new branch `do
   - uv TLS behaviour (pinned 0.14.0). `uv pip install --help` lists `--system-certs` (`UV_SYSTEM_CERTS`) and `--tls-ca-store` (`UV_TLS_CA_STORE`, `system` or `bundled`) and no native-TLS option. `UV_NATIVE_TLS=garbage` is accepted silently, like an unknown variable, while `UV_SYSTEM_CERTS=garbage` and `UV_TLS_CA_STORE=garbage` fail to parse, so requirement 6's old `UV_NATIVE_TLS=1` did nothing on this `uv`. Through the intercepting proxy the default, `UV_NATIVE_TLS=1`, `UV_SYSTEM_CERTS=1` and `UV_TLS_CA_STORE=system` all fail (the root is in no store) and `SSL_CERT_FILE=<root>` succeeds, with or without `UV_NATIVE_TLS=1`. Direct to PyPI, `UV_SYSTEM_CERTS=1` and both `UV_TLS_CA_STORE` values resolve.
   - Contract edits made from these results (2026-12-21, unmasked marker hash recomputed by hand): requirement 6 sets `UV_SYSTEM_CERTS=1` in place of `UV_NATIVE_TLS=1` and sets `HF_HUB_DISABLE_XET=1` for the model commands, with the observed TLS bound; requirement 2 quotes the measured sizes; requirement 14 and the Phase 2 test list name the new variables.
 
+- 2026-12-23 Deepgram needs no add-on: pipecat 1.19.0 (now locked) reaches Deepgram without `deepgram-sdk`, and its `deepgram` extra lists no packages. The `runtime-deepgram` group, `native/requirements-deepgram.txt`, the Deepgram add-on pick and the closure test for `deepgram-sdk` above the marker are out of date. Change them and run `/review-plan` again before Phase 2 starts.
+
 ## Issues & Solutions
 
 ## Final Results
@@ -501,4 +503,5 @@ Not a `/conduct` phase. Runs after the Phase 3 PR is merged, on a new branch `do
 
 ## Promoted Decisions
 
-- `docs/decisions/20261221-managed-runtime-base-plus-diarizer.md`: The managed runtime ships base plus diarizer; Whisper and Deepgram are on-demand add-ons
+- `docs/decisions/20261221-managed-runtime-base-plus-diarizer.md`: The managed runtime ships base plus diarizer; Whisper and Deepgram are on-demand add-ons (superseded by the next one)
+- `docs/decisions/20261223-deepgram-needs-no-runtime-add-on.md`: The managed runtime ships base plus diarizer; only Whisper is an on-demand add-on

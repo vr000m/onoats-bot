@@ -964,10 +964,10 @@ async def run_onoats_dual(
         #      socket failure surfaces a CancelFrame (fatal ErrorFrame), not an
         #      EndFrame.
         # If a future processor pushes its own EndFrame/StopFrame outside the
-        # shutdown path, this inference breaks — revisit it then. pipecat 1.3.0
-        # exposes no on_pipeline_error event or PipelineTask observer hook to read
-        # the fatal ErrorFrame directly; if a future version adds one, switch to
-        # observing the frame and drop this inference.
+        # shutdown path, this inference breaks — revisit it then. pipecat's
+        # on_pipeline_error event (1.3.0 on) would not replace it: it fires for
+        # every ErrorFrame that reaches the task, also one the recording survives,
+        # and says nothing about an end that no ErrorFrame caused.
         ended_by_error = _pipeline_ended_by_error(shutdown_event, "Dual recorder")
     except BaseException as exc:
         ended_by_error = _pipeline_ended_by_error(

@@ -1,10 +1,10 @@
 # The managed runtime ships base plus diarizer; Whisper and Deepgram are on-demand add-ons
 
-**Status**: active
+**Status**: superseded
 **Date**: 2026-12-21
 **Applies to**: pyproject.toml, uv.lock, native/*, src/onoats/runtime.py, src/onoats/stt/*, src/onoats/processors/diarization_*
 **Supersedes**: none
-**Superseded by**: none
+**Superseded by**: 20261223-deepgram-needs-no-runtime-add-on.md
 **Source plan**: docs/dev_plans/20261218-chore-release-upload-signed-app.md
 
 ## Decision
