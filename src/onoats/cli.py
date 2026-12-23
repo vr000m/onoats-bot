@@ -848,7 +848,11 @@ async def _supervise_socket_session_inner(
             # (a start-timeout) with the SIGTERM exit code as
             # "capturer-start-failed" instead of "capturer-start-timeout".
             rc_cap = capturer_proc.returncode
-            await _stop_capturer(capturer_proc, logger)
+            # A stop signal that lands here waits: the Start has failed already, and
+            # a cancellation would turn that into a clean stop.
+            await CancellationLedger().run_to_completion(
+                _stop_capturer(capturer_proc, logger)
+            )
             if rc_cap is not None:
                 exit_reason = _CAPTURER_RC_REASONS.get(rc_cap, "capturer-start-failed")
                 last_error = (
@@ -1237,6 +1241,17 @@ async def _run_recorder_with_capturer(
         else None
     )
 
+    # Set once the capturer died, which is a failure whatever happens next.
+    death_reason = None
+
+    def capturer_died() -> int:
+        start_record.add_verdict(
+            1,
+            exit_reason=death_reason,
+            error="capturer exited mid-session; partial recording rotated to pending/",
+        )
+        return 1
+
     try:
         done, _pending = await asyncio.wait(
             {recorder_task, capturer_task}, return_when=asyncio.FIRST_COMPLETED
@@ -1335,6 +1350,14 @@ async def _run_recorder_with_capturer(
             "Supervisor will exit non-zero (capturer-exit-before-recorder is always "
             "fail-loud, even on rc=0)."
         )
+        # The supervisor alone knows this was a capturer-death (not the recorder's own
+        # ErrorFrame). Stamp the specific reason: the capturer's exit-code contract
+        # (Support.swift ExitCode: 10=mic denied, 11=system-audio failed) is the only
+        # way the menu bar / `onoats status` can show WHY a start failed, not just
+        # that it crashed. Anything else — including rc=0 — is "capturer-crash".
+        # If the recorder was force-cancelled before writing its stopped record,
+        # this also flips the lingering running=true start record to stopped.
+        death_reason = _CAPTURER_RC_REASONS.get(rc, "capturer-crash")
         try:
             await _drain_recorder_bounded(recorder_task, logger, "after capturer death")
         except asyncio.CancelledError:
@@ -1343,20 +1366,7 @@ async def _run_recorder_with_capturer(
             # The recorder may surface its own teardown error; we already log + exit
             # non-zero for the capturer death, so just record it.
             logger.warning(f"Socket supervisor: recorder drain raised: {exc}")
-        # The supervisor alone knows this was a capturer-death (not the recorder's own
-        # ErrorFrame). Stamp the specific reason: the capturer's exit-code contract
-        # (Support.swift ExitCode: 10=mic denied, 11=system-audio failed) is the only
-        # way the menu bar / `onoats status` can show WHY a start failed, not just
-        # that it crashed. Anything else — including rc=0 — is "capturer-crash".
-        # If the recorder was force-cancelled before writing its stopped record,
-        # this also flips the lingering running=true start record to stopped.
-        exit_reason = _CAPTURER_RC_REASONS.get(rc, "capturer-crash")
-        start_record.add_verdict(
-            1,
-            exit_reason=exit_reason,
-            error="capturer exited mid-session; partial recording rotated to pending/",
-        )
-        return 1
+        return capturer_died()
     except asyncio.CancelledError:
         # Startup signals cancel the supervisor before the recorder has its
         # own drain handlers. Retire the preflight/recorder task before the
@@ -1377,6 +1387,8 @@ async def _run_recorder_with_capturer(
             )
             await _stop_capturer(capturer_proc, logger)
             _SUPERVISOR_HARD_EXIT(1)
+        if death_reason is not None:
+            return capturer_died()
         raise
     finally:
         if device_flush_task is not None:

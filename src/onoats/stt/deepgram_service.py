@@ -175,6 +175,7 @@ async def refused_at_start(
         extract_http_status_code,
     )
 
+    probe = None
     try:
         probe = _CheckDeepgramSTTService(
             api_key=api_key, settings=DeepgramSTTService.Settings(**settings)
@@ -200,6 +201,11 @@ async def refused_at_start(
             "starting the recording anyway"
         )
         return None
+    finally:
+        # A close that was cut short (out of time, a Stop) leaves the connection open.
+        transport = getattr(getattr(probe, "_websocket", None), "transport", None)
+        if transport is not None:
+            transport.abort()
     if (
         probe.failure is None
         or isinstance(probe.failure, _PROXY_ERROR)

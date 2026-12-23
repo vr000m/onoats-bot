@@ -854,7 +854,8 @@ class WebSocketSTTService(SegmentedSTTService):
             return f"unix:{kw['socket_path']}"
         if kw.get("uri"):
             return display_uri(kw["uri"])
-        host = kw.get("host") or "127.0.0.1"
+        # No host name has an "@": what is before it is a login typed there.
+        host = (kw.get("host") or "127.0.0.1").rpartition("@")[2]
         port = kw.get("port")
         return f"ws://{host}:{port}" if port else f"ws://{host}"
 

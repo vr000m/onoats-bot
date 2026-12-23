@@ -218,6 +218,7 @@ class RecorderSessionConfig:
         # First: the key can be pasted into any other setting by mistake, and what
         # follows logs settings and puts them in the status file.
         _keep_deepgram_key_out_of_logs(config)
+        _keep_proxy_passwords_out_of_logs()
         # Backend-specific validation belongs to the selected backend.  A stale
         # or malformed websocket-only setting must not abort a whisper or
         # Deepgram session that will never consume it.
@@ -627,7 +628,9 @@ def _display_target(kwargs: dict) -> str:
     uri = kwargs.get("uri")
     if uri:
         return display_uri(uri)
-    return kwargs.get("socket_path") or f"{kwargs.get('host')}:{kwargs.get('port')}"
+    # No host name has an "@": what is before it is a login typed there.
+    host = str(kwargs.get("host")).rpartition("@")[2]
+    return kwargs.get("socket_path") or f"{host}:{kwargs.get('port')}"
 
 
 # `safe_exc_text`/`redact_uri` live in `onoats._redact` — a leaf module with
@@ -1215,8 +1218,10 @@ async def _preflight_stt_ws(
     port = kwargs.get("port")
     if not (uri or sock_path):
         if (host and port is None) or (port is not None and not host):
+            # Never the host itself: a login can be typed into it.
+            missing = "STT_WS_PORT" if host else "STT_WS_HOST"
             raise SttPreflightError(
-                f"STT: incomplete endpoint config (host={host!r}, port={port!r}). "
+                f"STT: incomplete endpoint config ({missing} is not set). "
                 "Set both STT_WS_HOST and STT_WS_PORT, or use STT_WS_URI / "
                 f"STT_WS_SOCKET. {hint}"
             )
@@ -2741,12 +2746,6 @@ _DIARIZATION_INSTALL_HINT = (
 )
 _DIARIZATION_DOWNLOAD_HINT = _diarization_model.DOWNLOAD_HINT
 
-# Repo ids whose config-independent probes (extra installed + weights cached)
-# passed, so the socket-mode double call (supervisor, then ``run_onoats_dual``)
-# skips them. The cfg-dependent backend check is never memoized: config is
-# reloaded between the two calls.
-_diarization_preflight_done: set[str] = set()
-
 
 def _diarization_extra_installed() -> bool:
     """``find_spec`` only: never imports ``mlx_audio`` (no MLX state)."""
@@ -2766,9 +2765,7 @@ def _preflight_diarization(cfg) -> None:
     Import-free and non-downloading: ``find_spec`` for the extra plus a local
     cache probe for the weights; no ``mlx_audio`` import, no model held, no
     network. Called right after ``_acquire_instance_lock`` and ONLY when the
-    flag is on. The backend check reads ``cfg`` and runs on every call; the
-    extra + weights probes are memoized on success. The worker does the real
-    model load.
+    flag is on, once per Start. The worker does the real model load.
 
     Raises :class:`DiarizationPreflightError` (an ``SttPreflightError``, so
     callers map it to rc=1) after logging an ERROR with the remedy.
@@ -2786,8 +2783,6 @@ def _preflight_diarization(cfg) -> None:
             "STT_SERVICE=websocket or disable ONOATS_DIARIZATION / "
             "[stt].diarization."
         )
-    if DIARIZATION_REPO_ID in _diarization_preflight_done:
-        return
     # First, so a user on an unrecognised pipecat is not sent off to install the
     # extra and download the weights only to hit this wall. Lazy import: the
     # leaf pulls pipecat in only when the flag is on.
@@ -2812,7 +2807,6 @@ def _preflight_diarization(cfg) -> None:
             f"diarization is enabled but the model weights ({DIARIZATION_REPO_ID}) "
             f"are not downloaded; run: {_DIARIZATION_DOWNLOAD_HINT}"
         )
-    _diarization_preflight_done.add(DIARIZATION_REPO_ID)
 
 
 def _acquire_instance_lock(active_dir: Path) -> None:

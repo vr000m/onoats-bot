@@ -23,7 +23,8 @@ own record               verdict (``add_verdict``) changes the reason. That the
 =======================  =========================================================
 
 If the recorder's running record could not be written, the recording went on without
-a status file, and none is made up afterwards.
+a status file, and none is made up afterwards. The record of a wait is still ended, but
+as ``recording-failed``: only a Start that never recorded is a ``start-failed``.
 """
 
 from __future__ import annotations
@@ -128,12 +129,15 @@ class StartRecord:
         self, rc: int, *, exit_reason: str | None = None, error: str | None = None
     ) -> None:
         """Leave the record the table names. The first reason given is the one kept."""
-        exit_reason = exit_reason or ("start-failed" if rc else _CLEAN_REASON)
+        record = self._own()
+        recorded = self._recorded(record)
+        if not exit_reason:
+            failed = "recording-failed" if recorded else "start-failed"
+            exit_reason = failed if rc else _CLEAN_REASON
         if rc and not error:
             error = "the run log has the reason"
-        record = self._own()
         if record is None:
-            fresh = rc != 0 and not runtime.recorder_wrote_status_since(self.floor)
+            fresh = rc != 0 and not recorded
         else:
             fresh = _is_waiting(record)
         if fresh:
@@ -162,12 +166,11 @@ class StartRecord:
         else:
             # The type only: the text of a library's error can quote a URL with
             # a password in it.
+            recorded = self._recorded(self._own())
+            what = "recording failed" if recorded else "recording did not start"
             self.settle(
                 1,
-                error=(
-                    f"recording did not start ({type(exc).__name__}); "
-                    "the run log has the reason"
-                ),
+                error=(f"{what} ({type(exc).__name__}); the run log has the reason"),
             )
 
     def add_verdict(
@@ -189,6 +192,12 @@ class StartRecord:
             self.settle(rc, exit_reason=exit_reason, error=error)
         elif not (keep_failure and _has_failed(record)):
             self._stamp(rc, exit_reason, error)
+
+    def _recorded(self, record: status.StatusRecord | None) -> bool:
+        """Whether this Start got as far as its recorder's running record."""
+        return runtime.recorder_wrote_status_since(self.floor) or (
+            record is not None and bool(record.stt_label)
+        )
 
     def _own(self) -> status.StatusRecord | None:
         """This Start's record (its recorder's too), if the file holds one."""

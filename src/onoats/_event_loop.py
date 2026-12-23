@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 import inspect
 import os
+import signal
 import socket
 import sys
 import threading
@@ -247,19 +248,41 @@ def exit_code_of(entrypoint: Callable[[], int]) -> int:
     during an MLX call ended with SIGABRT (rc 134) in 1 of 45 runs. So when a call
     from :func:`run_in_own_thread` is still running, the process ends here instead,
     with the exit code it would have had. See the table in
-    :func:`run_bounded_event_loop`.
+    :func:`run_bounded_event_loop`. A stop signal in the grace changes nothing: the
+    process is on its way out, and its exit code is known.
     """
+    failure = None
     try:
         code = entrypoint()
-    except Exception:
-        if not _own_calls_still_run():
-            raise
-        sys.excepthook(*sys.exc_info())
-        code = 1
-    if _own_calls_still_run():
-        _flush_output()
-        _HARD_EXIT(code)
+    except Exception as exc:
+        failure, code = exc, 1
+    if _own_threads:
+        with _stop_signals_ignored():
+            if _own_calls_still_run():
+                if failure is not None:
+                    sys.excepthook(type(failure), failure, failure.__traceback__)
+                _flush_output()
+                _HARD_EXIT(code)
+    if failure is not None:
+        raise failure
     return code
+
+
+@contextlib.contextmanager
+def _stop_signals_ignored():
+    if threading.current_thread() is not threading.main_thread():
+        yield  # only the main thread may set a handler
+        return
+    previous = {
+        sig: signal.signal(sig, signal.SIG_IGN)
+        for sig in (signal.SIGINT, signal.SIGTERM)
+    }
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            # None: a handler that was not set from Python.
+            signal.signal(sig, signal.SIG_DFL if handler is None else handler)
 
 
 def _own_calls_still_run() -> bool:

@@ -126,6 +126,35 @@ def test_a_silent_deepgram_does_not_hold_the_start(monkeypatch):
     assert time.monotonic() - began < 5
 
 
+@pytest.mark.parametrize("end", ["out of time", "stop"])
+def test_a_close_that_is_cut_short_leaves_no_connection(monkeypatch, end):
+    from onoats.stt import deepgram_service
+    from websockets.asyncio.connection import Connection
+
+    if end == "out of time":
+        monkeypatch.setattr(deepgram_service, "CHECK_TIMEOUT_SEC", 0.5)
+    opened = []
+    closing = asyncio.Event()
+
+    async def hangs(self, *args, **kwargs):
+        opened.append(self)
+        closing.set()
+        await asyncio.sleep(60)
+
+    async def check(config):
+        with monkeypatch.context() as patch:
+            patch.setattr(Connection, "close", hangs)
+            task = asyncio.create_task(runtime.check_stt_at_start(config))
+            await closing.wait()
+            if end == "stop":
+                task.cancel()
+            await asyncio.wait({task})
+            assert task.cancelled() == (end == "stop")
+        await asyncio.wait_for(opened[0].wait_closed(), 2)
+
+    asyncio.run(_check_against(monkeypatch, None, check))
+
+
 def test_the_deepgram_check_sends_the_recordings_request(monkeypatch):
     """A different request could pass here and be refused in the recording."""
     from urllib.parse import parse_qsl, urlsplit
@@ -1105,6 +1134,8 @@ def test_whisper_loads_from_the_folder_that_was_checked(
     """Given a name, the packages contact Hugging Face at every load."""
     from pipecat.services.whisper.stt import WhisperSTTService
 
+    monkeypatch.setitem(sys.modules, "mlx_whisper", types.ModuleType("mlx_whisper"))
+    sys.modules["mlx_whisper"].transcribe = lambda audio, **kwargs: {"segments": []}
     monkeypatch.setattr(WhisperSTTService, "_load", lambda self: None)
     monkeypatch.setattr(runtime, "_whisper_model", lambda cfg: ("org/model", mlx))
     monkeypatch.setattr(whisper_download, "model_folder", lambda *a, **k: "/folder")

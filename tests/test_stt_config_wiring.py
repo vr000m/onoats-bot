@@ -549,7 +549,6 @@ def test_validate_launchd_label_rejects_trailing_newline():
 def test_diarization_with_non_websocket_backend_fails_loud(monkeypatch):
     from onoats.runtime import DiarizationPreflightError, SttPreflightError
 
-    monkeypatch.setattr(runtime, "_diarization_preflight_done", set())
     # Even with the extra + weights "present", the backend check must refuse.
     monkeypatch.setattr(runtime, "_diarization_extra_installed", lambda: True)
     monkeypatch.setattr(runtime, "_diarization_weights_cached", lambda repo: True)
@@ -562,7 +561,6 @@ def test_diarization_with_non_websocket_backend_fails_loud(monkeypatch):
 
 
 def test_diarization_with_websocket_backend_passes(monkeypatch):
-    monkeypatch.setattr(runtime, "_diarization_preflight_done", set())
     monkeypatch.setattr(runtime, "_diarization_extra_installed", lambda: True)
     monkeypatch.setattr(runtime, "_diarization_weights_cached", lambda repo: True)
     cfg = OnoatsConfig(raw={"stt": {"service": "websocket", "diarization": True}})
@@ -581,7 +579,6 @@ def test_diarization_flag_with_non_websocket_backend_fails_loud(monkeypatch):
 
     import huggingface_hub
 
-    runtime._diarization_preflight_done.clear()
     monkeypatch.setattr(importlib.util, "find_spec", lambda *a, **k: object())
     monkeypatch.setattr(
         huggingface_hub, "try_to_load_from_cache", lambda *a, **k: "/cached/path"
@@ -597,14 +594,12 @@ def test_diarization_flag_with_websocket_backend_passes(monkeypatch):
 
     import huggingface_hub
 
-    runtime._diarization_preflight_done.clear()
     monkeypatch.setattr(importlib.util, "find_spec", lambda *a, **k: object())
     monkeypatch.setattr(
         huggingface_hub, "try_to_load_from_cache", lambda *a, **k: "/cached/path"
     )
     cfg = OnoatsConfig(raw={"stt": {"service": "websocket", "diarization": True}})
     runtime._preflight_diarization(cfg)  # must not raise
-    runtime._diarization_preflight_done.clear()
 
 
 # --- Phase 4: stamp_segment_samples kwarg wiring ----------------------------

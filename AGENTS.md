@@ -296,7 +296,8 @@ GitHub renders a newline inside a release body as a line break. So new entries:
   warning grammar's delimiters out of it; with them it would read as a branch warning
   and stay for the whole recording. If the
   recorder's running record could not be written, none is made up later
-  (`runtime.recorder_wrote_status_since`). `--category` is checked before the lock,
+  (`runtime.recorder_wrote_status_since`), and the record of a wait ends as
+  `recording-failed`, not `start-failed`. `--category` is checked before the lock,
   so it leaves no record. Do not write a prestart record anywhere else. What costs
   nothing to refuse (diarization, a missing capturer path) comes before the STT check,
   which can download. Pinned by `tests/test_start_record.py`: every entrypoint x phase
@@ -373,7 +374,7 @@ Load-bearing invariants (pinned by `tests/test_cli.py`):
   `_event_loop.exit_code_of`: the `onoats` command for `bot` and `bot-single`, and the
   two `if __name__ == "__main__"` blocks. If such a call is still running it waits
   `OWN_CALL_GRACE_SECONDS`, flushes the logs and ends the process with the code it
-  already had. Do not use a plain daemon thread instead: a daemon in MLX aborted the
+  already had; stop signals are ignored in that time. Do not use a plain daemon thread instead: a daemon in MLX aborted the
   interpreter's own shutdown (rc 134) in 1 of 45 stops. Nor a non-daemon one: Python
   waits for it, and the app gives up on Quit after 15 s. Two calls of onoats's own stay in
   the default executor on purpose: a transcript line's write, because leaving one behind is a lost
@@ -616,7 +617,8 @@ which would hand the abandoned task more turns — and the process hard-exits.
   whichever service is chosen, because the key can be pasted into another setting; the
   STT label, every text `StartRecord` writes and the refusal that each entrypoint prints
   are masked with it too. The user and password of a
-  malformed proxy URL are registered as urllib quotes them, not only whole. Secrets can
+  malformed proxy URL are registered there as well, for every service, as urllib quotes
+  them and not only whole. Secrets can
   overlap, so `_mask_log_text` replaces the longest first, and each is also registered
   as `repr()` writes it.
   `runtime._keep_out_of_logs` sets loguru's one global patcher.
@@ -1213,10 +1215,8 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   `onoats bot` (supervisor and `run_onoats_dual`), only when the flag is on:
   `find_spec` for the extra plus a local HF-cache probe
   (`diarization_model.weights_cached`); failure is a fatal
-  `DiarizationPreflightError` (rc=1) before any capture side effect. Only the
-  extra/weights probes are memoized process-wide (`_diarization_preflight_done`,
-  success only); the `stt_service == "websocket"` check reads `cfg` and runs on
-  every call. `bot-single` has no `them` arm, so it ignores the flag with one
+  `DiarizationPreflightError` (rc=1) before any capture side effect. It runs once per
+  Start: `run_onoats_dual` skips it when the supervisor passed its config. `bot-single` has no `them` arm, so it ignores the flag with one
   WARNING rather than failing.
 
 **Pipecat drift is watched by `.github/workflows/pipecat-drift.yml`.** CI and
@@ -1536,11 +1536,10 @@ should NOT re-flag go here, one per line:
   queue (`__internal_push_frame` -> `self._next.queue_frame`), so downstream side
   effects cannot raise back into the pusher; plan Req 4 deliberately prefers
   at-least-once over losing a transcript. (2026-10-08)
-- **[Architecture] won't-fix**: module-level memos
-  `runtime._diarization_preflight_done` and `config._warned_diarization_values`
-  are deliberate process-wide dedupe (socket mode preflights twice: supervisor,
-  then `run_onoats_dual`; one warning per bad value across several
-  `OnoatsConfig` instances). Tests reset them explicitly. (2026-10-08)
+- **[Architecture] won't-fix**: the module-level memo
+  `config._warned_diarization_values` is deliberate process-wide dedupe (one warning
+  per bad value across several `OnoatsConfig` instances). Tests reset it explicitly.
+  (2026-10-08)
 - **[Logic] won't-fix**: `DiarizationLabeler` assumes pipecat's `push_frame`
   neither suspends nor raises (it only enqueues into the next processor's
   queue). Reports that a transcript is lost when a push is blocked or raising
