@@ -1716,8 +1716,8 @@ def _mask_log_secrets(record: dict) -> None:
 def _keep_out_of_logs(secret: str) -> None:
     """Mask ``secret`` in everything logged from now on, by any library.
 
-    When Deepgram refuses a connection, its SDK's error holds the request headers,
-    API key included, and pipecat logs that error.
+    pipecat logs connection errors. Before pipecat 1.19 they came from Deepgram's
+    SDK, which puts the request headers, API key included, in the error.
     """
     _log_secrets.add(secret)
     logger.configure(patcher=_mask_log_secrets)

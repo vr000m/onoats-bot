@@ -849,8 +849,22 @@ def test_dual_passes_stamp_false_on_both_arms_when_flag_off(monkeypatch, tmp_pat
 
 
 def _build_deepgram(monkeypatch, **kwargs):
-    """Build the real Deepgram service and return its connect parameters."""
-    return _build_deepgram_service(monkeypatch, **kwargs)._build_connect_kwargs()
+    """Build the real Deepgram service and return its connect parameters.
+
+    pipecat 1.19 dropped the Deepgram SDK and lists the query as pairs, one per
+    vocabulary term; older versions build keyword arguments for the SDK.
+    """
+    service = _build_deepgram_service(monkeypatch, **kwargs)
+    if not hasattr(service, "_query_params"):
+        return service._build_connect_kwargs()
+    sent: dict = {}
+    for name, value in service._query_params():
+        if name in ("keyterm", "keywords"):
+            sent.setdefault(name, []).append(value)
+        else:
+            assert name not in sent
+            sent[name] = value
+    return sent
 
 
 def _build_deepgram_service(monkeypatch, *, vocabulary=(), api_key="k" * 40, **stt):
@@ -1375,11 +1389,42 @@ def test_building_deepgram_twice_does_not_stack_log_masking(monkeypatch):
     assert logger._core.patcher is runtime._mask_log_secrets
 
 
-def test_refused_deepgram_handshake_does_not_log_the_key(monkeypatch):
-    """The real pipecat and SDK path: the SDK puts the request headers, with the
-    key, in its error, and pipecat logs that error."""
+def test_failed_deepgram_connection_does_not_log_the_key(monkeypatch):
+    """pipecat 1.19+ opens the websocket itself, key in a header, and logs any
+    error from it. pipecat redacts only a labelled key (`Authorization: ...`), so
+    the error here quotes the header's value alone."""
     import asyncio
 
+    from loguru import logger
+
+    service = _build_deepgram_service(monkeypatch, api_key=_DG_KEY)
+    if not hasattr(service, "_websocket_connect"):
+        pytest.skip("pipecat before 1.19 connects through the Deepgram SDK")
+    sent: list[dict] = []
+
+    async def _refused(url, *, additional_headers, **kwargs):
+        sent.append(additional_headers)
+        raise ConnectionError(f"refused {additional_headers['Authorization']}")
+
+    monkeypatch.setattr(service, "_websocket_connect", _refused)
+    out: list[str] = []
+    sink = logger.add(lambda m: out.append(str(m)), level=0)
+    try:
+        asyncio.run(service._connect_websocket())
+    finally:
+        logger.remove(sink)
+    text = "".join(out)
+    assert sent == [{"Authorization": f"Token {_DG_KEY}"}]
+    assert "refused Token [REDACTED]" in text
+    assert _DG_KEY not in text
+
+
+def test_refused_deepgram_handshake_does_not_log_the_key(monkeypatch):
+    """The real pipecat and SDK path before pipecat 1.19: the SDK puts the request
+    headers, with the key, in its error, and pipecat logs that error."""
+    import asyncio
+
+    pytest.importorskip("deepgram", reason="pipecat 1.19+ does not use the SDK")
     from deepgram.listen.v1 import client as dg_client
     from loguru import logger
 

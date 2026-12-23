@@ -520,8 +520,11 @@ which would hand the abandoned task more turns — and the process hard-exits.
   `_whisper_language` gives local Whisper a code from `_WHISPER_LANGUAGES` or none
   (none for Cantonese on a model older than large-v3). Pinned by
   `tests/test_stt_config_wiring.py`.
-- **The Deepgram key is masked in every log sink.** The SDK puts the request
-  headers, key included, in its connection errors, and pipecat logs those errors.
+- **The Deepgram key is masked in every log sink.** pipecat logs connection
+  errors. Before pipecat 1.19 they came from the Deepgram SDK, which puts the
+  request headers, key included, in them. 1.19 connects without the SDK, but the
+  masking stays: older versions are allowed, and pipecat's own redaction catches
+  only a labelled key (`Authorization: ...`).
   `runtime._keep_out_of_logs` sets loguru's one global patcher before the service
   is built. `logger.configure(patcher=...)` anywhere else would replace it. It masks
   the message and `record["extra"]` (keyword arguments, `bind()`,
@@ -1122,8 +1125,9 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
 `uv.lock` pin one pipecat, but users float to the newest release in range, and
 `segmented_stt_orders_spans` fails closed on any shape it cannot read. The
 workflow runs Monday and Thursday, on manual dispatch, and on PRs touching the
-probe, `pyproject.toml`, `websocket_stt_service.py`, `whisper_mlx.py` or their
-tests: `uv sync --upgrade-package pipecat-ai`, a named probe step, then the full
+probe, `pyproject.toml`, `runtime.py`, `websocket_stt_service.py`,
+`whisper_mlx.py` or their tests (`test_stt_config_wiring.py` for `runtime.py`):
+`uv sync --upgrade-package pipecat-ai`, a named probe step, then the full
 suite. A red run means pipecat refactored
 something we depend on; extend the probe or adapter and keep it fail-closed.
 It reports by failing the run only (no issue is opened), so check the Actions tab.
