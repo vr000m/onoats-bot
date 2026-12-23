@@ -257,7 +257,7 @@ matches `stt-system`; match keys exactly. An unknown key is reported as-is with
 |--------|----------|
 | `mic` | capturer zero-run |
 | `system` | capturer zero-run |
-| `stt` | shared startup-preflight STT recovery; for `onoats bot-single`, also the two below |
+| `stt` | shared startup-preflight STT recovery; for `onoats bot-single`, every STT warning it has (it never writes the two below) |
 | `stt-mic` | live mic STT recovery, or Deepgram disconnected, out of credit or refused |
 | `stt-system` | live system STT recovery, or Deepgram disconnected, out of credit or refused |
 

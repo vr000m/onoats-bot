@@ -5,7 +5,8 @@ outage of about ten seconds), marks the service unusable and ends its receive
 loop. A bot can then switch service; a recorder would go on with no transcript
 for the rest of the session. Here only an error pipecat classes as permanent
 (a rejected key, model or request) ends the retries. The next attempt starts at
-most 10 s after a failed one, or 30 s if Deepgram asked for that long a wait.
+most 10 s after a failed one, or 30 s if Deepgram asked for that long a wait in a
+``Retry-After`` given in seconds (pipecat ignores one given as a date).
 
 Before 1.19 pipecat ran Deepgram through its SDK in one connection task, and the
 overrides below are never called. Those versions follow their own retry rule

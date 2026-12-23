@@ -528,8 +528,8 @@ which would hand the abandoned task more turns — and the process hard-exits.
   `_connect_max_failures` is infinite, because at its limit pipecat stops recording
   the wait (backoff or `Retry-After`) before the next handshake. The next attempt
   starts at most 10 s after a failed one, or 30 s (pipecat's cap) after a
-  `Retry-After`. An error with a permanent category (a refused key or model) still
-  makes the service unusable and ends the retries. `runtime` maps each
+  `Retry-After` given in seconds; pipecat ignores one given as a date. An error with
+  a permanent category (a refused key or model) still makes the service unusable and ends the retries. `runtime` maps each
   `SttConnectionEvent` to the panel's STT row and to the instance's `stt-mic` /
   `stt-system` warning, with fixed text, because a connection error can quote the
   request. A drop is reported before the first reconnect attempt, which can hang for
@@ -541,7 +541,10 @@ which would hand the abandoned task more turns — and the process hard-exits.
   report from replacing the cause. An event names a cause in its typed `reason`; its
   `detail` is display text, never a key. Only ready clears a warning. `bot-single`
   writes its warnings to the plain `stt` branch, once its own status record is on
-  disk. Before 1.19 the overrides are never called: 1.3.0 retries for ever, even a
+  disk. The panel's STT row begins at "starting" only for a service that reports its
+  connection (`runtime._initial_stt_state`: websocket, and Deepgram from 1.19 on);
+  otherwise no event would ever end it. `tests/test_dual_socket_source.py` pins that.
+  Before 1.19 the overrides are never called: 1.3.0 retries for ever, even a
   refused key, and reports nothing; 1.18.0 gives up after three failures in a row or a
   refusal, and only that is reported. The tests skip by pipecat version, never by
   looking for a private name, so a rename fails them (`tests/_deepgram.py`). Pinned by
@@ -1153,8 +1156,9 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
 workflow runs Monday and Thursday, on manual dispatch, and on PRs touching the
 probe, `pyproject.toml`, `runtime.py`, `deepgram_service.py`,
 `websocket_stt_service.py`, `whisper_mlx.py` or their tests
-(`test_stt_config_wiring.py` for `runtime.py`, `test_deepgram_reconnect.py` and
-`_deepgram.py` for `deepgram_service.py`), and on PRs touching the workflow itself:
+(`test_stt_config_wiring.py` for `runtime.py`, `test_deepgram_reconnect.py`,
+`test_bot_single_warnings.py` and `_deepgram.py` for `deepgram_service.py`), and
+on PRs touching the workflow itself:
 `uv sync --upgrade-package pipecat-ai`, a named probe step, then the full
 suite. A red run means pipecat refactored
 something we depend on; extend the probe or adapter and keep it fail-closed.
@@ -1525,3 +1529,4 @@ should NOT re-flag go here, one per line:
 - **[Logic] won't-fix**: a failed status write when Deepgram reconnects can leave the warning up for the rest of the recording. Status writes are best-effort on every path, the websocket service included, a failure is logged, and the panel's STT row comes from telemetry, not from this file. (2026-12-22)
 - **[Security] won't-fix**: `websockets` logs request headers, the Deepgram key included, when its stdlib logger is at DEBUG, outside the loguru mask. Nothing in onoats or pipecat's Deepgram path enables stdlib DEBUG logging. (2026-12-22)
 - **[Documentation] analysis-error**: the failed warning's "or could not be reached" is right, because pipecat 1.18 gives up after an outage and reports it with the same text. (2026-12-22)
+- **[Logic] won't-fix**: a `Retry-After` that Deepgram sends as an HTTP date is ignored and the ordinary backoff (at most 10 s) applies. pipecat's `_retry_after` reads only a number of seconds, and overriding its parser would add another private name to keep in step. (2026-12-22)
