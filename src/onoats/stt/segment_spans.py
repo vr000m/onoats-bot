@@ -56,12 +56,9 @@ class SegmentSpanMixin:
         # ``_sample_counter`` is the same helper the upstream feeder uses, so
         # both count the 16 kHz sample clock identically. ``_span_queue`` holds
         # one entry per segment pipecat will hand to ``run_stt``, in VAD-stop
-        # order: pipecat 1.3.0-1.8.x run ``run_stt`` INLINE inside
-        # ``process_frame(VADUserStoppedSpeakingFrame)`` (so the queue never
-        # holds more than one), 1.9+ queue the segment and ONE task drains the
-        # queue in order. Either way segments reach ``run_stt`` in the order
-        # their VAD-stops were seen, so the entry is appended BEFORE delegating
-        # the frame to ``super()`` and popped at the head of ``run_stt``. An
+        # order: pipecat queues the segment and ONE task drains that queue in
+        # order. The entry is appended BEFORE delegating the frame to
+        # ``super()`` and popped at the head of ``run_stt``. An
         # entry is ``None`` when the segment must go unstamped; it is kept so
         # later segments stay aligned.
         self._stamp_segment_samples = stamp_segment_samples
@@ -101,9 +98,8 @@ class SegmentSpanMixin:
         """Count samples and queue the VAD span BEFORE ``super()`` runs.
 
         The entry must be appended here, ahead of ``super().process_frame``:
-        on pipecat <= 1.8 that call runs ``run_stt`` inline for a VAD-stop
-        frame, so an entry appended afterwards would be missing when
-        ``run_stt`` pops it.
+        that call queues the segment, and pipecat's task may run ``run_stt``
+        before it returns, so an entry appended afterwards could be missing.
 
         Returns pipecat's segment count when this call appended a span for a
         VAD stop (so ``process_frame`` can undo it, see

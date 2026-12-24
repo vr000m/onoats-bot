@@ -335,7 +335,7 @@ Context lifecycle:
 - 2026-12-23 Facts for the Phase 4 docs that are not in the phase text:
   - The three stamped classes are `WebSocketSTTService`, `RecorderWhisperSTTServiceMLX` and `RecorderDeepgramSegmentedSTTService`. The drift check and its test loop over exactly these.
   - `pipecat-drift.yml` `paths:` must gain `segment_spans.py`, `decode_reports.py`, `deepgram_stamped.py`, `test_segment_spans.py`, `test_whisper_stamping.py` and `test_deepgram_stamping.py`. The `workflow_dispatch` run needs the branch on GitHub, so it is recorded after the push, not in the phase commit.
-  - The stamped Deepgram class: one limit for all unanswered requests at Stop (`stop_drain_sec`, 8 s), because the recorder's cancel waits behind the unfinished stop; a new connection for each request; its own time limit for each segment; its own HTTP session, closed after the parent drain; `https_proxy` but not `wss_proxy`.
+  - The stamped Deepgram class: one limit for all unanswered requests at Stop (`stop_drain_sec`, 8 s), because the recorder's cancel waits behind the unfinished stop; a new connection for each request; its own time limit for each segment; its own HTTP session, closed after the parent drain; `https_proxy` but not `wss_proxy` (replaced on 2026-12-24: it takes `wss_proxy` first).
   - Review Checklist: the "Unclosed client session" won't-fix below belongs there.
   - pipecat older than 1.19.0 can no longer be installed with onoats, so a sentence that says older versions are allowed is stale.
   - Ring: the longest queue delay in the soak was 0.24 s against a ring of 761.5 s.
@@ -350,7 +350,7 @@ Context lifecycle:
   | 5 s | 4.89-5.01 s | 219 / 46 / 7 | 226 / 0 |
 
   pipecat's own `DeepgramSegmentedSTTService` has this with any shared session. Not reported upstream yet.
-- 2026-12-23 For Phase 4, from the Phase 3 review: say in the docs that diarized Deepgram takes its proxy from `https_proxy` (the streaming side also reads `wss_proxy`). Won't fix: a Start that fails after the service is built logs one "Unclosed client session" line, because the process is exiting.
+- 2026-12-23 For Phase 4, from the Phase 3 review: say in the docs that diarized Deepgram takes its proxy from `https_proxy` (the streaming side also reads `wss_proxy`) (replaced on 2026-12-24: it takes `wss_proxy` first). Won't fix: a Start that fails after the service is built logs one "Unclosed client session" line, because the process is exiting.
 - 2026-12-23 Phase 2 done in `7fb15bf`; the gate is in `### Test Results` (its text is above the marker, so the marker was re-hashed for that record only). For Phase 4: `pipecat-drift.yml` must also list `segment_spans.py`, and `diarization_timeline.py` now imports `segment_spans` inside one function, so AGENTS.md should say it has no `onoats` imports at import time.
 - 2026-12-23 Decision (owner): D1 is approved. With diarization on, the `them` side sends Deepgram one pre-recorded request per segment.
 - 2026-12-23 D1 numbers (nova-3, synthetic speech, a new connection for each request, from this Mac). From sending a segment to its text:

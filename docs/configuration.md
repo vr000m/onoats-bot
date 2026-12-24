@@ -242,12 +242,16 @@ each spoken segment instead of a live stream. The **me** side still streams.
   transcribed. A second Ctrl+C ends them at once and keeps the lines already
   saved.
 - Speech that is still going on when you stop is sent too, inside those same
-  limits. This holds for every speech-to-text service and both sides. Speech that
-  began less than about 0.2 seconds before the stop is not transcribed: onoats does
-  not yet count it as speech.
+  limits.
 - These requests take their proxy from `wss_proxy`, then `https_proxy`, then
-  `all_proxy`. If none of the proxy variables is set, they use the macOS settings.
-  If any is set, even only `no_proxy`, the macOS settings are not read.
+  `all_proxy`. If none of the proxy variables is set, they use the proxy named in
+  the macOS settings.
+- In two cases neither these requests nor the live stream see the proxy that macOS
+  uses. Set `https_proxy` then, or the audio goes straight to Deepgram:
+  - Any proxy variable is set, even only `no_proxy`. The macOS settings are then not
+    read.
+  - macOS gets its proxy from an automatic configuration (a PAC file or
+    auto-discovery).
 - They cannot use a SOCKS proxy. If an HTTP proxy is set as well, they use that
   one. If SOCKS is the only kind set, `onoats bot` refuses to start and says so:
   set an HTTP proxy in `https_proxy` or turn diarization off. If the network
@@ -256,9 +260,9 @@ each spoken segment instead of a live stream. The **me** side still streams.
 - The live stream of the **me** side differs in two ways. It does not read
   `all_proxy`. And it takes a SOCKS proxy before `https_proxy`, but then fails: that
   needs the `python-socks` package, which onoats does not install.
-- They go straight to Deepgram only if no proxy is set, or if `no_proxy` or an
-  exception in the macOS settings covers it. A proxy that cannot be used loses the
-  line; the audio is not sent another way.
+- Apart from those two cases, they go straight to Deepgram only if no proxy is set,
+  or if `no_proxy` or an exception in the macOS settings covers it. A proxy that
+  cannot be used loses the line; the audio is not sent another way.
 - The check before recording tests the live stream only. A custom model name that
   works there but not for pre-recorded audio shows up as the "stopped" warning.
 
@@ -463,3 +467,7 @@ before rotation. If draining stalls, onoats asks the pipeline to cancel. Speech
 already queued may still be transcribed first, so the stop can take longer than
 the two values together. The second value limits only the cancel step itself. In
 the menu-bar app, a stop that is still running after 30 s ends with exit code 1.
+
+Speech that is still going on when you stop is transcribed too, with every
+speech-to-text service and on both sides. Speech that began less than about 0.2
+seconds before the stop is not: onoats does not yet count it as speech.

@@ -1266,6 +1266,8 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   No other service has that call. A request never bypasses a proxy that is set. "Set"
   is Python's rule (`urllib`'s `getproxies`), which the live stream follows too: the
   proxy variables, and the macOS settings only if there are none, not even `no_proxy`.
+  An automatic proxy configuration in macOS (PAC file, auto-discovery) is not in what
+  `getproxies` returns, so neither stream sees it and the audio goes direct.
   `_env_proxy` is the one lookup, for the requests and for the refusal in `runtime._preflight_diarization`:
   the order of `websockets`' `get_proxy` (wss, socks, https), then `all_proxy`, which
   the live stream does not read. An HTTP proxy goes before a SOCKS one, which aiohttp
@@ -1786,3 +1788,5 @@ should NOT re-flag go here, one per line:
 - **[Performance] won't-fix**: finished segments that wait while Deepgram is slow or does not answer (diarized `them` side) have no limit, by owner decision. Non-stop speech is about 115 MB an hour, and while Deepgram does not answer at all the backlog grows by about half of that (with 6 s segments), because each request ends at its own time limit. Any limit would drop speech that can still be transcribed once Deepgram recovers. (2026-12-24)
 - **[Logic] won't-fix**: less than `OTHER_BEFORE_MIN_SEC` (0.1 s) of another speaker before a line leaves the line its label, so a very short word of theirs can stand under the wrong speaker. Owner decision: 0.1 s is the default and `[stt].diarization_other_speaker_sec` changes it. The default was measured (plan Findings, 2026-12-24) and is a trade-off: changing it needs new measurements, not a new review opinion. (2026-12-24)
 - **[Security] won't-fix**: with any proxy variable set in the environment, even only `no_proxy`, the proxy in the macOS settings is not read, so diarized Deepgram can go straight to Deepgram. This is Python's own rule (`urllib.request.getproxies`), the live stream follows it too, and `docs/configuration.md` says so. (2026-12-24)
+- **[Security] won't-fix**: an automatic proxy configuration in the macOS settings (a PAC file or auto-discovery) is not seen, by diarized Deepgram or by the live stream, so the audio goes straight to Deepgram. Owner decision: keep Python's rule (`urllib.request.getproxies`) so that both sides behave alike, and have the docs tell users to set `https_proxy`. (2026-12-24)
+- **[Documentation] won't-fix**: the "Deepgram stopped" warning keeps "or could not be reached". An HTTP proxy that answers 403 also ends the live stream's retries, because pipecat classes any 403 as permanent (checked with pipecat 1.19), and then Deepgram was never reached. (2026-12-24)
