@@ -688,7 +688,7 @@ def test_run_onoats_dual_diarization_preflight_failure_is_rc1_before_capture(
 ):
     dual_mod, runtime, order = _diar_dual_env(monkeypatch, tmp_path, flag="1")
 
-    def _preflight(cfg):
+    async def _preflight(cfg):
         order.append("preflight")
         raise runtime.DiarizationPreflightError("diarization: extra missing")
 
@@ -700,11 +700,11 @@ def test_run_onoats_dual_diarization_preflight_failure_is_rc1_before_capture(
 
 def test_run_onoats_dual_flag_off_never_calls_preflight(monkeypatch, tmp_path):
     dual_mod, runtime, order = _diar_dual_env(monkeypatch, tmp_path, flag="0")
-    monkeypatch.setattr(
-        runtime,
-        "_preflight_diarization",
-        lambda cfg: pytest.fail("preflight must not run with the flag off"),
-    )
+
+    async def _never(cfg):
+        pytest.fail("preflight must not run with the flag off")
+
+    monkeypatch.setattr(runtime, "_preflight_diarization", _never)
     with pytest.raises(RuntimeError, match="portaudio reached"):
         dual_mod.main([])
     assert order == ["lock", "portaudio"]
@@ -879,7 +879,7 @@ def _dual_spies(monkeypatch, tmp_path, *, preflight_raises: bool):
     def _lock(*_a, **_k):
         calls.append("lock")
 
-    def _preflight(*_a, **_k):
+    async def _preflight(*_a, **_k):
         calls.append("preflight")
         if preflight_raises:
             raise SttPreflightError("diarization: weights not downloaded")
@@ -1492,3 +1492,91 @@ async def test_wired_arm_degrade_reaches_real_transcript_buffer(two_paths, tmp_p
         two_paths, diarization=True, factory=_raising_factory, buffer=buffer
     )
     assert [f for f in seen if f.user_id == "them"]
+
+
+_STT_CLASSES = {
+    "websocket": "WebSocketSTTService",
+    "whisper": "RecorderWhisperSTTServiceMLX",
+    "deepgram": "RecorderDeepgramSTTService",
+}
+
+
+@pytest.mark.parametrize(
+    ("service", "flag"),
+    [
+        ("websocket", "0"),
+        ("websocket", "1"),
+        ("whisper", "0"),
+        ("whisper", "1"),
+        ("deepgram", "0"),
+        ("deepgram", "1"),
+    ],
+)
+def test_each_arm_gets_its_class_and_only_them_stamps(
+    service, flag, tmp_path, monkeypatch
+):
+    """Real preflight and real construction; Deepgram with the flag is refused."""
+    import types
+
+    import pipecat.audio.vad.silero as silero
+    import pipecat.processors.audio.vad_processor as vadp
+
+    import onoats.dual as dual_mod
+    from onoats import runtime
+
+    if service == "whisper":
+        pytest.importorskip("faster_whisper")
+        fake = types.ModuleType("mlx_whisper")
+        fake.transcribe = lambda audio, **kwargs: {"segments": []}
+        monkeypatch.setitem(sys.modules, "mlx_whisper", fake)
+    monkeypatch.setattr(runtime, "_mlx_available", lambda: True)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("ONOATS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("STT_SERVICE", service)
+    monkeypatch.setenv("STT_WS_SOCKET", str(tmp_path / "stt.sock"))
+    monkeypatch.setenv("DEEPGRAM_API_KEY", "k" * 40)
+    monkeypatch.setenv("ONOATS_DIARIZATION", flag)
+    monkeypatch.setenv("AUDIO_SOURCE", "portaudio")
+    monkeypatch.setattr(runtime, "_diarization_extra_installed", lambda: True)
+    monkeypatch.setattr(runtime, "_diarization_weights_cached", lambda repo: True)
+
+    async def _nothing(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(runtime, "check_stt_at_start", _nothing)
+    monkeypatch.setattr(runtime, "_preflight_stt_ws", _nothing)
+    monkeypatch.setattr(dual_mod, "run_crash_recovery", _nothing)
+    monkeypatch.setattr(dual_mod, "_acquire_instance_lock", lambda *_a: None)
+    monkeypatch.setattr(
+        dual_mod,
+        "_build_portaudio_transports",
+        lambda cfg: (object(), object(), "mic", "sys"),
+    )
+    monkeypatch.setattr(silero, "SileroVADAnalyzer", lambda *a, **k: object())
+    monkeypatch.setattr(vadp, "VADProcessor", lambda *a, **k: object())
+    real_create = runtime._create_stt_service
+    built: dict[str, object] = {}
+
+    async def _spy(**kwargs):
+        result = await real_create(**kwargs)
+        built[kwargs["branch_instance"]] = result.service
+        if len(built) == 2:
+            raise _Stop
+        return result
+
+    monkeypatch.setattr(dual_mod, "_create_stt_service", _spy)
+
+    refused = service == "deepgram" and flag == "1"
+    expected = runtime.DiarizationPreflightError if refused else _Stop
+    with pytest.raises(expected):
+        asyncio.run(dual_mod.run_onoats_dual(data_dir=tmp_path / "data"))
+
+    if refused:
+        assert not built
+        return
+    assert {arm: type(s).__name__ for arm, s in built.items()} == {
+        "mic": _STT_CLASSES[service],
+        "system": _STT_CLASSES[service],
+    }
+    assert not getattr(built["mic"], "_stamp_segment_samples", False)
+    assert getattr(built["system"], "_stamp_segment_samples", False) is (flag == "1")

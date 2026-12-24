@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import sys
+import types
 import threading
 from pathlib import Path
 
@@ -23,6 +25,9 @@ import numpy as np
 import pytest
 from loguru import logger
 
+from pipecat.services.stt_service import SegmentedSTTService
+
+from onoats.stt.segment_spans import SegmentSpanMixin
 from onoats.stt import diarization_timeline as dt
 from onoats.stt.diarization_timeline import DiarizationTimeline
 
@@ -73,7 +78,20 @@ def warnings_log():
 
 def test_module_imports_no_onoats_or_mlx():
     src = Path(dt.__file__).read_text()
-    for node in ast.walk(ast.parse(src)):
+    tree = ast.parse(src)
+    # ``segment_spans`` imports this module, so the class check may only reach
+    # back for the mixin from inside a function.
+    deferred = {
+        node
+        for fn in ast.walk(tree)
+        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
+        for node in ast.walk(fn)
+        if isinstance(node, ast.ImportFrom)
+        and node.module == "onoats.stt.segment_spans"
+    }
+    for node in ast.walk(tree):
+        if node in deferred:
+            continue
         names = []
         if isinstance(node, ast.Import):
             names = [a.name for a in node.names]
@@ -1897,3 +1915,203 @@ def test_label_for_reason_survives_a_recording_with_no_slot_columns():
     label, why = t.label_for_reason(0, seconds(1))
     assert label is None and why.startswith("no_active_frames")
     assert "peak=0.00" in why
+
+
+# --- segmented_stt_orders_spans(cls): the per-class rule -----------------------
+
+
+class _Ordered(SegmentSpanMixin, SegmentedSTTService):
+    pass
+
+
+class _AllowedRunStt(_Ordered):
+    async def run_stt(self, audio):  # pragma: no cover - never run
+        async for frame in super().run_stt(audio):
+            yield frame
+
+
+class _AllowedProcessFrame(_Ordered):
+    async def process_frame(self, frame, direction):  # pragma: no cover
+        await super().process_frame(frame, direction)
+
+
+class _AllowedStart(_Ordered):
+    async def start(self, frame):  # pragma: no cover - never run
+        await super().start(frame)
+
+
+class _AllowedStop(_Ordered):
+    async def stop(self, frame):  # pragma: no cover - never run
+        await super().stop(frame)
+
+
+class _AllowedCancel(_Ordered):
+    async def cancel(self, frame):  # pragma: no cover - never run
+        await super().cancel(frame)
+
+
+class _AllowedCleanup(_Ordered):
+    async def cleanup(self):  # pragma: no cover - never run
+        await super().cleanup()
+
+
+class _RedefinesStopHandler(_Ordered):
+    async def _handle_user_stopped_speaking(self, frame):  # pragma: no cover
+        await super()._handle_user_stopped_speaking(frame)
+
+
+class _RedefinesReader(_Ordered):
+    async def _segment_task_handler(self):  # pragma: no cover - never run
+        pass
+
+
+class _RedefinesHelper(_Ordered):
+    async def _push_segment_frames(self, audio):  # pragma: no cover - never run
+        pass
+
+
+class _RedefinesTask(_Ordered):
+    _segment_task = None
+
+
+class _RedefinesQueue(_Ordered):
+    _segment_queue = None
+
+
+class _NamesStopHandler(_Ordered):
+    def poke(self):  # pragma: no cover - never run
+        return self._handle_user_stopped_speaking
+
+
+class _NamesReader(_Ordered):
+    def poke(self):  # pragma: no cover - never run
+        return self._segment_task_handler
+
+
+class _NamesHelper(_Ordered):
+    async def poke(self):  # pragma: no cover - never run
+        await self._push_segment_frames(b"")
+
+
+class _NamesTask(_Ordered):
+    def poke(self):  # pragma: no cover - never run
+        self._segment_task = None
+
+
+class _NamesQueue(_Ordered):
+    async def poke(self):  # pragma: no cover - never run
+        await self._segment_queue.put(b"")
+
+
+class _CallsRunStt(_Ordered):
+    async def poke(self):  # pragma: no cover - never run
+        async for _ in self.run_stt(b""):
+            pass
+
+
+class _InheritsAnOffence(_NamesQueue):
+    pass
+
+
+class _OffendingMixin:
+    async def poke(self):  # pragma: no cover - never run
+        await self._segment_queue.put(b"")
+
+
+class _OffenceFromAMixin(_OffendingMixin, _Ordered):
+    pass
+
+
+class _RunSttOutsideTheMixin(_Ordered):
+    async def run_stt(self, audio):  # pragma: no cover - never run
+        yield None
+
+
+class _NoMixin(SegmentedSTTService):
+    async def run_stt(self, audio):  # pragma: no cover - never run
+        yield None
+
+
+class _MixinTooLate(SegmentedSTTService, SegmentSpanMixin):
+    async def run_stt(self, audio):  # pragma: no cover - never run
+        yield None
+
+
+class _NotSegmented(SegmentSpanMixin):
+    async def run_stt(self, audio):  # pragma: no cover - never run
+        yield None
+
+
+@pytest.mark.parametrize(
+    "cls",
+    [
+        _Ordered,
+        _AllowedRunStt,
+        _AllowedProcessFrame,
+        _AllowedStart,
+        _AllowedStop,
+        _AllowedCancel,
+        _AllowedCleanup,
+    ],
+)
+def test_class_order_check_accepts_the_allowed_overrides(cls):
+    assert dt.segmented_stt_orders_spans(cls) is True
+
+
+@pytest.mark.parametrize(
+    "cls",
+    [
+        _RedefinesStopHandler,
+        _RedefinesReader,
+        _RedefinesHelper,
+        _RedefinesTask,
+        _RedefinesQueue,
+        _NamesStopHandler,
+        _NamesReader,
+        _NamesHelper,
+        _NamesTask,
+        _NamesQueue,
+        _CallsRunStt,
+        _InheritsAnOffence,
+        _OffenceFromAMixin,
+        _RunSttOutsideTheMixin,
+        _NoMixin,
+        _MixinTooLate,
+        _NotSegmented,
+        SegmentedSTTService,
+        object,
+    ],
+)
+def test_class_order_check_refuses_everything_else(cls):
+    assert dt.segmented_stt_orders_spans(cls) is False
+
+
+def test_class_order_check_refuses_unreadable_source():
+    namespace = {"base": _Ordered, "__name__": "_no_such_module"}
+    exec(  # noqa: S102 - a class whose source cannot be read
+        "class _Sourceless(base):\n    def helper(self):\n        pass\n", namespace
+    )
+    assert dt.segmented_stt_orders_spans() is True
+    assert dt.segmented_stt_orders_spans(namespace["_Sourceless"]) is False
+
+
+def test_class_order_check_needs_the_base_shape_too(monkeypatch):
+    _force_inline_shape(monkeypatch, _inline_early_return)
+    assert dt.segmented_stt_orders_spans(_Ordered) is False
+
+
+def test_class_order_check_on_the_recorders_services(monkeypatch):
+    pytest.importorskip("faster_whisper")
+    fake = types.ModuleType("mlx_whisper")
+    monkeypatch.setitem(sys.modules, "mlx_whisper", fake)
+    from onoats.stt.deepgram_service import RecorderDeepgramSTTService
+    from onoats.stt.websocket_stt_service import WebSocketSTTService
+    from onoats.stt.whisper_service import (
+        RecorderWhisperSTTService,
+        RecorderWhisperSTTServiceMLX,
+    )
+
+    assert dt.segmented_stt_orders_spans(WebSocketSTTService) is True
+    assert dt.segmented_stt_orders_spans(RecorderWhisperSTTServiceMLX) is True
+    assert dt.segmented_stt_orders_spans(RecorderWhisperSTTService) is False
+    assert dt.segmented_stt_orders_spans(RecorderDeepgramSTTService) is False

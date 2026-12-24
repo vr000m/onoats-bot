@@ -17,6 +17,12 @@ Two layers, in the order the dev plan calls for:
 
 from __future__ import annotations
 
+import types
+import time
+import threading
+import sys
+import subprocess
+import importlib
 import asyncio
 import os
 
@@ -2321,6 +2327,10 @@ def test_failed_preflight_teardown_does_not_outlast_the_quoted_budget(monkeypatc
 # --- Diarization preflight (import-free, non-downloading) ----------
 
 
+def _preflight(cfg) -> None:
+    asyncio.run(runtime._preflight_diarization(cfg))
+
+
 @pytest.fixture
 def _diar_cfg(monkeypatch):
     from onoats.config import OnoatsConfig
@@ -2336,7 +2346,7 @@ def test_diarization_preflight_missing_extra_fails_loud(_diar_cfg, monkeypatch):
         lambda repo: pytest.fail("weights probed despite missing extra"),
     )
     with pytest.raises(runtime.DiarizationPreflightError) as ei:
-        runtime._preflight_diarization(_diar_cfg)
+        _preflight(_diar_cfg)
     assert "--extra diarization" in str(ei.value)
 
 
@@ -2344,7 +2354,8 @@ def test_diarization_preflight_refuses_unordered_segmented_stt(_diar_cfg, monkey
     """A pipecat that may reorder segments: refuse before probing the extra/weights
     (no point sending the user to download gigabytes first)."""
     monkeypatch.setattr(
-        "onoats.stt.diarization_timeline.segmented_stt_orders_spans", lambda: False
+        "onoats.stt.diarization_timeline.segmented_stt_orders_spans",
+        lambda cls=None: False,
     )
     monkeypatch.setattr(
         runtime,
@@ -2352,7 +2363,7 @@ def test_diarization_preflight_refuses_unordered_segmented_stt(_diar_cfg, monkey
         lambda: pytest.fail("extra probed despite unsupported pipecat"),
     )
     with pytest.raises(runtime.DiarizationPreflightError) as ei:
-        runtime._preflight_diarization(_diar_cfg)
+        _preflight(_diar_cfg)
     msg = str(ei.value)
     assert "pipecat" in msg and "VAD-stop order" in msg
 
@@ -2375,7 +2386,7 @@ def test_diarization_preflight_cold_cache_names_download_and_never_downloads(
             lambda *a, **k: pytest.fail("preflight must not download"),
         )
     with pytest.raises(runtime.DiarizationPreflightError) as ei:
-        runtime._preflight_diarization(_diar_cfg)
+        _preflight(_diar_cfg)
     msg = str(ei.value)
     assert "not downloaded" in msg and "hf download" in msg
     assert runtime.DIARIZATION_REPO_ID in msg
@@ -2414,7 +2425,7 @@ def test_diarization_preflight_is_import_free(_diar_cfg, monkeypatch):
 
     monkeypatch.setattr(runtime, "_diarization_extra_installed", _spec)
     monkeypatch.setattr(runtime, "_diarization_weights_cached", _weights)
-    runtime._preflight_diarization(_diar_cfg)
+    _preflight(_diar_cfg)
     assert calls == {"spec": 1, "weights": 1}
     assert "mlx_audio" not in sys.modules
 
@@ -2483,7 +2494,7 @@ def _ws_cfg():
 def test_diarization_preflight_hooks_happy_path_no_import_no_download(diar_env):
     import sys
 
-    runtime._preflight_diarization(_ws_cfg())
+    _preflight(_ws_cfg())
     assert set(diar_env["probed"]) == {"config.json", "model.safetensors"}
     assert diar_env["downloads"] == []
     if not diar_env["modules_before"]:
@@ -2493,7 +2504,7 @@ def test_diarization_preflight_hooks_happy_path_no_import_no_download(diar_env):
 def test_diarization_preflight_hooks_missing_extra_fails_loud(diar_env):
     diar_env["spec_present"] = False
     with pytest.raises(SttPreflightError, match="mlx_audio"):
-        runtime._preflight_diarization(_ws_cfg())
+        _preflight(_ws_cfg())
     assert diar_env["downloads"] == []
 
 
@@ -2502,7 +2513,7 @@ def test_diarization_preflight_hooks_cold_cache_gives_download_hint_no_download(
 ):
     diar_env["cached"] = set()
     with pytest.raises(SttPreflightError, match="not downloaded"):
-        runtime._preflight_diarization(_ws_cfg())
+        _preflight(_ws_cfg())
     assert diar_env["downloads"] == []
 
 
@@ -2510,10 +2521,10 @@ def test_diarization_preflight_hooks_partial_cache_fails(diar_env):
     """Only one of the two files cached is still a cold cache."""
     diar_env["cached"] = {"config.json"}
     with pytest.raises(SttPreflightError, match="not downloaded"):
-        runtime._preflight_diarization(_ws_cfg())
+        _preflight(_ws_cfg())
     diar_env["cached"] = {"model.safetensors"}
     with pytest.raises(SttPreflightError, match="not downloaded"):
-        runtime._preflight_diarization(_ws_cfg())
+        _preflight(_ws_cfg())
 
 
 def test_diarization_preflight_hooks_offline_cold_cache_no_download(
@@ -2522,16 +2533,245 @@ def test_diarization_preflight_hooks_offline_cold_cache_no_download(
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     diar_env["cached"] = set()
     with pytest.raises(SttPreflightError, match="not downloaded"):
-        runtime._preflight_diarization(_ws_cfg())
+        _preflight(_ws_cfg())
     assert diar_env["downloads"] == []
 
 
-def test_diarization_preflight_hooks_rejects_non_websocket(diar_env):
+# --- which services the preflight accepts -----------------------------------
+
+
+@pytest.fixture
+def svc_env(monkeypatch):
+    """Extra and weights present, MLX Whisper chosen, a fake ``mlx_whisper``."""
+    pytest.importorskip("faster_whisper")
+    module = types.ModuleType("mlx_whisper")
+    module.transcribe = lambda audio, **kwargs: {"segments": []}
+    monkeypatch.setitem(sys.modules, "mlx_whisper", module)
+    monkeypatch.setattr(runtime, "_mlx_available", lambda: True)
+    monkeypatch.setattr(runtime, "_diarization_extra_installed", lambda: True)
+    monkeypatch.setattr(runtime, "_diarization_weights_cached", lambda repo: True)
+    monkeypatch.delenv("STT_SERVICE", raising=False)
+
+
+def _svc_cfg(service):
     from onoats.config import OnoatsConfig
 
-    cfg = OnoatsConfig(raw={"stt": {"service": "whisper", "diarization": True}})
-    with pytest.raises(SttPreflightError, match="websocket"):
-        runtime._preflight_diarization(cfg)
+    return OnoatsConfig(raw={"stt": {"service": service, "diarization": True}})
+
+
+def _no_later_probe(monkeypatch):
+    for name in ("_diarization_extra_installed", "_diarization_weights_cached"):
+        monkeypatch.setattr(
+            runtime, name, lambda *a: pytest.fail("probed after the class refusal")
+        )
+
+
+@pytest.mark.parametrize("service", ["websocket", "whisper"])
+def test_diarization_preflight_accepts_stamped_services(svc_env, service):
+    _preflight(_svc_cfg(service))
+
+
+@pytest.mark.parametrize(
+    ("service", "apple", "class_name"),
+    [
+        ("deepgram", True, "RecorderDeepgramSTTService"),
+        ("deepgram", False, "RecorderDeepgramSTTService"),
+        ("whisper", False, "RecorderWhisperSTTService"),
+    ],
+)
+def test_diarization_preflight_refuses_an_unstamped_class_by_name(
+    svc_env, monkeypatch, service, apple, class_name
+):
+    monkeypatch.setattr(runtime, "_mlx_available", lambda: apple)
+    _no_later_probe(monkeypatch)
+
+    with pytest.raises(runtime.DiarizationPreflightError) as ei:
+        _preflight(_svc_cfg(service))
+
+    message = str(ei.value)
+    assert f"STT_SERVICE={service}" in message
+    assert class_name in message and f"{class_name}MLX" not in message
+
+
+def test_diarization_preflight_checks_the_class_of_each_call(svc_env, monkeypatch):
+    """Base check first, then the stamped class the resolver gives for that call."""
+    from onoats.stt import diarization_timeline
+
+    real_check = diarization_timeline.segmented_stt_orders_spans
+    real_resolve = runtime._stt_service_class
+    checked: list = []
+    resolved: list = []
+
+    def check(cls=None):
+        checked.append(cls if cls is None else cls.__name__)
+        return real_check(cls)
+
+    def resolve(service, *, stamp_segment_samples):
+        resolved.append((service, stamp_segment_samples))
+        return real_resolve(service, stamp_segment_samples=stamp_segment_samples)
+
+    monkeypatch.setattr(diarization_timeline, "segmented_stt_orders_spans", check)
+    monkeypatch.setattr(runtime, "_stt_service_class", resolve)
+
+    _preflight(_svc_cfg("websocket"))
+    _preflight(_svc_cfg("whisper"))
+
+    assert checked == [
+        None,
+        "WebSocketSTTService",
+        None,
+        "RecorderWhisperSTTServiceMLX",
+    ]
+    assert resolved == [("websocket", True), ("whisper", True)]
+
+
+def test_diarization_preflight_class_refusal_comes_before_extra_and_weights(
+    svc_env, monkeypatch
+):
+    monkeypatch.setattr(
+        "onoats.stt.diarization_timeline.segmented_stt_orders_spans",
+        lambda cls=None: cls is None,
+    )
+    _no_later_probe(monkeypatch)
+
+    with pytest.raises(runtime.DiarizationPreflightError) as ei:
+        _preflight(_svc_cfg("whisper"))
+
+    message = str(ei.value)
+    assert "STT_SERVICE=whisper" in message
+    assert "RecorderWhisperSTTServiceMLX" in message
+
+
+@pytest.mark.parametrize("how", ["missing", "broken"])
+def test_diarization_preflight_names_a_whisper_package_that_cannot_load(
+    svc_env, monkeypatch, how
+):
+    module = "pipecat.services.whisper.stt"
+    if how == "missing":
+        monkeypatch.setitem(sys.modules, "faster_whisper", None)
+        monkeypatch.setitem(sys.modules, module, None)
+    else:
+        real_import = importlib.import_module
+
+        def broken(name, *args, **kwargs):
+            if name == module:
+                raise OSError("dlopen failed")  # not an ImportError
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(importlib, "import_module", broken)
+    expected = runtime._whisper_packages_missing()
+    assert expected is not None
+    monkeypatch.setattr(
+        runtime,
+        "_stt_service_class",
+        lambda *a, **k: pytest.fail("class looked up after a failed import"),
+    )
+    _no_later_probe(monkeypatch)
+
+    with pytest.raises(runtime.DiarizationPreflightError) as ei:
+        _preflight(_svc_cfg("whisper"))
+
+    assert expected in str(ei.value)
+    assert ("faster-whisper" if how == "missing" else "OSError") in str(ei.value)
+
+
+@pytest.mark.parametrize(
+    ("service", "module"),
+    [
+        ("websocket", "onoats.stt.websocket_stt_service"),
+        ("deepgram", "onoats.stt.deepgram_service"),
+    ],
+)
+def test_diarization_preflight_names_a_service_that_cannot_load(
+    svc_env, monkeypatch, service, module
+):
+    """A missing package is a refusal the CLI can print, not a traceback."""
+    monkeypatch.setitem(sys.modules, module, None)
+    with pytest.raises(runtime.DiarizationPreflightError) as ei:
+        _preflight(_svc_cfg(service))
+    assert f"STT_SERVICE={service} cannot be loaded" in str(ei.value)
+
+
+def test_diarization_preflight_imports_whisper_off_the_event_loop_thread(
+    svc_env, monkeypatch
+):
+    threads: dict[str, threading.Thread] = {}
+    real_resolve = runtime._stt_service_class
+
+    def missing():
+        threads["packages"] = threading.current_thread()
+
+    def resolve(service, **kwargs):
+        threads["class"] = threading.current_thread()
+        return real_resolve(service, **kwargs)
+
+    monkeypatch.setattr(runtime, "_whisper_packages_missing", missing)
+    monkeypatch.setattr(runtime, "_stt_service_class", resolve)
+
+    _preflight(_svc_cfg("whisper"))
+
+    assert set(threads) == {"packages", "class"}
+    assert threading.main_thread() not in threads.values()
+
+
+def test_a_stop_during_the_whisper_import_ends_the_preflight_at_once(
+    svc_env, monkeypatch
+):
+    started, release = threading.Event(), threading.Event()
+
+    def slow_import():
+        started.set()
+        release.wait(20)
+
+    monkeypatch.setattr(runtime, "_whisper_packages_missing", slow_import)
+
+    async def stop_during_import():
+        task = asyncio.create_task(runtime._preflight_diarization(_svc_cfg("whisper")))
+        async with asyncio.timeout(10):
+            while not started.is_set():
+                await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    began = time.monotonic()
+    try:
+        asyncio.run(stop_during_import())
+        # asyncio.run waits for the default executor, so a plain to_thread fails here.
+        assert time.monotonic() - began < 15
+    finally:
+        release.set()
+
+
+@pytest.mark.parametrize("service", ["websocket", "whisper", "deepgram"])
+def test_diarization_preflight_never_loads_mlx_audio(service):
+    """A clean interpreter; only the chosen service's pipecat module may load."""
+    code = f"""
+import asyncio, sys, types
+module = types.ModuleType("mlx_whisper")
+module.transcribe = lambda audio, **kwargs: {{"segments": []}}
+sys.modules["mlx_whisper"] = module
+from onoats import runtime
+from onoats.config import OnoatsConfig
+runtime._mlx_available = lambda: True
+runtime._diarization_extra_installed = lambda: True
+runtime._diarization_weights_cached = lambda repo: True
+cfg = OnoatsConfig(raw={{"stt": {{"service": {service!r}, "diarization": True}}}})
+try:
+    asyncio.run(runtime._preflight_diarization(cfg))
+except runtime.DiarizationPreflightError:
+    assert {service!r} == "deepgram"
+loaded = lambda name: any(m == name or m.startswith(name + ".") for m in sys.modules)
+assert not loaded("mlx_audio")
+for other in ("whisper", "deepgram"):
+    if other != {service!r}:
+        assert not loaded("pipecat.services." + other), other
+"""
+    env = {k: v for k, v in os.environ.items() if k != "STT_SERVICE"}
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, env=env
+    )
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.fixture

@@ -287,9 +287,10 @@ def start(monkeypatch, tmp_path):
                 os.kill(os.getpid(), signal.SIGTERM)
             return True
 
-        def diarization(cfg):
+        async def diarization(cfg):
             if here("diarization") and outcome == "refused":
                 raise runtime.DiarizationPreflightError("no weights")
+            await asyncio.sleep(0.05)  # a signal is handled here
 
         async def check(cfg, *, on_wait=None):
             await asyncio.sleep(0.05)  # a signal is handled here
@@ -810,6 +811,7 @@ def model_folder(*args, **kwargs):
 whisper_download.model_folder = model_folder
 runtime._whisper_packages_missing = stuck if call == "packages" else lambda: None
 runtime._whisper_model = lambda cfg: ("org/model", False)
+runtime._mlx_available = lambda: False
 if call == "lookup":
     socket.getaddrinfo = stuck
 if call == "devices":

@@ -740,7 +740,7 @@ async def _supervise_socket_session_inner(
 
         session_config = RecorderSessionConfig.capture(config)
         if session_config.diarization:
-            _preflight_diarization(session_config)
+            await _preflight_diarization(session_config)
 
         await start_record.check_stt(session_config)
 

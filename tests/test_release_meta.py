@@ -2986,3 +2986,22 @@ def test_cli_authority_probe_runs_through_the_venv_interpreter_path(tmp_path: Pa
         == hashlib.sha256(venv_python.resolve().read_bytes()).hexdigest()
     )
     assert len(head) == 40
+
+
+def test_pipecat_floor_is_1_19():
+    """Deepgram's reporting and start check, and the managed runtime, need 1.19."""
+    requirements = [
+        Requirement(d) for d in _load_pyproject()["project"]["dependencies"]
+    ]
+    (pipecat,) = [r for r in requirements if r.name == "pipecat-ai"]
+    assert {str(s) for s in pipecat.specifier} == {">=1.19.0", "<2.0.0"}
+
+    with (REPO_ROOT / "uv.lock").open("rb") as fh:
+        locked = tomllib.load(fh)["package"]
+    (own,) = [p for p in locked if p["name"] == "onoats"]
+    specifiers = {
+        d["specifier"]
+        for d in own["metadata"]["requires-dist"]
+        if d["name"] == "pipecat-ai"
+    }
+    assert specifiers == {">=1.19.0,<2.0.0"}

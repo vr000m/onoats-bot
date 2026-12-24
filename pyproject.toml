@@ -27,12 +27,14 @@ classifiers = [
     "Topic :: Multimedia :: Sound/Audio :: Capture/Recording",
 ]
 dependencies = [
-    # >=1.3.0: the diarization stamping relies on SegmentedSTTService handing
-    # segments to run_stt in VAD-stop order - inline on 1.3.0-1.8.x, via one
-    # in-order queue task from 1.9 (pinned by tests/test_websocket_stt_stamping.py;
-    # the preflight probe `diarization_timeline.segmented_stt_orders_spans`
-    # refuses any pipecat that does neither).
-    "pipecat-ai[deepgram,google,local,runner,silero,soundfile,webrtc,whisper]>=1.3.0,<2.0.0",
+    # >=1.19.0: the recorder's Deepgram connection reporting and start check, and
+    # the managed runtime, need it (and DeepgramSegmentedSTTService first appears
+    # in 1.17). The diarization stamping relies on SegmentedSTTService handing
+    # segments to run_stt in VAD-stop order (pinned by
+    # tests/test_websocket_stt_stamping.py; the preflight probe
+    # `diarization_timeline.segmented_stt_orders_spans` refuses any pipecat that
+    # does not).
+    "pipecat-ai[deepgram,google,local,runner,silero,soundfile,webrtc,whisper]>=1.19.0,<2.0.0",
     # Kept in lockstep with the running server generation. 0.3.3 added UDS
     # trust-boundary hardening (0700 socket-dir enforcement + peer-cred 403);
     # 0.4.0 added `serve --supervised`, a single-server flock on `<socket>.lock`

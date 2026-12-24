@@ -2030,6 +2030,30 @@ async def _whisper_model_missing(
     return None
 
 
+def _stt_service_class(service: str, *, stamp_segment_samples: bool) -> type:
+    """The class built for ``service``, for the preflight and for construction.
+
+    Imports only that service's module. ``stamp_segment_samples`` does not
+    change the class of any service yet.
+    """
+    if service == "websocket":
+        from onoats.stt.websocket_stt_service import WebSocketSTTService
+
+        return WebSocketSTTService
+    if service == "deepgram":
+        from onoats.stt.deepgram_service import RecorderDeepgramSTTService
+
+        return RecorderDeepgramSTTService
+    from onoats.stt.whisper_service import (
+        RecorderWhisperSTTService,
+        RecorderWhisperSTTServiceMLX,
+    )
+
+    return (
+        RecorderWhisperSTTServiceMLX if _mlx_available() else RecorderWhisperSTTService
+    )
+
+
 async def _create_stt_service(
     *,
     config: OnoatsConfig | RecorderSessionConfig | None = None,
@@ -2093,7 +2117,7 @@ async def _create_stt_service(
     only the second instance ever produces transcripts, e.g. system-audio
     only, would otherwise leave that warning pinned for the whole session).
 
-    ``stamp_segment_samples`` (websocket backend only) makes the service stamp
+    ``stamp_segment_samples`` (websocket and MLX Whisper) makes the service stamp
     each ``TranscriptionFrame`` with its VAD span for them-channel diarization.
     It is passed explicitly by the caller (system arm only) and is never
     derived from config here.
@@ -2139,7 +2163,9 @@ async def _create_stt_service(
 
     if service == "websocket":
         try:
-            from onoats.stt.websocket_stt_service import WebSocketSTTService
+            service_class = _stt_service_class(
+                service, stamp_segment_samples=stamp_segment_samples
+            )
         except ImportError as exc:
             raise RuntimeError(
                 "STT_SERVICE=websocket requires the 'websockets' package, "
@@ -2221,7 +2247,7 @@ async def _create_stt_service(
                 on_ready, on_recovering, on_failed
             )
 
-        service = WebSocketSTTService(
+        service = service_class(
             language=language,
             launchd_label=launchd_label,
             # Stable cross-instance identity for the shared unhealthy
@@ -2245,8 +2271,9 @@ async def _create_stt_service(
         return SttServiceResult(service, recovery_holder.get("message"))
 
     if service == "deepgram":
-        from onoats.stt.deepgram_service import RecorderDeepgramSTTService
-
+        service_class = _stt_service_class(
+            service, stamp_segment_samples=stamp_segment_samples
+        )
         api_key, dg_settings = _deepgram_options(cfg, language, vocabulary)
         bias = dg_settings.get("keyterm") or dg_settings.get("keywords") or []
         logger.info(
@@ -2275,9 +2302,9 @@ async def _create_stt_service(
                 write_warning(message)
 
         return SttServiceResult(
-            RecorderDeepgramSTTService(
+            service_class(
                 api_key=api_key,
-                settings=RecorderDeepgramSTTService.Settings(**dg_settings),
+                settings=service_class.Settings(**dg_settings),
                 on_connection_event=_on_deepgram_event,
             )
         )
@@ -2298,9 +2325,8 @@ async def _create_stt_service(
 
     # Default: Whisper (MLX on Apple Silicon, CPU otherwise). The MLX import
     # lives inside this branch so the off-mac baseline never imports it.
-    from onoats.stt.whisper_service import (
-        RecorderWhisperSTTService,
-        RecorderWhisperSTTServiceMLX,
+    service_class = _stt_service_class(
+        service, stamp_segment_samples=stamp_segment_samples
     )
 
     write_warning = (
@@ -2356,10 +2382,9 @@ async def _create_stt_service(
         # language=None reaches mlx_whisper.transcribe unchanged, which then
         # auto-detects per segment.
         return SttServiceResult(
-            RecorderWhisperSTTServiceMLX(
-                settings=RecorderWhisperSTTServiceMLX.Settings(
-                    model=folder, language=language
-                ),
+            service_class(
+                settings=service_class.Settings(model=folder, language=language),
+                stamp_segment_samples=stamp_segment_samples,
                 on_connection_event=_on_whisper_event,
             )
         )
@@ -2368,11 +2393,9 @@ async def _create_stt_service(
     # device/compute_type are WhisperSTTService constructor kwargs, NOT
     # Settings fields — passing device into Settings raises TypeError.
     def load() -> STTService:
-        return RecorderWhisperSTTService(
+        return service_class(
             device="cpu",
-            settings=RecorderWhisperSTTService.Settings(
-                model=folder, language=language
-            ),
+            settings=service_class.Settings(model=folder, language=language),
             on_connection_event=_on_whisper_event,
         )
 
@@ -2759,13 +2782,14 @@ def _diarization_extra_installed() -> bool:
 _diarization_weights_cached = _diarization_model.weights_cached
 
 
-def _preflight_diarization(cfg) -> None:
+async def _preflight_diarization(cfg) -> None:
     """Fail loud (before any capture side effect) if diarization can't run.
 
-    Import-free and non-downloading: ``find_spec`` for the extra plus a local
-    cache probe for the weights; no ``mlx_audio`` import, no model held, no
-    network. Called right after ``_acquire_instance_lock`` and ONLY when the
-    flag is on, once per Start. The worker does the real model load.
+    Non-downloading: the selected service's class is imported and checked, then
+    ``find_spec`` for the extra plus a local cache probe for the weights; no
+    ``mlx_audio`` import, no model held, no network. Called right after
+    ``_acquire_instance_lock`` and ONLY when the flag is on, once per Start. The
+    worker does the real model load.
 
     Raises :class:`DiarizationPreflightError` (an ``SttPreflightError``, so
     callers map it to rc=1) after logging an ERROR with the remedy.
@@ -2775,14 +2799,6 @@ def _preflight_diarization(cfg) -> None:
         logger.error(message)
         raise DiarizationPreflightError(message)
 
-    if cfg.stt_service != "websocket":
-        _fail(
-            "diarization is enabled but STT_SERVICE="
-            f"{cfg.stt_service!r}: only the 'websocket' backend can stamp "
-            "segment samples, so the flag would silently do nothing. Set "
-            "STT_SERVICE=websocket or disable ONOATS_DIARIZATION / "
-            "[stt].diarization."
-        )
     # First, so a user on an unrecognised pipecat is not sent off to install the
     # extra and download the weights only to hit this wall. Lazy import: the
     # leaf pulls pipecat in only when the flag is on.
@@ -2796,6 +2812,38 @@ def _preflight_diarization(cfg) -> None:
             "span cannot be matched to its segment and speaker labels could "
             "land on the wrong utterance. Upgrade onoats, or disable "
             "ONOATS_DIARIZATION / [stt].diarization."
+        )
+    service = cfg.stt_service
+    if service not in VALID_STT_SERVICES:
+        _fail(
+            _mask_log_text(f"Unknown STT_SERVICE {service!r} — valid values: ")
+            + ", ".join(VALID_STT_SERVICES)
+        )
+
+    def _class() -> type:
+        return _stt_service_class(service, stamp_segment_samples=True)
+
+    if service == "whisper":
+        # A stop must not have to wait for an import that takes long.
+        missing = await run_in_own_thread(_whisper_packages_missing)
+        if missing is not None:
+            _fail(missing)
+        service_class = await run_in_own_thread(_class)
+    else:
+        try:
+            service_class = _class()
+        except Exception as exc:  # a missing package, or one that is broken
+            _fail(
+                f"STT_SERVICE={service} cannot be loaded ({type(exc).__name__}). "
+                "Install onoats again: `uv tool install --reinstall onoats`, with "
+                "the extras you use."
+            )
+    if not segmented_stt_orders_spans(service_class):
+        _fail(
+            f"diarization is enabled but STT_SERVICE={service} "
+            f"({service_class.__name__}) cannot be used with diarization: a VAD "
+            "span cannot be matched to its segment. Choose another STT service, "
+            "or disable ONOATS_DIARIZATION / [stt].diarization."
         )
     if not _diarization_extra_installed():
         _fail(

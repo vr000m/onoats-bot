@@ -28,6 +28,11 @@ Annotated tags exist from `v0.9.0` forward.
   - Gates, in order: tag shape, tools resolve, app version equals the tag, `HEAD` is the tag and the tree is clean, `codesign --verify --deep --strict`, the designated requirement equals the tracked `native/release-requirement.txt`, and `gh` is logged in with a draft release holding neither asset. The zip is unpacked and re-verified (same cdhash, nothing outside `Onoats.app`, no `._*` or `__MACOSX` entry) before the checksum is written, and the draft is checked again right before upload.
   - It ignores the caller's `PATH`, calls tools by absolute path, never overwrites or deletes an asset. `--selftest` (first argument only) is the one way to swap tools, and `gh` then comes only from a recording `fake-gh` fixture. `native/README.md` ("Publishing the signed build") holds the hand-typed fallback commands.
 
+### Changed
+
+- **onoats now needs pipecat 1.19 or newer.** An install or upgrade brings it in by itself; only a setup that holds pipecat at an older release has to move.
+  - The range is `pipecat-ai>=1.19.0,<2.0.0`, up from `>=1.3.0`. The recorder's Deepgram reporting and start check, and the managed runtime, need 1.19.
+
 ### Fixed
 
 - **Whisper no longer crashes or writes nonsense when you and the other side talk at once.** On Apple Silicon, if both sides spoke at the start of a recording, the recorder could crash, or every line could come out as the same wrong word, such as "you". The two sides now take turns, so a line can appear slightly later when both talk.

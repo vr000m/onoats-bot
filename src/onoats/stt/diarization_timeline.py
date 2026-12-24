@@ -1,7 +1,7 @@
 """Them-channel diarization timeline: correlation clock, coverage ring, label policy.
 
-Leaf module: no ``onoats`` imports and no ``mlx_audio`` import (a third-party
-import of ``stt_server.protocol`` is allowed and optional). Both the upstream
+Leaf module: no ``onoats`` imports at import time and no ``mlx_audio`` import (a
+third-party import of ``stt_server.protocol`` is allowed and optional). Both the upstream
 feeder/worker and the STT service import from here without either importing
 the other, and ``import onoats.dual`` stays native-free.
 
@@ -113,7 +113,18 @@ RING_CAPACITY_SEC: float = (
 Listener = Callable[[], None]
 
 
-def segmented_stt_orders_spans() -> bool:
+def segmented_stt_orders_spans(cls: type | None = None) -> bool:
+    """True when stamped spans reach the segments they were taken from.
+
+    Without ``cls``: :func:`_base_orders_spans`, about pipecat's own class. With
+    ``cls``: that, and ``cls`` keeps it (:func:`_class_keeps_stamping_order`).
+    """
+    if not _base_orders_spans():
+        return False
+    return cls is None or _class_keeps_stamping_order(cls)
+
+
+def _base_orders_spans() -> bool:
     """True when ``SegmentedSTTService`` hands segments to ``run_stt`` in VAD-stop order.
 
     The STT's span queue (one entry per VAD-stop, popped at the head of
@@ -136,7 +147,7 @@ def segmented_stt_orders_spans() -> bool:
     than a missing one - so the startup preflight refuses it.
 
     Fails closed: an unreadable source or an unrecognised shape is "not
-    ordered". Third-party import only (lazy), so this stays a leaf helper.
+    ordered". Third-party import only (lazy).
     """
     import inspect
 
@@ -444,7 +455,7 @@ def _is_empty_segment_guard(stmt: object, segment_names: set[str]) -> bool:
     with no audio kept (a turn spoken while muted) queues nothing, so no
     ``run_stt`` call will pop the span the STT appended for it. The body must
     be exactly the count decrement then a bare ``return``:
-    ``WebSocketSTTService._drop_span_of_empty_segment`` recognises the drop by
+    ``SegmentSpanMixin._drop_span_of_empty_segment`` recognises the drop by
     that decrement, so the probe pins the same two statements.
     """
     import ast
@@ -914,6 +925,80 @@ def _helper_runs_stt_once(tree: object) -> bool:
         return False
 
     return all(_is_harmless(stmt) for stmt in _without_docstring(fn.body[: loops[0]]))
+
+
+#: ``SegmentedSTTService``'s own way from a VAD stop to ``run_stt``.
+_SEGMENT_PATH_NAMES = (
+    "_handle_user_stopped_speaking",
+    "_segment_task_handler",
+    "_segment_task",
+    _SEGMENT_PUSH_HELPER,
+    "_segment_queue",
+)
+
+
+def _class_keeps_stamping_order(cls: type) -> bool:
+    """True iff ``cls`` stamps spans and leaves pipecat's segment path alone.
+
+    ``cls`` must be a ``SegmentedSTTService`` with ``SegmentSpanMixin`` ahead of
+    it in the MRO. No class ahead of it may redefine or name the segment path
+    (:data:`_SEGMENT_PATH_NAMES`) or call ``self.run_stt``, which would run a
+    segment out of turn. A ``run_stt`` override ahead of the mixin is outside
+    the mixin's wrapper, so it must call ``super().run_stt`` or take the span
+    itself. Fails closed on a class whose source cannot be read.
+    """
+    import ast
+    import inspect
+    import textwrap
+
+    from pipecat.services.stt_service import SegmentedSTTService
+
+    # Imported here: segment_spans imports this module.
+    from onoats.stt.segment_spans import SegmentSpanMixin
+
+    mro = cls.__mro__
+    if SegmentedSTTService not in mro:
+        return False
+    ahead = mro[: mro.index(SegmentedSTTService)]
+    if SegmentSpanMixin not in ahead:
+        return False
+    for position, klass in enumerate(ahead):
+        if any(name in vars(klass) for name in _SEGMENT_PATH_NAMES):
+            return False
+        try:
+            tree = ast.parse(textwrap.dedent(inspect.getsource(klass)))
+        except (OSError, TypeError, SyntaxError):
+            return False
+        # For a class that no file defines, getsource can return other lines of
+        # its module's file instead of raising.
+        definition = tree.body[0] if tree.body else None
+        if not (
+            isinstance(definition, ast.ClassDef) and definition.name == klass.__name__
+        ):
+            return False
+        takes_span = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant):
+                # A getattr / setattr the walk cannot follow.
+                if node.value in (*_SEGMENT_PATH_NAMES, "run_stt"):
+                    return False
+            elif isinstance(node, ast.Attribute):
+                if node.attr in _SEGMENT_PATH_NAMES or _is_self_attr(node, "run_stt"):
+                    return False
+                takes_span = takes_span or _is_self_attr(node, "_take_segment_span")
+                takes_span = takes_span or (
+                    node.attr == "run_stt"
+                    and isinstance(node.value, ast.Call)
+                    and isinstance(node.value.func, ast.Name)
+                    and node.value.func.id == "super"
+                )
+        if (
+            position < ahead.index(SegmentSpanMixin)
+            and "run_stt" in vars(klass)
+            and not takes_span
+        ):
+            return False
+    return True
 
 
 class SampleCounter:

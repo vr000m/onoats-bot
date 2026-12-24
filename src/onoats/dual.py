@@ -495,7 +495,7 @@ async def run_onoats_dual(
         )
         start_record.audio_source = session_config.audio_source
         if session_config.diarization:
-            runtime._preflight_diarization(session_config)
+            await runtime._preflight_diarization(session_config)
         await start_record.check_stt(session_config)
         return await record(session_config)
 

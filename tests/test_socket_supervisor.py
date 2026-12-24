@@ -2877,7 +2877,7 @@ def test_diarization_preflight_fails_loud_before_capturer_spawn(sup_env, monkeyp
         order.append("lock")
         return real_lock(active_dir)
 
-    def _preflight(cfg):
+    async def _preflight(cfg):
         order.append("preflight")
         raise runtime.DiarizationPreflightError("diarization: extra missing")
 
@@ -2950,7 +2950,7 @@ def test_supervisor_startup_failure_cleanup_whole_state_space(
     else:
         monkeypatch.setenv("ONOATS_DIARIZATION", "1")
 
-        def fail_preflight(_config):
+        async def fail_preflight(_config):
             raise runtime.DiarizationPreflightError("preflight")
 
         monkeypatch.setattr(runtime, "_preflight_diarization", fail_preflight)
@@ -3257,7 +3257,7 @@ def test_diarization_flag_off_never_calls_preflight_in_supervisor(sup_env, monke
 
     from onoats import runtime
 
-    def _preflight(cfg):
+    async def _preflight(cfg):
         raise AssertionError("preflight must not run with the flag off")
 
     async def _spawn(*a, **k):
@@ -3309,7 +3309,7 @@ def _order_spies(monkeypatch, *, preflight_raises: bool):
     def _lock(*_a, **_k):
         calls.append("lock")
 
-    def _preflight(*_a, **_k):
+    async def _preflight(*_a, **_k):
         calls.append("preflight")
         if preflight_raises:
             raise SttPreflightError("diarization: mlx_audio not installed")

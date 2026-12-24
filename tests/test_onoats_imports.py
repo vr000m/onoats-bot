@@ -8,6 +8,7 @@ onoats to koda or load the SQLite / LLM / MLX stacks the recorder never uses.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 
@@ -37,12 +38,67 @@ def _import_in_subprocess(module: str, forbidden: list[str]) -> None:
     )
 
 
+# Loaded only once a service that needs them is chosen.
+_STT_BACKENDS = [
+    "faster_whisper",
+    "mlx",
+    "deepgram",
+    "pipecat.services.whisper",
+    "pipecat.services.deepgram",
+]
+
+
 def test_runtime_import_is_clean():
-    _import_in_subprocess("onoats.runtime", _FORBIDDEN)
+    _import_in_subprocess("onoats.runtime", _FORBIDDEN + _STT_BACKENDS)
 
 
 def test_main_import_is_clean():
-    _import_in_subprocess("onoats.__main__", _FORBIDDEN)
+    _import_in_subprocess("onoats.__main__", _FORBIDDEN + _STT_BACKENDS)
+
+
+def test_cli_and_dual_import_loads_no_stt_backend():
+    for module in ("onoats.cli", "onoats.dual"):
+        _import_in_subprocess(module, _FORBIDDEN + _STT_BACKENDS)
+
+
+def test_flag_off_websocket_build_loads_no_stt_backend():
+    code = f"""
+import asyncio, sys
+from onoats import runtime
+from onoats.config import OnoatsConfig
+from onoats.dual import _build_dual_pipeline
+from pipecat.processors.frame_processor import FrameProcessor
+
+class P(FrameProcessor):
+    pass
+
+class T:
+    def input(self):
+        return P()
+
+async def no_preflight(*a, **k):
+    return None
+
+runtime._preflight_stt_ws = no_preflight
+cfg = OnoatsConfig(raw={{"stt": {{"service": "websocket", "ws_socket": "/tmp/x.sock"}}}})
+
+async def build():
+    mic = (await runtime._create_stt_service(config=cfg)).service
+    system = (
+        await runtime._create_stt_service(config=cfg, stamp_segment_samples=False)
+    ).service
+    _build_dual_pipeline(T(), T(), P(), P(), mic, system, P(), P(), diarization=False)
+
+asyncio.run(build())
+forbidden = {_STT_BACKENDS + ["mlx_whisper", "mlx_audio"]!r}
+bad = [m for m in sys.modules if any(m == f or m.startswith(f + ".") for f in forbidden)]
+assert not bad, f"loaded by a flag-off websocket build: {{bad}}"
+"""
+    env = {k: v for k, v in os.environ.items() if k != "STT_SERVICE"}
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, env=env
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_config_and_categories_import_is_clean():

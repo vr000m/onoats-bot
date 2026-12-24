@@ -12,6 +12,7 @@ Regression tests for the soak bugs found on the first live `onoats bot` run:
 
 from __future__ import annotations
 
+import asyncio
 import os
 
 import pytest
@@ -543,7 +544,7 @@ def test_validate_launchd_label_rejects_trailing_newline():
     assert validate_launchd_label("pipecat.stt-server\n\n") is None
 
 
-# --- D. diarization flag + non-websocket backend fails loud ------------------
+# --- D. diarization flag + a backend that cannot stamp fails loud ------------
 
 
 def test_diarization_with_non_websocket_backend_fails_loud(monkeypatch):
@@ -552,22 +553,21 @@ def test_diarization_with_non_websocket_backend_fails_loud(monkeypatch):
     # Even with the extra + weights "present", the backend check must refuse.
     monkeypatch.setattr(runtime, "_diarization_extra_installed", lambda: True)
     monkeypatch.setattr(runtime, "_diarization_weights_cached", lambda repo: True)
-    for backend in ("whisper", "deepgram"):
-        cfg = OnoatsConfig(raw={"stt": {"service": backend, "diarization": True}})
-        with pytest.raises(DiarizationPreflightError) as ei:
-            runtime._preflight_diarization(cfg)
-        assert isinstance(ei.value, SttPreflightError)  # => rc=1 at every boundary
-        assert "websocket" in str(ei.value)
+    cfg = OnoatsConfig(raw={"stt": {"service": "deepgram", "diarization": True}})
+    with pytest.raises(DiarizationPreflightError) as ei:
+        asyncio.run(runtime._preflight_diarization(cfg))
+    assert isinstance(ei.value, SttPreflightError)  # => rc=1 at every boundary
+    assert "STT_SERVICE=deepgram" in str(ei.value)
 
 
 def test_diarization_with_websocket_backend_passes(monkeypatch):
     monkeypatch.setattr(runtime, "_diarization_extra_installed", lambda: True)
     monkeypatch.setattr(runtime, "_diarization_weights_cached", lambda repo: True)
     cfg = OnoatsConfig(raw={"stt": {"service": "websocket", "diarization": True}})
-    runtime._preflight_diarization(cfg)
+    asyncio.run(runtime._preflight_diarization(cfg))
 
 
-# --- Phase 1: diarization flag + non-websocket STT backend fails loud -------
+# --- Phase 1: diarization flag + a backend that cannot stamp fails loud ------
 
 
 def test_diarization_flag_with_non_websocket_backend_fails_loud(monkeypatch):
@@ -583,10 +583,9 @@ def test_diarization_flag_with_non_websocket_backend_fails_loud(monkeypatch):
     monkeypatch.setattr(
         huggingface_hub, "try_to_load_from_cache", lambda *a, **k: "/cached/path"
     )
-    for service in ("whisper", "deepgram"):
-        cfg = OnoatsConfig(raw={"stt": {"service": service, "diarization": True}})
-        with pytest.raises(runtime.SttPreflightError, match="websocket"):
-            runtime._preflight_diarization(cfg)
+    cfg = OnoatsConfig(raw={"stt": {"service": "deepgram", "diarization": True}})
+    with pytest.raises(runtime.SttPreflightError, match="RecorderDeepgramSTTService"):
+        asyncio.run(runtime._preflight_diarization(cfg))
 
 
 def test_diarization_flag_with_websocket_backend_passes(monkeypatch):
@@ -599,7 +598,7 @@ def test_diarization_flag_with_websocket_backend_passes(monkeypatch):
         huggingface_hub, "try_to_load_from_cache", lambda *a, **k: "/cached/path"
     )
     cfg = OnoatsConfig(raw={"stt": {"service": "websocket", "diarization": True}})
-    runtime._preflight_diarization(cfg)  # must not raise
+    asyncio.run(runtime._preflight_diarization(cfg))  # must not raise
 
 
 # --- Phase 4: stamp_segment_samples kwarg wiring ----------------------------
@@ -811,7 +810,11 @@ def _run_dual_until_stt(monkeypatch, tmp_path, *, flag):
     monkeypatch.setenv("ONOATS_DIARIZATION", flag)
     monkeypatch.setenv("AUDIO_SOURCE", "portaudio")
     monkeypatch.setattr(dual_mod, "_acquire_instance_lock", lambda d: None)
-    monkeypatch.setattr(runtime, "_preflight_diarization", lambda cfg: None)
+
+    async def _no_diar_preflight(cfg):
+        return None
+
+    monkeypatch.setattr(runtime, "_preflight_diarization", _no_diar_preflight)
     monkeypatch.setattr(
         dual_mod,
         "_build_portaudio_transports",

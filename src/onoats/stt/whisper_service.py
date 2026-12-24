@@ -23,6 +23,7 @@ from pipecat.services.whisper.stt import WhisperSTTService, WhisperSTTServiceMLX
 from onoats._event_loop import run_in_own_thread
 from onoats._redact import safe_exc_text
 from onoats.stt.connection_events import SttConnectionEvent, SttConnectionState
+from onoats.stt.segment_spans import SegmentSpanMixin
 
 
 class _ReportsDecodes:
@@ -57,8 +58,13 @@ class _ReportsDecodes:
             self._on_connection_event(SttConnectionEvent(state))
 
 
-class RecorderWhisperSTTServiceMLX(_ReportsDecodes, WhisperSTTServiceMLX):
-    """MLX Whisper that loads its model at the start and reports each decode."""
+class RecorderWhisperSTTServiceMLX(
+    SegmentSpanMixin, _ReportsDecodes, WhisperSTTServiceMLX
+):
+    """MLX Whisper that loads its model at the start and reports each decode.
+
+    With ``stamp_segment_samples`` each transcript carries its VAD span.
+    """
 
     _load_task: asyncio.Task | None = None
 
