@@ -951,7 +951,12 @@ async def _record_dual(
         # Graceful drain first (EndFrame) so an in-flight transcription reaches
         # TranscriptBuffer before the flush; hard-cancel fallback on stall/force.
         logger.info("Shutdown: draining dual pipeline (Ctrl+C again to force)")
-        await stop_pipeline_for_shutdown(task, force_exit_event)
+        await stop_pipeline_for_shutdown(
+            task,
+            force_exit_event,
+            # Only diarized Deepgram has it.
+            on_force=getattr(system_stt, "end_requests_now", None),
+        )
 
     asyncio.create_task(_shutdown_watcher(), name="shutdown_watcher_dual")
 

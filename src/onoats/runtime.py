@@ -449,7 +449,11 @@ async def wait_or_force(coro_or_future, label: str, *, force_exit_event) -> None
 
 
 async def stop_pipeline_for_shutdown(
-    task, force_exit_event, *, drain_timeout_sec: float = SHUTDOWN_DRAIN_TIMEOUT_SEC
+    task,
+    force_exit_event,
+    *,
+    drain_timeout_sec: float = SHUTDOWN_DRAIN_TIMEOUT_SEC,
+    on_force: Callable[[], None] | None = None,
 ) -> None:
     """Graceful two-phase pipeline shutdown shared by both recorders.
 
@@ -468,6 +472,11 @@ async def stop_pipeline_for_shutdown(
     does not bound that wait. Queued segments may still be transcribed, but nothing
     guarantees it: best-effort teardown only.
 
+    ``on_force`` is called once if a force exit comes before the pipeline has
+    finished, also after the drain has timed out. It ends what the EndFrame waits
+    for, which the cancel cannot do (diarized Deepgram's requests). The other
+    services have no such call, and finish their work as described above.
+
     The caller flushes (rotates the buffer into pending/) AFTER this returns —
     in the drained case that flush captures the final segment.
     """
@@ -483,28 +492,38 @@ async def stop_pipeline_for_shutdown(
         while not task.has_finished():
             await asyncio.sleep(0.05)
 
-    finished_task = asyncio.ensure_future(_await_finished())
-    force_task = asyncio.ensure_future(force_exit_event.wait())
-    try:
-        await asyncio.wait(
-            {finished_task, force_task},
-            timeout=drain_timeout_sec,
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-    finally:
-        # Cancel the loser AND await both so a still-pending task settles its
-        # CancelledError this turn (no "Task was destroyed but it is pending").
-        for t in (finished_task, force_task):
-            if not t.done():
-                t.cancel()
-        await asyncio.gather(finished_task, force_task, return_exceptions=True)
+    async def _finished_or_forced(timeout: float | None) -> None:
+        finished_task = asyncio.ensure_future(_await_finished())
+        force_task = asyncio.ensure_future(force_exit_event.wait())
+        try:
+            await asyncio.wait(
+                {finished_task, force_task},
+                timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            # Cancel the loser AND await both so a still-pending task settles its
+            # CancelledError this turn (no "Task was destroyed but it is pending").
+            for t in (finished_task, force_task):
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(finished_task, force_task, return_exceptions=True)
 
+    await _finished_or_forced(drain_timeout_sec)
     if task.has_finished():
         return
 
-    reason = "forced (2nd Ctrl+C)" if force_exit_event.is_set() else "drain timed out"
+    forced = force_exit_event.is_set()
+    reason = "forced (2nd Ctrl+C)" if forced else "drain timed out"
     logger.info(f"Shutdown: {reason} — hard-cancelling pipeline")
+    if forced and on_force is not None:
+        on_force()
     await task.cancel()
+    if forced or on_force is None:
+        return
+    await _finished_or_forced(None)
+    if not task.has_finished():
+        on_force()
 
 
 # Map simple model name strings to MLXModel enum member names

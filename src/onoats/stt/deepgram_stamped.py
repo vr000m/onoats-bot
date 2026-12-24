@@ -285,14 +285,25 @@ class RecorderDeepgramSegmentedSTTService(
         if dropped:
             logger.warning(f"{self}: {dropped} segment(s) were not transcribed")
 
-    async def stop(self, frame: EndFrame):
+    def _end_requests_within(self, seconds: float) -> None:
+        deadline = asyncio.get_running_loop().time() + seconds
         # A second stop must not extend the first one's time.
-        if self._stop_deadline is None:
-            now = asyncio.get_running_loop().time()
-            self._stop_deadline = now + self._stop_drain_sec
-            request = self._request
-            if request is not None and not request.expired():
-                request.reschedule(min(request.when(), self._stop_deadline))
+        if self._stop_deadline is None or deadline < self._stop_deadline:
+            self._stop_deadline = deadline
+        request = self._request
+        if request is not None and not request.expired():
+            request.reschedule(min(request.when(), self._stop_deadline))
+
+    def end_requests_now(self) -> None:
+        """For a force exit: end the request in flight and send no queued segment.
+
+        They count as cut off by Stop. The pipeline then ends in its normal order, so
+        the lines that Deepgram already answered are still written.
+        """
+        self._end_requests_within(0)
+
+    async def stop(self, frame: EndFrame):
+        self._end_requests_within(self._stop_drain_sec)
         try:
             await super().stop(frame)
         finally:

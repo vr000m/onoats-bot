@@ -1205,7 +1205,10 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   its length. At Stop all unanswered requests share `stop_drain_sec`
   (`SHUTDOWN_DRAIN_TIMEOUT_SEC`, 8 s by default), because the recorder's cancel
   waits behind the unfinished stop; the class logs how many segments were not
-  transcribed. A request never passes by a proxy that is set. `_env_proxy` is the one
+  transcribed. A force exit ends them at once, during the drain or after it timed out:
+  `stop_pipeline_for_shutdown` calls `end_requests_now` (`on_force`, passed by `dual`),
+  and the pipeline then ends in its normal order, so the lines that were answered are
+  written. No other service has that call. A request never passes by a proxy that is set. `_env_proxy` is the one
   lookup, for the requests and for the refusal in `runtime._preflight_diarization`:
   the order of `websockets`' `get_proxy` (wss, socks, https), then `all_proxy`, which
   the live stream does not read. An HTTP proxy goes before a SOCKS one, which aiohttp

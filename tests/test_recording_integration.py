@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import http.server
 import importlib.util
 import json
 import math
@@ -13,11 +14,20 @@ import signal
 import shutil
 import struct
 import tempfile
+import threading
+import time
 from types import SimpleNamespace
 import wave
 
 import pytest
-from pipecat.frames.frames import Frame, InputAudioRawFrame, TranscriptionFrame
+from loguru import logger
+from pipecat.frames.frames import (
+    Frame,
+    InputAudioRawFrame,
+    TranscriptionFrame,
+    VADUserStartedSpeakingFrame,
+    VADUserStoppedSpeakingFrame,
+)
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
 from onoats import cli, runtime
@@ -286,13 +296,8 @@ def _write_capturer_fixture(
     return capturer
 
 
-@pytest.mark.parametrize("sample", [1234, 0], ids=["speech", "silence"])
-def test_full_supervisor_socket_pipeline_requires_durable_me_speech(
-    tmp_path, monkeypatch, request, sample
-):
-    """Exercise supervisor→socket transports→dual pipeline→tagger→JSONL."""
-    speech = struct.pack("<320h", *([sample] * 320))
-    chunks = [speech] * 20 + [bytes(640)] * 25
+def _use_fake_capturer(tmp_path, monkeypatch, request, chunks) -> Path:
+    """The supervisor's settings for a fake capturer; returns the data directory."""
     capturer = _write_capturer_fixture(tmp_path, chunks)
     system_short_root = Path("/private/tmp")
     if not system_short_root.is_dir():
@@ -305,7 +310,6 @@ def test_full_supervisor_socket_pipeline_requires_durable_me_speech(
     monkeypatch.setenv("ONOATS_CAPTURER_BIN", str(capturer))
     monkeypatch.setenv("STT_SERVICE", "websocket")
     monkeypatch.setenv("ONOATS_DIARIZATION", "0")
-    socket_dirs_before = set(Path("/tmp").glob("onoats-sock-*"))
     monkeypatch.setattr(tempfile, "tempdir", "/tmp")
     # A freshly-created executable can spend several seconds in macOS's first
     # execution checks before Python binds either socket. Keep this fixture
@@ -313,6 +317,18 @@ def test_full_supervisor_socket_pipeline_requires_durable_me_speech(
     # result depend on whether this is the first generated child in the run.
     assert _FIXTURE_SOCKET_WAIT_SEC < cli._SOCKET_WAIT_TIMEOUT_SEC
     monkeypatch.setattr(cli, "_SOCKET_WAIT_TIMEOUT_SEC", _FIXTURE_SOCKET_WAIT_SEC)
+    return data_dir
+
+
+@pytest.mark.parametrize("sample", [1234, 0], ids=["speech", "silence"])
+def test_full_supervisor_socket_pipeline_requires_durable_me_speech(
+    tmp_path, monkeypatch, request, sample
+):
+    """Exercise supervisor→socket transports→dual pipeline→tagger→JSONL."""
+    speech = struct.pack("<320h", *([sample] * 320))
+    chunks = [speech] * 20 + [bytes(640)] * 25
+    socket_dirs_before = set(Path("/tmp").glob("onoats-sock-*"))
+    data_dir = _use_fake_capturer(tmp_path, monkeypatch, request, chunks)
     monkeypatch.setattr(cli, "_RECORDER_DRAIN_GRACE_SEC", 3.0)
 
     import onoats.dual as dual
@@ -343,6 +359,121 @@ def test_full_supervisor_socket_pipeline_requires_durable_me_speech(
         assert me, "process/socket readiness passed without durable source=me evidence"
     else:
         assert not me, "silence produced false durable speech evidence"
+
+
+class _ScriptedVAD(FrameProcessor):
+    """Three spoken segments, in the first 28 audio frames."""
+
+    def __init__(self, **_kwargs):
+        super().__init__()
+        self._count = 0
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        await super().process_frame(frame, direction)
+        await self.push_frame(frame, direction)
+        if isinstance(frame, InputAudioRawFrame):
+            self._count += 1
+            if self._count in (2, 12, 22):
+                await self.push_frame(VADUserStartedSpeakingFrame())
+            elif self._count in (8, 18, 28):
+                await self.push_frame(VADUserStoppedSpeakingFrame())
+
+
+def test_a_second_signal_ends_diarized_deepgram_without_waiting_for_its_answers(
+    tmp_path, monkeypatch, request
+):
+    """supervisor -> dual recorder -> a Deepgram that answers only its first request."""
+    speech = struct.pack("<320h", *([1234] * 320))
+    data_dir = _use_fake_capturer(tmp_path, monkeypatch, request, [speech] * 45)
+    release = threading.Event()
+    asked: list[float] = []
+    forced: list[float] = []
+
+    class _Deepgram(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            asked.append(time.monotonic())
+            if len(asked) > 1:
+                release.wait(30)
+                return
+            alternative = {"transcript": "fixture answer"}
+            body = json.dumps(
+                {"results": {"channels": [{"alternatives": [alternative]}]}}
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Deepgram)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def _second_signal():
+        # The capturer sends the first one.
+        while not (runtime.graceful_shutdown_requested() and len(asked) == 2):
+            if release.wait(0.05):
+                return
+        release.wait(0.5)
+        forced.append(time.monotonic())
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    import onoats.dual as dual
+    import pipecat.audio.vad.silero as silero_module
+    import pipecat.processors.audio.vad_processor as vad_module
+
+    async def create_stt(*, branch_instance, **_kwargs):
+        from onoats.stt.deepgram_stamped import (
+            RecorderDeepgramSegmentedSTTService as Segmented,
+        )
+
+        if branch_instance == "mic":
+            return SttServiceResult(_IdentityVAD())
+        return SttServiceResult(
+            Segmented(
+                api_key="k" * 40,
+                base_url=f"http://127.0.0.1:{server.server_port}",
+                settings=Segmented.Settings(model="nova-3"),
+                stamp_segment_samples=True,
+            )
+        )
+
+    async def no_rss(*_args, **_kwargs):
+        return None
+
+    ended: list[float] = []
+
+    def _note_the_end(message):
+        if "graceful dual-input shutdown started" in message:
+            ended.append(time.monotonic())
+
+    monkeypatch.setattr(dual, "_create_stt_service", create_stt)
+    monkeypatch.setattr(dual, "log_stt_server_rss", no_rss)
+    monkeypatch.setattr(vad_module, "VADProcessor", _ScriptedVAD)
+    monkeypatch.setattr(silero_module, "SileroVADAnalyzer", lambda **_kwargs: object())
+    for name in ("http_proxy", "ws_proxy", "socks_proxy", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.upper(), raising=False)
+    sink = logger.add(_note_the_end, format="{message}")
+    threading.Thread(target=_second_signal, daemon=True).start()
+    try:
+        rc = cli._run_socket_supervisor([])
+    finally:
+        release.set()
+        logger.remove(sink)
+        server.shutdown()
+        server.server_close()
+        runtime._release_instance_lock()
+
+    assert rc == 0
+    assert len(asked) == 2 and forced and ended
+    assert ended[0] - forced[0] < 2  # the drain alone is 8 s
+    lines = [entry["text"] for entry in _utterances(data_dir)]
+    assert lines == ["fixture answer"]
 
 
 @pytest.mark.parametrize(

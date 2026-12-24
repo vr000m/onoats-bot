@@ -239,6 +239,7 @@ each spoken segment instead of a live stream. The **me** side still streams.
 - Each request has a time limit of 10 seconds plus a quarter of the segment's
   length. When you stop, all unanswered requests share 8 seconds by default
   (`SHUTDOWN_DRAIN_TIMEOUT_SEC`), and the run log says how many segments were not
+  transcribed. A second Ctrl+C ends them at once and keeps the lines already
   transcribed.
 - Only finished segments are sent. Speech that has not yet ended when you stop is
   not transcribed, as with the other services that work per segment.

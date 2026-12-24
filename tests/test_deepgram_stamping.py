@@ -1144,6 +1144,92 @@ def test_a_clean_stop_leaves_no_warning_for_the_lines_it_cut_off(
     _assert_one_count(records, 2)
 
 
+@pytest.mark.parametrize("queued", [0, 2])
+@pytest.mark.parametrize("when", ["draining", "drain-timed-out"])
+def test_a_force_exit_ends_every_request_and_keeps_the_lines_that_arrived(
+    tmp_path, records, when, queued
+):
+    from pipecat.pipeline.pipeline import Pipeline
+    from pipecat.pipeline.runner import PipelineRunner
+    from pipecat.pipeline.task import PipelineTask
+
+    from onoats.processors.diarization_labeler import DiarizationLabeler
+    from onoats.processors.transcript_buffer import TranscriptBuffer
+    from onoats.stt.diarization_timeline import DiarizationTimeline
+
+    server = _Server("the first words", *["hang"] * 3)
+    events: list = []
+    timeline = DiarizationTimeline()
+
+    async def _main():
+        async with _serving(server) as url:
+            service = _build(url, events, stop_drain_sec=20)
+            # Holds the line that arrived, until the diarizer is done.
+            labeler = DiarizationLabeler(timeline, hold_sec=20)
+            task = PipelineTask(
+                Pipeline([service, labeler, TranscriptBuffer(data_dir=tmp_path)]),
+                idle_timeout_secs=None,
+            )
+            run = asyncio.create_task(PipelineRunner(handle_sigint=False).run(task))
+            frames, _ = _segments(2 + queued)
+            await task.queue_frames(frames)
+            await _until(
+                lambda: (
+                    len(server.requests) == 2 and len(service._span_queue) == queued
+                ),
+                "the segments to queue",
+            )
+            force = asyncio.Event()
+            stopping = asyncio.create_task(
+                runtime.stop_pipeline_for_shutdown(
+                    task,
+                    force,
+                    drain_timeout_sec=0.1 if when == "drain-timed-out" else 20,
+                    on_force=service.end_requests_now,
+                )
+            )
+            await _until(lambda: service._stop_deadline is not None, "the stop")
+            await asyncio.sleep(0.3)
+            assert not run.done()
+            timed_out = any("drain timed out" in r["message"] for r in records)
+            assert timed_out is (when == "drain-timed-out")
+            timeline.mark_flushed()
+
+            began = time.monotonic()
+            force.set()
+            await asyncio.wait_for(run, 10)
+            elapsed = time.monotonic() - began
+            await asyncio.wait_for(stopping, 1)
+            await service.cleanup()
+        return elapsed
+
+    elapsed = asyncio.run(_main())
+
+    assert elapsed < 0.7
+    assert len(server.requests) == 2
+    assert _kinds(events) == [_READY]
+    _assert_one_count(records, 1 + queued)
+    (session,) = (tmp_path / ".active").glob("*.jsonl")
+    assert "the first words" in session.read_text()
+
+
+@pytest.mark.parametrize("first", ["stop", "force"])
+def test_a_later_stop_does_not_give_the_requests_more_time(first):
+    async def _main():
+        service = _build("http://127.0.0.1:9", [], stop_drain_sec=5)
+        if first == "stop":
+            await service.stop(EndFrame())
+        else:
+            service.end_requests_now()
+        deadline = service._stop_deadline
+        await asyncio.sleep(0.01)
+        await service.stop(EndFrame())
+        assert service._stop_deadline == deadline
+        await service.cleanup()
+
+    asyncio.run(_main())
+
+
 def test_the_stop_limit_defaults_to_eight_seconds():
     parameter = inspect.signature(_cls().__init__).parameters["stop_drain_sec"]
     assert parameter.default == 8.0
