@@ -125,6 +125,24 @@ def _proxy_failure(exc: Exception) -> str | None:
     return f"the request through the HTTP proxy failed ({type(exc).__name__})"
 
 
+def _without_request(exc: Exception) -> Exception:
+    """``exc`` as it can go on an error frame, for anyone to print or keep.
+
+    aiohttp's error for an HTTP status holds the request's headers, API key included,
+    and so do the frames of its traceback. pipecat's re-send chains the first error
+    to the second.
+    """
+    if isinstance(exc, aiohttp.ClientResponseError):
+        return aiohttp.ClientResponseError(
+            exc.request_info._replace(headers={}),
+            (),
+            status=exc.status,
+            message=exc.message,
+        )
+    exc.__cause__ = exc.__context__ = None
+    return exc.with_traceback(None)
+
+
 class _CutOffByStop(TimeoutError):
     """The Stop limit ended this segment's request, or kept it from being sent.
 
@@ -209,21 +227,32 @@ class RecorderDeepgramSegmentedSTTService(
             async with asyncio.timeout_at(deadline) as self._request:
                 result = await super()._transcribe(audio)
         except Exception as exc:
-            self._in_flight = False
-            if (
-                self._request.expired()
-                and self._stop_deadline is not None
-                and self._stop_deadline <= own_deadline
-            ):
-                raise self._cut_off_by_stop() from None
-            failure = _proxy_failure(exc) if self._proxy_session.proxied else None
-            if failure is not None:
-                raise ConnectionError(failure) from None
-            raise
+            error = self._error_to_raise(exc, own_deadline)
+        else:
+            error = None
         finally:
             self._request = None
         self._in_flight = False
-        return result
+        if error is None:
+            return result
+        # Not in the except, where Python would chain the original error to it.
+        try:
+            raise error
+        finally:
+            # Or the error and this frame, with its audio, keep each other alive.
+            del error
+
+    def _error_to_raise(self, exc: Exception, own_deadline: float) -> Exception:
+        if (
+            self._request.expired()
+            and self._stop_deadline is not None
+            and self._stop_deadline <= own_deadline
+        ):
+            return self._cut_off_by_stop()
+        failure = _proxy_failure(exc) if self._proxy_session.proxied else None
+        if failure is not None:
+            return ConnectionError(failure)
+        return _without_request(exc)
 
     def _cut_off_by_stop(self) -> _CutOffByStop:
         self._cut_off += 1

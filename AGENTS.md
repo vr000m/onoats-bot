@@ -1221,6 +1221,9 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   gets fixed text (`_proxy_failure`), because aiohttp's errors quote the proxy URL
   with the password spelled as yarl writes it, which the log mask does not know;
   it never counts as Deepgram refusing the key and is never sent directly instead.
+  No error leaves `_transcribe` with the request's headers, which hold the API key:
+  `_without_request` rebuilds aiohttp's error and drops the traceback and the chained
+  errors, and the raise is outside the `except`, where Python would chain them again.
   A failed request loses that line only (RECOVERING, with its own text for no
   credit), and a segment that is answered clears the warning; only a permanent
   category is FAILED. A segment that the Stop limit cut off, sent or not, is counted

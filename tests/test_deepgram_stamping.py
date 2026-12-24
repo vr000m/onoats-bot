@@ -20,6 +20,7 @@ import socket
 import subprocess
 import sys
 import time
+import traceback
 import types
 import wave
 from contextlib import asynccontextmanager
@@ -1699,6 +1700,148 @@ def test_requests_use_the_proxy_and_a_failure_logs_no_secret(monkeypatch, record
     assert "refused" in text
     assert _KEY not in text
     assert password not in text
+
+
+def _chain(exc):
+    """``exc`` and every error chained to it."""
+    seen: list[BaseException] = []
+    todo = [exc]
+    while todo:
+        exc = todo.pop()
+        if exc is not None and exc not in seen:
+            seen.append(exc)
+            todo += [exc.__cause__, exc.__context__]
+    return seen
+
+
+def _all_that_an_error_shows(exc) -> str:
+    texts = []
+    for error in _chain(exc):
+        info = getattr(error, "request_info", None)
+        texts += [str(error), repr(error), repr(error.args), repr(vars(error))]
+        texts += [repr(info), repr(getattr(info, "headers", None))]
+        texts += [repr(getattr(error, "history", None))]
+        texts += [repr(getattr(error, "headers", None))]
+        texts += traceback.format_exception(error)
+        frame = error.__traceback__
+        while frame is not None:
+            # The headers are a local variable where pipecat sends the request.
+            texts.append(frame.tb_frame.f_code.co_name)
+            frame = frame.tb_next
+    return "\n".join(texts)
+
+
+_NO_JSON = "not JSON"
+
+
+@pytest.mark.parametrize("way", ["direct", "proxy"])
+@pytest.mark.parametrize(
+    "script",
+    [
+        *([code] for code in (302, 400, 401, 402, 403, 404, 422, 429, 500, 503)),
+        [_NO_JSON],
+        ["hang"],
+        ["drop", "drop"],
+        ["drop", 401],
+        ["drop", 503],
+        ["drop", _NO_JSON],
+        ["drop", "hang"],
+    ],
+    ids=lambda script: "-".join(map(str, script)),
+)
+def test_no_error_that_leaves_the_service_holds_the_key(monkeypatch, script, way):
+    """pipecat puts aiohttp's own error on the frame, and that one has the headers."""
+    from pipecat.utils.errors import ErrorCategory, classify_http_exception
+
+    from onoats.stt import deepgram_stamped
+
+    if "hang" in script:
+        monkeypatch.setattr(deepgram_stamped, "REQUEST_TIMEOUT_BASE_SEC", 0.3)
+        monkeypatch.setattr(deepgram_stamped, "REQUEST_TIMEOUT_PER_AUDIO_SEC", 0.0)
+    server = _Server(*script)
+    answer = server.handle
+
+    async def handle(request):
+        if server.script[:1] == [_NO_JSON]:
+            server.script.pop(0)
+            await request.read()
+            server.requests.append({})
+            return web.Response(text="<html>")
+        return await answer(request)
+
+    server.handle = handle
+    originals: list[tuple] = []
+    send = DeepgramSegmentedSTTService._transcribe
+
+    async def _record(self, audio):
+        try:
+            return await send(self, audio)
+        except Exception as exc:
+            shown = _all_that_an_error_shows(exc)
+            about = (getattr(exc, "status", None), getattr(exc, "message", None))
+            originals.append((shown, about, classify_http_exception(exc)))
+            raise
+
+    monkeypatch.setattr(DeepgramSegmentedSTTService, "_transcribe", _record)
+
+    async def _main():
+        async with _serving(server) as url:
+            if way == "proxy":
+                monkeypatch.setenv(
+                    "http_proxy", url.replace("http://", "http://alice:PROXYSECRET@")
+                )
+            service = _build("http://deepgram.invalid" if way == "proxy" else url, [])
+            frames, _ = _segments(1)
+            return await _run(service, [*frames, SleepFrame(0.6)])
+
+    _, (error,) = asyncio.run(_main())
+
+    assert len(server.requests) == len(script)
+    if script[-1] == "hang":  # the time limit is ours, not an error of pipecat's
+        assert not originals
+        originals.append(("", None, ErrorCategory.CONNECTIVITY))
+    ((leaky, about, category),) = originals
+    if script[-1] == _NO_JSON or isinstance(script[-1], int):
+        assert _KEY in leaky
+        shown = (error.exception.status, error.exception.message)
+        assert shown == about
+        assert f"{about[0]} {about[1]}" in error.error
+    if script[-1] == "drop" and way == "proxy":  # fixed text, not aiohttp's error
+        category = ErrorCategory.CONNECTIVITY
+    assert error.category is category
+    assert classify_http_exception(error.exception) is category
+    text = _all_that_an_error_shows(error.exception)
+    assert _KEY not in text
+    assert "PROXYSECRET" not in text and "Proxy-Authorization" not in text
+    assert "_post_segment" not in text
+    assert len(_chain(error.exception)) == 1
+
+
+@pytest.mark.parametrize("status_code", [403, 407])
+def test_a_proxys_refusal_leaves_no_request_in_the_error(monkeypatch, status_code):
+    """The error for a refused CONNECT has the headers with the proxy password."""
+
+    async def _refuse(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(f"HTTP/1.1 {status_code} No\r\nContent-Length: 0\r\n\r\n".encode())
+        await writer.drain()
+        writer.close()
+
+    async def _main():
+        proxy = await asyncio.start_server(_refuse, "127.0.0.1", 0)
+        port = proxy.sockets[0].getsockname()[1]
+        monkeypatch.setenv("https_proxy", f"http://alice:PROXYSECRET@127.0.0.1:{port}")
+        async with proxy:
+            frames, _ = _segments(1, gap=0.3)
+            return await _run(_build("https://deepgram.invalid", []), frames)
+
+    _, (error,) = asyncio.run(_main())
+
+    text = _all_that_an_error_shows(error.exception)
+    assert f"HTTP {status_code}" in text
+    assert _KEY not in text and "Authorization" not in text
+    assert "PROXYSECRET" not in text and "_post_segment" not in text
+    assert len(_chain(error.exception)) == 1
 
 
 # --- what the user is told --------------------------------------------------
