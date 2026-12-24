@@ -312,10 +312,14 @@ Context lifecycle:
 - [x] Phase 1: Extract segment-span stamping into a leaf mixin
 - [x] Phase 2: Whisper stamping and a service-aware preflight
 - [x] Phase 3: Deepgram stamping
-- [ ] Phase 4: Docs, drift watch and close
+- [x] Phase 4: Docs, drift watch and close
 
 ## Findings
 
+- 2026-12-23 Phase 4 done in `0d7420c`. The full suite passed on that commit's content (13,552 passed, 0 failed). The review gave five minor findings; four are fixed. The fifth asked to drop "or could not be reached" from the streaming "Deepgram stopped" warning. The text stays, because it is not checked whether a proxy that blocks the connection ends that way; only the review note that explained it with pipecat 1.18 is gone.
+- 2026-12-23 Whisper with the real models in a fresh venv (Python 3.13, `uv sync --locked --extra macos --extra diarization`, which also installs the test tools): both cases of `tests/test_diarization_integration.py` passed on the synthetic two-voice audio.
+- Open after Phase 4: record one `workflow_dispatch` run of `pipecat-drift.yml`, which needs the branch on GitHub and is the first run of the new check on Linux.
+- Follow-up, not in this plan: branches for pipecat older than 1.19 (such as `pipecat_connects_to_deepgram`) can no longer be reached and could be removed.
 - 2026-12-23 Word-timestamp matrix. Read from the source, nothing was run. STT server at `d3e9ee5` (`stt_server/`), libraries as installed in its venv. **The protocol cannot carry word times for any backend:** a `TranscriptEvent` holds only `kind` and `text` (`backend.py:21-25`). So the answer today is no for all six; the table says what each backend has before it drops it.
 
   | Backend | Could the backend get word times? | Where |
@@ -401,4 +405,4 @@ Links to the `docs/decisions/` records `/update-docs` promoted from this plan, o
 
 ## Final Results
 
-[Fill this section when the work is complete]
+With diarization on, `them` lines carry speaker labels for `websocket`, MLX Whisper and Deepgram. The live gates with the real recorder and synthetic voices labelled every line right: 394 of 394 with Whisper, and 116 of 116 with Deepgram after the connection fix. They cover one Mac, one model per service and clean voices that take turns. Real calls and slower Macs are not tested.
