@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import importlib
+import pkgutil
 import sys
 import types
 import threading
@@ -27,6 +29,7 @@ from loguru import logger
 
 from pipecat.services.stt_service import SegmentedSTTService
 
+import onoats
 from onoats.stt.segment_spans import SegmentSpanMixin
 from onoats.stt import diarization_timeline as dt
 from onoats.stt.diarization_timeline import DiarizationTimeline
@@ -2101,17 +2104,32 @@ def test_class_order_check_needs_the_base_shape_too(monkeypatch):
 
 
 def test_class_order_check_on_the_recorders_services(monkeypatch):
-    pytest.importorskip("faster_whisper")
-    fake = types.ModuleType("mlx_whisper")
-    monkeypatch.setitem(sys.modules, "mlx_whisper", fake)
+    # Not skipped without MLX: CI and the drift job run this on Linux, where
+    # pipecat never imports mlx_whisper; the fake covers a Mac without the extra.
+    monkeypatch.setitem(sys.modules, "mlx_whisper", types.ModuleType("mlx_whisper"))
     from onoats.stt.deepgram_service import RecorderDeepgramSTTService
+    from onoats.stt.deepgram_stamped import RecorderDeepgramSegmentedSTTService
     from onoats.stt.websocket_stt_service import WebSocketSTTService
     from onoats.stt.whisper_service import (
         RecorderWhisperSTTService,
         RecorderWhisperSTTServiceMLX,
     )
 
-    assert dt.segmented_stt_orders_spans(WebSocketSTTService) is True
-    assert dt.segmented_stt_orders_spans(RecorderWhisperSTTServiceMLX) is True
+    stamped = {
+        WebSocketSTTService,
+        RecorderWhisperSTTServiceMLX,
+        RecorderDeepgramSegmentedSTTService,
+    }
+    # A new stamped class must join this set, and the drift job's probe step.
+    for module in pkgutil.walk_packages(onoats.__path__, "onoats."):
+        if module.name.startswith("onoats.stt."):
+            importlib.import_module(module.name)
+    assert {
+        cls
+        for cls in SegmentSpanMixin.__subclasses__()
+        if cls.__module__.startswith("onoats.")
+    } == stamped
+    for cls in stamped:
+        assert dt.segmented_stt_orders_spans(cls) is True, cls.__name__
     assert dt.segmented_stt_orders_spans(RecorderWhisperSTTService) is False
     assert dt.segmented_stt_orders_spans(RecorderDeepgramSTTService) is False

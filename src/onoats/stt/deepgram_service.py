@@ -8,10 +8,8 @@ for the rest of the session. Here only an error pipecat classes as permanent
 most 10 s after a failed one, or 30 s if Deepgram asked for that long a wait in a
 ``Retry-After`` given in seconds (pipecat ignores one given as a date).
 
-Before 1.19 pipecat ran Deepgram through its SDK in one connection task, and the
-overrides below are never called. Those versions follow their own retry rule
-(1.3.0 never stops, 1.18.0 stops after three failures in a row or a refusal) and
-do not report a drop. Giving up is reported where pipecat has a usability state.
+onoats needs pipecat 1.19 or newer. Checks for older versions are still in the
+code, but no supported install reaches them.
 
 It imports pipecat's Deepgram service, so import it only when Deepgram is the
 chosen service.
@@ -166,7 +164,6 @@ async def refused_at_start(
     can clear up by itself (no network, no answer in time, no credit, a busy
     server) and an HTTP proxy that refuses, which is not Deepgram's answer: the
     recording starts, and its own retries and warning take over.
-    Before pipecat 1.19 nothing is checked, because the SDK owns the connection.
     """
     if not pipecat_connects_to_deepgram():
         return None

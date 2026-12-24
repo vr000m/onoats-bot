@@ -188,6 +188,27 @@ def test_covered_frame_labelled_immediately(monkeypatch):
     run(go())
 
 
+def test_span_evicted_from_the_coverage_ring_goes_out_unlabelled(monkeypatch):
+    tl = make_timeline(capacity_sec=1.0)
+    for i in range(30):
+        tl.record(i * 10 * FRAME_SAMPLES, rows(10, 0))
+    h, _ = make(monkeypatch, tl, hold_sec=30.0)
+    old = tframe("late", 0, 20 * FRAME_SAMPLES)
+    recent = tframe("recent", 280 * FRAME_SAMPLES, 300 * FRAME_SAMPLES)
+
+    async def go():
+        await h.start()
+        await h.send(old)
+        assert h.out[-1] is old  # not held: coverage is already past its end
+        await h.send(recent)
+        await h.close()
+
+    run(go())
+    assert label_of(old) == (None, None)
+    assert label_of(recent) == (["S1"], False)
+    assert h.labeler.unlabelled_reasons == {"low_coverage": 1}
+
+
 # ------------------------------------------------------------------ hold/release
 
 

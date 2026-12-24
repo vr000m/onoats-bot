@@ -21,18 +21,24 @@ on:
       - ".github/workflows/pipecat-drift.yml"
       - "pyproject.toml"
       - "src/onoats/runtime.py"  # builds the Deepgram and Whisper services
+      - "src/onoats/stt/decode_reports.py"
       - "src/onoats/stt/deepgram_service.py"
+      - "src/onoats/stt/deepgram_stamped.py"
       - "src/onoats/stt/diarization_timeline.py"
+      - "src/onoats/stt/segment_spans.py"
       - "src/onoats/stt/websocket_stt_service.py"
       - "src/onoats/stt/whisper_mlx.py"
       - "src/onoats/stt/whisper_service.py"
       - "tests/_deepgram.py"
       - "tests/test_bot_single_warnings.py"
       - "tests/test_deepgram_reconnect.py"
+      - "tests/test_deepgram_stamping.py"
       - "tests/test_diarization_timeline.py"
+      - "tests/test_segment_spans.py"
       - "tests/test_stt_config_wiring.py"
       - "tests/test_websocket_stt_stamping.py"
       - "tests/test_whisper_mlx_serialized.py"
+      - "tests/test_whisper_stamping.py"
       - "tests/test_stt_start_check.py"
 
 permissions:
@@ -76,6 +82,28 @@ jobs:
           ok = dt.segmented_stt_orders_spans()
           print(f"pipecat-ai {version}: segmented_stt_orders_spans() -> {ok}")
           raise SystemExit(0 if ok else 1)
+          PY
+
+      # The classes that stamp spans. Importing them loads no model.
+      - name: Diarization order probe accepts each stamped service
+        run: |
+          uv run python - <<'PY'
+          from onoats.stt import diarization_timeline as dt
+          from onoats.stt.deepgram_stamped import RecorderDeepgramSegmentedSTTService
+          from onoats.stt.websocket_stt_service import WebSocketSTTService
+          from onoats.stt.whisper_service import RecorderWhisperSTTServiceMLX
+
+          refused = []
+          for cls in (
+              WebSocketSTTService,
+              RecorderWhisperSTTServiceMLX,
+              RecorderDeepgramSegmentedSTTService,
+          ):
+              ok = dt.segmented_stt_orders_spans(cls)
+              print(f"segmented_stt_orders_spans({cls.__name__}) -> {ok}")
+              if not ok:
+                  refused.append(cls.__name__)
+          raise SystemExit(1 if refused else 0)
           PY
 
       - name: Tests

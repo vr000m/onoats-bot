@@ -32,6 +32,10 @@ Annotated tags exist from `v0.9.0` forward.
 
 - **onoats now needs pipecat 1.19 or newer.** An install or upgrade brings it in by itself; only a setup that holds pipecat at an older release has to move.
   - The range is `pipecat-ai>=1.19.0,<2.0.0`, up from `>=1.3.0`. The recorder's Deepgram reporting and start check, and the managed runtime, need 1.19.
+- **Speaker labels now work with Whisper and Deepgram, not only the websocket server.** With diarization on, Deepgram now gets the other side's audio one spoken segment at a time instead of as a live stream, and your side still streams. Whisper needs Apple Silicon.
+  - Whisper with diarization was measured only on an M4 Max with `large-v3-turbo`: on a slower Mac or with a larger model, labels may stop while transcription goes on. Whisper on a CPU is refused at startup.
+  - With diarized Deepgram, a request that fails loses that line only, and the warning clears once a line is answered. Each request has its own time limit (10 s plus a quarter of the segment), and at Stop all unanswered requests share 8 s. The proxy comes from `https_proxy`, not `wss_proxy`.
+  - The stamped classes are `WebSocketSTTService`, `RecorderWhisperSTTServiceMLX` and `RecorderDeepgramSegmentedSTTService`, all through `SegmentSpanMixin`. The preflight checks the chosen service's class, and the pipecat drift workflow checks all three.
 
 ### Fixed
 
@@ -53,13 +57,12 @@ Annotated tags exist from `v0.9.0` forward.
   - deepgram-sdk v6 removed `LiveOptions`; `_deepgram_settings` now builds `DeepgramSTTService.Settings`.
   - Vocabulary goes to `keyterm` on Nova-3 and `keywords` on older models, capped below Deepgram's limits, with a WARNING when terms are dropped.
   - `auto` sends `multi` where the model supports it. A language the chosen model does not list gets English and a WARNING.
-  - Tested with pipecat 1.19, now the locked version, which no longer uses the Deepgram SDK. The model, language, vocabulary and key masking work as they do on 1.18.
+  - Tested with pipecat 1.19, now the locked version, which no longer uses the Deepgram SDK.
 - **Deepgram comes back after a network drop, and the menu bar says when it is down.** With pipecat 1.19, an outage of about ten seconds ended transcription for the rest of the recording and nothing showed it. The recorder now keeps reconnecting and shows a warning until it succeeds; speech during the outage is still lost.
   - If your Deepgram account runs out of credit, the warning says so and the recorder keeps trying. If Deepgram refuses your key or model, the recorder stops trying and the panel shows it as failed.
-  - The panel's STT row now shows Deepgram as starting, then ready, instead of "status not reported". This needs pipecat 1.19.
+  - The panel's STT row now shows Deepgram as starting, then ready, instead of "status not reported". With diarization on, see the speaker-labels entry above: the other side connects only when it has a line to send.
   - `onoats bot-single` now records STT warnings too, under the `stt` branch of its status record: these ones, and automatic restarts of the websocket STT server.
   - `onoats.stt.deepgram_service.RecorderDeepgramSTTService` treats pipecat's "out of attempts" as temporary. Only an error pipecat classes as permanent (400, 401, 403 and similar) ends the retries. State goes to the `stt-mic` / `stt-system` warning branches and the panel's STT row. The warning clears once a connection has lasted a second, so a server that accepts and drops each connection does not make it flicker. A `Retry-After` from Deepgram given in seconds is honoured on every attempt, up to 30 s.
-  - Before pipecat 1.19 a drop is not reported and pipecat's own retry rule applies: 1.18 gives up, which is reported; 1.3 retries for ever, even with a refused key.
 - **A language set for one speech-to-text service no longer breaks another.** Whisper detects the language, with a WARNING, when the model you use does not have the one you set (Cantonese needs a large-v3 model). An English-only model on a CPU, such as `base.en`, transcribes English, with a WARNING, when another language is set. Names such as `German` now work on CPU Whisper too.
 - **Your Deepgram API key no longer appears in the run log.** When Deepgram refused a connection, for example because of a wrong model name, the error in the log could include the key.
   - `runtime._keep_out_of_logs` masks it in every loguru sink, in what a Start writes to the status file and in the speech-to-text name there, whichever service you use, so a key pasted into the setting for a Whisper model does not show either, also not in the terminal when a Start is refused. Tracebacks no longer show local variable values once a key is set. The password of a malformed proxy URL is masked too, and a login typed into `STT_WS_HOST` is never shown.

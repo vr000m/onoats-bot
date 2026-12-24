@@ -9,7 +9,7 @@ It is the **single owner** of:
 
 * **The correlation clock.** The clock is the count of 16 kHz mono PCM16
   samples seen since ``StartFrame`` (:class:`SampleCounter`). The feeder and
-  ``WebSocketSTTService`` each count independently with this one helper; that
+  the stamped STT service each count independently with this one helper; that
   is valid only because the feeder is a pure pass-through (no drop, no
   re-chunk between them). The clock is monotonic for the session and is NOT
   reset by ``onoats flush``.
@@ -105,7 +105,10 @@ except Exception:  # pragma: no cover - documented literal fallback
     MAX_TURN_SEC = 300.0
 
 #: Ring capacity in seconds: a maximum-length turn (plus its decode time and the
-#: hold window) cannot be evicted before its frame arrives.
+#: hold window) cannot be evicted before its frame arrives. Sized from the
+#: websocket limits; Whisper and Deepgram get no such guarantee, and a transcript
+#: that arrives after its span has left the ring goes out unlabelled by design.
+#: The longest queue delay in the MLX Whisper soak was 0.24 s.
 RING_CAPACITY_SEC: float = (
     MAX_TURN_SEC * (1 + DECODE_TIMEOUT_RATIO) + HOLD_SEC + RING_HEADROOM_SEC
 )

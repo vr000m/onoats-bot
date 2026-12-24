@@ -123,9 +123,8 @@ not transcribed. If your Deepgram account is out of credit, the warning says so;
 onoats keeps trying and reconnects once you add credit. It also keeps trying when
 Deepgram is busy or down. If Deepgram refuses the connection for good during a
 recording, for example because the key was revoked, onoats stops trying: fix the
-setting, then stop and start the recording. All of this needs pipecat 1.19 or newer. Older
-versions follow their own rule and show no warning while they reconnect: some give up
-after a few failed attempts, and 1.3.0 keeps trying even when the key is wrong.
+setting, then stop and start the recording. With diarization on, the **them** side
+works differently: see [Deepgram with diarization](#deepgram-with-diarization).
 
 ### Websocket endpoint
 
@@ -204,7 +203,7 @@ Set:
 
 ~~~toml
 [stt]
-service = "websocket"
+service = "websocket"  # or "whisper" or "deepgram"
 diarization = true
 ~~~
 
@@ -213,8 +212,38 @@ Or export `ONOATS_DIARIZATION=1`. Accepted values are
 environment value falls through to `config.toml`; any other non-empty value
 wins, logs one warning, and disables diarization.
 
-Diarization requires websocket STT. Other backends exit non-zero at startup,
-while `onoats bot-single` ignores the flag with a warning.
+Diarization itself needs an Apple Silicon Mac. It works with these STT services:
+
+- `websocket`;
+- `whisper`, when it runs on MLX; and
+- `deepgram`.
+
+Anything else, such as Whisper on a CPU, is refused: `onoats bot` exits non-zero
+at startup and names the service. `onoats bot-single` ignores the flag with a
+warning.
+
+Whisper with diarization was measured only on an M4 Max with `large-v3-turbo`.
+On a slower Mac or with a larger model, labels may stop while transcription goes
+on.
+
+### Deepgram with diarization
+
+With diarization on, the **them** side sends Deepgram one pre-recorded request for
+each spoken segment instead of a live stream. The **me** side still streams.
+
+- If a request fails, that line is lost, a warning appears and the next line is
+  still tried. The warning clears once a line is answered. If the account is out
+  of credit, the warning says so.
+- If Deepgram refuses the key, model or request for good, that side stops
+  transcribing: fix the setting, then stop and start the recording.
+- Each request has a time limit of 10 seconds plus a quarter of the segment's
+  length. When you stop, all unanswered requests share 8 seconds
+  (`SHUTDOWN_DRAIN_TIMEOUT_SEC`), and the run log says how many segments were not
+  transcribed.
+- These requests take their proxy from `https_proxy`. They do not read
+  `wss_proxy`, which the live stream also reads.
+- The check before recording tests the live stream only. A custom model name that
+  works there but not for pre-recorded audio shows up as the "stopped" warning.
 
 ### Install and cache the model
 
@@ -245,8 +274,8 @@ Download the weights explicitly; onoats never downloads them:
 uvx --from huggingface_hub hf download mlx-community/Nemotron-3-Diarization
 ~~~
 
-If the extra, weights, or required STT ordering contract is missing, startup
-fails before audio capture and prints the remediation.
+If the extra, weights, service packages or required STT ordering contract is
+missing, startup fails before audio capture and prints the remediation.
 
 ### Labels and limitations
 

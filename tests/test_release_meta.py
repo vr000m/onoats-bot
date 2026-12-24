@@ -2060,6 +2060,54 @@ def test_python313_contract_lane_has_one_reusable_workflow_owner():
     assert "needs: [build, python-313-contracts]" in release
 
 
+# --- pipecat drift watch ---------------------------------------------------
+
+DRIFT_WORKFLOW = REPO_ROOT / ".github/workflows/pipecat-drift.yml"
+
+
+def test_drift_workflow_runs_on_every_stamped_stt_module_and_its_tests():
+    workflow = DRIFT_WORKFLOW.read_text(encoding="utf-8")
+    block = re.search(r"^    paths:\n((?:      .*\n)+)", workflow, re.MULTILINE)
+    assert block
+    listed = set(re.findall(r'^      - "([^"]+)"', block[1], re.MULTILINE))
+    modules = (
+        "segment_spans",
+        "decode_reports",
+        "diarization_timeline",
+        "websocket_stt_service",
+        "whisper_service",
+        "deepgram_stamped",
+    )
+    tests = (
+        "test_segment_spans",
+        "test_diarization_timeline",
+        "test_websocket_stt_stamping",
+        "test_whisper_stamping",
+        "test_deepgram_stamping",
+    )
+    required = {f"src/onoats/stt/{name}.py" for name in modules}
+    required |= {f"tests/{name}.py" for name in tests}
+    assert not required - listed
+    assert all((REPO_ROOT / path).is_file() for path in required)
+
+
+def test_drift_workflow_probe_step_checks_each_stamped_class():
+    workflow = DRIFT_WORKFLOW.read_text(encoding="utf-8")
+    probes = "".join(
+        step
+        for step in workflow.split("\n      - ")
+        if step.startswith("name: Diarization order probe")
+    )
+    # The loop, not the imports: only a class in the loop is checked.
+    loop = re.search(r"for cls in \(([^)]*)\):", probes)
+    assert loop
+    assert set(re.findall(r"\w+", loop[1])) == {
+        "WebSocketSTTService",
+        "RecorderWhisperSTTServiceMLX",
+        "RecorderDeepgramSegmentedSTTService",
+    }
+
+
 # --- diarization contract wiring (Phase 8) ---------------------------------
 
 CONTRACT_TEST = "tests/test_diarization_contract.py"

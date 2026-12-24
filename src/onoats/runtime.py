@@ -1883,8 +1883,8 @@ def _initial_stt_state(service: str, *, stamp_segment_samples: bool = False) -> 
     """The panel's STT state before the service's first connection event.
 
     ``starting`` promises that an event follows, which every service keeps except
-    Deepgram before pipecat 1.19 and the segmented Deepgram arm
-    (``stamp_segment_samples``), which sends nothing until the first segment.
+    the segmented Deepgram arm (``stamp_segment_samples``), which sends nothing
+    until the first segment.
     """
     if service == "deepgram" and (
         stamp_segment_samples or not pipecat_connects_to_deepgram()
