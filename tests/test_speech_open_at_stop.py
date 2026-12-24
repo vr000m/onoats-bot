@@ -585,6 +585,92 @@ def test_speech_open_at_stop_is_transcribed_once_and_in_full(
         assert not (any(speaking.values()) if session.dual else speaking)
 
 
+# --- what is said stays out of the run log -------------------------------------
+
+
+@pytest.fixture
+def log(monkeypatch):
+    """Every record as a sink prints it, after a Start with no secret to mask."""
+    from loguru import logger
+
+    import onoats.__main__  # noqa: F401 - its import removes every sink
+    from onoats import runtime
+    from onoats.config import OnoatsConfig
+
+    monkeypatch.delenv("DEEPGRAM_API_KEY", raising=False)
+    monkeypatch.setattr(runtime, "_log_secrets", set())
+    logger.configure(patcher=lambda record: None)
+    runtime.RecorderSessionConfig.capture(OnoatsConfig(raw={}))
+    assert not runtime._log_secrets
+    seen: list[str] = []
+    sink = logger.add(lambda message: seen.append(str(message)), level=0)
+    yield seen
+    logger.remove(sink)
+    logger.configure(patcher=lambda record: None)
+
+
+@pytest.mark.parametrize("name, builder, diarization", _CASES)
+def test_no_log_record_holds_what_was_said(
+    scene, tmp_path, log, name, builder, diarization
+):
+    """TRACE included. A pipecat that words its records differently fails here."""
+    if name in ("mlx", "cpu"):
+        pytest.importorskip("faster_whisper")
+
+    async def _main():
+        async with scene.serving():
+            async with _Session(scene, tmp_path, name, builder, diarization) as session:
+                await session.say("closed, then open")
+                await _finish(session.task, session.run, "end")
+        return session
+
+    said = {line[0].strip() for line in asyncio.run(_main()).lines}
+    assert said >= {f"{ME}:{15 * CHUNK}", f"{ME}:{25 * CHUNK}"}
+    assert any("TranscriptionFrame" in record for record in log)
+    assert [record for record in log if any(text in record for text in said)] == []
+
+
+@pytest.mark.parametrize("words", ["Yes.", "a [b], language: c] d", "two\nlines", ""])
+def test_a_record_keeps_a_character_count_in_place_of_the_words(log, words):
+    from loguru import logger
+    from pipecat.frames.frames import (
+        InterimTranscriptionFrame,
+        OutputTransportMessageFrame,
+    )
+
+    count = f"[{len(words)} chars]"
+    logger.debug(f"Transcription: [{words}]")
+    assert f"Transcription: {count}\n" in log.pop()
+    for cls in (TranscriptionFrame, InterimTranscriptionFrame):
+        frame = cls(words, "me", "2026-12-24T00:00:00Z")
+        logger.trace("Pushing {} downstream from {} to {}", frame, "a", "b")
+        record = log.pop()
+        assert f"text: {count}, language: None, timestamp: 2026" in record
+        assert record.endswith("downstream from a to b\n")
+    logger.trace("Pushing {} upstream", OutputTransportMessageFrame({"text": words}))
+    assert "(message: [" in log[-1] and log.pop().endswith(" chars]) upstream\n")
+    logger.warning(f"stt#0: received non-JSON message: {{{words}")
+    assert f"received non-JSON message: [{len(words) + 1} chars]\n" in log.pop()
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "TranscriptBuffer: utterance recorded (12 chars)",
+        "Transcription: none",
+        "Switching STT model to: [nova-3]",
+        "context: [a], language: en",
+        "refused (message: no credit)",
+        "Transcription: [a] and more",
+    ],
+)
+def test_other_records_are_left_as_they_are(log, message):
+    from loguru import logger
+
+    logger.debug(message)
+    assert log.pop().endswith(f"{message}\n")
+
+
 # --- streaming Deepgram: the last words, and how long a Stop waits for them -----
 
 

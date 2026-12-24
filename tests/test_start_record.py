@@ -431,6 +431,24 @@ def test_every_way_out_of_a_start(start, mode, phase, waited, outcome):
 
 @posix
 @pytest.mark.parametrize("mode", MODES)
+def test_every_recorder_keeps_what_is_said_out_of_the_log(start, monkeypatch, mode):
+    from loguru import logger
+
+    monkeypatch.delenv("DEEPGRAM_API_KEY", raising=False)
+    logger.configure(patcher=lambda record: None)
+    try:
+        assert start(mode, "recording", False, "stop") == 0
+        seen: list[str] = []
+        sink = logger.add(lambda message: seen.append(str(message)), level=0)
+        logger.debug("Transcription: [hello there]")
+        logger.remove(sink)
+    finally:
+        logger.configure(patcher=lambda record: None)
+    assert seen[0].endswith("Transcription: [11 chars]\n")
+
+
+@posix
+@pytest.mark.parametrize("mode", MODES)
 def test_a_start_without_the_lock_writes_nothing(start, mode):
     import fcntl
 

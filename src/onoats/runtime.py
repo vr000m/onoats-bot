@@ -217,6 +217,8 @@ class RecorderSessionConfig:
             from onoats.config import load_config
 
             config = load_config()
+        # Also with no secret to mask: it keeps what is said out of the run log.
+        _clean_every_log_record()
         # First: the key can be pasted into any other setting by mistake, and what
         # follows logs settings and puts them in the status file.
         _keep_deepgram_key_out_of_logs(config)
@@ -1745,12 +1747,30 @@ def _mask_log_extra(value):
             return "[unprintable]"
 
 
+# What pipecat puts around the words it logs: after each decode, in the text of a
+# transcription frame or of the message its RTVI processor makes of one (both at
+# TRACE), and for an answer from Deepgram that it cannot read.
+_LOGGED_WORDS = re.compile(
+    r"(?<=\ATranscription: \[).*(?=\]\Z)"
+    r"|(?<=, text: \[).*(?=\], language: )"
+    r"|(?<=\(message: )\{.*\}(?=\))"
+    r"|(?<=: received non-JSON message: ).*",
+    re.DOTALL,
+)
+
+
+def _count_logged_words(match: re.Match) -> str:
+    count = f"{len(match[0])} chars"
+    return count if match.string[: match.start()].endswith("[") else f"[{count}]"
+
+
 def _mask_log_secrets(record: dict) -> None:
-    """Loguru patcher: remove ``_log_secrets`` from a record, for every sink.
+    """Loguru patcher: remove what is said and ``_log_secrets``, for every sink.
 
     ``message``, ``exception`` and ``extra`` are the fields that hold run-time
     values. The others name the code, level, thread, process and time.
     """
+    record["message"] = _LOGGED_WORDS.sub(_count_logged_words, record["message"])
     if record["exception"] is not None:
         # Rendered here because sinks format it later, out of the patcher's
         # reach, and loguru's own format prints local variables such as headers.
@@ -1775,6 +1795,10 @@ def _keep_out_of_logs(secret: str) -> None:
     """
     # repr() doubles a backslash in it, for example.
     _log_secrets.update((secret, repr(secret)[1:-1]))
+    _clean_every_log_record()
+
+
+def _clean_every_log_record() -> None:
     logger.configure(patcher=_mask_log_secrets)
 
 

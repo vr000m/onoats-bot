@@ -638,13 +638,23 @@ which would hand the abandoned task more turns — and the process hard-exits.
   them and not only whole. Secrets can
   overlap, so `_mask_log_text` replaces the longest first, and each is also registered
   as `repr()` writes it.
-  `runtime._keep_out_of_logs` sets loguru's one global patcher.
+  `runtime._clean_every_log_record` sets loguru's one global patcher.
   `logger.configure(patcher=...)` anywhere else would replace it. It masks
   the message and `record["extra"]` (keyword arguments, `bind()`,
   `contextualize()`) in a copy, never the caller's objects, and renders tracebacks
   itself, without loguru's local variable values. loguru does not catch a patcher's
   exception, so it must never raise. `config.looks_like_bearer_token`
   refuses a key holding characters that are escaped when printed. Pinned by `tests/test_stt_config_wiring.py`.
+- **What is said stays out of the run log.** The app keeps a recorder's output as a run
+  log. pipecat logs the text after each decode at DEBUG, and each transcription frame at
+  TRACE. The patcher from the entry above, `runtime._mask_log_secrets`, puts a character
+  count in place of the words, for every service and sink, and leaves the record.
+  `RecorderSessionConfig.capture` installs it for every recorder, also with no key to
+  mask. `runtime._LOGGED_WORDS` lists the wordings of pipecat's records. When pipecat
+  changes one, `test_no_log_record_holds_what_was_said` in
+  `tests/test_speech_open_at_stop.py` fails: it runs each service's own `run_stt` and
+  looks for the words in every record. `--live-terminal` still prints the lines to
+  stdout, as asked.
 - **One immutable recorder configuration per Start.** Both entrypoints capture
   `RecorderSessionConfig` once after the instance lock and initial config read.
   STT construction for both arms, banner/display text, telemetry, diarization

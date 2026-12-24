@@ -186,6 +186,8 @@ owned process exit and run log.
 The latest-transcript preview is off by default. When enabled, it is bounded
 and display-only; complete utterances remain in the canonical session JSONL.
 The app never renders the run log in the panel.
+The run log holds the length of each transcribed line, not its words. Run logs
+written by Onoats 1.8 and older, with Whisper, do hold them.
 
 ## Warnings
 
