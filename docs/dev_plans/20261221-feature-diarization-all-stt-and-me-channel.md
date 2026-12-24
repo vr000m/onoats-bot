@@ -405,6 +405,12 @@ Context lifecycle:
   - The per-class order check reads the mixin's names from the mixin instead of a copied list, which had missed `_stamp_segment_samples`. Other classes may call only its three span methods, and a `run_stt` override ahead of it has exactly one `super().run_stt` or one take.
   - A pipecat whose `DeepgramSegmentedSTTService.run_stt` does not call `_transcribe` is refused before recording, because the time limits and the proxy-error text live in an override of it.
 - 2026-12-24 From the review gauntlet, round 3: a segment that the limit at Stop cuts off, sent or not, no longer reports "did not transcribe a line". That warning stayed in the stopped record after a clean Stop. The log still counts these segments, and an earlier warning stays. Every other outcome during Stop is reported as before.
+- 2026-12-24 Decisions (owner) on the points the review gauntlet left open. "Fix all", with four choices made one at a time:
+  - Speech still going on at Stop is transcribed, for every service that works per segment and on both sides. This is the one allowed change to the flag-off pipeline (Requirement 6).
+  - Diarized Deepgram never passes by a proxy that is set. It uses `wss_proxy` as the live stream does. With only a SOCKS proxy, Start refuses; if the network changes to one during a recording, those lines are lost with a warning.
+  - No limit on the finished segments that wait while Deepgram is slow. Non-stop speech is about 115 MB an hour, and a limit would drop speech that can still be transcribed.
+  - A line gets no label when the diarizer hears another speaker in the audio kept from before the VAD reported speech (up to 1 s). This changes `websocket` too, and replaces the 20261007 plan's choice to ignore that audio.
+  - Fixed without a choice to make: the API key in the exception on Deepgram's error frame, a failed status write after a permanent refusal, the second Ctrl+C during Deepgram's drain, and `trust_env=True` in this plan's Phase 3 text.
 
 ## Promoted Decisions
 
