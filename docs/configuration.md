@@ -306,6 +306,9 @@ missing, startup fails before audio capture and prints the remediation.
   file's `session_meta` as `diarization_idle_remint_sec`.
 - A speaker may split across slots, and quiet or overlapped speech may remain
   unlabelled.
+- A line has no label if the diarizer heard somebody else for 0.1 seconds or more in
+  the last second before the line's speech was detected. That audio is transcribed with
+  the line, so the line may hold their words too. The words are always kept.
 - Runtime failure is fail-open: onoats logs once and continues transcription
   without labels.
 - Labelling can delay a them-channel line by about 1.5 seconds.

@@ -292,6 +292,80 @@ def test_label_for_reason_is_none_for_a_labelled_window_and_matches_label_for(tl
     assert label == tl.label_for(0, seconds(2))
 
 
+_BEFORE = {
+    "nobody": {},
+    "same": {0},
+    "other": {2},
+    "both": {0, 2},
+    "two others": {2, 3},
+    "unmapped": {6},
+    "gap": None,
+    "not recorded": None,
+}
+_WINDOWS = {"single": {0}, "overlap": {0, 1}, "none": set()}
+
+
+@pytest.mark.parametrize("span_ms", [0, 50, 300, 1000])
+@pytest.mark.parametrize("active_ms", [10, 90, 100, 110, 400, 1500])
+@pytest.mark.parametrize("window", list(_WINDOWS))
+@pytest.mark.parametrize("before", list(_BEFORE))
+def test_a_label_needs_the_audio_before_it_to_be_its_speakers(
+    before, window, active_ms, span_ms
+):
+    """``active_ms`` of activity up to the window; the transcribed audio begins
+    ``span_ms`` before the window, so activity ahead of that is another line's."""
+    t = DiarizationTimeline()
+    t.set_slot_count(5)
+    for slot in range(4):  # S1..S4 have spoken
+        t.record(seconds(slot), probs(FPS, **{f"s{slot}": ON}))
+    start = seconds(8)
+    lead = active_ms // 10
+    rows = probs(2 * FPS)
+    if _BEFORE[before] is not None:
+        rows[2 * FPS - lead :, list(_BEFORE[before])] = ON
+        t.record(start - seconds(2), rows)
+    elif before == "gap":
+        t.record_gap(start - seconds(2), start)
+    speakers = probs(2 * FPS)
+    speakers[:, list(_WINDOWS[window])] = ON
+    t.record(start, speakers)
+    end = start + seconds(2)
+
+    plain = t.label_for_reason(start, end)
+    label, why = t.label_for_reason(start, end, start - seconds(span_ms / 1000))
+    someone_else = before in ("other", "both", "two others", "unmapped")
+    if window != "none" and someone_else and min(active_ms, span_ms) >= 100:
+        heard = min(active_ms, span_ms)
+        assert plain[0] is not None
+        assert (label, why) == (
+            None,
+            f"other_speaker_before: window=2000ms other={heard}ms",
+        )
+    else:
+        assert (label, why) == plain
+        assert (label is None) == (window == "none")
+    assert t.label_for(start, end, start - seconds(span_ms / 1000)) == label
+
+
+def test_one_of_two_overlapping_speakers_before_the_window_keeps_the_label(tl):
+    tl.record(0, probs(FPS, s0=ON))
+    tl.record(seconds(1), probs(FPS, s0=ON, s1=ON))
+    label, _why = tl.label_for_reason(seconds(1), seconds(2), 0)
+    assert label.overlap and sorted(label.speakers) == ["S1", "S2"]
+
+
+def test_a_slot_that_got_a_new_number_before_the_window_is_another_speaker():
+    t = DiarizationTimeline(idle_remint_sec=0.3)
+    t.set_slot_count(8)
+    t.record(0, probs(20, s0=ON))  # S1, then 0.4 s of nothing
+    t.record(seconds(0.2), probs(40))
+    t.record(seconds(0.6), probs(FPS, s0=ON))  # S2
+    start = seconds(0.6)
+    assert t.label_for(start, start + seconds(1)).speakers == ["S2"]
+    label, why = t.label_for_reason(start, start + seconds(1), 0)
+    assert label is None and why.endswith("other=200ms")
+
+
 def test_slot_mapping_by_first_activity(tl):
     # Slot 3 speaks first -> S1; slot 0 later -> S2.
     tl.record(0, probs(frames(2), s3=ON))
@@ -2198,7 +2272,7 @@ def test_class_order_check_wants_each_span_taken_once(
     assert dt.segmented_stt_orders_spans(cls) is expected
 
 
-_INIT_END = "self._span_queue: deque[tuple[int, int] | None] = deque()\n"
+_INIT_END = "self._span_queue: deque[SegmentSpan | None] = deque()\n"
 _LAST_METHOD = "    async def run_stt("
 
 

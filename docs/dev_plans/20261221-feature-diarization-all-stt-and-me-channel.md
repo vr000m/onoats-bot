@@ -411,6 +411,10 @@ Context lifecycle:
   - No limit on the finished segments that wait while Deepgram is slow. Non-stop speech is about 115 MB an hour, and a limit would drop speech that can still be transcribed.
   - A line gets no label when the diarizer hears another speaker in the audio kept from before the VAD reported speech (up to 1 s). This changes `websocket` too, and replaces the 20261007 plan's choice to ignore that audio.
   - Fixed without a choice to make: the API key in the exception on Deepgram's error frame, a failed status write after a permanent refusal, the second Ctrl+C during Deepgram's drain, and `trust_env=True` in this plan's Phase 3 text.
+- 2026-12-24 Limit for the other speaker before the VAD start (`OTHER_BEFORE_MIN_SEC`, 0.1 s). Measured with the cached Nemotron model, the real Silero VAD and `say` voices; no recording was used.
+  - Ordinary turn-taking: 6 pairs of voices, 7 pauses from 0 to 1.3 s, 10 sentences each, 313 segments, 312 with a label. The activity of other speakers before the VAD start was 0 ms on 307 lines, 20 ms on one, and 180, 280, 370 and 390 ms on four. Any limit from 30 to 180 ms takes the label from those same four; two of the four labels were wrong. With pauses under 0.2 s the VAD joins the turns, so there are only 13 lines for those.
+  - A short or quiet sound of the other voice before the line (100-200 ms cut from a word, or a word at 5-10% of its level): 78 lines held one, all with a label. The number that lose it, by limit: 51 at 30 ms, 49 at 50 ms, 46 at 100 ms, 25 at 200 ms. In 27 of the 32 lines that keep the label at 100 ms, the diarizer heard no second speaker at all.
+  - 0.1 s and not less: the only noise measured was 20 ms on one line, but these voices are clean and a call is not. Below 0.1 s there is hardly a word to hear.
 
 ## Promoted Decisions
 

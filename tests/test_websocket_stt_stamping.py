@@ -47,6 +47,7 @@ from onoats.stt.diarization_timeline import (
     SampleCounter,
     segmented_stt_orders_spans,
 )
+from onoats.stt.segment_spans import SegmentSpan
 from onoats.stt.websocket_stt_service import WebSocketSTTService
 
 START_ATTR = "onoats_segment_start_sample"
@@ -261,7 +262,7 @@ def test_startframe_resets_the_sample_clock_and_open_state():
 
     for f in _segment(pre=1, speech=1):
         svc._track_segment_span(f)
-    assert list(svc._span_queue) == [(1 * CHUNK, 2 * CHUNK)]
+    assert list(svc._span_queue) == [(1 * CHUNK, 2 * CHUNK, 0)]
 
 
 def test_kwarg_false_sets_no_attributes():
@@ -462,12 +463,12 @@ def test_reconnect_keeps_queued_spans_and_each_run_stt_pops_one():
     """A reconnect/discard must not touch queued spans (their segments have not
     reached ``run_stt`` yet); each ``run_stt`` pops exactly its own."""
     svc = _svc()
-    svc._span_queue.extend([(1, 2), (3, 4)])
+    svc._span_queue.extend([SegmentSpan(1, 2, 0), SegmentSpan(3, 4, 2)])
 
     async def _go():
         await svc._ensure_connected()
         await svc._discard_stale()
-        assert list(svc._span_queue) == [(1, 2), (3, 4)]
+        assert list(svc._span_queue) == [(1, 2, 0), (3, 4, 2)]
         out = []
         for _ in range(2):
             async for f in svc.run_stt(b"\x01\x00" * CHUNK):

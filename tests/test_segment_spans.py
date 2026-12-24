@@ -9,10 +9,13 @@ scripted parent ``run_stt``; the websocket wiring is pinned by
 
 from __future__ import annotations
 
+import array
 import ast
 import asyncio
 import functools
 import inspect
+import io
+import wave
 from collections.abc import AsyncGenerator
 
 import pytest
@@ -23,6 +26,7 @@ from pipecat.frames.frames import (
     InputAudioRawFrame,
     InterimTranscriptionFrame,
     StartFrame,
+    STTMuteFrame,
     TranscriptionFrame,
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
@@ -35,8 +39,11 @@ from pipecat.tests.utils import SleepFrame, run_test
 from onoats.processors import diarization_labeler
 from onoats.stt import websocket_stt_service
 from onoats.stt.segment_spans import (
+    PRE_SPEECH_SEC,
+    SEGMENT_AUDIO_START_ATTR,
     SEGMENT_END_ATTR,
     SEGMENT_START_ATTR,
+    SegmentSpan,
     SegmentSpanMixin,
 )
 from onoats.stt.websocket_stt_service import WebSocketSTTService
@@ -56,9 +63,11 @@ class _ScriptedSTT(SegmentedSTTService):
         )
         self.script = list(script)
         self.yielded: list[Frame] = []
+        self.audio: list[bytes] = []
         self.queue_at_parent_start: list[list] = []
 
     async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame, None]:
+        self.audio.append(audio)
         self.queue_at_parent_start.append(list(getattr(self, "_span_queue", [])))
         outcome = self.script.pop(0) if self.script else "text"
         if outcome == "nothing":
@@ -203,6 +212,7 @@ def _unusable(monkeypatch) -> None:
 def test_attribute_names():
     assert SEGMENT_START_ATTR == "onoats_segment_start_sample"
     assert SEGMENT_END_ATTR == "onoats_segment_end_sample"
+    assert SEGMENT_AUDIO_START_ATTR == "onoats_segment_audio_start_sample"
 
 
 def test_stamping_is_off_by_default_and_ctor_forwards_kwargs():
@@ -223,6 +233,82 @@ def test_spans_pair_with_segments_in_stop_order():
         ("three", 6 * CHUNK, 9 * CHUNK),
     ]
     assert len(svc._span_queue) == 0
+
+
+class _Clock:
+    """Audio in which each sample says where it is: its 10 ms frame, from 1."""
+
+    def __init__(self):
+        self.samples = 0
+
+    def audio(self, chunks: int) -> list[InputAudioRawFrame]:
+        frames = []
+        for _ in range(chunks):
+            numbers = range(self.samples // 160 + 1, (self.samples + CHUNK) // 160 + 1)
+            pcm = array.array("h", [n for n in numbers for _ in range(160)])
+            frames.append(
+                InputAudioRawFrame(
+                    audio=pcm.tobytes(), sample_rate=RATE, num_channels=1
+                )
+            )
+            self.samples += CHUNK
+        return frames
+
+
+def _first_sample(audio: bytes) -> int:
+    with wave.open(io.BytesIO(audio)) as wav:
+        (number,) = array.array("h", wav.readframes(1))
+    return (number - 1) * 160
+
+
+@pytest.mark.parametrize("chunks", [0, 1, 9, 10, 11, 25])
+@pytest.mark.parametrize(
+    "since", ["the session began", "the last stop", "unmuting", "a lone stop"]
+)
+def test_the_stamp_says_where_the_transcribed_audio_begins(since, chunks):
+    """Against the audio that pipecat hands over, so it also fails if pipecat keeps
+    more or less than ``PRE_SPEECH_SEC`` from before the VAD start."""
+    clock = _Clock()
+    before = {
+        "the session began": [],
+        "the last stop": [_vad_start(), *clock.audio(3), _vad_stop()],
+        "unmuting": [
+            *clock.audio(3),
+            STTMuteFrame(mute=True),
+            *clock.audio(2),
+            STTMuteFrame(mute=False),
+        ],
+        "a lone stop": [*clock.audio(3), _vad_stop()],
+    }[since]
+    kept_from = {
+        "the session began": 0,
+        "the last stop": 3 * CHUNK,
+        "unmuting": 5 * CHUNK,
+        "a lone stop": 3 * CHUNK,
+    }[since]
+    clock.samples = kept_from
+    earlier = clock.audio(chunks)
+    start = clock.samples
+    svc = _stamped()
+    frames = [*before, *earlier, _vad_start(), *clock.audio(2), _vad_stop()]
+    out = _run_pipeline(svc, frames)
+    assert _span(out[-1]) == (start, start + 2 * CHUNK)
+    expected = max(kept_from, start - int(PRE_SPEECH_SEC * RATE))
+    assert getattr(out[-1], SEGMENT_AUDIO_START_ATTR) == expected
+    assert _first_sample(svc.audio[-1]) == expected
+
+
+def test_speech_that_begins_while_muted_has_no_earlier_audio():
+    clock = _Clock()
+    frames = [*clock.audio(3), STTMuteFrame(mute=True), *clock.audio(2)]
+    start = clock.samples
+    frames += [_vad_start(), *clock.audio(1), STTMuteFrame(mute=False)]
+    frames += [*clock.audio(2), _vad_stop()]
+    svc = _stamped()
+    (line,) = _run_pipeline(svc, frames)
+    assert _span(line) == (start, clock.samples)
+    assert getattr(line, SEGMENT_AUDIO_START_ATTR) == start
+    assert _first_sample(svc.audio[0]) >= start
 
 
 @pytest.mark.parametrize("outcome", ["nothing", "error", "raise"])
@@ -251,10 +337,11 @@ def test_stamping_off_queues_nothing_and_sets_no_attributes(errors):
 
 def test_span_is_taken_before_the_parent_run_stt_starts():
     svc = _stamped()
-    svc._span_queue.extend([(1, 2), (3, 4)])
+    svc._span_queue.extend([SegmentSpan(1, 2, 0), SegmentSpan(3, 4, 2)])
     (frame,) = _collect(svc)
-    assert svc.queue_at_parent_start == [[(3, 4)]]
+    assert svc.queue_at_parent_start == [[(3, 4, 2)]]
     assert _span(frame) == (1, 2)
+    assert getattr(frame, SEGMENT_AUDIO_START_ATTR) == 0
 
 
 @pytest.mark.parametrize("outcome", ["nothing", "error"])
@@ -284,7 +371,7 @@ def test_empty_audio_still_consumes_its_span():
 
 def test_every_transcription_is_stamped_and_other_frames_pass_through():
     svc = _stamped(script=["mixed"])
-    svc._span_queue.append((5, 9))
+    svc._span_queue.append(SegmentSpan(5, 9, 4))
     out = _collect(svc)
     assert out == svc.yielded  # all of them, in order
     stamped = [_span(f) for f in out if isinstance(f, TranscriptionFrame)]
@@ -293,6 +380,7 @@ def test_every_transcription_is_stamped_and_other_frames_pass_through():
         if not isinstance(frame, TranscriptionFrame):
             assert not hasattr(frame, SEGMENT_START_ATTR)
             assert not hasattr(frame, SEGMENT_END_ATTR)
+            assert not hasattr(frame, SEGMENT_AUDIO_START_ATTR)
 
 
 # ------------------------------------------------------------------ helpers
@@ -323,8 +411,10 @@ def test_stamp_segment_span():
     svc._stamp_segment_span(frame, None)
     assert not hasattr(frame, SEGMENT_START_ATTR)
     assert not hasattr(frame, SEGMENT_END_ATTR)
-    svc._stamp_segment_span(frame, (7, 8))
+    assert not hasattr(frame, SEGMENT_AUDIO_START_ATTR)
+    svc._stamp_segment_span(frame, SegmentSpan(7, 8, 6))
     assert _span(frame) == (7, 8)
+    assert getattr(frame, SEGMENT_AUDIO_START_ATTR) == 6
 
 
 # ------------------------------------------------------------ process_frame
@@ -340,7 +430,7 @@ def test_stop_appends_the_span_before_delegating(monkeypatch):
 
     monkeypatch.setattr(SegmentedSTTService, "process_frame", _process_frame)
     _drive(_stamped(), _segment(1, 1))
-    assert seen == [[(CHUNK, 2 * CHUNK)]]
+    assert seen == [[(CHUNK, 2 * CHUNK, 0)]]
 
 
 def test_stop_without_start_appends_none(stub_parent, errors):
@@ -370,7 +460,7 @@ def test_dropped_segment_leaves_no_stale_span(stub_parent, monkeypatch):
 
     stub_parent()
     _drive(svc, _segment(1, 1))
-    assert list(svc._span_queue) == [(1, 2), (3 * CHUNK, 4 * CHUNK)]
+    assert list(svc._span_queue) == [(1, 2), (3 * CHUNK, 4 * CHUNK, 2 * CHUNK)]
 
 
 def test_dropped_segment_of_an_unusable_service_pops_nothing(stub_parent, monkeypatch):
@@ -390,6 +480,20 @@ def test_startframe_resets_counter_open_start_and_queue(stub_parent):
     assert svc._sample_counter.samples == 0
     assert svc._vad_start_sample is None
     assert len(svc._span_queue) == 0
+    _drive(svc, _segment(1, 1))
+    assert list(svc._span_queue) == [(CHUNK, 2 * CHUNK, 0)]
+
+
+def test_a_stop_of_an_unusable_service_still_ends_the_earlier_audio(
+    stub_parent, monkeypatch
+):
+    stub_parent()
+    svc = _stamped()
+    with monkeypatch.context() as patch:
+        _unusable(patch)
+        _drive(svc, _segment(1, 1))
+    _drive(svc, _segment(1, 1))
+    assert list(svc._span_queue) == [(3 * CHUNK, 4 * CHUNK, 2 * CHUNK)]
 
 
 @pytest.mark.parametrize("pending", [0, 1, 3])

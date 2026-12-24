@@ -28,6 +28,7 @@ from onoats.config import OnoatsConfig
 from onoats.stt.segment_spans import (
     SEGMENT_END_ATTR,
     SEGMENT_START_ATTR,
+    SegmentSpan,
     SegmentSpanMixin,
 )
 
@@ -214,7 +215,7 @@ def test_a_stamped_decode_is_reported_exactly_once(mlx, monkeypatch, outcome, st
     monkeypatch.setattr(WhisperSTTServiceMLX, "run_stt", run_stt)
     events: list = []
     service = _service(stamp_segment_samples=True, on_connection_event=events.append)
-    service._span_queue.append((1, 2))
+    service._span_queue.append(SegmentSpan(1, 2, 0))
 
     async def decode():
         return [f async for f in service.run_stt(b"\x01\x00")]

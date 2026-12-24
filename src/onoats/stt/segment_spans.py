@@ -13,22 +13,38 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import AsyncGenerator
+from typing import NamedTuple
 
 from loguru import logger
 from pipecat.frames.frames import (
     AudioRawFrame,
     Frame,
     StartFrame,
+    STTMuteFrame,
     TranscriptionFrame,
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection
 
-from onoats.stt.diarization_timeline import SampleCounter
+from onoats.stt.diarization_timeline import SAMPLE_RATE_HZ, SampleCounter
 
 SEGMENT_START_ATTR = "onoats_segment_start_sample"
 SEGMENT_END_ATTR = "onoats_segment_end_sample"
+#: Where the audio that was transcribed begins: at the start above or before it.
+SEGMENT_AUDIO_START_ATTR = "onoats_segment_audio_start_sample"
+
+#: How much audio from before the VAD start pipecat puts into a segment, at most.
+#: pipecat has no public name for it; ``tests/test_segment_spans.py`` measures it.
+PRE_SPEECH_SEC = 1.0
+
+
+class SegmentSpan(NamedTuple):
+    """One segment on the sample clock. ``start`` and ``end`` are the VAD's."""
+
+    start: int
+    end: int
+    audio_start: int
 
 
 class SegmentSpanMixin:
@@ -51,7 +67,11 @@ class SegmentSpanMixin:
         self._stamp_segment_samples = stamp_segment_samples
         self._sample_counter = SampleCounter()
         self._vad_start_sample: int | None = None
-        self._span_queue: deque[tuple[int, int] | None] = deque()
+        # Where the audio of the next segment can begin at the earliest. pipecat
+        # empties its buffer at every VAD stop, and keeps no audio while muted.
+        self._kept_from = 0
+        self._audio_start_sample = 0
+        self._span_queue: deque[SegmentSpan | None] = deque()
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         count_before: int | None = None
@@ -93,9 +113,12 @@ class SegmentSpanMixin:
         if isinstance(frame, StartFrame):
             counter.reset()
             self._vad_start_sample = None
+            self._kept_from = 0
             self._span_queue.clear()
         elif isinstance(frame, AudioRawFrame):
             counter.add_pcm16_bytes(len(frame.audio))
+        elif isinstance(frame, STTMuteFrame):
+            self._kept_from = counter.samples
         elif isinstance(frame, VADUserStartedSpeakingFrame):
             if self._vad_start_sample is not None:
                 # pipecat keeps decoding from the FIRST start while the user is
@@ -107,9 +130,15 @@ class SegmentSpanMixin:
                 )
             else:
                 self._vad_start_sample = counter.samples
+                if getattr(self, "is_muted", False):
+                    self._kept_from = counter.samples
+                self._audio_start_sample = max(
+                    self._kept_from,
+                    counter.samples - int(PRE_SPEECH_SEC * SAMPLE_RATE_HZ),
+                )
         elif isinstance(frame, VADUserStoppedSpeakingFrame):
             start, self._vad_start_sample = self._vad_start_sample, None
-            end = counter.samples
+            end = self._kept_from = counter.samples
             if not getattr(self, "is_usable", True):
                 # pipecat 1.9+ drops the segment of a service that can no
                 # longer work: no run_stt call will pop an entry.
@@ -121,11 +150,13 @@ class SegmentSpanMixin:
                 )
                 self._span_queue.append(None)
             else:
-                self._span_queue.append((start, end))
+                self._span_queue.append(
+                    SegmentSpan(start, end, self._audio_start_sample)
+                )
             return getattr(self, "_segment_count", None)
         return None
 
-    def _take_segment_span(self) -> tuple[int, int] | None:
+    def _take_segment_span(self) -> SegmentSpan | None:
         """Pop the span of the segment whose ``run_stt`` is starting."""
         if not self._stamp_segment_samples:
             return None
@@ -147,10 +178,11 @@ class SegmentSpanMixin:
         self._stamp_segment_samples = False
         return dropped
 
-    def _stamp_segment_span(self, frame: Frame, span: tuple[int, int] | None) -> None:
+    def _stamp_segment_span(self, frame: Frame, span: SegmentSpan | None) -> None:
         if span is not None:
-            setattr(frame, SEGMENT_START_ATTR, span[0])
-            setattr(frame, SEGMENT_END_ATTR, span[1])
+            setattr(frame, SEGMENT_START_ATTR, span.start)
+            setattr(frame, SEGMENT_END_ATTR, span.end)
+            setattr(frame, SEGMENT_AUDIO_START_ATTR, span.audio_start)
 
     async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame, None]:
         # Taken before delegating, so a segment that yields nothing or raises

@@ -1140,7 +1140,12 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   top-scored slot, and **`DOMINANT_MARGIN` over the runner-up is required
   whenever the top slot is not the sole `OVERLAP_MIN_FRACTION` candidate**
   (not merely when there is no candidate). A top slot that is the sole
-  candidate is labelled with no margin check.
+  candidate is labelled with no margin check. The segment's audio begins up to 1 s
+  before that window, so a label is withdrawn (`other_speaker_before`) when speakers
+  it does not name, an unmappable slot included, were active in that earlier audio for
+  `OTHER_BEFORE_MIN_SEC` (0.1 s) in total. Missing coverage there never costs a label.
+  The limit comes from synthetic calls (numbers at the constant and in the plan's
+  Findings); measure again before changing it.
 - **An unlabelled line says why.** `label_for_reason` is the one owner of the policy
   above and returns `(label, why)`; `label_for` is its label half. The labeler logs
   `why` (counts and scores only, never transcript text) at DEBUG per line, with
@@ -1168,7 +1173,10 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
 - **One mixin owns the spans.** `SegmentSpanMixin` (`stt/segment_spans.py`) is
   first in the bases of every stamped service and is the only owner of the span
   queue and the frame attribute names. A span is consumed when `run_stt` starts,
-  whatever it yields or raises. The STT's
+  whatever it yields or raises. It also stamps where the segment's audio begins:
+  `PRE_SPEECH_SEC` (1 s) before the VAD start, but not before the last VAD stop, the
+  `StartFrame` or a mute change, where pipecat's buffer starts empty. A test compares
+  that with the audio pipecat hands over, because the 1 s is private to pipecat. The STT's
   `_span_queue` is an ordered queue with one entry per VAD-stop, appended
   **before** delegating VAD-stop to `super()` and popped at the head of
   `run_stt` (1.9+ queue segments and

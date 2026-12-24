@@ -1,7 +1,8 @@
 """Them-channel diarization: downstream labeler (``system_arm``, after ``SourceTagger``).
 
 A stamped ``TranscriptionFrame`` (``onoats_segment_start_sample`` /
-``onoats_segment_end_sample`` set by ``SegmentSpanMixin``) is parked in an
+``onoats_segment_end_sample`` set by ``SegmentSpanMixin``, which also says where the
+transcribed audio begins) is parked in an
 ordered pending deque - ``process_frame`` never awaits on it, so VAD / audio
 frames behind it keep flowing. A **labeler-owned asyncio task** releases the
 deque head-first once ``timeline.coverage_high_water()`` reaches the head's
@@ -68,7 +69,11 @@ from onoats.stt.diarization_timeline import (
     MODEL_LOAD_GRACE_SEC,
     DiarizationTimeline,
 )
-from onoats.stt.segment_spans import SEGMENT_END_ATTR, SEGMENT_START_ATTR
+from onoats.stt.segment_spans import (
+    SEGMENT_AUDIO_START_ATTR,
+    SEGMENT_END_ATTR,
+    SEGMENT_START_ATTR,
+)
 
 #: Consecutive ``HOLD_SEC`` expiries with no ``coverage_high_water()`` progress
 #: after which the labeler declares the diarizer stalled (a Metal hang rather
@@ -85,6 +90,7 @@ class _Pending:
     end: int
     deadline: float
     hw_at_park: int
+    audio_start: int | None
 
 
 class DiarizationLabeler(FrameProcessor):
@@ -213,7 +219,13 @@ class DiarizationLabeler(FrameProcessor):
         self._ensure_started()
         hw = self._timeline.coverage_high_water()
         entry = _Pending(
-            frame, direction, int(start), int(end), self._now() + self._hold_sec, hw
+            frame,
+            direction,
+            int(start),
+            int(end),
+            self._now() + self._hold_sec,
+            hw,
+            getattr(frame, SEGMENT_AUDIO_START_ATTR, None),
         )
         async with self._release_lock:
             if self._timeline.is_degraded:
@@ -416,7 +428,9 @@ class DiarizationLabeler(FrameProcessor):
             why = "degraded: labels disabled"
         else:
             try:
-                label, why = self._timeline.label_for_reason(entry.start, entry.end)
+                label, why = self._timeline.label_for_reason(
+                    entry.start, entry.end, entry.audio_start
+                )
             except Exception as exc:  # never lose a transcript over a label
                 logger.warning(f"DiarizationLabeler: label_for_reason failed: {exc!r}")
                 label, why = None, "label_error: label_for_reason raised"

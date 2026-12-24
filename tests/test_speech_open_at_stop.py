@@ -460,7 +460,7 @@ def _vad() -> RecorderVADProcessor:
 class _Session:
     """One recording through ``dual``'s or ``bot-single``'s own pipeline."""
 
-    def __init__(self, scene, tmp_path, name, builder, diarization):
+    def __init__(self, scene, tmp_path, name, builder, diarization, diarizer=None):
         from onoats.processors.transcript_buffer import TranscriptBuffer
 
         self.lines: list[tuple] = []
@@ -506,7 +506,7 @@ class _Session:
                 self.detector,
                 call_id="open-at-stop",
                 diarization=diarization,
-                diarizer_factory=_stub_factory if diarization else None,
+                diarizer_factory=(diarizer or _stub_factory) if diarization else None,
             )
         self.task = PipelineTask(pipeline, idle_timeout_secs=None)
 

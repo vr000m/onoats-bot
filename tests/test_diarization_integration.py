@@ -58,6 +58,7 @@ from onoats.processors.diarization_feeder import DiarizationFeeder
 from onoats.processors.diarization_labeler import DiarizationLabeler
 from onoats.stt import diarization_model
 from onoats.stt.diarization_timeline import DiarizationTimeline
+from onoats.stt.segment_spans import SegmentSpan
 
 pytestmark = pytest.mark.diarization_integration
 
@@ -218,14 +219,11 @@ def test_them_utterances_get_distinct_speaker_labels_on_a_real_clip():
 
 # --- the recorder's Whisper path: VAD -> feeder -> stamped Whisper -> labeler ---
 
-#: pipecat keeps this much audio from before the VAD start in a segment.
-PRE_ROLL_SEC = 1.0
-
 
 def _run_whisper_pipeline(pcm: bytes, folder: str):
     from pipecat.audio.vad.silero import SileroVADAnalyzer
-    from pipecat.processors.audio.vad_processor import VADProcessor
 
+    from onoats.processors.recorder_vad import RecorderVADProcessor
     from onoats.stt.whisper_mlx import serialize_mlx_whisper
     from onoats.stt.whisper_service import RecorderWhisperSTTServiceMLX
 
@@ -246,7 +244,7 @@ def _run_whisper_pipeline(pcm: bytes, folder: str):
         stamp_segment_samples=True,
     )
     # (samples received, span about to be taken) for each run_stt call
-    calls: list[tuple[int, tuple[int, int] | None]] = []
+    calls: list[tuple[int, SegmentSpan | None]] = []
     run_stt = stt.run_stt
 
     async def recording_run_stt(audio: bytes):
@@ -267,7 +265,7 @@ def _run_whisper_pipeline(pcm: bytes, folder: str):
     sink = _Collector()
 
     async def _go() -> None:
-        vad = VADProcessor(
+        vad = RecorderVADProcessor(
             vad_analyzer=SileroVADAnalyzer(sample_rate=PIPELINE_SAMPLE_RATE)
         )
         task = PipelineTask(
@@ -310,21 +308,21 @@ def test_real_whisper_segments_carry_their_own_spans_and_labels():
     taken = [span for _n, span in calls]
     assert None not in taken, taken
     assert len(taken) == sink.vad_stops, (taken, sink.vad_stops)
-    assert all(start < end for start, end in taken), taken
+    assert all(span.start < span.end for span in taken), taken
     assert all(a[1] <= b[0] for a, b in zip(taken, taken[1:])), taken
     # A shift by one segment passes the checks above but not this one.
     # pipecat also adds silence at the end of every segment.
     silence = int(stt._trailing_silence_secs * PIPELINE_SAMPLE_RATE)
-    pre_roll = int(PRE_ROLL_SEC * PIPELINE_SAMPLE_RATE)
     slack = 2 * CHUNK_SAMPLES
-    for samples, (start, end) in calls:
-        extra = samples - (end - start) - silence
-        assert -slack <= extra <= pre_roll + slack, calls
+    for samples, span in calls:
+        extra = samples - (span.end - span.audio_start) - silence
+        assert -slack <= extra <= slack, calls
 
     spans = [
         (
             getattr(f, "onoats_segment_start_sample", None),
             getattr(f, "onoats_segment_end_sample", None),
+            getattr(f, "onoats_segment_audio_start_sample", None),
         )
         for f in sink.transcripts
     ]

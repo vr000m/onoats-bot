@@ -64,6 +64,13 @@ DOMINANT_MARGIN = 0.15
 OVERLAP_MIN_FRACTION = 0.2
 #: Minimum fraction of the window that must be recorded (not GAP/evicted/pending).
 MIN_COVERAGE_FRACTION = 0.5
+#: A line loses its label when speakers other than the label's were active for at
+#: least this long in the audio before the VAD start that the STT transcribes too.
+#: Measured with the real model on synthetic calls (``say``, two voices, pauses of
+#: 0-1.3 s): at this limit 4 of 312 lines lost their label in ordinary turn-taking,
+#: 2 of those a wrong one, and so they did at any limit from 30 to 180 ms. Real calls
+#: are noisier, and below 100 ms there is hardly a word to hear.
+OTHER_BEFORE_MIN_SEC = 0.1
 #: Max time the labeler holds a TranscriptionFrame waiting for coverage.
 #: `low` preset lag (~1.04 s) + margin. The dev plan's ``LATENCY_BUDGET_SEC``
 #: (2.0 s) is this + margin - a plan acceptance threshold, not a code constant.
@@ -1114,6 +1121,10 @@ class _Segment:
         return self.start + self.length
 
 
+#: Recorded rows as (probabilities, unmappable flags, sample position of each row).
+_Rows = list[tuple[np.ndarray, np.ndarray, np.ndarray]]
+
+
 class DiarizationTimeline:
     """Session-scoped speaker-probability timeline. See module docstring."""
 
@@ -1253,23 +1264,24 @@ class DiarizationTimeline:
         with self._lock:
             return self._high_water
 
-    def label_for(self, start_sample: int, end_sample: int) -> Label | None:
+    def label_for(
+        self, start_sample: int, end_sample: int, audio_start: int | None = None
+    ) -> Label | None:
         """Label ``[start_sample, end_sample)``, or ``None`` if unlabelable.
 
         The policy and its reasons live in :meth:`label_for_reason`.
         """
-        return self.label_for_reason(start_sample, end_sample)[0]
+        return self.label_for_reason(start_sample, end_sample, audio_start)[0]
 
     def label_for_reason(
-        self, start_sample: int, end_sample: int
+        self, start_sample: int, end_sample: int, audio_start: int | None = None
     ) -> tuple[Label | None, str | None]:
         """``(label, None)``, or ``(None, why)`` when the window is unlabelable.
 
         ``why`` is ``<code>: <numbers>`` (codes: ``not_ready``, ``empty_window``,
         ``low_coverage``, ``bad_rows``, ``no_active_frames``, ``no_mapped_slot``,
-        ``margin``) so a log line says WHICH rule left a line unlabelled. It
-        carries only counts and scores, never transcript text. The label
-        decision is identical to what ``label_for`` always returned.
+        ``margin``, ``other_speaker_before``) so a log line says WHICH rule left
+        a line unlabelled. It carries only counts and scores, never transcript text.
 
         A *candidate* is a mapped slot active for ``>= OVERLAP_MIN_FRACTION``
         of the covered rows. Two+ candidates => overlap (top two by
@@ -1278,6 +1290,19 @@ class DiarizationTimeline:
         candidate scored lower) it must lead the runner-up by
         ``>= DOMINANT_MARGIN`` or the window is left unlabelled. A top slot that
         IS the sole candidate is labelled without a margin check.
+
+        ``audio_start`` is where the audio that the STT got begins, which is up to
+        1 s before the window (the VAD start). Words said there are in the line, but
+        do not vote on its label. So a label is withdrawn (``other_speaker_before``)
+        when speakers it does not name were active there for at least
+        ``OTHER_BEFORE_MIN_SEC`` in total. Only recorded frames count:
+
+        - Missing coverage (not recorded, a GAP, evicted) is no reason to drop a
+          label: nobody is known to have spoken there.
+        - Activity in an unmappable slot is somebody else's, as it has no number.
+        - Speakers are compared by their S number in force at each frame, so a slot
+          that got a new number in between counts as another speaker.
+        - A line that has no label keeps its own reason.
         """
         end_sample = int(end_sample)
         start_sample = int(start_sample)
@@ -1290,24 +1315,10 @@ class DiarizationTimeline:
             if self._slot_count is None:
                 return None, "not_ready: slot count not set"
             gens = {s: list(g) for s, g in self._gens.items()}
-            parts: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
-            covered = 0
-            for seg in self._segments:
-                if seg.end <= start_sample:
-                    continue
-                if seg.start >= end_sample:
-                    break
-                lo = max(seg.start, start_sample)
-                hi = min(seg.end, end_sample)
-                if seg.probs is None:
-                    continue
-                covered += hi - lo
-                i0 = max(0, (lo - seg.start) // FRAME_SAMPLES)
-                i1 = min(
-                    seg.probs.shape[0], -(-(hi - seg.start) // FRAME_SAMPLES)
-                )  # ceil
-                pos = seg.start + (i0 + np.arange(i1 - i0)) * FRAME_SAMPLES
-                parts.append((seg.probs[i0:i1], seg.bad[i0:i1], pos))
+            parts, covered = self._recorded(start_sample, end_sample)
+            before: _Rows = []
+            if audio_start is not None:
+                before, _ = self._recorded(int(audio_start), start_sample)
         if covered <= 0 or covered / window < MIN_COVERAGE_FRACTION:
             return None, f"low_coverage: window={ms}ms covered={covered / window:.2f}"
         if any(bad.any() for _, bad, _ in parts):
@@ -1335,22 +1346,41 @@ class DiarizationTimeline:
             if fractions[s] >= OVERLAP_MIN_FRACTION and s in gens
         ]
 
-        def label_number(s: int) -> int:
-            # The generation in force at the slot's last active frame in the window.
-            last = int(positions[np.flatnonzero(active[:, s])[-1]])
+        def number_at(s: int, pos: int) -> int:
+            # The generation of slot ``s`` in force at sample ``pos``.
             number = gens[s][0][1]
             for start, n in gens[s]:
-                if start > last:
+                if start > pos:
                     break
                 number = n
             return number
+
+        def label_number(s: int) -> int:
+            return number_at(s, int(positions[np.flatnonzero(active[:, s])[-1]]))
+
+        def unless_other_before(label: Label) -> tuple[Label | None, str | None]:
+            other = 0
+            for probs, _, pos in before:
+                heard = probs >= ACTIVITY_THRESHOLD
+                for row in np.flatnonzero(heard.any(axis=1)):
+                    names = {
+                        f"S{number_at(int(s), int(pos[row]))}" if int(s) in gens else ""
+                        for s in np.flatnonzero(heard[row])
+                    }
+                    other += not names <= set(label.speakers)
+            other_ms = other * FRAME_SAMPLES * 1000 // SAMPLE_RATE_HZ
+            if other_ms < OTHER_BEFORE_MIN_SEC * 1000:
+                return label, None
+            return None, f"other_speaker_before: window={ms}ms other={other_ms}ms"
 
         def key(s: int) -> tuple[float, int]:
             return (-float(scores[s]), label_number(s))
 
         if len(candidates) >= 2:
             top2 = sorted(candidates, key=key)[:2]
-            return Label([f"S{label_number(s)}" for s in top2], True), None
+            return unless_other_before(
+                Label([f"S{label_number(s)}" for s in top2], True)
+            )
         mapped = [s for s in range(rows.shape[1]) if s in gens and active[:, s].any()]
         if not mapped:
             return None, f"no_mapped_slot: window={ms}ms"
@@ -1367,9 +1397,30 @@ class DiarizationTimeline:
                     f"margin: window={ms}ms lead={lead:.2f} "
                     f"active={n_active_frames}/{rows.shape[0]}"
                 )
-        return Label([f"S{label_number(top)}"], False), None
+        return unless_other_before(Label([f"S{label_number(top)}"], False))
 
     # ---------------------------------------------------------------- internal
+
+    def _recorded(self, start: int, end: int) -> tuple[_Rows, int]:
+        """Caller holds ``_lock``. The recorded rows in ``[start, end)``, and how many
+        samples of it they cover. A GAP is not recorded."""
+        parts: _Rows = []
+        covered = 0
+        for seg in self._segments:
+            if seg.end <= start:
+                continue
+            if seg.start >= end:
+                break
+            if seg.probs is None:
+                continue
+            lo = max(seg.start, start)
+            hi = min(seg.end, end)
+            covered += hi - lo
+            i0 = max(0, (lo - seg.start) // FRAME_SAMPLES)
+            i1 = min(seg.probs.shape[0], -(-(hi - seg.start) // FRAME_SAMPLES))  # ceil
+            pos = seg.start + (i0 + np.arange(i1 - i0)) * FRAME_SAMPLES
+            parts.append((seg.probs[i0:i1], seg.bad[i0:i1], pos))
+        return parts, covered
 
     def _insert(self, seg: _Segment) -> None:
         """Caller holds ``_lock``. Keep sorted, evict, advance high-water."""
