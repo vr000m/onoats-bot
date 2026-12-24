@@ -1196,7 +1196,9 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   its length. At Stop all unanswered requests share `stop_drain_sec`
   (`SHUTDOWN_DRAIN_TIMEOUT_SEC`, 8 s by default), because the recorder's cancel
   waits behind the unfinished stop; the class logs how many segments were not
-  transcribed. It takes its proxy from `https_proxy`, not `wss_proxy`, and an
+  transcribed. It takes its proxy from `https_proxy`, not `wss_proxy`, through
+  `_env_proxy`: do not use aiohttp's `trust_env`, which also reads `~/.netrc` (an
+  entry there fails every request) and passes by an `https://` proxy. An
   HTTP proxy's error never counts as Deepgram refusing the key. A failed request
   loses that line only (RECOVERING, with its own text for no credit); only a
   permanent category is FAILED. `runtime` writes the warning only when the case

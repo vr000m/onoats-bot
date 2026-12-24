@@ -11,6 +11,8 @@ chosen service and diarization is on.
 from __future__ import annotations
 
 import asyncio
+import urllib.request
+from urllib.parse import urlsplit
 
 import aiohttp
 from loguru import logger
@@ -32,6 +34,38 @@ REQUEST_TIMEOUT_BASE_SEC = 10.0
 REQUEST_TIMEOUT_PER_AUDIO_SEC = 0.25
 
 
+def _env_proxy(url: str) -> str | None:
+    """The proxy the environment, or macOS, sets for ``url``, or None.
+
+    Unlike the streaming connection's lookup (``websockets.proxy``) it reads neither
+    ``wss_proxy`` nor a SOCKS proxy.
+    """
+    parts = urlsplit(url)
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    # Both forms: an entry in no_proxy can name a port, and the exceptions set in
+    # macOS are compared with the whole string.
+    hosts = (f"{parts.hostname}", f"{parts.hostname}:{port}")
+    if any(urllib.request.proxy_bypass(host) for host in hosts):
+        return None
+    return urllib.request.getproxies().get(parts.scheme)
+
+
+class _EnvProxySession:
+    """What pipecat uses of a ``ClientSession``, with the proxy looked up here.
+
+    Not aiohttp's ``trust_env``. That also reads ``~/.netrc``, and an entry there
+    for the host, or a ``default`` one, fails every request, because the request
+    has its own ``Authorization`` header. It also ignores an ``https://`` proxy and
+    sends the audio directly.
+    """
+
+    def __init__(self, session: aiohttp.ClientSession) -> None:
+        self._session = session
+
+    def post(self, url: str, **kwargs):
+        return self._session.post(url, proxy=_env_proxy(url), **kwargs)
+
+
 class RecorderDeepgramSegmentedSTTService(
     SegmentSpanMixin, ReportsDecodes, DeepgramSegmentedSTTService
 ):
@@ -44,17 +78,14 @@ class RecorderDeepgramSegmentedSTTService(
     """
 
     def __init__(self, *, stop_drain_sec: float = 8.0, **kwargs):
-        # trust_env: use the proxy in https_proxy, as the streaming connection does.
-        # (That one also reads wss_proxy, which has no meaning for these requests.)
         # No total timeout: each segment has its own limit.
         # A new connection for each: Deepgram closes one after 5 s idle, about the
         # length of a sentence, and a request sent as it closes can hang to its limit.
         session = aiohttp.ClientSession(
             connector=aiohttp.TCPConnector(force_close=True),
-            trust_env=True,
             timeout=aiohttp.ClientTimeout(total=None),
         )
-        super().__init__(aiohttp_session=session, **kwargs)
+        super().__init__(aiohttp_session=_EnvProxySession(session), **kwargs)
         self._http_session = session
         self._stop_drain_sec = stop_drain_sec
         self._stop_deadline: float | None = None

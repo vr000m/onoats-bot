@@ -228,7 +228,7 @@ async def _until(condition, what):
 
 
 def _session_of(service):
-    return service._session
+    return service._http_session
 
 
 # --- the class --------------------------------------------------------------
@@ -253,12 +253,12 @@ def test_the_time_limit_constants():
     assert deepgram_stamped.REQUEST_TIMEOUT_PER_AUDIO_SEC == 0.25
 
 
-def test_the_session_uses_the_proxy_settings_and_has_no_total_limit():
+def test_the_session_reads_no_netrc_and_has_no_total_limit():
     async def _main():
         service = _build("http://127.0.0.1:1", [])
         session = _session_of(service)
         try:
-            assert session.trust_env is True
+            assert session.trust_env is False
             assert session.timeout.total is None
             assert not session.closed
             assert service._stamp_segment_samples is True
@@ -958,6 +958,101 @@ async def _from_runtime(monkeypatch, **kwargs):
         **kwargs,
     )
     return result.service
+
+
+@pytest.mark.parametrize("host", ["default", "machine 127.0.0.1"])
+def test_a_netrc_entry_does_not_fail_the_requests(monkeypatch, tmp_path, host):
+    """aiohttp's trust_env refuses a request with both netrc and a key header."""
+    netrc = tmp_path / "netrc"
+    netrc.write_text(f"{host} login someone password else\n")
+    netrc.chmod(0o600)
+    monkeypatch.setenv("NETRC", str(netrc))
+    server = _Server("one", "two")
+
+    async def _main():
+        async with _serving(server) as url:
+            frames, _ = _segments(2, gap=0.2)
+            return await _run(_build(url, []), frames)
+
+    out, errors = asyncio.run(_main())
+
+    assert not errors
+    assert [f.text for f in out] == ["one", "two"]
+    assert {r["headers"]["Authorization"] for r in server.requests} == {f"Token {_KEY}"}
+
+
+def test_an_https_proxy_is_used_and_not_passed_by(monkeypatch):
+    """aiohttp's trust_env ignores an https:// proxy and connects directly."""
+    first_bytes: list[bytes] = []
+    events: list = []
+
+    async def _proxy(reader, writer):
+        first_bytes.append(await reader.read(1))
+        writer.close()
+
+    async def _main():
+        proxy = await asyncio.start_server(_proxy, "127.0.0.1", 0)
+        port = proxy.sockets[0].getsockname()[1]
+        monkeypatch.setenv("https_proxy", f"https://127.0.0.1:{port}")
+        async with proxy:
+            frames, _ = _segments(1, gap=0.4)
+            await _run(_build("https://deepgram.invalid", events), frames)
+
+    asyncio.run(_main())
+
+    assert first_bytes and set(first_bytes) == {b"\x16"}  # a TLS handshake
+    assert _kinds(events) == [_DOWN]
+
+
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [
+        ({}, None),
+        ({"https_proxy": "http://p:1"}, "http://p:1"),
+        ({"http_proxy": "http://p:1", "wss_proxy": "http://p:2"}, None),
+        ({"https_proxy": "http://p:1", "no_proxy": "deepgram.com"}, None),
+        ({"https_proxy": "http://p:1", "no_proxy": "api.deepgram.com:443"}, None),
+        ({"https_proxy": "http://p:1", "no_proxy": "example.com"}, "http://p:1"),
+    ],
+)
+def test_which_proxy_a_request_uses(monkeypatch, env, expected):
+    import urllib.request
+
+    from onoats.stt.deepgram_stamped import _env_proxy
+
+    # Without the proxies set in macOS itself.
+    monkeypatch.setattr(
+        urllib.request, "getproxies", urllib.request.getproxies_environment
+    )
+    monkeypatch.setattr(
+        urllib.request, "proxy_bypass", urllib.request.proxy_bypass_environment
+    )
+    monkeypatch.delenv("wss_proxy", raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+    assert _env_proxy("https://api.deepgram.com/v1/listen") == expected
+
+
+@pytest.mark.parametrize(
+    ("exception", "expected"),
+    [("*.deepgram.com", None), ("*.example.com", "http://p:1")],
+)
+def test_an_exception_in_the_macos_proxy_settings_is_kept(
+    monkeypatch, exception, expected
+):
+    import urllib.request
+
+    from onoats.stt.deepgram_stamped import _env_proxy
+
+    settings = {"exclude_simple": False, "exceptions": [exception]}
+    matches = urllib.request._proxy_bypass_macosx_sysconf
+    monkeypatch.setattr(
+        urllib.request, "proxy_bypass", lambda host: matches(host, settings)
+    )
+    monkeypatch.setattr(urllib.request, "getproxies", lambda: {"https": "http://p:1"})
+
+    assert _env_proxy("https://api.deepgram.com/v1/listen") == expected
 
 
 def test_requests_use_the_proxy_and_a_failure_logs_no_secret(monkeypatch, records):
