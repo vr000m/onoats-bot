@@ -49,6 +49,9 @@ dependencies = [
     # already a hard pipecat-ai requirement; same bounds so this adds no
     # constraint of its own.
     "numpy>=1.26.4,<3",
+    # Imported directly by stt/deepgram_stamped.py. Also a hard pipecat-ai
+    # requirement; same bounds, for the same reason.
+    "aiohttp>=3.14.4,<4",
     "python-dotenv>=1.2.1",
     "loguru>=0.7.0",
 ]

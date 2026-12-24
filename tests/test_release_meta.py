@@ -3036,6 +3036,12 @@ def test_cli_authority_probe_runs_through_the_venv_interpreter_path(tmp_path: Pa
     assert len(head) == 40
 
 
+def test_aiohttp_is_declared_because_onoats_imports_it():
+    """A pipecat that moves it to an extra would otherwise break diarized Deepgram."""
+    names = {Requirement(d).name for d in _load_pyproject()["project"]["dependencies"]}
+    assert "aiohttp" in names
+
+
 def test_pipecat_floor_is_1_19():
     """Deepgram's reporting and start check, and the managed runtime, need 1.19."""
     requirements = [

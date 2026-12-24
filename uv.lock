@@ -2236,6 +2236,7 @@ name = "onoats"
 version = "1.8.0"
 source = { editable = "." }
 dependencies = [
+    { name = "aiohttp" },
     { name = "loguru" },
     { name = "numpy" },
     { name = "pipecat-ai", extra = ["google", "local", "runner", "webrtc", "whisper"] },
@@ -2261,6 +2262,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "aiohttp", specifier = ">=3.14.4,<4" },
     { name = "kokoro-onnx", marker = "extra == 'macos'", specifier = ">=0.4.0" },
     { name = "loguru", specifier = ">=0.7.0" },
     { name = "mlx-audio", marker = "extra == 'diarization'", specifier = ">=0.5.8,<0.6" },
