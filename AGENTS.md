@@ -1233,13 +1233,18 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   pipecat's private `_transcribe`, so the module raises `UnsupportedPipecatError` at
   import if pipecat's `run_stt` does not call it, and the preflight shows that text.
   Pinned by `tests/test_deepgram_stamping.py`.
-- **A per-line service writes its warning on a change, and until it is written.**
-  `runtime._report_changes` serves segmented Deepgram and Whisper, which report
-  every line. The display gets each change once. A warning, or its clearing, counts
-  as written only when `set_warning_branch` returned a path; after a failed or
-  skipped write each further event tries again. Streaming Deepgram and the
-  websocket service do not go through it. Pinned by `tests/test_deepgram_stamping.py`
-  (service x event sequence x write outcome).
+- **An STT warning that could not be written is tried again until it is.**
+  `_branch_writer` in `runtime._create_stt_service` owns this for every service. A
+  warning, or its clearing, counts as written only when `set_warning_branch` returned
+  a path. Otherwise a timer tries again every `STATUS_RETRY_SEC`, one attempt a time,
+  so it needs no further event (after a permanent refusal none comes). A newer text
+  for the same branch replaces the one that waits; the two writers of a websocket
+  service can share a branch, so the timers are kept per branch. A retry passes
+  `own_running_only`, so it never writes into a stopped record or a successor's. It
+  is a timer and not a task, so it holds up neither a stop nor the process. Segmented
+  Deepgram and Whisper report every line, so `_report_changes` passes on a change
+  only. Pinned by `tests/test_deepgram_stamping.py` (service x event sequence x write
+  outcome x how the recording ends).
 - **Shutdown closes the websocket only after the parent drain.**
   `WebSocketSTTService.stop()` awaits `super().stop()` first (on pipecat 1.9+
   that drains still-queued segments through `run_stt` over the still-open
@@ -1711,7 +1716,7 @@ should NOT re-flag go here, one per line:
 - **[Documentation] analysis-error**: the leaf entry's "share one MLX model" is right, because `mlx_whisper.transcribe.ModelHolder` keeps the model at class level. (2026-12-21)
 - **[Logic] won't-fix**: an MLX Whisper decode waiting for the lock still runs after the recorder gave up (drain timeout, second Ctrl+C, cancellation or a fatal error), so such a stop can take longer. pipecat puts no time limit on it; one that outlasts the socket supervisor's 30 s drain grace or the event loop's executor deadline ends with rc=1. Dropping waiting decodes was built three ways and removed: each version missed a path or lost wanted speech, and the last one lost speech on an ordinary Stop whose backlog outlasted the 8 s drain, which pipecat otherwise transcribes and the final rotation saves. (2026-12-22)
 - **[Logic] won't-fix**: Deepgram accepting each connection and then closing it (for example with code 1008) is retried for as long as the recording runs, never treated as a refusal. pipecat cannot tell it from a flaky server, and the owner chose to keep retrying; the warning stays up because ready needs a connection that lasts `SETTLE_SEC`. Only an error with a permanent category stops the retries. (2026-12-22)
-- **[Logic] won't-fix**: a failed status write when Deepgram reconnects can leave the warning up for the rest of the recording. Status writes are best-effort on every path, the websocket service included, a failure is logged, and the panel's STT row comes from telemetry, not from this file. (2026-12-22)
+- **[Logic] won't-fix**: a status file that cannot be written for the rest of a recording keeps its old warning. An STT warning is tried again every `STATUS_RETRY_SEC` and only the first failure is logged; nothing else can be done from here, and the panel's STT row comes from telemetry, not from this file. The capturer's own mic and system warnings (`cli.py`) are written once, best-effort. (2026-12-22, updated 2026-12-24)
 - **[Security] won't-fix**: `websockets` logs request headers, the Deepgram key included, when its stdlib logger is at DEBUG, outside the loguru mask. Nothing in onoats or pipecat's Deepgram path enables stdlib DEBUG logging. (2026-12-22)
 - **[Logic] won't-fix**: a `Retry-After` that Deepgram sends as an HTTP date is ignored and the ordinary backoff (at most 10 s) applies. pipecat's `_retry_after` reads only a number of seconds, and overriding its parser would add another private name to keep in step. (2026-12-22)
 - **[Logic] won't-fix**: a Start that fails after the segmented Deepgram service is built logs one "Unclosed client session" line, because nothing closes the session the class created. The process is exiting. (2026-12-23)

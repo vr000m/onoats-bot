@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import enum
+import functools
 import importlib
 import importlib.util
 import math
@@ -1856,6 +1857,10 @@ _WHISPER_FAILED_WARNING = (
 )
 
 
+# How long an STT warning that could not be written waits for its next try.
+STATUS_RETRY_SEC = 5.0
+
+
 def _connection_event_adapter(
     on_ready: Callable[[], None] | None,
     on_recovering: Callable[[], None] | None,
@@ -1882,30 +1887,23 @@ def _connection_event_adapter(
 
 def _report_changes(
     display: Callable[[SttConnectionEvent], None],
-    write_warning: Callable[[str | None], bool] | None,
+    write_warning: Callable[[str | None], None] | None,
 ) -> Callable[[SttConnectionEvent, str | None], None]:
-    """Act on a change only, for a service that reports every line.
-
-    The two are followed apart: ``display`` gets each change once, but a warning
-    counts as written only when ``write_warning`` says so. Until then each further
-    event writes it again, or one failed write would hide a whole outage.
-    """
-    shown: tuple | None = None
-    written: tuple | None = None
+    """Act on a change only, for a service that reports every line."""
+    last: tuple | None = None
 
     def _report(event: SttConnectionEvent, message: str | None) -> None:
-        nonlocal shown, written
+        nonlocal last
         case = (event.state, event.reason)
-        if case != shown:
-            display(replace(event, detail=message))
-            shown = case
+        if case == last:
+            return
+        last = case
+        display(replace(event, detail=message))
         # No text is not proof of a connection: only ready clears a warning.
-        if (
-            write_warning is not None
-            and case != written
-            and (message is not None or event.state is SttConnectionState.READY)
+        if write_warning is not None and (
+            message is not None or event.state is SttConnectionState.READY
         ):
-            written = case if write_warning(message) else None
+            write_warning(message)
 
     return _report
 
@@ -2198,28 +2196,38 @@ async def _create_stt_service(
             + ", ".join(VALID_STT_SERVICES)
         )
 
-    def _branch_writer(branch: str) -> Callable[[str | None], bool]:
-        def _write(msg: str | None) -> bool:
-            """Whether the status file now says ``msg``."""
+    # Per branch, as two writers can share one (the preflight's and the live one).
+    retries: dict[str, asyncio.TimerHandle] = {}
+
+    def _branch_writer(branch: str) -> Callable[[str | None], None]:
+        def _write(msg: str | None, *, again: bool = False) -> None:
+            """Put ``msg`` in the status file, now or as soon as that works."""
+            # Also the retry's own entry: that timer has run.
+            pending = retries.pop(branch, None)
+            if pending is not None:
+                pending.cancel()
             # Best-effort, like every other status write in this module.
             # For websocket it fires from inside `_preflight_stt_ws`'s and
             # `_ensure_connected`'s own exception handlers, on the one code
             # path that just recovered — a status-file failure must not
             # turn a successful self-heal into an uncaught crash, and must
             # not be misread by `_ensure_connected` as a failed connect.
-            if (
-                status_publication_enabled is not None
-                and not status_publication_enabled()
-            ):
-                return False
-            try:
-                path = _status_mod.set_warning_branch(data_dir, branch, msg)
-            except Exception as exc:
-                logger.warning(
-                    f"STT: could not write connection status ({safe_exc_text(exc)})"
-                )
-                return False
-            return path is not None
+            if status_publication_enabled is None or status_publication_enabled():
+                late = {"own_running_only": True} if again else {}
+                try:
+                    if _status_mod.set_warning_branch(data_dir, branch, msg, **late):
+                        return
+                except Exception as exc:
+                    if not again:
+                        logger.warning(
+                            "STT: could not write connection status, trying again "
+                            f"every {STATUS_RETRY_SEC:g}s ({safe_exc_text(exc)})"
+                        )
+            # A timer, not a task: it holds up neither a stop nor the process, and
+            # the last event of a service that has given up is written too.
+            retries[branch] = asyncio.get_running_loop().call_later(
+                STATUS_RETRY_SEC, functools.partial(_write, msg, again=True)
+            )
 
         return _write
 

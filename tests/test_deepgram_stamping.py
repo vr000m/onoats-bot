@@ -1920,12 +1920,25 @@ def test_the_warning_is_written_and_shown_only_on_a_change(
 
 
 def _wire(monkeypatch, service, wired):
-    """The config that makes the runtime build ``service``, with a stand-in class
-    that keeps the event callback."""
+    """The arguments that make the runtime build ``service``, with a stand-in class
+    that keeps the callbacks it gets."""
     if service == "deepgram":
         from onoats.stt import deepgram_stamped as module
 
         name = "RecorderDeepgramSegmentedSTTService"
+    elif service == "deepgram-live":
+        from onoats.stt import deepgram_service as module
+
+        name = "RecorderDeepgramSTTService"
+    elif service == "websocket":
+        from onoats.stt import websocket_stt_service as module
+
+        name = "WebSocketSTTService"
+
+        async def _recovered(*_args, on_recovery=None, **_kwargs):
+            on_recovery("the preflight restarted the server")
+
+        monkeypatch.setattr(runtime, "_preflight_stt_ws", _recovered)
     else:
         pytest.importorskip("faster_whisper")
         fake = types.ModuleType("mlx_whisper")
@@ -1937,95 +1950,238 @@ def _wire(monkeypatch, service, wired):
         name = "RecorderWhisperSTTServiceMLX"
 
     class _Wired:
-        Settings = getattr(module, name).Settings
+        Settings = getattr(getattr(module, name), "Settings", None)
 
-        def __init__(self, *, on_connection_event, **kwargs):
-            wired["send"] = on_connection_event
+        def __init__(self, **kwargs):
+            wired.update(kwargs)
 
     monkeypatch.setattr(module, name, _Wired)
     monkeypatch.setenv("DEEPGRAM_API_KEY", _KEY)
     for setting in ("STT_SERVICE", "STT_MODEL", "STT_LANGUAGE", "STT_WS_LANGUAGE"):
         monkeypatch.delenv(setting, raising=False)
     monkeypatch.setattr(runtime, "_vocabulary_bias", list)
-    return OnoatsConfig(raw={"stt": {"service": service}})
+    chosen = service.partition("-")[0]
+    return {
+        "config": OnoatsConfig(raw={"stt": {"service": chosen}}),
+        "stamp_segment_samples": service != "deepgram-live",
+    }
 
 
-_SERVICE_EVENTS = {"deepgram": _EVENTS, "whisper": [_READY, _FAILED]}
+_LIVE = runtime._DEEPGRAM_WARNINGS
+# What each service can report, and the warning for it.
+_SERVICE_WARNINGS = {
+    "deepgram": {kind: _text(kind) for kind in _EVENTS},
+    "deepgram-live": {kind: _LIVE.get(kind) for kind in _EVENTS},
+    "whisper": {_READY: None, _FAILED: runtime._WHISPER_FAILED_WARNING},
+    "websocket": {_READY: None, _DOWN: "server restarted"},
+}
+
+
+class _Timers:
+    """Runs the timers set on the running loop by hand."""
+
+    def __init__(self):
+        self.pending: list = []
+        asyncio.get_running_loop().call_later = self._call_later
+
+    def _call_later(self, delay, callback, *args):
+        assert delay == runtime.STATUS_RETRY_SEC
+        handle = types.SimpleNamespace(run=lambda: callback(*args))
+        handle.cancel = lambda: handle in self.pending and self.pending.remove(handle)
+        self.pending.append(handle)
+        return handle
+
+    def tick(self):
+        due, self.pending = self.pending, []
+        for handle in due:
+            handle.run()
+
+
+class _StatusWrites:
+    """The status file of one recording, and what becomes of each write to it."""
+
+    def __init__(self, monkeypatch, data_dir):
+        self.data_dir = data_dir
+        self.path = status.status_path(data_dir)
+        self.away = self.path.with_suffix(".away")
+        self.outcome = "written"
+        self.attempts: list = []
+        self._real = status.set_warning_branch
+        monkeypatch.setattr(status, "set_warning_branch", self._write)
+
+    def _write(self, data_dir, branch, message, **kwargs):
+        self.attempts.append(message)
+        if self.outcome == "raised":
+            raise OSError("disk full")
+        return self._real(data_dir, branch, message, **kwargs)
+
+    def become(self, outcome):
+        if self.away.exists():
+            self.away.rename(self.path)
+        self.outcome = outcome
+        if outcome == "no-record":
+            self.path.rename(self.away)
+
+    def warning(self, branch="stt-system"):
+        warning = status.read_status(self.data_dir).warning
+        return status.parse_warning_branches(warning).get(branch)
+
+
+_WRITES = ["written", "raised", "disabled", "no-record"]
 
 
 @pytest.mark.parametrize(
-    "writes",
-    list(itertools.product(["written", "raised", "disabled", "no-record"], repeat=3)),
-    ids="-".join,
+    "end", ["goes-on", "stopped", "successor", "stopped-successor"]
 )
-@pytest.mark.parametrize("service", list(_SERVICE_EVENTS))
-def test_a_warning_counts_as_written_only_once_its_write_succeeded(
-    monkeypatch, tmp_path, service, writes
+@pytest.mark.parametrize("service", list(_SERVICE_WARNINGS))
+def test_a_warning_that_was_not_written_is_tried_again_by_itself(
+    monkeypatch, tmp_path, service, end
 ):
-    """Every sequence of three events, against every outcome of each one's write."""
+    """Every sequence of two events x what becomes of each write x how it ends."""
     wired: dict = {}
-    config = _wire(monkeypatch, service, wired)
-    path = status.status_path(tmp_path)
-    away = path.with_suffix(".away")
-    now = {"write": "written"}
-    attempts: list = []
-    real = status.set_warning_branch
+    arguments = _wire(monkeypatch, service, wired)
+    writes = _StatusWrites(monkeypatch, tmp_path)
+    texts = _SERVICE_WARNINGS[service]
 
-    def _write(data_dir, branch, message):
-        attempts.append(message)
-        if now["write"] == "raised":
-            raise OSError("disk full")
-        return real(data_dir, branch, message)
+    def send(kind):
+        if service == "websocket":
+            wired["on_recovery"](texts[kind])
+        else:
+            event = SttConnectionEvent(kind[0], "server text", kind[1])
+            wired["on_connection_event"](event)
 
-    monkeypatch.setattr(status, "set_warning_branch", _write)
-
-    def text(kind):
-        if service == "whisper":
-            return runtime._WHISPER_FAILED_WARNING if kind == _FAILED else None
-        return _text(kind)
-
-    async def _main(sequence):
-        shown: list = []
+    async def _main(sequence, outcomes):
         await runtime._create_stt_service(
-            config=config,
             data_dir=tmp_path,
             branch_instance="system",
-            stamp_segment_samples=True,
-            on_ready=lambda: shown.append("ready"),
-            on_recovering=lambda: shown.append("recovering"),
-            on_failed=shown.append,
-            status_publication_enabled=lambda: now["write"] != "disabled",
+            status_publication_enabled=lambda: writes.outcome != "disabled",
+            **arguments,
         )
+        timers = _Timers()
+        writes.become("written")
         status.write_running(
             tmp_path, pid=os.getpid(), audio_source="socket", stt_label=service
         )
-        settled = None
-        for kind, write in zip(sequence, writes):
-            now["write"] = write
-            attempts.clear()
-            if write == "no-record":
-                path.rename(away)
-            wired["send"](SttConnectionEvent(kind[0], "server text", kind[1]))
-            if write == "no-record":
-                away.rename(path)
-            if write == "written":
-                # Whatever failed before, the file now says what this event says.
-                warning = status.read_status(tmp_path).warning
-                branches = status.parse_warning_branches(warning)
-                assert branches.get("stt-system") == text(kind)
-            if kind == settled:
-                assert not attempts
-                continue
-            if write != "disabled":
-                assert attempts == [text(kind)]
-            settled = kind if write == "written" else None
-        assert shown == [
-            text(kind) if kind == _FAILED else kind[0].value
-            for kind, _ in itertools.groupby(sequence)
-        ]
+        last = None
+        waiting = False
+        for kind, outcome in zip(sequence, outcomes):
+            writes.become(outcome)
+            writes.attempts.clear()
+            send(kind)
+            # These two report every line, and only a change is written.
+            fresh = kind != last or service not in ("deepgram", "whisper")
+            last = kind
+            if fresh:
+                waiting = outcome != "written"
+            # Never more than one: a slow disk stalls the loop once.
+            assert len(writes.attempts) == (fresh and outcome != "disabled")
+            assert len(timers.pending) == waiting
+            for _ in range(3):
+                writes.attempts.clear()
+                timers.tick()
+                tried = waiting and outcome != "disabled"
+                assert writes.attempts == [texts[kind]] * tried
+                waiting = waiting and outcome != "written"
+                assert len(timers.pending) == waiting
+            if outcome == "written":
+                assert writes.warning() == texts[kind]
 
-    for sequence in itertools.product(_SERVICE_EVENTS[service], repeat=3):
-        asyncio.run(_main(sequence))
+        writes.become("written")
+        if end == "stopped":
+            status.write_stopped(tmp_path, exit_reason="graceful")
+        elif "successor" in end:
+            status.write_running(
+                tmp_path, pid=os.getpid() + 1, audio_source="socket", stt_label="next"
+            )
+            if end == "stopped-successor":
+                status.write_stopped(tmp_path, exit_reason="graceful")
+        before = writes.path.read_bytes()
+        for _ in range(3):
+            timers.tick()
+        if end == "goes-on":
+            assert writes.warning() == texts[sequence[-1]]
+            assert not timers.pending
+        else:
+            assert writes.path.read_bytes() == before
+
+    for sequence in itertools.product(texts, repeat=2):
+        for outcomes in itertools.product(_WRITES, repeat=2):
+            asyncio.run(_main(sequence, outcomes))
+
+
+def test_a_late_clear_does_not_remove_a_newer_warning_on_the_same_branch(
+    monkeypatch, tmp_path
+):
+    """In bot-single the preflight's warning and the live one share a branch."""
+    wired: dict = {}
+    arguments = _wire(monkeypatch, "websocket", wired)
+    writes = _StatusWrites(monkeypatch, tmp_path)
+
+    async def _main():
+        await runtime._create_stt_service(data_dir=tmp_path, **arguments)
+        timers = _Timers()
+        status.write_running(
+            tmp_path, pid=os.getpid(), audio_source="portaudio", stt_label="websocket"
+        )
+        writes.become("raised")
+        wired["on_preflight_confirmed"]()
+        assert len(timers.pending) == 1
+        writes.become("written")
+        wired["on_recovery"]("server restarted")
+        timers.tick()
+        assert writes.warning("stt") == "server restarted"
+        assert not timers.pending
+
+    asyncio.run(_main())
+
+
+def test_a_refusal_is_shown_although_its_first_writes_failed(
+    monkeypatch, tmp_path, records
+):
+    """After a permanent refusal no further event comes that could write it."""
+    monkeypatch.setattr(runtime, "STATUS_RETRY_SEC", 0.02)
+    writes = _StatusWrites(monkeypatch, tmp_path)
+    server = _Server(401)
+    status.write_running(
+        tmp_path, pid=os.getpid(), audio_source="socket", stt_label="deepgram"
+    )
+    writes.become("raised")
+
+    async def _main():
+        async with _serving(server) as url:
+            service = await _from_runtime(
+                monkeypatch, data_dir=tmp_path, branch_instance="system"
+            )
+            service._base_url = url
+            async with _pipeline(service) as (task, stop, _lines):
+                frames, _ = _segments(1)
+                await task.queue_frames(frames)
+                await _until(lambda: len(writes.attempts) > 2, "the retries")
+                writes.become("written")
+                await _until(lambda: writes.warning() == _text(_FAILED), "the warning")
+                tries = len(writes.attempts)
+                await asyncio.sleep(0.1)
+                assert len(writes.attempts) == tries
+                await stop()
+
+    asyncio.run(_main())
+
+    messages = [r["message"] for r in records]
+    assert sum("could not write connection status" in m for m in messages) == 1
+
+
+def test_a_pending_retry_holds_up_neither_the_loop_nor_its_end(monkeypatch, tmp_path):
+    wired: dict = {}
+    arguments = _wire(monkeypatch, "deepgram", wired)
+
+    async def _main():
+        await runtime._create_stt_service(data_dir=tmp_path, **arguments)
+        wired["on_connection_event"](SttConnectionEvent(SttConnectionState.FAILED))
+        assert asyncio.all_tasks() == {asyncio.current_task()}
+
+    began = time.monotonic()
+    assert runtime.run_recorder_event_loop(_main()) is None
+    assert time.monotonic() - began < runtime.STATUS_RETRY_SEC / 2
 
 
 def test_the_streaming_class_still_passes_on_every_event(monkeypatch):

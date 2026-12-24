@@ -969,7 +969,7 @@ def test_live_recovery_branch_is_instance_scoped(monkeypatch, tmp_path):
     branches: list = []
     monkeypatch.setattr(
         "onoats.status.set_warning_branch",
-        lambda dd, branch, msg: branches.append((branch, msg)),
+        lambda dd, branch, msg: branches.append((branch, msg)) or dd,
     )
 
     result = asyncio.run(
