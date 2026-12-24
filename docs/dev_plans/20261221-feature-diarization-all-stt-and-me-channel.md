@@ -308,7 +308,7 @@ Context lifecycle:
 
 ## Progress
 
-- [ ] Research (by hand): everything but the word-timestamp matrix is recorded
+- [x] Research (by hand)
 - [x] Phase 1: Extract segment-span stamping into a leaf mixin
 - [x] Phase 2: Whisper stamping and a service-aware preflight
 - [x] Phase 3: Deepgram stamping
@@ -316,6 +316,25 @@ Context lifecycle:
 
 ## Findings
 
+- 2026-12-23 Word-timestamp matrix. Read from the source, nothing was run. STT server at `d3e9ee5` (`stt_server/`), libraries as installed in its venv. **The protocol cannot carry word times for any backend:** a `TranscriptEvent` holds only `kind` and `text` (`backend.py:21-25`). So the answer today is no for all six; the table says what each backend has before it drops it.
+
+  | Backend | Could the backend get word times? | Where |
+  |---------|-----------------------------------|-------|
+  | `cohere` | yes, `generate(word_timestamps=True)`, only for a model that has the timing layer | `backends/cohere.py:116-122`; mlx-audio 0.6.11 `cohere_asr_v2.py:539-545` |
+  | `kyutai` | only derived: one token for each 80 ms frame, delayed by the model | `backends/kyutai.py:212-221` |
+  | `mlx_whisper` | yes, `transcribe(word_timestamps=True)` | `backends/mlx_whisper.py:123`; mlx-whisper 0.4.3 `transcribe.py:73` |
+  | `moonshine` | yes, the `word_timestamps` option fills `line.words` | `backends/moonshine.py:251-293`; moonshine-voice 0.1.6 `transcriber.py:262-272, 936` |
+  | `nemotron` | yes, tokens with a start and a duration; only the text is kept | `backends/_nemotron_oneshot.py:167` |
+  | `parakeet` | yes, tokens with a start and a duration; only the text is kept | `backends/parakeet.py:95-103`; parakeet-mlx 0.8.0 `alignment.py:7-25` |
+
+  No follow-up plan is warranted now. Labels need only the segment's span, which all three services have. Word times would matter only for splitting one segment between two speakers, which the overlap contract rules out, and the work would start with a protocol change in the STT server.
+- 2026-12-23 Facts for the Phase 4 docs that are not in the phase text:
+  - The three stamped classes are `WebSocketSTTService`, `RecorderWhisperSTTServiceMLX` and `RecorderDeepgramSegmentedSTTService`. The drift check and its test loop over exactly these.
+  - `pipecat-drift.yml` `paths:` must gain `segment_spans.py`, `decode_reports.py`, `deepgram_stamped.py`, `test_segment_spans.py`, `test_whisper_stamping.py` and `test_deepgram_stamping.py`. The `workflow_dispatch` run needs the branch on GitHub, so it is recorded after the push, not in the phase commit.
+  - The stamped Deepgram class: one limit for all unanswered requests at Stop (`stop_drain_sec`, 8 s), because the recorder's cancel waits behind the unfinished stop; a new connection for each request; its own time limit for each segment; its own HTTP session, closed after the parent drain; `https_proxy` but not `wss_proxy`.
+  - Review Checklist: the "Unclosed client session" won't-fix below belongs there.
+  - pipecat older than 1.19.0 can no longer be installed with onoats, so a sentence that says older versions are allowed is stale.
+  - Ring: the longest queue delay in the soak was 0.24 s against a ring of 761.5 s.
 - 2026-12-23 Phase 3 done in `ae713b3` and `8403e9e`. The text above the marker changed in two places, so it was re-hashed: the gate record, and the sentence on Stop and connections in Phase 3, which now says what the code does.
 - 2026-12-23 Deepgram closes an idle connection after 5 s, about the length of a sentence. A request sent as it closes is dropped, or never answered. Synthetic speech, 25-35 requests side by side for about a minute; "hung" is no answer in 8 s:
 
