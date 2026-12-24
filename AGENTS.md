@@ -1198,12 +1198,14 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   waits behind the unfinished stop; the class logs how many segments were not
   transcribed. It takes its proxy from `https_proxy`, not `wss_proxy`, through
   `_env_proxy`: do not use aiohttp's `trust_env`, which also reads `~/.netrc` (an
-  entry there fails every request) and passes by an `https://` proxy. An
-  HTTP proxy's error never counts as Deepgram refusing the key. A failed request
-  loses that line only (RECOVERING, with its own text for no credit); only a
-  permanent category is FAILED. `runtime` writes the warning only when the case
-  changes, and a segment that is answered clears it. Pinned by
-  `tests/test_deepgram_stamping.py`.
+  entry there fails every request) and passes by an `https://` proxy.
+  `_EnvProxySession.request` is the one way to the session: it adds the proxy and
+  forbids redirects, because a 307 would send the audio to another host. Do not add
+  a general `__getattr__` to it. An HTTP proxy's error never counts as Deepgram
+  refusing the key.
+  A failed request loses that line only (RECOVERING, with its own text for no
+  credit), and a segment that is answered clears the warning; only a permanent
+  category is FAILED. Pinned by `tests/test_deepgram_stamping.py`.
 - **Shutdown closes the websocket only after the parent drain.**
   `WebSocketSTTService.stop()` awaits `super().stop()` first (on pipecat 1.9+
   that drains still-queued segments through `run_stt` over the still-open

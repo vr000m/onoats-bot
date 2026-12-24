@@ -1055,6 +1055,116 @@ def test_an_exception_in_the_macos_proxy_settings_is_kept(
     assert _env_proxy("https://api.deepgram.com/v1/listen") == expected
 
 
+class _RecordedSession:
+    """Takes the place of the ``ClientSession`` inside the wrapper."""
+
+    def __init__(self):
+        self.calls: list[tuple] = []
+
+    def request(self, method, url, **kwargs):
+        self.calls.append((method, url, kwargs))
+        return "the response"
+
+    def post(self, url, **kwargs):
+        return self.request("POST", url, **kwargs)
+
+    def get(self, url, **kwargs):  # pragma: no cover - must never be reached
+        return self.request("GET", url, **kwargs)
+
+
+def test_every_request_gets_the_proxy_of_its_time_and_no_redirects(monkeypatch):
+    from onoats.stt.deepgram_stamped import _EnvProxySession
+
+    url = "https://api.deepgram.com/v1/listen"
+    inner = _RecordedSession()
+    session = _EnvProxySession(inner)
+
+    def expected(method, proxy, **kwargs):
+        return (method, url, {"proxy": proxy, "allow_redirects": False, **kwargs})
+
+    monkeypatch.setenv("https_proxy", "http://p:1")
+    assert session.post(url, data=b"a") == "the response"
+    # The network can change during a recording.
+    monkeypatch.setenv("https_proxy", "http://p:2")
+    session.request("PUT", url, data=b"b")
+    # A later pipecat could pass these itself.
+    session.post(url, allow_redirects=True, proxy=None)
+
+    assert inner.calls == [
+        expected("POST", "http://p:1", data=b"a"),
+        expected("PUT", "http://p:2", data=b"b"),
+        expected("POST", "http://p:2"),
+    ]
+
+
+@pytest.mark.parametrize("name", ["get", "put", "ws_connect", "_request"])
+def test_a_method_that_would_miss_the_proxy_is_not_there(name):
+    from onoats.stt.deepgram_stamped import _EnvProxySession
+
+    with pytest.raises(AttributeError):
+        getattr(_EnvProxySession(_RecordedSession()), name)
+
+
+def test_a_pipecat_that_calls_request_still_works(monkeypatch):
+    async def _post_segment(self, audio):
+        async with self._session.request(
+            "POST", f"{self._base_url}/v1/listen", data=audio
+        ) as response:
+            return await response.json()
+
+    monkeypatch.setattr(DeepgramSegmentedSTTService, "_post_segment", _post_segment)
+    server = _Server("one")
+
+    async def _main():
+        async with _serving(server) as url:
+            frames, _ = _segments(1)
+            return await _run(_build(url, []), frames)
+
+    out, errors = asyncio.run(_main())
+
+    assert [f.text for f in out] == ["one"]
+    assert not errors
+
+
+@pytest.mark.parametrize("status_code", [301, 302, 303, 307, 308])
+def test_a_redirect_is_a_lost_line_and_the_audio_goes_nowhere_else(status_code):
+    elsewhere: list = []
+    events: list = []
+    server = _Server("next")
+
+    async def _other(reader, writer):
+        elsewhere.append(await reader.read(1))
+        writer.close()
+
+    async def _main():
+        other = await asyncio.start_server(_other, "127.0.0.1", 0)
+        target = f"http://127.0.0.1:{other.sockets[0].getsockname()[1]}/v1/listen"
+        answer = server.handle
+        seen: list = []
+
+        async def handle(request):
+            seen.append(1)
+            if len(seen) > 1:
+                return await answer(request)
+            await request.read()
+            return web.Response(status=status_code, headers={"Location": target})
+
+        server.handle = handle
+        async with other, _serving(server) as url:
+            service = _build(url, events)
+            frames, spans = _segments(2)
+            out, errors = await _run(service, frames)
+        return service, spans, out, errors
+
+    service, spans, out, errors = asyncio.run(_main())
+
+    assert not elsewhere
+    assert _kinds(events) == [_DOWN, _READY]
+    assert service.is_usable
+    assert len(errors) == 1
+    assert [(f.text, _span(f)) for f in out] == [("next", spans[1])]
+
+
 def test_requests_use_the_proxy_and_a_failure_logs_no_secret(monkeypatch, records):
     server = _Server(500, "through")
     password = "PROXYSECRET"

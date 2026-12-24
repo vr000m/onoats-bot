@@ -57,13 +57,23 @@ class _EnvProxySession:
     for the host, or a ``default`` one, fails every request, because the request
     has its own ``Authorization`` header. It also ignores an ``https://`` proxy and
     sends the audio directly.
+
+    Every request goes through :meth:`request`. There is no other way to the
+    session, so that a method pipecat starts to use fails instead of passing by the
+    proxy.
     """
 
     def __init__(self, session: aiohttp.ClientSession) -> None:
         self._session = session
 
+    def request(self, method: str, url: str, **kwargs):
+        # Looked up each time: the network can change during a recording.
+        # A 307 or 308 would send the audio on to whatever host it names.
+        kwargs.update(proxy=_env_proxy(url), allow_redirects=False)
+        return self._session.request(method, url, **kwargs)
+
     def post(self, url: str, **kwargs):
-        return self._session.post(url, proxy=_env_proxy(url), **kwargs)
+        return self.request("POST", url, **kwargs)
 
 
 class RecorderDeepgramSegmentedSTTService(
