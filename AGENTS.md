@@ -1216,7 +1216,10 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   it never counts as Deepgram refusing the key and is never sent directly instead.
   A failed request loses that line only (RECOVERING, with its own text for no
   credit), and a segment that is answered clears the warning; only a permanent
-  category is FAILED. Pinned by `tests/test_deepgram_stamping.py`.
+  category is FAILED. The time limits and that fixed text live in an override of
+  pipecat's private `_transcribe`, so the module raises `UnsupportedPipecatError` at
+  import if pipecat's `run_stt` does not call it, and the preflight shows that text.
+  Pinned by `tests/test_deepgram_stamping.py`.
 - **A per-line service writes its warning on a change, and until it is written.**
   `runtime._report_changes` serves segmented Deepgram and Whisper, which report
   every line. The display gets each change once. A warning, or its clearing, counts
@@ -1386,7 +1389,8 @@ its scope; this list is a pointer, not the contract itself.
 - `src/onoats/stt/deepgram_models.py` — Deepgram's published model names and each
   one's languages, shared by `config` (whose model a name is) and `runtime`. Also
   `pipecat_connects_to_deepgram()`, the one test for pipecat 1.19, shared by `runtime`
-  and `deepgram_service`.
+  and `deepgram_service`, and `UnsupportedPipecatError`, which `deepgram_stamped` raises
+  and `runtime` shows.
 - `src/onoats/stt/connection_events.py` — `SttConnectionState`,
   `SttConnectionReason` and `SttConnectionEvent`, the connection health that
   `websocket_stt_service`, `deepgram_service` and `decode_reports` (Whisper and

@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import array
 import asyncio
+import functools
+import importlib.util
 import inspect
 import io
 import itertools
@@ -247,6 +249,96 @@ def test_the_class_stamps_reports_and_passes_the_order_check():
         DeepgramSegmentedSTTService,
     )
     assert segmented_stt_orders_spans(cls)
+
+
+async def _transcribe(audio):  # pragma: no cover - never run
+    return {}
+
+
+class _HookCalled(SegmentedSTTService):
+    async def _transcribe(self, audio):  # pragma: no cover - never run
+        return {}
+
+    async def run_stt(self, audio):  # pragma: no cover - never run
+        yield await self._transcribe(audio)
+
+
+class _HookCalledUnderADecorator(_HookCalled):
+    @functools.wraps(_HookCalled.run_stt)
+    def run_stt(self, audio):  # pragma: no cover - never run
+        return _HookCalled.run_stt(self, audio)
+
+
+class _HookRenamed(SegmentedSTTService):
+    async def _send(self, audio):  # pragma: no cover - never run
+        return {}
+
+    async def run_stt(self, audio):  # pragma: no cover - never run
+        yield await self._send(audio)
+
+
+class _HookLeftUncalled(_HookRenamed):
+    async def _transcribe(self, audio):  # pragma: no cover - never run
+        return {}
+
+
+class _HookNowAFunction(SegmentedSTTService):
+    async def run_stt(self, audio):  # pragma: no cover - never run
+        yield await _transcribe(audio)
+
+
+@pytest.mark.parametrize(
+    ("parent", "accepted"),
+    [
+        (DeepgramSegmentedSTTService, True),
+        (_HookCalled, True),
+        (_HookCalledUnderADecorator, True),
+        (_HookRenamed, False),
+        (_HookLeftUncalled, False),
+        (_HookNowAFunction, False),
+    ],
+)
+def test_a_pipecat_that_does_not_call_the_overridden_hook_is_refused(
+    monkeypatch, parent, accepted
+):
+    """The time limits and the proxy-error text live in that override."""
+    from onoats.stt.deepgram_models import UnsupportedPipecatError
+
+    monkeypatch.setattr(
+        "pipecat.services.deepgram.stt.DeepgramSegmentedSTTService", parent
+    )
+    # A second copy, so that the real module stays as the other tests know it.
+    spec = importlib.util.spec_from_file_location(
+        "stamped_under_test", importlib.util.find_spec(_MODULE).origin
+    )
+    module = importlib.util.module_from_spec(spec)
+    if accepted:
+        spec.loader.exec_module(module)
+        assert module.RecorderDeepgramSegmentedSTTService.__bases__[-1] is parent
+    else:
+        with pytest.raises(UnsupportedPipecatError, match="_transcribe"):
+            spec.loader.exec_module(module)
+
+
+def test_the_preflight_says_that_onoats_does_not_support_this_pipecat(monkeypatch):
+    monkeypatch.setattr(
+        "pipecat.services.deepgram.stt.DeepgramSegmentedSTTService", _HookRenamed
+    )
+    monkeypatch.delitem(sys.modules, _MODULE, raising=False)
+    monkeypatch.delenv("STT_SERVICE", raising=False)
+    for name in ("_diarization_extra_installed", "_diarization_weights_cached"):
+        monkeypatch.setattr(runtime, name, lambda *a: pytest.fail("not refused first"))
+    cfg = OnoatsConfig(raw={"stt": {"service": "deepgram", "diarization": True}})
+
+    with pytest.raises(runtime.DiarizationPreflightError) as ei:
+        asyncio.run(runtime._preflight_diarization(cfg))
+
+    message = str(ei.value)
+    assert "STT_SERVICE=deepgram" in message
+    assert "pipecat-ai" in message and "_transcribe" in message
+    assert "Upgrade onoats" in message
+    # That would bring the same pipecat back.
+    assert "reinstall" not in message and "Install onoats again" not in message
 
 
 def test_the_time_limit_constants():

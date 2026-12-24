@@ -11,6 +11,7 @@ chosen service and diarization is on.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import urllib.request
 from urllib.parse import urlsplit
 
@@ -26,7 +27,20 @@ from onoats.stt.connection_events import (
     SttConnectionState,
 )
 from onoats.stt.decode_reports import ReportsDecodes
+from onoats.stt.deepgram_models import UnsupportedPipecatError
 from onoats.stt.segment_spans import SegmentSpanMixin
+
+# An override of this private method holds the time limits and keeps the proxy
+# password out of errors. If pipecat stopped calling it, both would silently go.
+if not (
+    hasattr(DeepgramSegmentedSTTService, "_transcribe")
+    and "_transcribe"
+    in inspect.unwrap(DeepgramSegmentedSTTService.run_stt).__code__.co_names
+):
+    raise UnsupportedPipecatError(
+        "the installed pipecat-ai does not send Deepgram requests through "
+        "DeepgramSegmentedSTTService._transcribe, so onoats cannot limit them"
+    )
 
 # The time limit for one segment's request, pipecat's one re-send included. A
 # 6-minute segment (11.5 MB) fits on an uplink of about 1 Mbit/s.

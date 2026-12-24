@@ -74,6 +74,7 @@ from onoats.stt.connection_events import (
 )
 from onoats.stt.deepgram_models import (
     DEEPGRAM_ANY_LANGUAGE,
+    UnsupportedPipecatError,
     deepgram_model_languages,
     pipecat_connects_to_deepgram,
 )
@@ -2903,6 +2904,12 @@ async def _preflight_diarization(cfg) -> None:
     else:
         try:
             service_class = _class()
+        except UnsupportedPipecatError as exc:
+            _fail(
+                f"diarization is enabled but STT_SERVICE={service} cannot be used "
+                f"with it: {exc}. Upgrade onoats, or disable ONOATS_DIARIZATION / "
+                "[stt].diarization."
+            )
         except Exception as exc:  # a missing package, or one that is broken
             _fail(
                 f"STT_SERVICE={service} cannot be loaded ({type(exc).__name__}). "
