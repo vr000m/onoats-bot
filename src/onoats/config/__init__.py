@@ -32,8 +32,10 @@ The ``[speakers]`` labels are consumed ONLY at render time by the converter
 
 from __future__ import annotations
 
+import math
 import os
 import re
+import sys
 import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -130,26 +132,33 @@ def normalize_launchd_label(value: str | None) -> str | None:
 _MAX_IDLE_REMINT_SEC = 1e9
 
 
-def parse_idle_remint_sec(value: Any) -> float | None:
-    """Map a raw ``diarization_idle_remint_sec`` value to seconds; ``None`` if absent.
+def _parse_sec(key: str, value: Any, most: float) -> float | None:
+    """Map a raw value of *key* to seconds; ``None`` if absent.
 
-    Absent is ``None`` or a blank string. A positive, finite number (or numeric
-    string) up to ``_MAX_IDLE_REMINT_SEC`` is returned as a float; anything else
-    (including a TOML bool, zero, a negative, ``inf``/``nan``, a value too large
-    for the timeline's sample count, or text) raises ``ValueError``. Shared by the
-    runtime reader and ``onoats init``'s carry-over so they cannot disagree.
+    Absent is ``None`` or a blank string. A positive number (or numeric string) up
+    to *most* is returned as a float; anything else (including a TOML bool, zero, a
+    negative, ``inf``/``nan`` or text) raises ``ValueError``. Shared by the runtime
+    reader and ``onoats init``'s carry-over so they cannot disagree.
     """
     if value is None or (isinstance(value, str) and not value.strip()):
         return None
-    if isinstance(value, bool):
-        raise ValueError(f"invalid diarization_idle_remint_sec {value!r}")
     try:
-        sec = float(value)
-    except (TypeError, ValueError):
-        raise ValueError(f"invalid diarization_idle_remint_sec {value!r}") from None
-    if not 0 < sec <= _MAX_IDLE_REMINT_SEC:
-        raise ValueError(f"invalid diarization_idle_remint_sec {value!r}")
+        sec = math.nan if isinstance(value, bool) else float(value)
+    except (TypeError, ValueError, OverflowError):
+        sec = math.nan
+    if not 0 < sec <= most:
+        raise ValueError(f"invalid {key} {value!r}")
     return sec
+
+
+def parse_idle_remint_sec(value: Any) -> float | None:
+    """``diarization_idle_remint_sec``, at most ``_MAX_IDLE_REMINT_SEC``."""
+    return _parse_sec("diarization_idle_remint_sec", value, _MAX_IDLE_REMINT_SEC)
+
+
+def parse_other_speaker_sec(value: Any) -> float | None:
+    """``diarization_other_speaker_sec``, any finite number above 0."""
+    return _parse_sec("diarization_other_speaker_sec", value, sys.float_info.max)
 
 
 def parse_diarization_value(value: Any) -> bool | None:
@@ -288,6 +297,30 @@ def file_stt_model(stt: dict[str, Any], service: str) -> str:
 
 #: Unrecognised ``diarization`` values already warned about (warn-once dedupe).
 _warned_diarization_values: set[str] = set()
+
+
+def _diarization_sec(
+    key: str, parse: Callable[[Any], float | None], val: Any, default: Any
+) -> float | None:
+    """*val*, or the wrapper's *default* if *val* is unset; ``None`` if unusable."""
+    origin = ""
+    # "Unset" is whatever *parse* calls absent (None or a blank string), so a
+    # whitespace-only config value still lets the wrapper default apply.
+    if val is None or (isinstance(val, str) and not val.strip()):
+        val = default
+        origin = f" from ONOATS_{key.upper()}_DEFAULT"
+    try:
+        return parse(val)
+    except ValueError:
+        pass
+    text = f"{key}:{val}"
+    if text not in _warned_diarization_values:
+        _warned_diarization_values.add(text)
+        logger.warning(
+            f"STT: ignoring invalid {key} {val!r}{origin} "
+            "(expected a positive number of seconds); using the default"
+        )
+    return None
 
 
 @dataclass(frozen=True)
@@ -545,29 +578,34 @@ class OnoatsConfig:
         ``_DEFAULT`` env), so a typo can never disable re-minting or make
         every utterance a new speaker.
         """
-        val = _env_or(
-            "ONOATS_DIARIZATION_IDLE_REMINT_SEC",
-            self.raw.get("stt", {}).get("diarization_idle_remint_sec"),
+        return _diarization_sec(
+            "diarization_idle_remint_sec",
+            parse_idle_remint_sec,
+            _env_or(
+                "ONOATS_DIARIZATION_IDLE_REMINT_SEC",
+                self.raw.get("stt", {}).get("diarization_idle_remint_sec"),
+            ),
+            _env_or("ONOATS_DIARIZATION_IDLE_REMINT_SEC_DEFAULT", None),
         )
-        origin = ""
-        # "Unset" is whatever ``parse_idle_remint_sec`` calls absent (None or a
-        # blank string), so a whitespace-only config value still lets the
-        # wrapper default apply.
-        if val is None or (isinstance(val, str) and not val.strip()):
-            val = _env_or("ONOATS_DIARIZATION_IDLE_REMINT_SEC_DEFAULT", None)
-            origin = " from ONOATS_DIARIZATION_IDLE_REMINT_SEC_DEFAULT"
-        try:
-            return parse_idle_remint_sec(val)
-        except ValueError:
-            pass
-        text = f"idle_remint:{val}"
-        if text not in _warned_diarization_values:
-            _warned_diarization_values.add(text)
-            logger.warning(
-                f"STT: ignoring invalid diarization_idle_remint_sec {val!r}{origin} "
-                "(expected a positive number of seconds); using the default"
-            )
-        return None
+
+    @property
+    def diarization_other_speaker_sec(self) -> float | None:
+        """How long somebody else may be heard just before a line that keeps its label.
+
+        The layers and the rule for an invalid value are those of
+        :attr:`diarization_idle_remint_sec`. The policy is
+        ``DiarizationTimeline.label_for_reason``'s. It looks at no more than 1 s
+        before a line, so a value above 1 turns the check off.
+        """
+        return _diarization_sec(
+            "diarization_other_speaker_sec",
+            parse_other_speaker_sec,
+            _env_or(
+                "ONOATS_DIARIZATION_OTHER_SPEAKER_SEC",
+                self.raw.get("stt", {}).get("diarization_other_speaker_sec"),
+            ),
+            _env_or("ONOATS_DIARIZATION_OTHER_SPEAKER_SEC_DEFAULT", None),
+        )
 
     # ---- speakers (render-only display labels) ----
     @property

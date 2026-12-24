@@ -743,6 +743,7 @@ def test_recorder_session_config_retains_all_stt_consumers_after_env_mutation(
                 "language": "sv",
                 "diarization": True,
                 "diarization_idle_remint_sec": 321,
+                "diarization_other_speaker_sec": 0.3,
             }
         }
     )
@@ -758,6 +759,7 @@ def test_recorder_session_config_retains_all_stt_consumers_after_env_mutation(
     assert snapshot.stt_language == "sv"
     assert snapshot.diarization is True
     assert snapshot.diarization_idle_remint_sec == 321
+    assert snapshot.diarization_other_speaker_sec == 0.3
     assert "captured.sock" in runtime.stt_banner(snapshot)
     with pytest.raises(TypeError):
         snapshot.stt_endpoint["socket_path"] = "/tmp/forbidden.sock"

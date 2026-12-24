@@ -1173,9 +1173,13 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   candidate is labelled with no margin check. The segment's audio begins up to 1 s
   before that window, so a label is withdrawn (`other_speaker_before`) when speakers
   it does not name, an unmappable slot included, were active in that earlier audio for
-  `OTHER_BEFORE_MIN_SEC` (0.1 s) in total. Missing coverage there never costs a label.
-  The limit comes from synthetic calls (numbers at the constant and in the plan's
-  Findings); measure again before changing it.
+  the timeline's `other_speaker_sec` in total. Missing coverage there never costs a
+  label. That limit is `[stt].diarization_other_speaker_sec`
+  (`ONOATS_DIARIZATION_OTHER_SPEAKER_SEC` > the key >
+  `ONOATS_DIARIZATION_OTHER_SPEAKER_SEC_DEFAULT` > `OTHER_BEFORE_MIN_SEC`, 0.1 s); above
+  1 s it turns the rule off. It goes from `RecorderSessionConfig` through `dual` to the
+  timeline and is not in `session_meta`. The default comes from synthetic calls (numbers
+  at the constant and in the plan's Findings); measure again before changing it.
 - **An unlabelled line says why.** `label_for_reason` is the one owner of the policy
   above and returns `(label, why)`; `label_for` is its label half. The labeler logs
   `why` (counts and scores only, never transcript text) at DEBUG per line, with
@@ -1780,5 +1784,5 @@ should NOT re-flag go here, one per line:
 - **[Logic] won't-fix**: a `Retry-After` that Deepgram sends as an HTTP date is ignored and the ordinary backoff (at most 10 s) applies. pipecat's `_retry_after` reads only a number of seconds, and overriding its parser would add another private name to keep in step. (2026-12-22)
 - **[Logic] won't-fix**: a Start that fails after the segmented Deepgram service is built logs one "Unclosed client session" line, because nothing closes the session the class created. The process is exiting. (2026-12-23)
 - **[Performance] won't-fix**: finished segments that wait while Deepgram is slow or does not answer (diarized `them` side) have no limit, by owner decision. Non-stop speech is about 115 MB an hour, and while Deepgram does not answer at all the backlog grows by about half of that (with 6 s segments), because each request ends at its own time limit. Any limit would drop speech that can still be transcribed once Deepgram recovers. (2026-12-24)
-- **[Logic] won't-fix**: less than `OTHER_BEFORE_MIN_SEC` (0.1 s) of another speaker before a line leaves the line its label, so a very short word of theirs can stand under the wrong speaker. The limit was measured (plan Findings, 2026-12-24) and is a trade-off: changing it needs new measurements, not a new review opinion. (2026-12-24)
+- **[Logic] won't-fix**: less than `OTHER_BEFORE_MIN_SEC` (0.1 s) of another speaker before a line leaves the line its label, so a very short word of theirs can stand under the wrong speaker. Owner decision: 0.1 s is the default and `[stt].diarization_other_speaker_sec` changes it. The default was measured (plan Findings, 2026-12-24) and is a trade-off: changing it needs new measurements, not a new review opinion. (2026-12-24)
 - **[Security] won't-fix**: with any proxy variable set in the environment, even only `no_proxy`, the proxy in the macOS settings is not read, so diarized Deepgram can go straight to Deepgram. This is Python's own rule (`urllib.request.getproxies`), the live stream follows it too, and `docs/configuration.md` says so. (2026-12-24)

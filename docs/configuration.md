@@ -309,6 +309,14 @@ missing, startup fails before audio capture and prints the remediation.
 - A line has no label if the diarizer heard somebody else for 0.1 seconds or more in
   the last second before the line's speech was detected. That audio is transcribed with
   the line, so the line may hold their words too. The words are always kept.
+  Change the 0.1 seconds with `[stt].diarization_other_speaker_sec` or
+  `ONOATS_DIARIZATION_OTHER_SPEAKER_SEC`. A wrapper can set
+  `ONOATS_DIARIZATION_OTHER_SPEAKER_SEC_DEFAULT`, as for the 20 minutes above.
+  - A higher value keeps more labels, but more lines can then hold a word from
+    somebody else under the wrong name. A lower value does the opposite.
+  - A value above 1 turns the check off, because no more than 1 second is looked at.
+    A value that is not a number above 0 is ignored with a warning.
+  - The default was measured on synthetic speech, not on real calls.
 - Runtime failure is fail-open: onoats logs once and continues transcription
   without labels.
 - Labelling can delay a them-channel line by about 1.5 seconds.

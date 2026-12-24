@@ -347,6 +347,32 @@ def test_a_label_needs_the_audio_before_it_to_be_its_speakers(
     assert t.label_for(start, end, start - seconds(span_ms / 1000)) == label
 
 
+@pytest.mark.parametrize(
+    ("setting", "limit_ms"),
+    [(None, 100), (0.07, 70), (0.3, 300), (1.0, 1000), (1.01, None), (1e300, None)],
+)
+@pytest.mark.parametrize("off_by_ms", [-10, 0, 10])
+def test_the_other_speaker_limit_is_per_timeline(setting, limit_ms, off_by_ms):
+    """Just under the limit keeps the label, at the limit loses it. Above 1 s, all
+    there is before a line, nothing does."""
+    t = DiarizationTimeline(other_speaker_sec=setting)
+    t.set_slot_count(5)
+    t.record(0, probs(FPS, s0=ON))
+    heard_ms = min(1000, (limit_ms or 1000) + off_by_ms)
+    before = probs(FPS)
+    before[FPS - heard_ms // 10 :, 1] = ON
+    t.record(seconds(1), before)
+    t.record(seconds(2), probs(2 * FPS, s0=ON))
+
+    label, why = t.label_for_reason(seconds(2), seconds(4), seconds(1))
+
+    if limit_ms is not None and heard_ms >= limit_ms:
+        assert label is None
+        assert why == f"other_speaker_before: window=2000ms other={heard_ms}ms"
+    else:
+        assert (label.speakers, why) == (["S1"], None)
+
+
 def test_one_of_two_overlapping_speakers_before_the_window_keeps_the_label(tl):
     tl.record(0, probs(FPS, s0=ON))
     tl.record(seconds(1), probs(FPS, s0=ON, s1=ON))

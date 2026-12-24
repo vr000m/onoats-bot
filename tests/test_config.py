@@ -295,6 +295,62 @@ def test_diarization_idle_remint_sec_invalid_falls_back_to_default(monkeypatch, 
     assert cfg.diarization_idle_remint_sec is None
 
 
+_INVALID_SEC = ["soon", 0, "0", -5, "inf", "nan", "1e400", 10**400, True, [1]]
+
+
+@pytest.mark.parametrize("layer", ["env", "file", "default variable"])
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (None, None),
+        ("  ", None),
+        (0.25, 0.25),
+        ("0.25", 0.25),
+        (1, 1.0),
+        (2.5, 2.5),  # above 1 s: turns the check off
+        *((bad, None) for bad in _INVALID_SEC),
+    ],
+)
+def test_diarization_other_speaker_sec_value_by_layer(
+    monkeypatch, layer, value, expected
+):
+    import onoats.config as cfgmod
+    from loguru import logger
+
+    name = "ONOATS_DIARIZATION_OTHER_SPEAKER_SEC"
+    monkeypatch.delenv(name, raising=False)
+    # A lower layer, for a value that is unset or invalid.
+    monkeypatch.setenv(f"{name}_DEFAULT", "0.7")
+    monkeypatch.setattr(cfgmod, "_warned_diarization_values", set())
+    stt: dict = {}
+    if layer == "env":
+        stt["diarization_other_speaker_sec"] = 0.6
+        if value is not None:
+            monkeypatch.setenv(name, str(value))
+    elif layer == "file":
+        if value is not None:
+            stt["diarization_other_speaker_sec"] = value
+    elif value is None:
+        monkeypatch.delenv(f"{name}_DEFAULT")
+    else:
+        monkeypatch.setenv(f"{name}_DEFAULT", str(value))
+    unset = value in (None, "  ")
+    if unset:
+        expected = {"env": 0.6, "file": 0.7, "default variable": None}[layer]
+
+    records: list[str] = []
+    sink = logger.add(lambda m: records.append(str(m)), level="WARNING")
+    try:
+        for _ in range(2):  # read at several startup sites
+            cfg = OnoatsConfig(raw={"stt": stt})
+            assert cfg.diarization_other_speaker_sec == expected
+    finally:
+        logger.remove(sink)
+    invalid = not unset and expected is None
+    assert len(records) == invalid
+    assert all("diarization_other_speaker_sec" in record for record in records)
+
+
 def test_parse_diarization_value_distinguishes_absent_off_and_garbage():
     """One owner of the absent-vs-off rule for both the runtime reader and
     `onoats init`: absent (None / blank) is None, off is False, garbage raises."""

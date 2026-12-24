@@ -70,6 +70,7 @@ MIN_COVERAGE_FRACTION = 0.5
 #: 0-1.3 s): at this limit 4 of 312 lines lost their label in ordinary turn-taking,
 #: 2 of those a wrong one, and so they did at any limit from 30 to 180 ms. Real calls
 #: are noisier, and below 100 ms there is hardly a word to hear.
+#: ``[stt].diarization_other_speaker_sec`` overrides it.
 OTHER_BEFORE_MIN_SEC = 0.1
 #: Max time the labeler holds a TranscriptionFrame waiting for coverage.
 #: `low` preset lag (~1.04 s) + margin. The dev plan's ``LATENCY_BUDGET_SEC``
@@ -1132,10 +1133,17 @@ class DiarizationTimeline:
         self,
         capacity_sec: float | None = None,
         idle_remint_sec: float | None = None,
+        other_speaker_sec: float | None = None,
     ) -> None:
         cap = RING_CAPACITY_SEC if capacity_sec is None else float(capacity_sec)
         idle = effective_idle_remint_sec(idle_remint_sec)
         self._idle_remint_samples = int(idle * SAMPLE_RATE_HZ)
+        #: The limit in force for the ``other_speaker_before`` rule.
+        self.other_speaker_sec = (
+            OTHER_BEFORE_MIN_SEC
+            if other_speaker_sec is None
+            else float(other_speaker_sec)
+        )
         self._capacity_samples = int(cap * SAMPLE_RATE_HZ)
         self._lock = threading.RLock()
         self._segments: list[_Segment] = []  # sorted by start
@@ -1295,7 +1303,7 @@ class DiarizationTimeline:
         1 s before the window (the VAD start). Words said there are in the line, but
         do not vote on its label. So a label is withdrawn (``other_speaker_before``)
         when speakers it does not name were active there for at least
-        ``OTHER_BEFORE_MIN_SEC`` in total. Only recorded frames count:
+        ``other_speaker_sec`` in total. Only recorded frames count:
 
         - Missing coverage (not recorded, a GAP, evicted) is no reason to drop a
           label: nobody is known to have spoken there.
@@ -1369,7 +1377,7 @@ class DiarizationTimeline:
                     }
                     other += not names <= set(label.speakers)
             other_ms = other * FRAME_SAMPLES * 1000 // SAMPLE_RATE_HZ
-            if other_ms < OTHER_BEFORE_MIN_SEC * 1000:
+            if other_ms / 1000 < self.other_speaker_sec:
                 return label, None
             return None, f"other_speaker_before: window={ms}ms other={other_ms}ms"
 

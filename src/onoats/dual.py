@@ -207,6 +207,7 @@ def _build_dual_pipeline(
     diarization: bool = False,
     diarizer_factory=None,
     idle_remint_sec: float | None = None,
+    other_speaker_sec: float | None = None,
 ):
     from pipecat.pipeline.parallel_pipeline import ParallelPipeline
     from pipecat.pipeline.pipeline import Pipeline
@@ -296,7 +297,9 @@ def _build_dual_pipeline(
         from onoats.processors.diarization_labeler import DiarizationLabeler
         from onoats.stt.diarization_timeline import DiarizationTimeline
 
-        timeline = DiarizationTimeline(idle_remint_sec=idle_remint_sec)
+        timeline = DiarizationTimeline(
+            idle_remint_sec=idle_remint_sec, other_speaker_sec=other_speaker_sec
+        )
         system_arm.extend(
             [
                 DiarizationFeeder(timeline, diarizer_factory),
@@ -775,6 +778,7 @@ async def _record_dual(
         call_id=call_id,
         diarization=diarization_on,
         idle_remint_sec=cfg.diarization_idle_remint_sec,
+        other_speaker_sec=cfg.diarization_other_speaker_sec,
     )
 
     task = PipelineTask(

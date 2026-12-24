@@ -48,6 +48,7 @@ from onoats.config import (
     normalize_launchd_label,
     parse_diarization_value,
     parse_idle_remint_sec,
+    parse_other_speaker_sec,
     secrets_env_path,
 )
 
@@ -57,6 +58,12 @@ from onoats.config import (
 _LOCAL_WHISPER = "whisper"
 _LOCAL_WEBSOCKET = "websocket"
 _HOSTED_DEEPGRAM = "deepgram"
+
+# [stt] keys in seconds that a rerun carries over, with the runtime reader's parser.
+_CARRIED_DIARIZATION_SEC = {
+    "diarization_idle_remint_sec": parse_idle_remint_sec,
+    "diarization_other_speaker_sec": parse_other_speaker_sec,
+}
 
 
 # ---------------------------------------------------------------------------
@@ -441,10 +448,9 @@ def _render_config_toml(
         lines.append(f'launchd_label = "{_toml_escape(stt["launchd_label"])}"')
     if isinstance(stt.get("diarization"), bool):
         lines.append(f"diarization = {'true' if stt['diarization'] else 'false'}")
-    if isinstance(stt.get("diarization_idle_remint_sec"), float):
-        lines.append(
-            f"diarization_idle_remint_sec = {stt['diarization_idle_remint_sec']!r}"
-        )
+    for key in _CARRIED_DIARIZATION_SEC:
+        if isinstance(stt.get(key), float):
+            lines.append(f"{key} = {stt[key]!r}")
     lines.append("")
     for name in STT_MODEL_SERVICES:
         if stt.get(name):
@@ -855,8 +861,8 @@ def main(argv: list[str] | None = None) -> int:
     # actively re-renders several of its keys every run (`service`, `model`,
     # `ws_socket`, `language`) from this run's prompts/flags, so a
     # whole-section raw copy would silently discard those answers. Only
-    # `launchd_label`, `diarization` and `diarization_idle_remint_sec` — the `[stt]` keys `onoats init` never
-    # prompts for — need a carry-over, and they have to merge into the
+    # `launchd_label`, `diarization` and the keys of `_CARRIED_DIARIZATION_SEC` — the
+    # `[stt]` keys `onoats init` never prompts for — need a carry-over, and they have to merge into the
     # freshly-built `stt` dict below rather than overwrite the section, which
     # the generic raw-block mechanism has no per-key granularity to do. So the
     # generic mechanism cannot subsume this bespoke one; both stay.
@@ -913,21 +919,21 @@ def main(argv: list[str] | None = None) -> int:
         else:
             if parsed_diar is not None:
                 stt["diarization"] = parsed_diar
-    # `diarization_idle_remint_sec`: same shape, validated by the runtime
-    # reader's own helper (`parse_idle_remint_sec`); a malformed value is
-    # already ignored at runtime, so it is dropped with a note.
-    carried_remint = existing_stt.get("diarization_idle_remint_sec")
-    try:
-        parsed_remint = parse_idle_remint_sec(carried_remint)
-    except ValueError:
-        print(
-            f"  note: ignoring invalid [stt].diarization_idle_remint_sec "
-            f"{carried_remint!r} — it already falls back to the default at "
-            "runtime and is not carried into the regenerated config.toml."
-        )
-    else:
-        if parsed_remint is not None:
-            stt["diarization_idle_remint_sec"] = parsed_remint
+    # Same shape, validated by the runtime reader's own helper; a malformed value
+    # is already ignored at runtime, so it is dropped with a note.
+    for key, parse in _CARRIED_DIARIZATION_SEC.items():
+        carried_sec = existing_stt.get(key)
+        try:
+            parsed_sec = parse(carried_sec)
+        except ValueError:
+            print(
+                f"  note: ignoring invalid [stt].{key} "
+                f"{carried_sec!r} — it already falls back to the default at "
+                "runtime and is not carried into the regenerated config.toml."
+            )
+        else:
+            if parsed_sec is not None:
+                stt[key] = parsed_sec
     # `ws_host` / `ws_port` (loopback TCP endpoint): never prompted, so carried
     # over like the keys above. Both or neither: the resolver needs the pair, and
     # a lone half would be inert at runtime. Validated rather than copied blind

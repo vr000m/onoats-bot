@@ -341,8 +341,8 @@ def test_unlabelled_line_is_counted_and_logged_without_its_text(monkeypatch):
     # the policy declined it, the diarizer was not late.
     assert any("caught_up=True at_deadline=False" in m for m in lines)
     assert any(
-        "1 line(s) unlabelled (0 of them 1-2 words), 0 labelled; by reason: "
-        "low_coverage=1" in m
+        "(other-speaker limit 0.1 s): 1 line(s) unlabelled (0 of them 1-2 words), "
+        "0 labelled; by reason: low_coverage=1" in m
         for m in seen
     )
 

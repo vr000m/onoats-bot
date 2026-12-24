@@ -178,7 +178,8 @@ class DiarizationLabeler(FrameProcessor):
             f"{k}={v}" for k, v in sorted(self.unlabelled_reasons.items())
         )
         logger.info(
-            f"DiarizationLabeler: {total} line(s) unlabelled "
+            "DiarizationLabeler (other-speaker limit "
+            f"{self._timeline.other_speaker_sec:g} s): {total} line(s) unlabelled "
             f"({self.unlabelled_short} of them 1-2 words), "
             f"{self.labelled_lines} labelled"
             + (tail if self.unlabelled_reasons else "")

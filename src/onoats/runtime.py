@@ -205,6 +205,7 @@ class RecorderSessionConfig:
     stt_launchd_label: str | None
     diarization: bool
     diarization_idle_remint_sec: float | None
+    diarization_other_speaker_sec: float | None
     display_label: str
     secrets: Mapping[str, str] = field(repr=False)
     heartbeat_sec: float = HEARTBEAT_DEFAULT_SEC
@@ -254,6 +255,7 @@ class RecorderSessionConfig:
             stt_launchd_label=config.stt_launchd_label,
             diarization=bool(config.diarization),
             diarization_idle_remint_sec=config.diarization_idle_remint_sec,
+            diarization_other_speaker_sec=config.diarization_other_speaker_sec,
             display_label=stt_banner(config),
             secrets=secrets,
             heartbeat_sec=resolve_heartbeat_sec(config),

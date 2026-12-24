@@ -445,6 +445,19 @@ Context lifecycle:
   - Not tested: real calls, slower Macs, other models, macOS 14 and 15.
 - 2026-12-24 From the review gauntlet, round 5: the 2 s for streaming Deepgram's last words now start once the request has been sent (owner decision: keep the wait, simplify it). They started before the send, and a send into a stalled connection can take up to 5 s, so the limit could be over before Deepgram had the request. The code that marked the later of several open answers as final is gone, because it could mark one after new speech had begun. Then pipecat marks at most the first of them, which only `--live-terminal` shows.
 - 2026-12-24 Also from round 5: a proxy setting without a host, such as `http://` or a blank, sent diarized audio straight to Deepgram, because aiohttp takes an empty URL for no proxy. The request now fails with the fixed text for an invalid address, and the line is lost. The next proxy is not tried; `websockets` does not try it either (`get_proxy` takes the first one that is set, and `parse_proxy` refuses it).
+- 2026-12-24 The limit for the other speaker before a line is now a setting, with 0.1 s as the default (owner decision: "make this configurable, and use 0.1 as a default"). `[stt].diarization_other_speaker_sec`, `ONOATS_DIARIZATION_OTHER_SPEAKER_SEC` and its `_DEFAULT` variable follow `diarization_idle_remint_sec` in every layer. It is not in `session_meta`, because that would change the queue contract; the session total in the run log names it. The same synthetic calls as above give, by limit:
+
+  | limit | wrong-speaker risks caught, of 78 | ordinary labels lost, of 312 |
+  |---|---|---|
+  | 0.03 s | 51 | 4 |
+  | 0.1 s | 46 | 4 |
+  | 0.15 s | 36 | 4 |
+  | 0.2 s | 25 | 3 |
+  | 0.3 s | 9 | 2 |
+  | 0.4 s | 6 | 0 |
+  | 0.5 s | 0 | 0 |
+
+  - The longest sound of another speaker in these calls was 0.49 s, so 0.5 s acts like no check at all. Real calls are not measured.
 
 ## Promoted Decisions
 

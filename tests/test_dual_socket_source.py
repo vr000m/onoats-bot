@@ -50,6 +50,7 @@ import asyncio
 import inspect
 import os
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -1024,6 +1025,49 @@ def test_dual_hands_the_buffer_the_effective_idle_remint_window(
     (kwargs,) = captured
     assert kwargs["diarization_idle_remint_sec"] == expected
     assert (kwargs["diarization_meta"] is not None) == (diarization == "1")
+
+
+@pytest.mark.parametrize(("setting", "expected"), [(None, 0.1), ("0.3", 0.3)])
+def test_dual_builds_the_timeline_with_the_other_speaker_limit(
+    setting, expected, tmp_path, monkeypatch
+):
+    from onoats.stt import diarization_timeline
+
+    monkeypatch.setenv("AUDIO_SOURCE", "socket")
+    monkeypatch.setenv("ONOATS_DIARIZATION", "1")
+    name = "ONOATS_DIARIZATION_OTHER_SPEAKER_SEC"
+    monkeypatch.delenv(f"{name}_DEFAULT", raising=False)
+    monkeypatch.delenv(name, raising=False)
+    if setting is not None:
+        monkeypatch.setenv(name, setting)
+    dual_mod, _calls = _dual_spies(monkeypatch, tmp_path, preflight_raises=False)
+
+    async def _stt(**_kwargs):
+        return types.SimpleNamespace(service=object(), preflight_recovery_message=None)
+
+    async def _nothing(*_a, **_k):
+        pass
+
+    monkeypatch.setattr(
+        dual_mod,
+        "_build_socket_transports",
+        lambda *_a, **_k: (_FakeTransport(), _FakeTransport(), "mic", "system"),
+    )
+    monkeypatch.setattr(dual_mod, "_create_stt_service", _stt)
+    monkeypatch.setattr(dual_mod, "log_stt_server_rss", _nothing)
+    built: list = []
+
+    class _Timeline(diarization_timeline.DiarizationTimeline):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            built.append(self)
+            raise _Stop
+
+    monkeypatch.setattr(diarization_timeline, "DiarizationTimeline", _Timeline)
+    with pytest.raises(_Stop):
+        asyncio.run(dual_mod.run_onoats_dual(data_dir=tmp_path / "data"))
+
+    assert [timeline.other_speaker_sec for timeline in built] == [expected]
 
 
 @pytest.mark.parametrize("source", ["portaudio", "socket"])
