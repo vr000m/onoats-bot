@@ -333,7 +333,7 @@ def test_full_supervisor_socket_pipeline_requires_durable_me_speech(
 
     import onoats.dual as dual
     import pipecat.audio.vad.silero as silero_module
-    import pipecat.processors.audio.vad_processor as vad_module
+    import onoats.processors.recorder_vad as vad_module
 
     async def create_stt(**_kwargs):
         return SttServiceResult(_DeterministicSpeechSTT())
@@ -343,7 +343,7 @@ def test_full_supervisor_socket_pipeline_requires_durable_me_speech(
 
     monkeypatch.setattr(dual, "_create_stt_service", create_stt)
     monkeypatch.setattr(dual, "log_stt_server_rss", no_rss)
-    monkeypatch.setattr(vad_module, "VADProcessor", _IdentityVAD)
+    monkeypatch.setattr(vad_module, "RecorderVADProcessor", _IdentityVAD)
     monkeypatch.setattr(silero_module, "SileroVADAnalyzer", lambda **_kwargs: object())
 
     try:
@@ -377,6 +377,42 @@ class _ScriptedVAD(FrameProcessor):
                 await self.push_frame(VADUserStartedSpeakingFrame())
             elif self._count in (8, 18, 28):
                 await self.push_frame(VADUserStoppedSpeakingFrame())
+
+
+def test_speech_that_goes_on_through_the_stop_is_in_the_transcript(
+    tmp_path, monkeypatch, request
+):
+    """supervisor -> socket transports -> the recorder's VAD -> Whisper, both sides."""
+    pytest.importorskip("faster_whisper")
+    from test_speech_open_at_stop import _LoudnessVAD, _Scene
+
+    import onoats.dual as dual
+    import pipecat.audio.vad.silero as silero_module
+
+    speech = struct.pack("<320h", *([1234] * 320))
+    data_dir = _use_fake_capturer(tmp_path, monkeypatch, request, [speech] * 45)
+    scene = _Scene(monkeypatch)
+
+    async def create_stt(**_kwargs):
+        return SttServiceResult(scene.service("mlx"))
+
+    async def no_rss(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(dual, "_create_stt_service", create_stt)
+    monkeypatch.setattr(dual, "log_stt_server_rss", no_rss)
+    monkeypatch.setattr(silero_module, "SileroVADAnalyzer", _LoudnessVAD)
+    try:
+        assert cli._run_socket_supervisor([]) == 0
+    finally:
+        runtime._release_instance_lock()
+
+    lines = _utterances(data_dir)
+    assert sorted(entry["source"] for entry in lines) == ["me", "them"]
+    for entry in lines:
+        value, samples = entry["text"].split(":")
+        # The capturer sends 45 chunks before the signal; a few can still be queued.
+        assert value == "1234" and int(samples) >= 35 * 320
 
 
 def test_a_second_signal_ends_diarized_deepgram_without_waiting_for_its_answers(
@@ -424,7 +460,7 @@ def test_a_second_signal_ends_diarized_deepgram_without_waiting_for_its_answers(
 
     import onoats.dual as dual
     import pipecat.audio.vad.silero as silero_module
-    import pipecat.processors.audio.vad_processor as vad_module
+    import onoats.processors.recorder_vad as vad_module
 
     async def create_stt(*, branch_instance, **_kwargs):
         from onoats.stt.deepgram_stamped import (
@@ -453,7 +489,7 @@ def test_a_second_signal_ends_diarized_deepgram_without_waiting_for_its_answers(
 
     monkeypatch.setattr(dual, "_create_stt_service", create_stt)
     monkeypatch.setattr(dual, "log_stt_server_rss", no_rss)
-    monkeypatch.setattr(vad_module, "VADProcessor", _ScriptedVAD)
+    monkeypatch.setattr(vad_module, "RecorderVADProcessor", _ScriptedVAD)
     monkeypatch.setattr(silero_module, "SileroVADAnalyzer", lambda **_kwargs: object())
     for name in ("http_proxy", "ws_proxy", "socks_proxy", "all_proxy"):
         monkeypatch.delenv(name, raising=False)

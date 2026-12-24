@@ -241,8 +241,10 @@ each spoken segment instead of a live stream. The **me** side still streams.
   (`SHUTDOWN_DRAIN_TIMEOUT_SEC`), and the run log says how many segments were not
   transcribed. A second Ctrl+C ends them at once and keeps the lines already
   transcribed.
-- Only finished segments are sent. Speech that has not yet ended when you stop is
-  not transcribed, as with the other services that work per segment.
+- Speech that is still going on when you stop is sent too, inside those same
+  limits. This holds for every speech-to-text service and both sides. Speech that
+  began less than about 0.2 seconds before the stop is not transcribed: onoats does
+  not yet count it as speech.
 - These requests take their proxy from `wss_proxy`, then `https_proxy`, then
   `all_proxy`. If none of the proxy variables is set, they use the macOS settings.
   If any is set, even only `no_proxy`, the macOS settings are not read.

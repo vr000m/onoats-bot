@@ -588,6 +588,18 @@ which would hand the abandoned task more turns — and the process hard-exits.
   The tests never look for a private name to decide whether to skip, so a rename
   fails them (`tests/_deepgram.py`). Pinned by `tests/test_deepgram_reconnect.py` and
   `tests/test_bot_single_warnings.py`.
+- **Speech that is open at Stop is ended, not dropped.** pipecat's segmented services
+  throw away a segment that has no VAD stop when the `EndFrame` arrives. So every arm
+  uses `onoats.processors.recorder_vad.RecorderVADProcessor`, never pipecat's
+  `VADProcessor`: on `EndFrame` with speech open it broadcasts the VAD stop first, and
+  after that it lets no audio and no VAD frame through. Each start gets exactly one
+  stop, so the STT services, the span queue, the labeler and the silence detectors need
+  nothing of their own. A `CancelFrame` ends no speech. Speech the VAD has not confirmed
+  (`start_secs`, 0.2 s) stays untranscribed. The streaming Deepgram service needs one
+  thing more: at `stop()` pipecat cancels its receive task before the answer to
+  `Finalize` is here, so `RecorderDeepgramSTTService.stop` first waits for the answer to
+  each request, at most until `LAST_WORDS_SEC` after the last one. Pinned by
+  `tests/test_speech_open_at_stop.py` (service x pipeline x speech x end, both arms).
 - **A Start that could never transcribe is refused before capture.** `runtime.check_stt_at_start`
   runs right after the instance lock: in the socket supervisor before it spawns the
   capturer, in `run_onoats_dual` when no supervisor passed a session config, and in
@@ -1312,10 +1324,11 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
 workflow runs Monday and Thursday, on manual dispatch, and on PRs touching the
 probe, `pyproject.toml`, `runtime.py`, `deepgram_service.py`,
 `websocket_stt_service.py`, `whisper_mlx.py`, `whisper_service.py`,
-`segment_spans.py`, `decode_reports.py`, `deepgram_stamped.py` or their tests
-(`test_stt_config_wiring.py` and `test_stt_start_check.py` for `runtime.py`,
+`segment_spans.py`, `decode_reports.py`, `deepgram_stamped.py`, `recorder_vad.py` or
+their tests (`test_stt_config_wiring.py` and `test_stt_start_check.py` for `runtime.py`,
 `test_deepgram_reconnect.py`,
-`test_bot_single_warnings.py` and `_deepgram.py` for `deepgram_service.py`), and
+`test_bot_single_warnings.py` and `_deepgram.py` for `deepgram_service.py`,
+`test_speech_open_at_stop.py` for `recorder_vad.py`), and
 on PRs touching the workflow itself:
 `uv sync --upgrade-package pipecat-ai`, a named probe step for pipecat's class
 and one for each stamped service class (no model is loaded), then the full

@@ -108,9 +108,9 @@ INPUT_DEVICE: int | None = int(_input_dev_env) if _input_dev_env else None
 def _build_pipeline(transport, vad_processor, stt, transcript_buffer, silence_detector):
     """Assemble the onoats pipecat pipeline.
 
-    Pipeline: Mic → VADProcessor (Silero) → Whisper STT → TranscriptBuffer → SilenceDetector
+    Pipeline: Mic → RecorderVADProcessor (Silero) → Whisper STT → TranscriptBuffer → SilenceDetector
 
-    VADProcessor emits VADUserStartedSpeakingFrame / VADUserStoppedSpeakingFrame.
+    The VAD emits VADUserStartedSpeakingFrame / VADUserStoppedSpeakingFrame.
     Whisper (SegmentedSTTService) uses those to segment audio for transcription.
     TranscriptBuffer and SilenceDetector observe the VAD frames downstream.
     """
@@ -199,13 +199,13 @@ async def _record_single(
     from pipecat.audio.vad.silero import SileroVADAnalyzer
     from pipecat.pipeline.runner import PipelineRunner
     from pipecat.pipeline.task import PipelineParams, PipelineTask
-    from pipecat.processors.audio.vad_processor import VADProcessor
     from pipecat.transports.local.audio import (
         LocalAudioTransport,
         LocalAudioTransportParams,
     )
 
     from onoats.config.audio_devices import select_input_device
+    from onoats.processors.recorder_vad import RecorderVADProcessor
     from onoats.processors.silence_detector import SilenceDetector
     from onoats.processors.transcript_buffer import TranscriptBuffer
 
@@ -318,7 +318,7 @@ async def _record_single(
         )
     )
 
-    vad_processor = VADProcessor(
+    vad_processor = RecorderVADProcessor(
         vad_analyzer=SileroVADAnalyzer(sample_rate=PIPELINE_SAMPLE_RATE)
     )
 

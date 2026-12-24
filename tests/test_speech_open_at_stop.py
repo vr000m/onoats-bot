@@ -1,0 +1,697 @@
+"""Speech that is still going on at Stop is transcribed, once and in full.
+
+``RecorderVADProcessor`` ends open speech when the ``EndFrame`` arrives. The table
+drives pipecat's real VAD controller and the recorder's real STT classes through the
+real pipeline builders; only the voice detection and the decoders are fakes. Each
+decoder answers with what it heard (``"<sample value>:<how many samples>"``), so a
+lost or doubled piece of speech shows in the text.
+"""
+
+from __future__ import annotations
+
+import array
+import asyncio
+import io
+import json
+import sys
+import threading
+import time
+import types
+import wave
+from collections import Counter
+from contextlib import asynccontextmanager
+
+import pytest
+from aiohttp import web
+from pipecat.audio.vad.vad_analyzer import VADAnalyzer, VADParams
+from pipecat.frames.frames import (
+    CancelFrame,
+    EndFrame,
+    Frame,
+    InputAudioRawFrame,
+    StartFrame,
+    UserSpeakingFrame,
+    VADUserStartedSpeakingFrame,
+    VADUserStoppedSpeakingFrame,
+)
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.runner import PipelineRunner
+from pipecat.pipeline.task import PipelineTask
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+
+from onoats.processors.recorder_vad import RecorderVADProcessor
+
+RATE = 16000
+CHUNK = 320  # 20 ms, as captured
+ME, THEM = 1000, 2000  # one sample value for each side's voice
+
+
+def _pcm(value: int) -> bytes:
+    return array.array("h", [value] * CHUNK).tobytes()
+
+
+def _audio(value: int) -> InputAudioRawFrame:
+    return InputAudioRawFrame(audio=_pcm(value), sample_rate=RATE, num_channels=1)
+
+
+def _heard(pcm: bytes) -> str:
+    counts = Counter(v for v in array.array("h", pcm) if v)
+    return " ".join(f"{v}:{n}" for v, n in sorted(counts.items()))
+
+
+def _heard_in_wav(body: bytes) -> str:
+    with wave.open(io.BytesIO(body)) as wav:
+        return _heard(wav.readframes(wav.getnframes()))
+
+
+class _LoudnessVAD(VADAnalyzer):
+    """Any sound is speech; timing and state are the real analyzer's."""
+
+    def __init__(self, **_kwargs):
+        super().__init__(sample_rate=RATE, params=VADParams(min_volume=0.0))
+
+    def num_frames_required(self) -> int:
+        return 160
+
+    def voice_confidence(self, buffer: bytes) -> float:
+        return float(any(buffer))
+
+
+# Chunks of silence (0) and speech (1). The VAD confirms a start, and a stop, after
+# 0.2 s (10 chunks).
+_SPEECH = {
+    "none": [0] * 30,
+    "unconfirmed": [0] * 20 + [1] * 5,
+    "open": [0] * 20 + [1] * 30,
+    "open, pausing": [0] * 20 + [1] * 30 + [0] * 5,
+    "just closed": [0] * 20 + [1] * 30 + [0] * 10,
+    "closed, then open": [0] * 5 + [1] * 15 + [0] * 12 + [1] * 25,
+}
+# How many chunks of speech each expected line holds.
+_LINES = {
+    "none": [],
+    "unconfirmed": [],
+    "open": [30],
+    "open, pausing": [30],
+    "just closed": [30],
+    "closed, then open": [15, 25],
+}
+_OPEN = {"open", "open, pausing", "closed, then open"}
+
+
+class _Input(FrameProcessor):
+    """A transport's input. Like pipecat's, it still sends audio after the EndFrame:
+    here once ``late_after`` is set, so that none of it can overtake the EndFrame."""
+
+    def __init__(self, late_after: asyncio.Event | None = None):
+        super().__init__()
+        self.started = asyncio.Event()
+        self._late_after = late_after
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        await super().process_frame(frame, direction)
+        await self.push_frame(frame, direction)
+        if isinstance(frame, StartFrame):
+            self.started.set()
+        elif isinstance(frame, EndFrame) and self._late_after is not None:
+            await self._late_after.wait()
+            for _ in range(20):
+                await self.push_frame(_audio(ME))
+
+
+class _Seen(FrameProcessor):
+    """Everything that leaves the VAD downstream, in order."""
+
+    def __init__(self):
+        super().__init__()
+        self.order: list[str] = []
+        self.ended = asyncio.Event()
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        await super().process_frame(frame, direction)
+        for cls, name in (
+            (InputAudioRawFrame, "audio"),
+            (VADUserStartedSpeakingFrame, "start"),
+            (VADUserStoppedSpeakingFrame, "stop"),
+            (EndFrame, "end"),
+            (CancelFrame, "cancel"),
+        ):
+            if isinstance(frame, cls) and direction == FrameDirection.DOWNSTREAM:
+                self.order.append(name)
+        await self.push_frame(frame, direction)
+        if isinstance(frame, EndFrame):
+            self.ended.set()
+            await asyncio.sleep(0.02)  # time for the late audio to get here
+
+
+async def _finish(task: PipelineTask, run: asyncio.Task, end: str) -> None:
+    if end == "cancel":
+        await task.cancel()
+    else:
+        await task.stop_when_done()
+    await asyncio.wait_for(run, 20)
+
+
+# --- the VAD processor alone -------------------------------------------------
+
+
+@pytest.mark.parametrize("end", ["end", "cancel"])
+@pytest.mark.parametrize("speech", list(_SPEECH))
+def test_each_start_gets_one_stop_ahead_of_the_end(speech, end):
+    async def _main():
+        seen = _Seen()
+        source = _Input(late_after=seen.ended)
+        vad = RecorderVADProcessor(vad_analyzer=_LoudnessVAD())
+        task = PipelineTask(Pipeline([source, vad, seen]), idle_timeout_secs=None)
+        run = asyncio.create_task(PipelineRunner(handle_sigint=False).run(task))
+        await asyncio.wait_for(source.started.wait(), 10)
+        for loud in _SPEECH[speech]:
+            await source.push_frame(_audio(ME * loud))
+        if end == "cancel":  # it overtakes queued audio; an EndFrame does not
+            await _until(lambda: seen.order.count("audio") == len(_SPEECH[speech]))
+            await asyncio.sleep(0.05)
+        await _finish(task, run, end)
+        return seen.order
+
+    order = asyncio.run(_main())
+    segments = len(_LINES[speech])
+    cut_off = end == "cancel" and speech in _OPEN
+    assert order[-1] == end
+    assert order.count("audio") == len(_SPEECH[speech])  # none missing, none late
+    turns = [name for name in order if name in ("start", "stop")]
+    assert turns == (["start", "stop"] * segments)[: 2 * segments - cut_off]
+    if end == "end" and speech in _OPEN:
+        assert order[-3:] == ["audio", "stop", "end"]
+
+
+async def _until(condition, seconds: float = 10) -> None:
+    async with asyncio.timeout(seconds):
+        while not condition():
+            await asyncio.sleep(0.005)
+
+
+@pytest.mark.parametrize("found", ["start", "stop"])
+def test_audio_still_being_analysed_at_the_end_adds_no_vad_frame(found):
+    """Audio is analysed on another task than the one that handles the EndFrame."""
+    entered, release = threading.Event(), threading.Event()
+
+    class _Slow(_LoudnessVAD):
+        block = False
+
+        def voice_confidence(self, buffer):
+            if self.block:
+                entered.set()
+                release.wait(10)
+            return super().voice_confidence(buffer)
+
+    async def _main():
+        analyzer = _Slow()
+        analyzer.set_sample_rate(RATE)
+        vad = RecorderVADProcessor(vad_analyzer=analyzer)
+        pushed: list[Frame] = []
+
+        async def _push(frame, direction=FrameDirection.DOWNSTREAM):
+            if direction == FrameDirection.DOWNSTREAM:
+                pushed.append(frame)
+
+        vad.push_frame = _push
+        # One more chunk of the same confirms the start, or the stop.
+        before = [1] * 9 if found == "start" else [1] * 20 + [0] * 9
+        for loud in before:
+            await vad.process_frame(_audio(ME * loud), FrameDirection.DOWNSTREAM)
+        analyzer.block = True
+        late = asyncio.create_task(
+            vad.process_frame(
+                _audio(ME if found == "start" else 0), FrameDirection.DOWNSTREAM
+            )
+        )
+        await asyncio.to_thread(entered.wait, 10)
+        await vad.process_frame(EndFrame(), FrameDirection.DOWNSTREAM)
+        release.set()
+        await late
+        return [
+            type(f).__name__
+            for f in pushed
+            if not isinstance(f, (InputAudioRawFrame, UserSpeakingFrame))
+        ]
+
+    names = asyncio.run(_main())
+    assert names == (
+        ["EndFrame"]
+        if found == "start"
+        else ["VADUserStartedSpeakingFrame", "VADUserStoppedSpeakingFrame", "EndFrame"]
+    )
+
+
+@pytest.mark.parametrize("resumes", [False, True])
+def test_speech_that_the_idle_timer_ended_is_not_ended_again(resumes):
+    async def _main():
+        seen = _Seen()
+        source = _Input(late_after=seen.ended)
+        vad = RecorderVADProcessor(vad_analyzer=_LoudnessVAD(), audio_idle_timeout=0.05)
+        task = PipelineTask(Pipeline([source, vad, seen]), idle_timeout_secs=None)
+        run = asyncio.create_task(PipelineRunner(handle_sigint=False).run(task))
+        await asyncio.wait_for(source.started.wait(), 10)
+        for _ in range(20):
+            await source.push_frame(_audio(ME))
+        await _until(lambda: "stop" in seen.order)
+        if resumes:
+            await source.push_frame(_audio(ME))
+            await _until(lambda: seen.order.count("start") == 2)
+        await _finish(task, run, "end")
+        return [name for name in seen.order if name != "audio"]
+
+    assert asyncio.run(_main()) == ["start", "stop"] * (1 + resumes) + ["end"]
+
+
+# --- every STT service, through the recorder's own pipelines -------------------
+
+
+class _Scene:
+    """Fake decoders for all services. Each answers with what it heard."""
+
+    def __init__(self, monkeypatch):
+        self.answer_after = 0.03
+        self.unanswered = 0  # how many ``Finalize`` get no answer at first
+        self.commands: list[str] = []
+        self._patch = monkeypatch
+        self._url = ""
+
+    def service(self, name: str, *, stamp: bool = False):
+        return getattr(self, f"_{name}")(stamp)
+
+    def _mlx(self, stamp):
+        from onoats.stt.whisper_service import RecorderWhisperSTTServiceMLX as cls
+
+        def transcribe(audio, **_kwargs):
+            return self._decoded((audio * 32768).round().astype("int16").tobytes())
+
+        module = types.ModuleType("mlx_whisper")
+        module.transcribe = transcribe
+        self._patch.setitem(sys.modules, "mlx_whisper", module)
+        settings = cls.Settings(model="org/model", language="en")
+        return cls(settings=settings, stamp_segment_samples=stamp)
+
+    def _decoded(self, pcm):
+        text = _heard(pcm)
+        segments = [{"text": text, "no_speech_prob": 0.0}] if text else []
+        return {"segments": segments}
+
+    def _cpu(self, stamp):
+        assert not stamp
+        from onoats.stt.whisper_service import RecorderWhisperSTTService as cls
+
+        scene = self
+
+        class _Model:
+            def transcribe(self, audio, **_kwargs):
+                pcm = (audio * 32768).round().astype("int16").tobytes()
+                found = scene._decoded(pcm)["segments"]
+                return [types.SimpleNamespace(**s) for s in found], None
+
+        self._patch.setattr(cls, "_load", lambda service: None)
+        service = cls(settings=cls.Settings(model="tiny.en", language="en"))
+        service._model = _Model()
+        return service
+
+    def _websocket(self, stamp):
+        from stt_server import protocol as P
+
+        from onoats.stt import websocket_stt_service as module
+
+        class _Client:
+            def __init__(self, **_kwargs):
+                self._events: asyncio.Queue = asyncio.Queue()
+                self._sent = bytearray()
+
+            async def connect(self):
+                return {"backend": {"name": "test", "model": "test-model"}}
+
+            async def update_session(self, **_kwargs):
+                await self._events.put({"type": P.EVT_SESSION_UPDATED})
+
+            async def events(self):
+                while (event := await self._events.get()) is not None:
+                    yield event
+
+            async def send_audio(self, data):
+                self._sent += data
+
+            async def commit(self):
+                text, self._sent = _heard_in_wav(bytes(self._sent)), bytearray()
+                await self._events.put(
+                    {"type": P.EVT_TRANSCRIPT_COMPLETED, "transcript": text}
+                )
+
+            async def cancel(self):
+                pass
+
+            async def close_session(self):
+                await self._events.put({"type": P.EVT_SESSION_CLOSED})
+
+            async def close(self):
+                await self._events.put(None)
+
+        self._patch.setattr(module, "TranscriptionClient", _Client)
+        return module.WebSocketSTTService(
+            socket_path="/tmp/onoats-test.sock", stamp_segment_samples=stamp
+        )
+
+    def _deepgram(self, stamp):
+        if stamp:
+            from onoats.stt.deepgram_stamped import (
+                RecorderDeepgramSegmentedSTTService as cls,
+            )
+
+            return cls(
+                api_key="k" * 40,
+                base_url=self._url,
+                settings=cls.Settings(model="nova-3", language="en"),
+                stamp_segment_samples=True,
+            )
+        from onoats.stt.deepgram_service import RecorderDeepgramSTTService as cls
+
+        service = cls(
+            api_key="k" * 40, settings=cls.Settings(model="nova-3", language="en")
+        )
+        service._url = self._url.replace("http", "ws", 1) + "/v1/listen"
+        return service
+
+    async def _request(self, request):
+        text = _heard_in_wav(await request.read())
+        await asyncio.sleep(self.answer_after)
+        channel = {"alternatives": [{"transcript": text}]}
+        return web.json_response({"results": {"channels": [channel]}})
+
+    async def _stream(self, request):
+        """Deepgram's live stream: ``Finalize`` and ``CloseStream`` both return what
+        was said since the last result, the first one marked ``from_finalize``."""
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        said = bytearray()
+
+        async def _result(*, from_finalize):
+            text = _heard(bytes(said))
+            said.clear()
+            await asyncio.sleep(self.answer_after)
+            channel = {"alternatives": [{"transcript": text}]}
+            await ws.send_json(
+                {
+                    "type": "Results",
+                    "is_final": True,
+                    "from_finalize": from_finalize,
+                    "channel": channel,
+                }
+            )
+
+        async for message in ws:
+            if isinstance(message.data, bytes):
+                said += message.data
+                continue
+            command = json.loads(message.data)["type"]
+            if command == "KeepAlive":
+                continue
+            self.commands.append(command)
+            if command == "Finalize" and self.unanswered:
+                self.unanswered -= 1
+            elif self.answer_after < 60:
+                await _result(from_finalize=command == "Finalize")
+            if command == "CloseStream":
+                break
+        return ws
+
+    @asynccontextmanager
+    async def serving(self):
+        app = web.Application(client_max_size=64 * 1024 * 1024)
+        app.router.add_get("/v1/listen", self._stream)
+        app.router.add_post("/{tail:.*}", self._request)
+        runner = web.AppRunner(app, shutdown_timeout=0.1)
+        await runner.setup()
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        self._url = f"http://127.0.0.1:{runner.addresses[0][1]}"
+        try:
+            yield
+        finally:
+            await runner.cleanup()
+
+
+@pytest.fixture
+def scene(monkeypatch):
+    for scheme in ("http", "https", "ws", "wss", "socks", "all", "no"):
+        monkeypatch.delenv(f"{scheme}_proxy", raising=False)
+        monkeypatch.delenv(f"{scheme}_proxy".upper(), raising=False)
+    for flag in ("ONOATS_AUDIO_DUMP", "ONOATS_SMART_TURN_SHADOW"):
+        monkeypatch.delenv(flag, raising=False)
+    return _Scene(monkeypatch)
+
+
+class _Transport:
+    def __init__(self):
+        self.source = _Input()
+
+    def input(self):
+        return self.source
+
+
+def _vad() -> RecorderVADProcessor:
+    return RecorderVADProcessor(vad_analyzer=_LoudnessVAD())
+
+
+class _Session:
+    """One recording through ``dual``'s or ``bot-single``'s own pipeline."""
+
+    def __init__(self, scene, tmp_path, name, builder, diarization):
+        from onoats.processors.transcript_buffer import TranscriptBuffer
+
+        self.lines: list[tuple] = []
+        self.dual = builder == "dual"
+        self.arms = {ME: _Transport()}
+        buffer = TranscriptBuffer(
+            data_dir=tmp_path,
+            track_vad_gaps=not self.dual,
+            use_frame_source=self.dual,
+            on_transcript=lambda *line: self.lines.append(line),
+        )
+
+        async def _never():
+            raise AssertionError("no silence timeout belongs in this test")
+
+        if not self.dual:
+            from onoats.__main__ import _build_pipeline
+            from onoats.processors.silence_detector import SilenceDetector
+
+            self.detector = SilenceDetector(on_silence_timeout=_never)
+            self.stt = scene.service(name)
+            pipeline = _build_pipeline(
+                self.arms[ME], _vad(), self.stt, buffer, self.detector
+            )
+        else:
+            from test_dual_socket_source import _stub_factory
+
+            from onoats.dual import _build_dual_pipeline
+            from onoats.processors.dual_silence_detector import DualSilenceDetector
+
+            self.arms[THEM] = _Transport()
+            self.detector = DualSilenceDetector(on_silence_timeout=_never)
+            self.stt = scene.service(name)
+            self.stamped = scene.service(name, stamp=diarization)
+            pipeline = _build_dual_pipeline(
+                self.arms[ME],
+                self.arms[THEM],
+                _vad(),
+                _vad(),
+                self.stt,
+                self.stamped,
+                buffer,
+                self.detector,
+                call_id="open-at-stop",
+                diarization=diarization,
+                diarizer_factory=_stub_factory if diarization else None,
+            )
+        self.task = PipelineTask(pipeline, idle_timeout_secs=None)
+
+    async def __aenter__(self):
+        self.run = asyncio.create_task(
+            PipelineRunner(handle_sigint=False).run(self.task)
+        )
+        for arm in self.arms.values():
+            await asyncio.wait_for(arm.source.started.wait(), 10)
+        await asyncio.sleep(0.05)  # the services connect
+        return self
+
+    async def say(self, speech):
+        for value, arm in self.arms.items():
+            for loud in _SPEECH[speech]:
+                await arm.source.push_frame(_audio(value * loud))
+
+    async def __aexit__(self, *_exc):
+        if not self.run.done():
+            await self.task.cancel()
+            await asyncio.wait_for(self.run, 20)
+
+    def side(self, value) -> list[tuple]:
+        source = {ME: "me", THEM: "them"}[value] if self.dual else None
+        return [line for line in self.lines if line[1] == source]
+
+
+_CASES = [
+    ("mlx", "dual", False),
+    ("mlx", "dual", True),
+    ("mlx", "single", False),
+    ("cpu", "dual", False),
+    ("cpu", "single", False),
+    ("websocket", "dual", False),
+    ("websocket", "dual", True),
+    ("websocket", "single", False),
+    ("deepgram", "dual", False),
+    ("deepgram", "dual", True),
+    ("deepgram", "single", False),
+]
+
+
+@pytest.mark.parametrize("end", ["end", "cancel"])
+@pytest.mark.parametrize("speech", list(_SPEECH))
+@pytest.mark.parametrize("name, builder, diarization", _CASES)
+def test_speech_open_at_stop_is_transcribed_once_and_in_full(
+    scene, tmp_path, name, builder, diarization, speech, end
+):
+    """Both sides of the recording. The text of a line is what the decoder heard."""
+    if name in ("mlx", "cpu"):
+        pytest.importorskip("faster_whisper")
+
+    async def _main():
+        async with scene.serving():
+            async with _Session(scene, tmp_path, name, builder, diarization) as session:
+                await session.say(speech)
+                if end == "cancel":  # it overtakes the audio that waits
+                    await asyncio.sleep(0.3)
+                await _finish(session.task, session.run, end)
+        return session
+
+    session = asyncio.run(_main())
+    for value in session.arms:
+        lines = [f"{value}:{chunks * CHUNK}" for chunks in _LINES[speech]]
+        if end == "cancel" and speech in _OPEN:
+            lines.pop()  # a cancel transcribes nothing more
+        side = session.side(value)
+        assert [line[0].strip() for line in side] == lines
+        labels = ("S1",) if diarization and value == THEM else ()
+        assert [line[2] for line in side] == [labels] * len(lines)
+    if end == "end":
+        speaking = session.detector._speaking
+        assert not (any(speaking.values()) if session.dual else speaking)
+
+
+# --- streaming Deepgram: the last words, and how long a Stop waits for them -----
+
+
+@pytest.mark.parametrize(
+    "speech, answer_after, waits",
+    [
+        ("none", 0.03, False),
+        ("open", 0.3, True),  # slow, but in time
+        ("open", 60, True),  # no answer at all
+        ("just closed", 0.3, True),
+        ("closed, then open", 0.3, True),  # the first answer is late as well
+    ],
+)
+def test_a_stop_waits_for_deepgrams_last_words_and_no_longer(
+    monkeypatch, scene, tmp_path, speech, answer_after, waits
+):
+    from onoats.stt import deepgram_service
+
+    monkeypatch.setattr(deepgram_service, "LAST_WORDS_SEC", 2.0)
+    scene.answer_after = answer_after
+    took = 0.0
+
+    async def _main():
+        nonlocal took
+        async with scene.serving():
+            async with _Session(scene, tmp_path, "deepgram", "single", False) as s:
+                await s.say(speech)
+                began = time.monotonic()
+                await s.task.stop_when_done()
+                await _until(lambda: "CloseStream" in scene.commands)
+                took = time.monotonic() - began
+                await asyncio.wait_for(s.run, 20)
+        return s
+
+    session = asyncio.run(_main())
+    answered = answer_after < 60
+    lines = [f"{ME}:{n * CHUNK}" for n in _LINES[speech]] if answered else []
+    assert [line[0] for line in session.side(ME)] == lines
+    assert scene.commands == ["Finalize"] * len(_LINES[speech]) + ["CloseStream"]
+    if waits:
+        assert took >= (0.3 if answered else 1.9)
+    assert took < (0.3 if not waits else 1.8 if answered else 4.0)
+
+
+@pytest.mark.parametrize("answered", [True, False])
+def test_a_stop_long_after_the_last_speech_does_not_wait(
+    monkeypatch, scene, tmp_path, answered
+):
+    from onoats.stt import deepgram_service
+
+    monkeypatch.setattr(deepgram_service, "LAST_WORDS_SEC", 5.0 if answered else 0.1)
+    scene.answer_after = 0.01 if answered else 60
+
+    async def _main():
+        async with scene.serving():
+            async with _Session(scene, tmp_path, "deepgram", "single", False) as s:
+                await s.say("just closed")
+                if answered:
+                    await _until(lambda: s.lines)
+                else:
+                    await _until(lambda: scene.commands)
+                    await asyncio.sleep(0.2)
+                began = time.monotonic()
+                await _finish(s.task, s.run, "end")
+                return time.monotonic() - began
+
+    assert asyncio.run(_main()) < 2.0
+
+
+def test_a_request_deepgram_never_answered_does_not_hold_up_a_later_stop(
+    monkeypatch, scene, tmp_path
+):
+    from onoats.stt import deepgram_service
+
+    monkeypatch.setattr(deepgram_service, "LAST_WORDS_SEC", 1.0)
+    scene.unanswered = 1
+
+    async def _main():
+        async with scene.serving():
+            async with _Session(scene, tmp_path, "deepgram", "single", False) as s:
+                await s.say("just closed")
+                await _until(lambda: scene.commands)
+                await asyncio.sleep(1.1)
+                await s.say("open")
+                began = time.monotonic()
+                await s.task.stop_when_done()
+                await _until(lambda: "CloseStream" in scene.commands)
+                took = time.monotonic() - began
+                await asyncio.wait_for(s.run, 20)
+        return took
+
+    assert asyncio.run(_main()) < 0.8
+
+
+def test_open_speech_stays_inside_the_limit_that_diarized_deepgram_has_at_stop(
+    scene, tmp_path
+):
+    scene.answer_after = 60
+
+    async def _main():
+        async with scene.serving():
+            async with _Session(scene, tmp_path, "deepgram", "dual", True) as s:
+                s.stamped._stop_drain_sec = 0.5
+                await s.arms[THEM].source.push_frame(_audio(0))
+                for _ in range(30):
+                    await s.arms[THEM].source.push_frame(_audio(THEM))
+                began = time.monotonic()
+                await _finish(s.task, s.run, "end")
+                return s, time.monotonic() - began
+
+    session, took = asyncio.run(_main())
+    assert session.lines == []
+    assert 0.5 <= took < 4.0

@@ -515,9 +515,9 @@ async def _record_dual(
     from pipecat.audio.vad.silero import SileroVADAnalyzer
     from pipecat.pipeline.runner import PipelineRunner
     from pipecat.pipeline.task import PipelineParams, PipelineTask
-    from pipecat.processors.audio.vad_processor import VADProcessor
 
     from onoats.processors.dual_silence_detector import DualSilenceDetector
+    from onoats.processors.recorder_vad import RecorderVADProcessor
     from onoats.processors.transcript_buffer import TranscriptBuffer
 
     cfg = session_config
@@ -697,10 +697,10 @@ async def _record_dual(
         heartbeat_threshold=cfg.heartbeat_sec,
     )
 
-    mic_vad = VADProcessor(
+    mic_vad = RecorderVADProcessor(
         vad_analyzer=SileroVADAnalyzer(sample_rate=PIPELINE_SAMPLE_RATE)
     )
-    system_vad = VADProcessor(
+    system_vad = RecorderVADProcessor(
         vad_analyzer=SileroVADAnalyzer(sample_rate=PIPELINE_SAMPLE_RATE)
     )
 

@@ -785,7 +785,7 @@ def _run_dual_until_stt(monkeypatch, tmp_path, *, flag):
     import asyncio
 
     import pipecat.audio.vad.silero as silero
-    import pipecat.processors.audio.vad_processor as vadp
+    import onoats.processors.recorder_vad as vadp
 
     from onoats import dual as dual_mod
 
@@ -809,7 +809,7 @@ def _run_dual_until_stt(monkeypatch, tmp_path, *, flag):
 
     monkeypatch.setattr(dual_mod, "run_crash_recovery", _noop_recovery)
     monkeypatch.setattr(silero, "SileroVADAnalyzer", lambda *a, **k: object())
-    monkeypatch.setattr(vadp, "VADProcessor", lambda *a, **k: object())
+    monkeypatch.setattr(vadp, "RecorderVADProcessor", lambda *a, **k: object())
 
     class _Stop(Exception):
         pass

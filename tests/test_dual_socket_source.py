@@ -1569,7 +1569,7 @@ def test_each_arm_gets_its_class_and_only_them_stamps(
     import types
 
     import pipecat.audio.vad.silero as silero
-    import pipecat.processors.audio.vad_processor as vadp
+    import onoats.processors.recorder_vad as vadp
 
     import onoats.dual as dual_mod
     from onoats import runtime
@@ -1603,7 +1603,7 @@ def test_each_arm_gets_its_class_and_only_them_stamps(
         lambda cfg: (object(), object(), "mic", "sys"),
     )
     monkeypatch.setattr(silero, "SileroVADAnalyzer", lambda *a, **k: object())
-    monkeypatch.setattr(vadp, "VADProcessor", lambda *a, **k: object())
+    monkeypatch.setattr(vadp, "RecorderVADProcessor", lambda *a, **k: object())
     real_create = runtime._create_stt_service
     built: dict[str, object] = {}
 

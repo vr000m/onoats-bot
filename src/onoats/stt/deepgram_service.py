@@ -19,9 +19,17 @@ from __future__ import annotations
 
 import asyncio
 import math
+from collections import deque
 from collections.abc import Callable
 
 from loguru import logger
+from pipecat.frames.frames import (
+    EndFrame,
+    Frame,
+    TranscriptionFinalizedFrame,
+    TranscriptionFrame,
+)
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.deepgram.stt import DeepgramSTTService
 from websockets import exceptions as _ws_exceptions
 from websockets.protocol import State
@@ -43,6 +51,10 @@ RETRY_PAUSE_SEC = 5.0
 # How long a new connection must last before it is reported as ready.
 SETTLE_SEC = 1.0
 
+# How long after the end of speech a Stop still waits for that speech's last words.
+# Deepgram answers in about 0.05 s.
+LAST_WORDS_SEC = 2.0
+
 # How long the check at Start waits for Deepgram before recording starts anyway.
 CHECK_TIMEOUT_SEC = 5.0
 
@@ -53,6 +65,12 @@ class RecorderDeepgramSTTService(DeepgramSTTService):
     ``on_connection_event`` gets an :class:`SttConnectionEvent` for each connection
     that lasts, drop, failed attempt and permanent rejection. An event repeats:
     every failed attempt reports.
+
+    pipecat asks Deepgram for the last words when the VAD reports the end of speech,
+    but at a Stop it stops listening before they arrive. So :meth:`stop` waits for
+    them first, for at most ``LAST_WORDS_SEC`` after that request. It counts the
+    requests, because the answer to an earlier one can still be on its way, and
+    forgets one that Deepgram left unanswered for that long.
     """
 
     # At its limit pipecat stops recording the wait before the next handshake,
@@ -66,6 +84,9 @@ class RecorderDeepgramSTTService(DeepgramSTTService):
         **kwargs,
     ):
         super().__init__(**kwargs)
+        self._last_words = asyncio.Event()
+        self._last_words_due = 0.0
+        self._answers_due: deque[float] = deque()  # one deadline for each request
         self._no_credit = False
         self._retry_summary = None
         self._settling = None
@@ -124,6 +145,43 @@ class RecorderDeepgramSTTService(DeepgramSTTService):
         self.add_event_handler("on_connection_error", _down)
         if hasattr(self, "set_usable"):  # pipecat 1.3 has neither
             self.add_event_handler("on_usable_changed", _usable_changed)
+
+    def request_finalize(self) -> None:
+        self._last_words.clear()
+        self._last_words_due = asyncio.get_running_loop().time() + LAST_WORDS_SEC
+        self._answers_due.append(self._last_words_due)
+        super().request_finalize()
+
+    def confirm_finalize(self) -> None:
+        now = asyncio.get_running_loop().time()
+        while self._answers_due and self._answers_due[0] < now:
+            self._answers_due.popleft()
+        if self._answers_due:
+            self._answers_due.popleft()
+        super().confirm_finalize()
+        if self._answers_due:
+            # pipecat remembers one request only; without this it would not mark
+            # the answer to the next one.
+            super().request_finalize()
+
+    async def push_frame(
+        self, frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM
+    ) -> None:
+        await super().push_frame(frame, direction)
+        # After the push: a Stop that waits here ends the task that is pushing.
+        last = isinstance(frame, TranscriptionFinalizedFrame) or (
+            isinstance(frame, TranscriptionFrame) and frame.finalized
+        )
+        if last and not self._answers_due:
+            self._last_words.set()
+
+    async def stop(self, frame: EndFrame) -> None:
+        try:
+            async with asyncio.timeout_at(self._last_words_due):
+                await self._last_words.wait()
+        except TimeoutError:
+            pass  # no speech lately, or no answer
+        await super().stop(frame)
 
     async def _report_error(self, error, force_treat_as_permanent: bool = False):
         # The flag means "out of attempts". An error that is permanent in itself

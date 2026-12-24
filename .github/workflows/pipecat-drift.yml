@@ -20,6 +20,7 @@ on:
     paths:
       - ".github/workflows/pipecat-drift.yml"
       - "pyproject.toml"
+      - "src/onoats/processors/recorder_vad.py"
       - "src/onoats/runtime.py"  # builds the Deepgram and Whisper services
       - "src/onoats/stt/decode_reports.py"
       - "src/onoats/stt/deepgram_service.py"
@@ -35,6 +36,7 @@ on:
       - "tests/test_deepgram_stamping.py"
       - "tests/test_diarization_timeline.py"
       - "tests/test_segment_spans.py"
+      - "tests/test_speech_open_at_stop.py"
       - "tests/test_stt_config_wiring.py"
       - "tests/test_websocket_stt_stamping.py"
       - "tests/test_whisper_mlx_serialized.py"
