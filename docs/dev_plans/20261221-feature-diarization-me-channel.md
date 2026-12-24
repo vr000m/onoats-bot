@@ -62,7 +62,7 @@ Phase 0 is hand-run and blocks Phase 1.
 
 ### Phase 2: Docs and pins
 
-**Impl files:** `AGENTS.md, CHANGELOG.md, README.md, docs/configuration.md, docs/queue-contract.md, docs/decisions/20261221-managed-runtime-base-plus-diarizer.md`
+**Impl files:** `AGENTS.md, CHANGELOG.md, README.md, docs/configuration.md, docs/queue-contract.md, docs/decisions/20261223-one-diarizer-for-every-stt-service.md`
 **Test files:** `tests/test_dual_socket_source.py, tests/test_release_meta.py`
 **Test command:** `uv run pytest tests/test_dual_socket_source.py tests/test_release_meta.py -q`
 **Goal:** Every document that says `me` is never labelled now states the switch.
