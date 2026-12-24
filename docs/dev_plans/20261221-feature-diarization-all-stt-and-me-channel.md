@@ -259,7 +259,15 @@ Context lifecycle:
 
 ### Test Results
 
-- (fill during implementation)
+- 2026-12-23 Phase 2 recorder gate, Whisper: **passed**. The real recorder at `7fb15bf` (pipecat 1.19.0, `large-v3-turbo`, the M4 Max in normal use), a stand-in capturer, synthetic speech from the first frame on both sides, two voices on `them`, diarization on.
+
+  | Run | Lines `me` / `them` | Missing | `them` labelled right | p95 window time | Exit |
+  |-----|--------------------|---------|-----------------------|-----------------|------|
+  | 8 starts of 30-40 s | 42 / 42 | 0 | 42 of 42 | 0.47-0.50x | 0 each |
+  | 30 minutes | 331 / 352 | 0 | 352 of 352 | 0.42x | 0 |
+
+  No crash, no degrade and no queue drop. In the long run 2 of 1827 windows were over 0.8x, not next to each other; one took 4.4 s, 21 minutes in, cause unknown, and no line or label was lost. "Missing" compares the sentence numbers in order. The script and the audio stay local, not committed.
+- 2026-12-23 Phase 2 tests: the full suite passed with 0 failures before two small review fixes; the phase's test files passed again after them. The real-model Whisper case in `tests/test_diarization_integration.py` passed on the same two-voice audio.
 
 ### Edge Cases to Test
 
@@ -282,7 +290,7 @@ Context lifecycle:
 - `AGENTS.md`, `CHANGELOG.md`, `README.md`, `docs/configuration.md` and the decision record match the code.
 - Full local suite, `ruff format` and `ruff check` clean; code reviewed.
 
-<!-- reviewed: 2026-12-23 @ 39ef1eaf4b0a81bfeee7487619b7ca22e0da24f2 -->
+<!-- reviewed: 2026-12-23 @ f140cbd9fbdff66e05962dd658b812be7b290e26 -->
 
 <!-- /review-plan writes the marker line above. Everything below is the workspace: edits here do NOT invalidate the marker. -->
 
@@ -290,12 +298,13 @@ Context lifecycle:
 
 - [ ] Research (by hand): everything but the word-timestamp matrix is recorded
 - [x] Phase 1: Extract segment-span stamping into a leaf mixin
-- [ ] Phase 2: Whisper stamping and a service-aware preflight
+- [x] Phase 2: Whisper stamping and a service-aware preflight
 - [ ] Phase 3: Deepgram stamping
 - [ ] Phase 4: Docs, drift watch and close
 
 ## Findings
 
+- 2026-12-23 Phase 2 done in `7fb15bf`; the gate is in `### Test Results` (its text is above the marker, so the marker was re-hashed for that record only). For Phase 4: `pipecat-drift.yml` must also list `segment_spans.py`, and `diarization_timeline.py` now imports `segment_spans` inside one function, so AGENTS.md should say it has no `onoats` imports at import time.
 - 2026-12-23 Decision (owner): D1 is approved. With diarization on, the `them` side sends Deepgram one pre-recorded request per segment.
 - 2026-12-23 D1 numbers (nova-3, synthetic speech, a new connection for each request, from this Mac). From sending a segment to its text:
 
