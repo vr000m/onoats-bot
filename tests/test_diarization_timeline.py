@@ -396,6 +396,51 @@ def test_no_more_is_counted_before_a_line_than_there_is(setting, audio_ms, off_g
         assert (label.speakers, why) == (["S1"], None)
 
 
+def _other_before(setting, samples, rows):
+    """Somebody else speaks in the last ``rows`` rows before a line, whose audio
+    begins ``samples`` before it."""
+    t = DiarizationTimeline(other_speaker_sec=setting)
+    t.set_slot_count(5)
+    t.record(0, probs(FPS, s0=ON))
+    before = probs(2 * FPS)
+    before[2 * FPS - rows :, 1] = ON
+    t.record(seconds(1), before)
+    t.record(seconds(3), probs(FPS, s0=ON))
+    return t.label_for_reason(seconds(3), seconds(4), seconds(3) - samples)
+
+
+@pytest.mark.parametrize("off_by", [-1, 0, 1])
+@pytest.mark.parametrize(
+    ("setting", "limit"),
+    [(0.05, 800), (0.1, 1600), (0.1005, 1608), (0.10075, 1612), (0.9999375, 15999)],
+)
+def test_the_other_speaker_limit_is_exact_to_the_sample(setting, limit, off_by):
+    """Only the reason rounds the time to whole milliseconds."""
+    samples = limit + off_by
+    label, why = _other_before(setting, samples, 2 * FPS)
+    if off_by >= 0:
+        assert label is None
+        assert why.endswith(f" other={samples * 1000 // SR}ms")
+    else:
+        assert (label.speakers, why) == (["S1"], None)
+
+
+@pytest.mark.parametrize("rows", range(1, FPS + 1))
+def test_whole_rows_meet_a_limit_given_in_whole_rows(rows):
+    """Division by the sample rate gives the same number as the setting's own text."""
+    limit = float(f"{rows / FPS:.2f}")
+    for setting, kept in [
+        (np.nextafter(limit, 0), False),
+        (limit, False),
+        (np.nextafter(limit, 2), True),
+    ]:
+        label, why = _other_before(setting, SR, rows)
+        assert (label is not None) == kept
+        assert why == (
+            None if kept else f"other_speaker_before: window=1000ms other={rows * 10}ms"
+        )
+
+
 def test_one_of_two_overlapping_speakers_before_the_window_keeps_the_label(tl):
     tl.record(0, probs(FPS, s0=ON))
     tl.record(seconds(1), probs(FPS, s0=ON, s1=ON))
