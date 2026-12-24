@@ -399,6 +399,9 @@ Context lifecycle:
 
 Links to the `docs/decisions/` records `/update-docs` promoted from this plan, one line per approved record. This section sits below the marker, so adding a link does not invalidate the review.
 
+- `docs/decisions/20261223-one-diarizer-for-every-stt-service.md`: One diarizer labels every STT service, matched by segment order
+- `docs/decisions/20261223-lock-only-the-whisper-decode.md`: Only the MLX Whisper decode is locked, not all MLX work
+
 ## Issues & Solutions
 
 ### Issue 1: (none yet)
