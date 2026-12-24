@@ -14,6 +14,7 @@ import io
 import itertools
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -1053,6 +1054,113 @@ def test_an_exception_in_the_macos_proxy_settings_is_kept(
     monkeypatch.setattr(urllib.request, "getproxies", lambda: {"https": "http://p:1"})
 
     assert _env_proxy("https://api.deepgram.com/v1/listen") == expected
+
+
+# How yarl spells each differs from the raw text, or it cannot parse it.
+_PROXY_PASSWORDS = ["SECRET%40x", "SECRET%21x", "SECRET|x", 'SECRET"x', "SECRETпароль"]
+
+# What stands in for the proxy: {pw} is the password, {close} a port that hangs up,
+# {junk} one that does not answer in HTTP, {refuse} one that answers 407.
+_BAD_PROXIES = {
+    "no-scheme": "alice:{pw}@127.0.0.1:{close}",
+    "one-slash": "http:/alice:{pw}@127.0.0.1:{close}",
+    "no-scheme-two-slashes": "//alice:{pw}@127.0.0.1:{close}",
+    "socks": "socks5://alice:{pw}@127.0.0.1:{junk}",
+    "socks-hangs-up": "socks5h://alice:{pw}@127.0.0.1:{close}",
+    "unknown-scheme": "ftp://alice:{pw}@127.0.0.1:{close}",
+    "port-not-a-number": "http://alice:{pw}@127.0.0.1:port",
+    "port-too-large": "http://alice:{pw}@127.0.0.1:99999",
+    "no-host": "http://alice:{pw}@",
+    "unparsable": "http://alice:{pw}@[::1",
+    "host-not-encodable": "http://alice:{pw}@..:80",
+    "slash-in-password": "http://alice:12/{pw}@127.0.0.1:{close}",
+    "hash-in-password": "http://alice:12#{pw}@127.0.0.1:{close}",
+    "at-and-slash-in-password": "http://alice:x@{pw}/y@127.0.0.1:{close}",
+    "unknown-host": "http://alice:{pw}@proxy.invalid:80",
+    "not-listening": "http://alice:{pw}@127.0.0.1:{dead}",
+    "hangs-up": "http://alice:{pw}@127.0.0.1:{close}",
+    "not-http": "http://alice:{pw}@127.0.0.1:{junk}",
+    "refuses": "http://alice:{pw}@127.0.0.1:{refuse}",
+    "tls-hangs-up": "https://alice:{pw}@127.0.0.1:{close}",
+}
+
+
+@pytest.mark.parametrize("password", _PROXY_PASSWORDS)
+@pytest.mark.parametrize("shape", _BAD_PROXIES)
+def test_an_unusable_proxy_loses_the_line_and_shows_no_password(
+    monkeypatch, records, shape, password
+):
+    """Without the log mask, which knows only the raw spelling. Nothing goes direct."""
+    monkeypatch.setattr(socket, "getaddrinfo", _only_loopback(socket.getaddrinfo))
+    direct: list = []
+    events: list = []
+
+    async def _close(reader, writer):
+        writer.close()
+
+    async def _junk(reader, writer):
+        await reader.read(1)
+        writer.write(b"\x05\xff\r\n\r\n")
+        await writer.drain()
+        writer.close()
+
+    async def _refuse(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(
+            b"HTTP/1.1 407 No\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        await writer.drain()
+        writer.close()
+
+    async def _deepgram(reader, writer):
+        direct.append(1)
+        writer.close()
+
+    async def _main():
+        handlers = {
+            "close": _close,
+            "junk": _junk,
+            "refuse": _refuse,
+            "dead": _close,
+            "deepgram": _deepgram,
+        }
+        servers = {
+            name: await asyncio.start_server(handler, "127.0.0.1", 0)
+            for name, handler in handlers.items()
+        }
+        ports = {n: s.sockets[0].getsockname()[1] for n, s in servers.items()}
+        servers["dead"].close()
+        proxy = _BAD_PROXIES[shape].format(pw=password, **ports)
+        monkeypatch.setenv("https_proxy", proxy)
+        service = _build(f"https://127.0.0.1:{ports['deepgram']}", events)
+        frames, _ = _segments(2)
+        _, errors = await _run(service, frames)
+        for server in servers.values():
+            server.close()
+        return service, errors
+
+    service, errors = asyncio.run(_main())
+
+    assert not direct
+    assert _kinds(events) == [_DOWN, _DOWN]
+    assert service.is_usable
+    assert len(errors) == 2
+    texts = [e.error for e in errors]
+    # An exception kept on the frame can be printed by whoever handles it.
+    texts += [f"{e.exception} {e.exception!r}" for e in errors]
+    texts += [f"{r['message']} {r['extra']} {r['exception'] or ''}" for r in records]
+    for text in texts:
+        assert "SECRET" not in text.upper()
+        assert "alice" not in text
+
+
+def _only_loopback(real):
+    def getaddrinfo(host, *args, **kwargs):
+        if host != "127.0.0.1":
+            raise socket.gaierror(8, "not known")
+        return real(host, *args, **kwargs)
+
+    return getaddrinfo
 
 
 class _RecordedSession:

@@ -50,6 +50,28 @@ def _env_proxy(url: str) -> str | None:
     return urllib.request.getproxies().get(parts.scheme)
 
 
+def _proxy_failure(exc: Exception) -> str | None:
+    """Fixed text for a request through a proxy that failed on the way, else None.
+
+    None if Deepgram answered it or it ran out of time. Any other error can hold the
+    proxy's URL, with the password spelled in a way the log mask does not know. With
+    a proxy's HTTP status, pipecat would take a 403 for a refused key and drop every
+    later segment.
+    """
+    if isinstance(exc, aiohttp.InvalidURL):
+        return "the HTTP proxy address is not a valid URL"
+    if isinstance(exc, aiohttp.ClientHttpProxyError):
+        return f"the HTTP proxy refused the connection (HTTP {exc.status})"
+    if isinstance(exc, aiohttp.ClientResponseError):
+        # CONNECT: the proxy's own answer, and not an HTTP one.
+        answered = exc.request_info.method != "CONNECT"
+    else:
+        answered = isinstance(exc, TimeoutError)
+    if answered:
+        return None
+    return f"the request through the HTTP proxy failed ({type(exc).__name__})"
+
+
 class _EnvProxySession:
     """What pipecat uses of a ``ClientSession``, with the proxy looked up here.
 
@@ -65,11 +87,15 @@ class _EnvProxySession:
 
     def __init__(self, session: aiohttp.ClientSession) -> None:
         self._session = session
+        #: Whether the last request was given a proxy.
+        self.proxied = False
 
     def request(self, method: str, url: str, **kwargs):
         # Looked up each time: the network can change during a recording.
+        proxy = _env_proxy(url)
+        self.proxied = proxy is not None
         # A 307 or 308 would send the audio on to whatever host it names.
-        kwargs.update(proxy=_env_proxy(url), allow_redirects=False)
+        kwargs.update(proxy=proxy, allow_redirects=False)
         return self._session.request(method, url, **kwargs)
 
     def post(self, url: str, **kwargs):
@@ -95,7 +121,8 @@ class RecorderDeepgramSegmentedSTTService(
             connector=aiohttp.TCPConnector(force_close=True),
             timeout=aiohttp.ClientTimeout(total=None),
         )
-        super().__init__(aiohttp_session=_EnvProxySession(session), **kwargs)
+        self._proxy_session = _EnvProxySession(session)
+        super().__init__(aiohttp_session=self._proxy_session, **kwargs)
         self._http_session = session
         self._stop_drain_sec = stop_drain_sec
         self._stop_deadline: float | None = None
@@ -128,12 +155,9 @@ class RecorderDeepgramSegmentedSTTService(
                 and self._stop_deadline <= own_deadline
             ):
                 self._cut_off += 1
-            if isinstance(exc, aiohttp.ClientHttpProxyError):
-                # Not Deepgram's answer. With its status, pipecat would take a
-                # 403 for a refused key and drop every later segment.
-                raise ConnectionError(
-                    f"the HTTP proxy refused the connection (HTTP {exc.status})"
-                ) from None
+            failure = _proxy_failure(exc) if self._proxy_session.proxied else None
+            if failure is not None:
+                raise ConnectionError(failure) from None
             raise
         finally:
             self._request = None

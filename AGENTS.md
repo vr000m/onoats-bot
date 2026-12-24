@@ -1201,8 +1201,10 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   entry there fails every request) and passes by an `https://` proxy.
   `_EnvProxySession.request` is the one way to the session: it adds the proxy and
   forbids redirects, because a 307 would send the audio to another host. Do not add
-  a general `__getattr__` to it. An HTTP proxy's error never counts as Deepgram
-  refusing the key.
+  a general `__getattr__` to it. A request that fails on the way through a proxy
+  gets fixed text (`_proxy_failure`), because aiohttp's errors quote the proxy URL
+  with the password spelled as yarl writes it, which the log mask does not know;
+  it never counts as Deepgram refusing the key and is never sent directly instead.
   A failed request loses that line only (RECOVERING, with its own text for no
   credit), and a segment that is answered clears the warning; only a permanent
   category is FAILED. Pinned by `tests/test_deepgram_stamping.py`.
