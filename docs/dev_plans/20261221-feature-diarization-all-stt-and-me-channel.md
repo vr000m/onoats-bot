@@ -444,6 +444,7 @@ Context lifecycle:
   - 12 starts of 24 s on 0.32.5 and 12 on 0.33.0, with speech on both sides from the first second: 114 of 114 lines each, none wrong, no crash, degrade, drop or stream error; the highest p95 was 0.70x and 0.72x. `tests/test_diarization_integration.py`: 12 of 12 on 0.32.5 and 10 of 10 on 0.33.0.
   - Not tested: real calls, slower Macs, other models, macOS 14 and 15.
 - 2026-12-24 From the review gauntlet, round 5: the 2 s for streaming Deepgram's last words now start once the request has been sent (owner decision: keep the wait, simplify it). They started before the send, and a send into a stalled connection can take up to 5 s, so the limit could be over before Deepgram had the request. The code that marked the later of several open answers as final is gone, because it could mark one after new speech had begun. Then pipecat marks at most the first of them, which only `--live-terminal` shows.
+- 2026-12-24 Also from round 5: a proxy setting without a host, such as `http://` or a blank, sent diarized audio straight to Deepgram, because aiohttp takes an empty URL for no proxy. The request now fails with the fixed text for an invalid address, and the line is lost. The next proxy is not tried; `websockets` does not try it either (`get_proxy` takes the first one that is set, and `parse_proxy` refuses it).
 
 ## Promoted Decisions
 

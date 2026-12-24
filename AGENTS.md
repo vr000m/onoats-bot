@@ -1267,7 +1267,9 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   the live stream does not read. An HTTP proxy goes before a SOCKS one, which aiohttp
   cannot use. With only SOCKS left, Start is refused, and during a recording the
   request is not sent and the line is lost. Only `no_proxy` or a macOS exception means
-  direct. onoats allows `websockets` versions that keep `get_proxy` elsewhere or lack
+  direct. A chosen proxy without a host (`http://`, a blank) fails its request in
+  `_EnvProxySession.request`, because aiohttp would take it for no proxy. It is not
+  skipped for the next one; the live stream does not skip it either. onoats allows `websockets` versions that keep `get_proxy` elsewhere or lack
   it, so a test compares the two lookups instead of one calling the other. Do not use
   aiohttp's `trust_env`, which also reads `~/.netrc` (an entry there fails every
   request) and ignores an `https://` proxy.

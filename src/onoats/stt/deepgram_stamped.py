@@ -21,6 +21,7 @@ from loguru import logger
 from pipecat.frames.frames import CancelFrame, EndFrame, ErrorFrame
 from pipecat.services.deepgram.stt import DeepgramSegmentedSTTService
 from pipecat.utils.errors import ErrorCategory, classify_http_exception
+from yarl import URL
 
 from onoats.stt.connection_events import (
     SttConnectionEvent,
@@ -92,6 +93,13 @@ def _env_proxy(url: str) -> str | None:
         "the audio was not sent, because the only proxy set is a SOCKS proxy, which "
         "diarization with Deepgram does not support"
     )
+
+
+def _has_host(proxy: str) -> bool:
+    try:
+        return bool(URL(proxy).host)
+    except ValueError:
+        return False
 
 
 def only_socks_proxy() -> bool:
@@ -173,6 +181,10 @@ class _EnvProxySession:
         # Looked up each time: the network can change during a recording.
         proxy = _env_proxy(url)
         self.proxied = proxy is not None
+        if self.proxied and not _has_host(proxy):
+            # aiohttp takes some of these, "http://" and " " among them, for no proxy
+            # at all and connects directly.
+            raise aiohttp.InvalidURL("")
         # A 307 or 308 would send the audio on to whatever host it names.
         kwargs.update(proxy=proxy, allow_redirects=False)
         return self._session.request(method, url, **kwargs)

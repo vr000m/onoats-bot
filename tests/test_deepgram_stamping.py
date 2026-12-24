@@ -1640,6 +1640,91 @@ def test_an_unusable_proxy_loses_the_line_and_shows_no_password(
         assert "alice" not in text
 
 
+_FIXED = "the HTTP proxy address is not a valid URL"
+# A value, and whether it names a proxy. {proxy} is a proxy that notes who connects.
+_PROXY_VALUES = {
+    "unset": (None, None),
+    "valid": ("http://{proxy}", True),
+    "valid-https": ("https://{proxy}", True),
+    "blank": (" ", False),
+    "only-a-scheme": ("http://", False),
+    "only-a-fragment": ("#", False),
+    "only-a-path": ("http:///", False),
+    "only-a-port": ("http://:1", False),
+    "no-scheme": ("h:1", False),
+}
+
+
+@pytest.mark.parametrize("excepted", [False, True], ids=["used", "excepted"])
+@pytest.mark.parametrize("other", [False, True], ids=["alone", "another-is-set"])
+@pytest.mark.parametrize("source", ["variable", "macos"])
+@pytest.mark.parametrize("value", _PROXY_VALUES)
+def test_a_proxy_setting_without_a_host_is_not_no_proxy(
+    monkeypatch, value, source, other, excepted
+):
+    """aiohttp connects directly if the proxy's URL is empty, as for ``http://``."""
+    import urllib.request
+
+    setting, is_valid = _PROXY_VALUES[value]
+    reached: set[str] = set()
+    events: list = []
+
+    def _note(who):
+        async def _handler(reader, writer):
+            reached.add(who)
+            writer.close()
+
+        return _handler
+
+    async def _main():
+        servers = {
+            who: await asyncio.start_server(_note(who), "127.0.0.1", 0)
+            for who in ("deepgram", "proxy", "other")
+        }
+        at = {
+            who: "127.0.0.1:%d" % server.sockets[0].getsockname()[1]
+            for who, server in servers.items()
+        }
+        # macOS has no setting that comes after its HTTPS proxy, but its SOCKS proxy
+        # comes before.
+        names = ("wss", "https") if source == "variable" else ("https", "socks")
+        found = {}
+        if setting is not None:
+            found[names[0]] = setting.format(**at)
+        if other:
+            found[names[1]] = f"http://{at['other']}"
+        if source == "variable":
+            for name, proxy in found.items():
+                monkeypatch.setenv(f"{name}_proxy", proxy)
+            monkeypatch.setenv("no_proxy", "127.0.0.1" if excepted else "example.com")
+        else:
+            monkeypatch.setattr(urllib.request, "getproxies", lambda: found)
+            monkeypatch.setattr(urllib.request, "proxy_bypass", lambda host: excepted)
+        service = _build(f"https://{at['deepgram']}", events)
+        frames, _ = _segments(1)
+        _, errors = await _run(service, frames)
+        for server in servers.values():
+            server.close()
+        return errors
+
+    [error] = asyncio.run(_main())
+
+    assert _kinds(events) == [_DOWN]
+    if excepted or (setting is None and not other):
+        assert reached == {"deepgram"}
+    elif is_valid:
+        assert reached == {"proxy"}
+    elif setting is None and source == "variable":
+        assert reached == {"other"}
+    else:
+        assert not reached
+        only_socks = other and source == "macos" and not str(setting).startswith("http")
+        text = str(error.exception)
+        assert error.error.endswith(text)
+        # Fixed text, so without the value.
+        assert ("only proxy set is a SOCKS" in text) if only_socks else text == _FIXED
+
+
 def _only_loopback(real):
     def getaddrinfo(host, *args, **kwargs):
         if host != "127.0.0.1":
