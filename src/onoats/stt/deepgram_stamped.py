@@ -60,8 +60,8 @@ def _env_proxy(url: str) -> str | None:
 
     The order is that of the live stream's lookup (``websockets``' ``get_proxy``),
     with two differences. aiohttp cannot use a SOCKS proxy, so an HTTP one goes
-    before it. ``all_proxy`` comes last, because these requests must never pass by
-    a proxy that is set. Raises :class:`_OnlySocksProxy` if only SOCKS is left.
+    before it. ``all_proxy`` comes last, because these requests must never bypass a
+    proxy that is set. Raises :class:`_OnlySocksProxy` if only SOCKS is left.
     """
     parts = urlsplit(url)
     port = parts.port or (443 if parts.scheme == "https" else 80)
@@ -159,7 +159,7 @@ class _EnvProxySession:
     sends the audio directly.
 
     Every request goes through :meth:`request`. There is no other way to the
-    session, so that a method pipecat starts to use fails instead of passing by the
+    session, so that a method pipecat starts to use fails instead of bypassing the
     proxy.
     """
 

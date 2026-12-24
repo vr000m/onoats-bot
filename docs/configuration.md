@@ -240,7 +240,7 @@ each spoken segment instead of a live stream. The **me** side still streams.
   length. When you stop, all unanswered requests share 8 seconds by default
   (`SHUTDOWN_DRAIN_TIMEOUT_SEC`), and the run log says how many segments were not
   transcribed. A second Ctrl+C ends them at once and keeps the lines already
-  transcribed.
+  saved.
 - Speech that is still going on when you stop is sent too, inside those same
   limits. This holds for every speech-to-text service and both sides. Speech that
   began less than about 0.2 seconds before the stop is not transcribed: onoats does

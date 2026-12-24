@@ -2,7 +2,7 @@
 
 **Status**: active
 **Date**: 2026-12-23
-**Applies to**: src/onoats/stt/whisper_mlx.py, src/onoats/stt/whisper_service.py, src/onoats/processors/diarization_feeder.py
+**Applies to**: src/onoats/stt/whisper_mlx.py, src/onoats/stt/whisper_service.py, src/onoats/processors/diarization_feeder.py, pyproject.toml, uv.lock
 **Supersedes**: none
 **Superseded by**: none
 **Source plan**: docs/dev_plans/20261221-feature-diarization-all-stt-and-me-channel.md

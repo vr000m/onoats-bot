@@ -1402,7 +1402,7 @@ def _live_stream_proxy() -> str | None:
 @pytest.mark.parametrize("moment", ["at-start", "while-recording"])
 @pytest.mark.parametrize("bypass", ["none", "other", "host", "host-and-port"])
 @pytest.mark.parametrize("source", ["environment", "macos"])
-def test_no_request_passes_by_a_proxy_that_is_set(monkeypatch, source, bypass, moment):
+def test_no_request_bypasses_a_proxy_that_is_set(monkeypatch, source, bypass, moment):
     """Every set of proxies, compared with what the live stream would use."""
     import urllib.request
 

@@ -1252,8 +1252,11 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   transcribed. A force exit ends them at once, during the drain or after it timed out:
   `stop_pipeline_for_shutdown` calls `end_requests_now` (`on_force`, passed by `dual`),
   and the pipeline then ends in its normal order, so the lines that were answered are
-  written. No other service has that call. A request never passes by a proxy that is set. `_env_proxy` is the one
-  lookup, for the requests and for the refusal in `runtime._preflight_diarization`:
+  written. A force exit skips the final save, so a line whose write failed stays lost.
+  No other service has that call. A request never bypasses a proxy that is set. "Set"
+  is Python's rule (`urllib`'s `getproxies`), which the live stream follows too: the
+  proxy variables, and the macOS settings only if there are none, not even `no_proxy`.
+  `_env_proxy` is the one lookup, for the requests and for the refusal in `runtime._preflight_diarization`:
   the order of `websockets`' `get_proxy` (wss, socks, https), then `all_proxy`, which
   the live stream does not read. An HTTP proxy goes before a SOCKS one, which aiohttp
   cannot use. With only SOCKS left, Start is refused, and during a recording the
@@ -1261,7 +1264,7 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   direct. onoats allows `websockets` versions that keep `get_proxy` elsewhere or lack
   it, so a test compares the two lookups instead of one calling the other. Do not use
   aiohttp's `trust_env`, which also reads `~/.netrc` (an entry there fails every
-  request) and passes by an `https://` proxy.
+  request) and ignores an `https://` proxy.
   `_EnvProxySession.request` is the one way to the session: it adds the proxy and
   forbids redirects, because a 307 would send the audio to another host. Do not add
   a general `__getattr__` to it. A request that fails on the way through a proxy
