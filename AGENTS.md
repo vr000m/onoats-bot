@@ -1216,7 +1216,10 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   it never counts as Deepgram refusing the key and is never sent directly instead.
   A failed request loses that line only (RECOVERING, with its own text for no
   credit), and a segment that is answered clears the warning; only a permanent
-  category is FAILED. The time limits and that fixed text live in an override of
+  category is FAILED. A segment that the Stop limit cut off, sent or not, is counted
+  in the log line and reports nothing (`_CutOffByStop`): the stopped record would
+  keep a warning, and it says nothing about Deepgram. Every other outcome is
+  reported during Stop too. The time limits and that fixed text live in an override of
   pipecat's private `_transcribe`, so the module raises `UnsupportedPipecatError` at
   import if pipecat's `run_stt` does not call it, and the preflight shows that text.
   Pinned by `tests/test_deepgram_stamping.py`.

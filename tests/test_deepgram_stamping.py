@@ -579,7 +579,11 @@ def test_reports_decodes_lets_a_service_name_its_failure(outcome):
         service = cls(on_connection_event=events.append)
         return [f async for f in service.run_stt(b"")]
 
-    for cls in (_Own, type("_Plain", (ReportsDecodes, _Parent), {})):
+    class _Silent(_Own):
+        def _failure_event(self, error):
+            return None
+
+    for cls in (_Own, type("_Plain", (ReportsDecodes, _Parent), {}), _Silent):
         if outcome == "raise":
             with pytest.raises(RuntimeError, match="scripted"):
                 asyncio.run(_decode(cls))
@@ -587,7 +591,7 @@ def test_reports_decodes_lets_a_service_name_its_failure(outcome):
             asyncio.run(_decode(cls))
 
     if outcome == "ok":
-        assert _kinds(events) == [_READY, _READY]
+        assert _kinds(events) == [_READY] * 3
         assert not seen
     else:
         assert _kinds(events) == [_DOWN, _FAILED]
@@ -998,6 +1002,144 @@ def test_a_request_that_timed_out_before_stop_is_not_counted(
     asyncio.run(_main())
 
     _assert_one_count(records, left)
+
+
+_STOP_LIMITS = ("stop-limit-unsent", "stop-limit-sent-before", "stop-limit-sent-after")
+_OUTCOMES = {
+    # outcome: (the server's answer, the event, whether the segment is counted)
+    "answered": ("a line", _READY, False),
+    "empty-answer": ("", _READY, False),
+    "server-error": (503, _DOWN, False),
+    "no-credit": (402, _NO_CREDIT, False),
+    "refused-key": (401, _FAILED, False),
+    "network-error": ("drop", _DOWN, False),
+    "own-limit": ("hang", _DOWN, False),
+    "cancelled": ("hang", None, True),
+    **dict.fromkeys(_STOP_LIMITS, ("hang", None, True)),
+}
+
+
+@pytest.mark.parametrize("earlier", [False, True], ids=["no-warning", "warning"])
+@pytest.mark.parametrize(
+    ("outcome", "stopping"),
+    [
+        (outcome, stopping)
+        for outcome in _OUTCOMES
+        for stopping in (False, True)
+        # The Stop limit exists only during Stop.
+        if stopping or outcome not in _STOP_LIMITS
+    ],
+    ids=lambda v: v if isinstance(v, str) else ("stopping" if v else "recording"),
+)
+def test_a_segment_that_stop_cut_off_reports_nothing(
+    monkeypatch, records, outcome, stopping, earlier
+):
+    """Every outcome of a segment, while recording and during Stop."""
+    from onoats.stt import deepgram_stamped
+
+    answer, event, counted = _OUTCOMES[outcome]
+    own_limit = 0.3 if outcome == "own-limit" else 10.0
+    drain = {"stop-limit-unsent": 0.0}.get(
+        outcome, 0.3 if outcome in _STOP_LIMITS else 10.0
+    )
+    events: list = []
+
+    async def _main():
+        drained = asyncio.Event()
+
+        # Stop waits here while the segment below is decoded.
+        async def _drain(self, frame):
+            await drained.wait()
+
+        monkeypatch.setattr(DeepgramSegmentedSTTService, "stop", _drain)
+        # pipecat sends a dropped request once more.
+        script = [answer, answer] if answer == "drop" else [answer]
+        server = _Server(*([402] if earlier else []), *script)
+
+        async def decode():
+            return [f async for f in service.run_stt(b"\0\0" * 160)]
+
+        async with _serving(server) as url:
+            service = _build(url, events, stop_drain_sec=drain)
+            if earlier:
+                await decode()
+            before = len(server.requests)
+            monkeypatch.setattr(deepgram_stamped, "REQUEST_TIMEOUT_BASE_SEC", own_limit)
+
+            stop = decoding = None
+            if outcome == "stop-limit-sent-before":
+                decoding = asyncio.create_task(decode())
+                await _until(lambda: len(server.requests) > before, "the request")
+            if stopping:
+                stop = asyncio.create_task(service.stop(EndFrame()))
+                await _until(lambda: service._stop_deadline is not None, "the stop")
+            if decoding is None:
+                decoding = asyncio.create_task(decode())
+            if outcome == "cancelled":
+                await _until(lambda: len(server.requests) > before, "the request")
+                decoding.cancel()
+            await asyncio.wait([decoding], timeout=5)
+            assert decoding.done()
+            assert decoding.cancelled() is (outcome == "cancelled")
+
+            drained.set()
+            await (stop or service.stop(EndFrame()))
+            await service.cleanup()
+        return len(server.requests) - before
+
+    sent = asyncio.run(_main())
+
+    expected = [_NO_CREDIT] if earlier else []
+    assert _kinds(events) == expected + ([] if event is None else [event])
+    assert sent == {"stop-limit-unsent": 0, "network-error": 2}.get(outcome, 1)
+    _assert_one_count(records, 1 if counted else 0)
+
+
+@pytest.mark.parametrize("drain", [0, 0.3])
+@pytest.mark.parametrize("earlier", [False, True], ids=["no-warning", "warning"])
+def test_a_clean_stop_leaves_no_warning_for_the_lines_it_cut_off(
+    monkeypatch, tmp_path, records, earlier, drain
+):
+    """One request in flight and one segment queued at Stop, up to the record the
+    stopped session leaves."""
+    monkeypatch.setattr(runtime, "SHUTDOWN_DRAIN_TIMEOUT_SEC", drain)
+    pid = os.getpid()
+    status.write_running(tmp_path, pid=pid, audio_source="socket", stt_label="deepgram")
+    shown: list[str] = []
+    server = _Server(*([503] if earlier else []), "hang", "hang")
+
+    def _warning():
+        warning = status.read_status(tmp_path).warning
+        return status.parse_warning_branches(warning).get("stt-system")
+
+    async def _main():
+        async with _serving(server) as url:
+            service = await _from_runtime(
+                monkeypatch,
+                data_dir=tmp_path,
+                branch_instance="system",
+                on_recovering=lambda: shown.append("recovering"),
+            )
+            service._base_url = url
+            async with _pipeline(service) as (task, stop, _lines):
+                frames, _ = _segments(2 + earlier)
+                await task.queue_frames(frames)
+                await _until(
+                    lambda: (
+                        len(server.requests) == 1 + earlier
+                        and len(service._span_queue) == 1
+                    ),
+                    "the last segment to queue",
+                )
+                assert _warning() == (_text(_DOWN) if earlier else None)
+                await stop()
+
+    asyncio.run(_main())
+    status.write_stopped(tmp_path, exit_reason="graceful")
+
+    assert _warning() == (_text(_DOWN) if earlier else None)
+    assert shown == (["recovering"] if earlier else [])
+    _assert_one_count(records, 2)
 
 
 def test_the_stop_limit_defaults_to_eight_seconds():

@@ -36,17 +36,24 @@ class ReportsDecodes:
                 yield frame
         except Exception:
             # CPU Whisper raises; pipecat's segment task logs it and goes on.
-            self._report(self._failure_event(None))
+            self._report_failure(None)
             raise
         # A cancelled decode gets here through neither path: it says nothing.
-        self._report(
-            SttConnectionEvent(SttConnectionState.READY)
-            if error is None
-            else self._failure_event(error)
-        )
+        if error is None:
+            self._report(SttConnectionEvent(SttConnectionState.READY))
+        else:
+            self._report_failure(error)
 
-    def _failure_event(self, error: ErrorFrame | None) -> SttConnectionEvent:
-        """The event for a failed decode; ``error`` is None if the decode raised."""
+    def _report_failure(self, error: ErrorFrame | None) -> None:
+        event = self._failure_event(error)
+        if event is not None:
+            self._report(event)
+
+    def _failure_event(self, error: ErrorFrame | None) -> SttConnectionEvent | None:
+        """The event for a failed decode, or None to report nothing.
+
+        ``error`` is None if the decode raised.
+        """
         return SttConnectionEvent(SttConnectionState.FAILED)
 
     def _report(self, event: SttConnectionEvent) -> None:

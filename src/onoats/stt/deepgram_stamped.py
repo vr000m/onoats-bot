@@ -86,6 +86,13 @@ def _proxy_failure(exc: Exception) -> str | None:
     return f"the request through the HTTP proxy failed ({type(exc).__name__})"
 
 
+class _CutOffByStop(TimeoutError):
+    """The Stop limit ended this segment's request, or kept it from being sent.
+
+    It says nothing about Deepgram, so it is not reported.
+    """
+
+
 class _EnvProxySession:
     """What pipecat uses of a ``ClientSession``, with the proxy looked up here.
 
@@ -153,8 +160,7 @@ class RecorderDeepgramSegmentedSTTService(
         deadline = own_deadline
         if self._stop_deadline is not None:
             if now >= self._stop_deadline:
-                self._cut_off += 1
-                raise TimeoutError
+                raise self._cut_off_by_stop()
             deadline = min(deadline, self._stop_deadline)
         # Stays set through a cancellation, so that the segment is counted.
         self._in_flight = True
@@ -168,7 +174,7 @@ class RecorderDeepgramSegmentedSTTService(
                 and self._stop_deadline is not None
                 and self._stop_deadline <= own_deadline
             ):
-                self._cut_off += 1
+                raise self._cut_off_by_stop() from None
             failure = _proxy_failure(exc) if self._proxy_session.proxied else None
             if failure is not None:
                 raise ConnectionError(failure) from None
@@ -178,8 +184,14 @@ class RecorderDeepgramSegmentedSTTService(
         self._in_flight = False
         return result
 
-    def _failure_event(self, error: ErrorFrame | None) -> SttConnectionEvent:
+    def _cut_off_by_stop(self) -> _CutOffByStop:
+        self._cut_off += 1
+        return _CutOffByStop()
+
+    def _failure_event(self, error: ErrorFrame | None) -> SttConnectionEvent | None:
         if error is not None and error.exception is not None:
+            if isinstance(error.exception, _CutOffByStop):
+                return None
             category = classify_http_exception(error.exception)
             if category is ErrorCategory.QUOTA:
                 return SttConnectionEvent(
