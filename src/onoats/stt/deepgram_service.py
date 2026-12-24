@@ -160,10 +160,11 @@ async def refused_at_start(
 ) -> int | None:
     """The HTTP status if Deepgram refuses this key or request for good, else None.
 
-    It sends the request the recording will send. None also covers everything that
-    can clear up by itself (no network, no answer in time, no credit, a busy
-    server) and an HTTP proxy that refuses, which is not Deepgram's answer: the
-    recording starts, and its own retries and warning take over.
+    It opens the live stream, so it does not test the pre-recorded requests of the
+    diarized them side. None also covers everything that can clear up by itself (no
+    network, no answer in time, no credit, a busy server) and an HTTP proxy that
+    refuses, which is not Deepgram's answer: the recording starts, and its own
+    retries and warning take over.
     """
     if not pipecat_connects_to_deepgram():
         return None
