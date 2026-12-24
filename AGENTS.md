@@ -1121,6 +1121,14 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   thread-safe flag either side may set (worker failures; the feeder's start
   failure / bounded join in `cleanup()`; the labeler's stall guard and
   fail-open). Don't add a loop-side coverage write or a cross-thread model call.
+- **Whisper and the diarizer use MLX at the same time, so the `mlx` floor is a
+  safety rule.** The Whisper lock does not cover the diarizer
+  (`docs/decisions/20261223-lock-only-the-whisper-decode.md`). Up to mlx 0.32.0, two
+  threads that use a new Metal kernel together can hang or crash the process
+  (ml-explore/mlx#4043). `mlx-whisper` and `mlx-audio` allow those releases, so the
+  `macos` and `diarization` extras each say `mlx>=0.32.1`; keep both. `uv.lock` holds
+  0.32.5, the newest release with macOS 14 wheels. Before you lock another `mlx`,
+  repeat the 30-minute test in that decision. Pinned by `tests/test_mlx_threads.py`.
 - **Fail open: never lose a transcript.** A runtime diarizer failure
   (loader/`feed()` raising, consecutive over-budget windows, a hung `feed()`)
   degrades with exactly one WARNING and never a fatal `ErrorFrame`; `them`

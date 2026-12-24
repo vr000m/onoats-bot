@@ -70,6 +70,11 @@ Issues = "https://github.com/vr000m/onoats-bot/issues"
 # documented in docs/blackhole-fallback.md.
 macos = [
     "mlx-whisper>=0.4.0",
+    # >=0.32.1: up to 0.32.0, two threads that use a new Metal kernel at the same
+    # time can hang or crash the process (ml-explore/mlx#4043). The Whisper decode
+    # and the diarizer are two such threads. mlx-whisper and mlx-audio allow older
+    # releases, so each extra states the floor. Pinned by tests/test_mlx_threads.py.
+    "mlx>=0.32.1",
     "kokoro-onnx>=0.4.0",
 ]
 # Optional them-channel speaker diarization (mlx-audio). macOS / Apple-Silicon
@@ -80,6 +85,7 @@ macos = [
 # `runtime._DIARIZATION_INSTALL_HINT`.
 diarization = [
     "mlx-audio>=0.5.8,<0.6",
+    "mlx>=0.32.1",  # same reason as in `macos`
 ]
 
 [project.scripts]

@@ -417,6 +417,29 @@ Context lifecycle:
   - 0.1 s and not less: the only noise measured was 20 ms on one line, but these voices are clean and a call is not. Below 0.1 s there is hardly a word to hear.
 - 2026-12-24 Contract edited and re-signed with the owner's approval, without a new review, as on 2026-12-21. Requirement 6 and the acceptance criterion that repeats it now allow one change with the flag off: speech still going on at Stop is transcribed. The Phase 3 sentence on `trust_env=True` now says how the requests take their proxy. The seam row for the span names the third frame attribute, which the rule for the audio before the VAD start needs.
 - 2026-12-24 Beyond the owner's wording: streaming Deepgram lost its last words at Stop too, also when the speech had just ended, because pipecat stops listening before Deepgram answers. `RecorderDeepgramSTTService.stop` now waits for that answer, at most until 2 s after the end of speech was reported. It covers `me` and `bot-single` with the flag on or off.
+- 2026-12-24 MLX can hang when the diarizer and Whisper run together: found, and fixed by a floor of `mlx>=0.32.1`.
+  - One of seven runs of `tests/test_diarization_integration.py` hung on mlx 0.31.2. One thread looped inside an insert into MLX's kernel map, and another waited for its lock. Up to 0.32.0, `Device::get_kernel` inserts into that map while it holds only a shared lock (ml-explore/mlx#4043, first released in 0.32.1).
+  - Reproduced without onoats: 8 threads that use the same 200 new kernels failed in 14 of 20 processes on 0.31.2 (8 crashes, 6 hangs). `tests/test_mlx_threads.py` runs up to five such processes. It failed in 16 of 16 runs on 0.31.2 and passed in 15 of 15 on 0.32.5.
+  - Requirement 10 says no new dependencies. This is a floor on a package that both extras already install; in `uv.lock` only `mlx` and `mlx-metal` changed. The lock holds 0.32.5, because 0.33.0 has no macOS 14 wheels and onoats supports macOS 14.4. An install on macOS 15 or newer gets 0.33.0, so that was tested too.
+  - Streams and compile caches belong to one thread since 0.32. Whisper loaded in one thread and used in 160 fresh ones, with the diarizer in its own: no stream error and every text right, on 0.31.2, 0.32.5 and 0.33.0. Memory grew the same way on all three, to about 11 GB, nearly all of it MLX's cache of freed buffers. So the growth is not from this change; no limit on that cache is set.
+  - The 30-minute test again, on the same Mac, with the Whisper lock as shipped and the language detected per line. Synthetic speech from `say`, different on each side, both sides talking nearly all the time from the first second. The old run used real recordings, so its numbers do not compare directly; the 10 minutes on 0.31.2 used the new audio and show no change in speed.
+
+  | | 0.31.2, 2026-12-21, recordings | 0.31.2, 10 min | 0.32.5, 30 min | 0.33.0, 30 min |
+  |---|---|---|---|---|
+  | p95 window | 0.697x | 0.588x | 0.582x | 0.589x |
+  | p95 while Whisper decoded / idle | 0.740x / 0.256x | 0.647x / 0.329x | 0.636x / 0.332x | 0.640x / 0.328x |
+  | slowest window | 1.387x | 0.784x | 0.818x | 0.877x |
+  | crash, stream error, degrade, queue drops | none | none | none | none |
+  | transcripts / segments | 1057 / 1057 | 239 / 239 | 720 / 720 | 720 / 720 |
+  | lines with the wrong text | not checked | 0 | 0 | 0 |
+  | decode p95, mic / system | 0.710 s / 0.700 s | 0.489 s / 0.618 s | 0.596 s / 0.718 s | 0.560 s / 0.706 s |
+  | longest queue delay | 0.240 s | 1.12 s | 1.00 s | 0.96 s |
+  | peak RSS | 2.79 GB | 2.63 GB | 3.65 GB | 3.63 GB |
+  | load average | 5-10 | 7-17 | 6-65 | 6-26 |
+
+  - The queue delay is the audio waiting for the diarizer. It was 0.8 to 1.4 s in the 24 s starts too, so the model load at the start most likely sets it. How the old run measured it is not recorded. Other programs caused the load peaks. "Wrong" means that fewer than half of a line's words were in what the voice said.
+  - 12 starts of 24 s on 0.32.5 and 12 on 0.33.0, with speech on both sides from the first second: 114 of 114 lines each, none wrong, no crash, degrade, drop or stream error; the highest p95 was 0.70x and 0.72x. `tests/test_diarization_integration.py`: 12 of 12 on 0.32.5 and 10 of 10 on 0.33.0.
+  - Not tested: real calls, slower Macs, other models, macOS 14 and 15.
 
 ## Promoted Decisions
 
