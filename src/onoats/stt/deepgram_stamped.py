@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import re
 import urllib.request
 from urllib.parse import urlsplit
 
@@ -42,17 +43,25 @@ if not (
         "DeepgramSegmentedSTTService._transcribe, so onoats cannot limit them"
     )
 
+API_URL = "https://api.deepgram.com"
+
 # The time limit for one segment's request, pipecat's one re-send included. A
 # 6-minute segment (11.5 MB) fits on an uplink of about 1 Mbit/s.
 REQUEST_TIMEOUT_BASE_SEC = 10.0
 REQUEST_TIMEOUT_PER_AUDIO_SEC = 0.25
 
 
+class _OnlySocksProxy(ConnectionError):
+    """No proxy but a SOCKS one is set, so the request must not be sent."""
+
+
 def _env_proxy(url: str) -> str | None:
     """The proxy the environment, or macOS, sets for ``url``, or None.
 
-    Unlike the streaming connection's lookup (``websockets.proxy``) it reads neither
-    ``wss_proxy`` nor a SOCKS proxy.
+    The order is that of the live stream's lookup (``websockets``' ``get_proxy``),
+    with two differences. aiohttp cannot use a SOCKS proxy, so an HTTP one goes
+    before it. ``all_proxy`` comes last, because these requests must never pass by
+    a proxy that is set. Raises :class:`_OnlySocksProxy` if only SOCKS is left.
     """
     parts = urlsplit(url)
     port = parts.port or (443 if parts.scheme == "https" else 80)
@@ -61,7 +70,37 @@ def _env_proxy(url: str) -> str | None:
     hosts = (f"{parts.hostname}", f"{parts.hostname}:{port}")
     if any(urllib.request.proxy_bypass(host) for host in hosts):
         return None
-    return urllib.request.getproxies().get(parts.scheme)
+    proxies = urllib.request.getproxies()
+    found = [
+        # macOS gives its SOCKS proxy as an http:// address.
+        (
+            key == "socks" or bool(re.match(r"socks\w*://", proxies[key], re.I)),
+            proxies[key],
+        )
+        for key in ("wss", "socks", parts.scheme, "all")
+        if key in proxies
+    ]
+    if not found:
+        return None
+    socks, proxy = found[0]
+    if not socks:
+        return proxy
+    for socks, proxy in found:
+        if not socks and re.match(r"https?://", proxy, re.I):
+            return proxy
+    raise _OnlySocksProxy(
+        "the audio was not sent, because the only proxy set is a SOCKS proxy, which "
+        "diarization with Deepgram does not support"
+    )
+
+
+def only_socks_proxy() -> bool:
+    """Whether no request could be sent, for the check before recording."""
+    try:
+        _env_proxy(API_URL)
+    except _OnlySocksProxy:
+        return True
+    return False
 
 
 def _proxy_failure(exc: Exception) -> str | None:
@@ -112,6 +151,7 @@ class _EnvProxySession:
         self.proxied = False
 
     def request(self, method: str, url: str, **kwargs):
+        self.proxied = False
         # Looked up each time: the network can change during a recording.
         proxy = _env_proxy(url)
         self.proxied = proxy is not None
@@ -143,6 +183,7 @@ class RecorderDeepgramSegmentedSTTService(
             timeout=aiohttp.ClientTimeout(total=None),
         )
         self._proxy_session = _EnvProxySession(session)
+        kwargs.setdefault("base_url", API_URL)
         super().__init__(aiohttp_session=self._proxy_session, **kwargs)
         self._http_session = session
         self._stop_drain_sec = stop_drain_sec

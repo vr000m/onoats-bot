@@ -242,13 +242,20 @@ each spoken segment instead of a live stream. The **me** side still streams.
   transcribed.
 - Only finished segments are sent. Speech that has not yet ended when you stop is
   not transcribed, as with the other services that work per segment.
-- These requests take their proxy from `https_proxy`, or from the macOS settings
-  if no proxy variable is set. If any is set, even only `no_proxy` or `wss_proxy`,
-  the macOS settings are not read.
-- If `https_proxy` does not apply, these requests go straight to Deepgram. They
-  use neither `wss_proxy` nor a SOCKS proxy, which the live stream does. A proxy
-  in `https_proxy` that cannot be used loses the line; the audio is not sent
-  another way.
+- These requests take their proxy from `wss_proxy`, then `https_proxy`, then
+  `all_proxy`. If none of the proxy variables is set, they use the macOS settings.
+  If any is set, even only `no_proxy`, the macOS settings are not read.
+- They cannot use a SOCKS proxy. If an HTTP proxy is set as well, they use that
+  one. If SOCKS is the only kind set, `onoats bot` refuses to start and says so:
+  set an HTTP proxy in `https_proxy` or turn diarization off. If the network
+  changes to a SOCKS proxy during a recording, the lines said meanwhile are lost,
+  with a warning.
+- The live stream of the **me** side differs in two ways. It does not read
+  `all_proxy`. And it takes a SOCKS proxy before `https_proxy`, but then fails: that
+  needs the `python-socks` package, which onoats does not install.
+- They go straight to Deepgram only if no proxy is set, or if `no_proxy` or an
+  exception in the macOS settings covers it. A proxy that cannot be used loses the
+  line; the audio is not sent another way.
 - The check before recording tests the live stream only. A custom model name that
   works there but not for pre-recorded audio shows up as the "stopped" warning.
 

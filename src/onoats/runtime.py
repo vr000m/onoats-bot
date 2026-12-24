@@ -2923,6 +2923,17 @@ async def _preflight_diarization(cfg) -> None:
             "span cannot be matched to its segment. Choose another STT service, "
             "or disable ONOATS_DIARIZATION / [stt].diarization."
         )
+    if service == "deepgram":
+        from onoats.stt.deepgram_stamped import only_socks_proxy
+
+        # In a thread: an exception set in macOS can need a host name lookup.
+        if await run_in_own_thread(only_socks_proxy):
+            _fail(
+                "diarization is enabled but the only proxy set is a SOCKS proxy, "
+                "which diarization with Deepgram does not support. Set an HTTP "
+                "proxy in https_proxy, or disable ONOATS_DIARIZATION / "
+                "[stt].diarization."
+            )
     if not _diarization_extra_installed():
         _fail(
             "diarization is enabled but the 'mlx_audio' package is not "

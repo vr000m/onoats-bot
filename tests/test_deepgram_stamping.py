@@ -75,7 +75,8 @@ def _cls():
 
 @pytest.fixture(autouse=True)
 def _no_ambient_proxy(monkeypatch):
-    for name in ("http_proxy", "https_proxy", "all_proxy", "no_proxy"):
+    for scheme in ("http", "https", "ws", "wss", "socks", "all", "no"):
+        name = f"{scheme}_proxy"
         monkeypatch.delenv(name, raising=False)
         monkeypatch.delenv(name.upper(), raising=False)
 
@@ -1246,7 +1247,10 @@ def test_an_https_proxy_is_used_and_not_passed_by(monkeypatch):
     [
         ({}, None),
         ({"https_proxy": "http://p:1"}, "http://p:1"),
-        ({"http_proxy": "http://p:1", "wss_proxy": "http://p:2"}, None),
+        ({"http_proxy": "http://p:1"}, None),
+        ({"wss_proxy": "http://p:1", "https_proxy": "http://p:2"}, "http://p:1"),
+        # Its scheme is missing: the request fails, and is not sent another way.
+        ({"wss_proxy": "p:1", "https_proxy": "http://p:2"}, "p:1"),
         ({"https_proxy": "http://p:1", "no_proxy": "deepgram.com"}, None),
         ({"https_proxy": "http://p:1", "no_proxy": "api.deepgram.com:443"}, None),
         ({"https_proxy": "http://p:1", "no_proxy": "example.com"}, "http://p:1"),
@@ -1264,7 +1268,6 @@ def test_which_proxy_a_request_uses(monkeypatch, env, expected):
     monkeypatch.setattr(
         urllib.request, "proxy_bypass", urllib.request.proxy_bypass_environment
     )
-    monkeypatch.delenv("wss_proxy", raising=False)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
 
@@ -1290,6 +1293,166 @@ def test_an_exception_in_the_macos_proxy_settings_is_kept(
     monkeypatch.setattr(urllib.request, "getproxies", lambda: {"https": "http://p:1"})
 
     assert _env_proxy("https://api.deepgram.com/v1/listen") == expected
+
+
+# What each proxy setting can hold. macOS gives its SOCKS proxy as an http:// address.
+_PROXY_SETTINGS = {
+    "wss": [None, "http://wss:1", "socks5h://wss:1"],
+    "socks": [None, "http://socks:1", "socks5://socks:1"],
+    "https": [None, "https://https:1", "socks5://https:1"],
+    "all": [None, "HTTP://all:1", "SOCKS5H://all:1"],
+}
+_REFUSED = "refused"
+
+
+def _live_stream_proxy() -> str | None:
+    from websockets.uri import parse_uri
+
+    live = pytest.importorskip("websockets.proxy")
+    return live.get_proxy(parse_uri("wss://api.deepgram.com/v1/listen"))
+
+
+@pytest.mark.parametrize("moment", ["at-start", "while-recording"])
+@pytest.mark.parametrize("bypass", ["none", "other", "host", "host-and-port"])
+@pytest.mark.parametrize("source", ["environment", "macos"])
+def test_no_request_passes_by_a_proxy_that_is_set(monkeypatch, source, bypass, moment):
+    """Every set of proxies, compared with what the live stream would use."""
+    import urllib.request
+
+    from onoats.stt.deepgram_stamped import API_URL, _EnvProxySession
+
+    current: dict[str, str] = {}
+    monkeypatch.setattr(urllib.request, "getproxies", lambda: dict(current))
+    host = "deepgram.com" if bypass.startswith("host") else "example.com"
+    if source == "macos":
+        # The exceptions are compared with the whole string, port included.
+        exception = "*.deepgram.com" if bypass == "host" else f"api.{host}:443"
+        settings = {
+            "exclude_simple": False,
+            "exceptions": [] if bypass == "none" else [exception],
+        }
+        matches = urllib.request._proxy_bypass_macosx_sysconf
+        monkeypatch.setattr(
+            urllib.request, "proxy_bypass", lambda host: matches(host, settings)
+        )
+    else:
+        no_proxy = {
+            "none": {},
+            "host-and-port": {"no": f"api.{host}:443"},
+        }.get(bypass, {"no": host})
+        matches = urllib.request.proxy_bypass_environment
+        monkeypatch.setattr(
+            urllib.request, "proxy_bypass", lambda host: matches(host, no_proxy)
+        )
+    for name in ("_diarization_extra_installed", "_diarization_weights_cached"):
+        monkeypatch.setattr(runtime, name, lambda *a: True)
+    monkeypatch.delenv("STT_SERVICE", raising=False)
+    cfg = OnoatsConfig(raw={"stt": {"service": "deepgram", "diarization": True}})
+
+    def _expected() -> str | None:
+        if bypass.startswith("host"):
+            return None
+        live = _live_stream_proxy()
+        if live is not None and not live.lower().startswith("socks"):
+            return live
+        others = [current[k] for k in ("https", "all") if k in current]
+        usable = [v for v in others if v.lower().startswith("http")]
+        if usable:
+            return usable[0]
+        return _REFUSED if live or others else None
+
+    outcomes = set()
+    for values in itertools.product(*_PROXY_SETTINGS.values()):
+        current.clear()
+        current.update({k: v for k, v in zip(_PROXY_SETTINGS, values) if v})
+        if source == "macos" and current.keys() - {"socks", "https"}:
+            continue
+        expected = _expected()
+        outcomes.add(expected)
+        if moment == "at-start":
+            if expected == _REFUSED:
+                with pytest.raises(runtime.DiarizationPreflightError) as ei:
+                    asyncio.run(runtime._preflight_diarization(cfg))
+                message = str(ei.value)
+                assert "SOCKS" in message and "https_proxy" in message, current
+                assert "[stt].diarization" in message
+                assert "://" not in message and ":1" not in message
+            else:
+                asyncio.run(runtime._preflight_diarization(cfg))
+            continue
+        inner = _RecordedSession()
+        session = _EnvProxySession(inner)
+        if expected == _REFUSED:
+            with pytest.raises(ConnectionError, match="SOCKS") as ei:
+                session.post(f"{API_URL}/v1/listen", data=b"a")
+            assert "://" not in str(ei.value) and ":1" not in str(ei.value)
+            assert not inner.calls, current
+        else:
+            session.post(f"{API_URL}/v1/listen", data=b"a")
+            assert [call[2]["proxy"] for call in inner.calls] == [expected], current
+
+    if bypass.startswith("host"):
+        assert outcomes == {None}
+    else:
+        assert {None, _REFUSED, "https://https:1"} <= outcomes
+
+
+def test_a_change_to_a_socks_proxy_while_recording_loses_only_those_lines(
+    monkeypatch, records
+):
+    server = _Server("one", "three")
+    events: list = []
+    socks: list = []
+
+    async def _proxy(reader, writer):  # pragma: no cover - must never be reached
+        socks.append(1)
+        writer.close()
+
+    async def _main():
+        proxy = await asyncio.start_server(_proxy, "127.0.0.1", 0)
+        port = proxy.sockets[0].getsockname()[1]
+        async with proxy, _serving(server) as url:
+            service = _build(url, events)
+            async with _pipeline(service) as (task, stop, lines):
+                frames, _ = _segments(3)
+                per_segment = [frames[:4], frames[4:9], frames[9:]]
+                for n, segment in enumerate(per_segment):
+                    for name in ("http_proxy", "all_proxy"):
+                        monkeypatch.delenv(name, raising=False)
+                    if n == 1:
+                        monkeypatch.setenv(
+                            "all_proxy", f"socks5h://alice:SECRET@127.0.0.1:{port}"
+                        )
+                    else:
+                        monkeypatch.setenv("http_proxy", url)
+                    await task.queue_frames(segment)
+                    await _until(lambda: len(events) == n + 1, "the segment")
+                await stop()
+            return service, [f.text for f in lines]
+
+    service, lines = asyncio.run(_main())
+
+    assert lines == ["one", "three"]
+    assert len(server.requests) == 2
+    assert not socks
+    assert _kinds(events) == [_READY, _DOWN, _READY]
+    assert service.is_usable
+    text = "".join(
+        f"{r['message']} {r['extra']} {r['exception'] or ''}" for r in records
+    )
+    assert "the only proxy set is a SOCKS proxy" in text
+    assert "SECRET" not in text and "alice" not in text
+
+
+def test_requests_go_to_the_url_that_the_check_at_start_looks_up():
+    from onoats.stt.deepgram_stamped import API_URL
+
+    async def _main():
+        service = _cls()(api_key=_KEY, settings=_cls().Settings(model="nova-3"))
+        await service.cleanup()
+        return service._base_url
+
+    assert asyncio.run(_main()) == API_URL
 
 
 # How yarl spells each differs from the raw text, or it cannot parse it.

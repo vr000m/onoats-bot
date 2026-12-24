@@ -1205,9 +1205,16 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   its length. At Stop all unanswered requests share `stop_drain_sec`
   (`SHUTDOWN_DRAIN_TIMEOUT_SEC`, 8 s by default), because the recorder's cancel
   waits behind the unfinished stop; the class logs how many segments were not
-  transcribed. It takes its proxy from `https_proxy`, not `wss_proxy`, through
-  `_env_proxy`: do not use aiohttp's `trust_env`, which also reads `~/.netrc` (an
-  entry there fails every request) and passes by an `https://` proxy.
+  transcribed. A request never passes by a proxy that is set. `_env_proxy` is the one
+  lookup, for the requests and for the refusal in `runtime._preflight_diarization`:
+  the order of `websockets`' `get_proxy` (wss, socks, https), then `all_proxy`, which
+  the live stream does not read. An HTTP proxy goes before a SOCKS one, which aiohttp
+  cannot use. With only SOCKS left, Start is refused, and during a recording the
+  request is not sent and the line is lost. Only `no_proxy` or a macOS exception means
+  direct. onoats allows `websockets` versions that keep `get_proxy` elsewhere or lack
+  it, so a test compares the two lookups instead of one calling the other. Do not use
+  aiohttp's `trust_env`, which also reads `~/.netrc` (an entry there fails every
+  request) and passes by an `https://` proxy.
   `_EnvProxySession.request` is the one way to the session: it adds the proxy and
   forbids redirects, because a 307 would send the audio to another host. Do not add
   a general `__getattr__` to it. A request that fails on the way through a proxy
