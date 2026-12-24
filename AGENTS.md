@@ -1287,8 +1287,10 @@ when unset),
 `tests/test_stt_ws_integration.py` (local-only, `-m stt_ws_integration`; real
 `WebSocketSTTService` + Silero VAD against a live STT server on a WAV named by
 `ONOATS_STT_FIXTURE`, skips when unset or the handshake fails),
-`tests/test_websocket_stt_stamping.py`, `tests/test_speaker_labels.py`,
-`tests/test_runtime_preflight.py`, `tests/test_dual_socket_source.py`.
+`tests/test_segment_spans.py`, `tests/test_websocket_stt_stamping.py`,
+`tests/test_whisper_stamping.py`, `tests/test_deepgram_stamping.py`,
+`tests/test_speaker_labels.py`, `tests/test_runtime_preflight.py`,
+`tests/test_dual_socket_source.py`.
 
 ## `onoats status --json` (public status surface)
 

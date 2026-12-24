@@ -34,7 +34,7 @@ Annotated tags exist from `v0.9.0` forward.
   - The range is `pipecat-ai>=1.19.0,<2.0.0`, up from `>=1.3.0`. The recorder's Deepgram reporting and start check, and the managed runtime, need 1.19.
 - **Speaker labels now work with Whisper and Deepgram, not only the websocket server.** With diarization on, Deepgram now gets the other side's audio one spoken segment at a time instead of as a live stream, and your side still streams. Whisper needs Apple Silicon.
   - Whisper with diarization was measured only on an M4 Max with `large-v3-turbo`: on a slower Mac or with a larger model, labels may stop while transcription goes on. Whisper on a CPU is refused at startup.
-  - With diarized Deepgram, a request that fails loses that line only, and the warning clears once a line is answered. Each request has its own time limit (10 s plus a quarter of the segment), and at Stop all unanswered requests share 8 s. The proxy comes from `https_proxy`, not `wss_proxy`.
+  - With diarized Deepgram, a request that times out or gets a server error loses that line only, and the warning clears once a line is answered. If Deepgram refuses the key or model, transcription of the other side stops until you stop and start the recording. Each request has its own time limit (10 s plus a quarter of the segment), and at Stop all unanswered requests share 8 s. The proxy comes from `https_proxy`, not `wss_proxy`.
   - The stamped classes are `WebSocketSTTService`, `RecorderWhisperSTTServiceMLX` and `RecorderDeepgramSegmentedSTTService`, all through `SegmentSpanMixin`. The preflight checks the chosen service's class, and the pipecat drift workflow checks all three.
 
 ### Fixed
