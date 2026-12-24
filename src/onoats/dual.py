@@ -576,6 +576,10 @@ async def _record_dual(
         on_transcript=_publish_transcript if audio_source == "socket" else None,
     )
 
+    # Resolved once, for the STT arms and `_build_dual_pipeline`. Only the system
+    # ("them") arm stamps VAD spans; the mic arm never does.
+    diarization_on = bool(cfg.diarization)
+
     # Display-only state exists before transports/services so every callback has
     # a target, but no publisher (and therefore no file) exists until PID and
     # running status publication both succeed below.
@@ -589,9 +593,11 @@ async def _record_dual(
             transcript_buffer.run_id,
             locked_category=locked_category,
         )
-        initial_stt_state = _initial_stt_state(cfg.stt_service)
-        telemetry_state.set_stt_state("me", initial_stt_state)
-        telemetry_state.set_stt_state("them", initial_stt_state)
+        telemetry_state.set_stt_state("me", _initial_stt_state(cfg.stt_service))
+        telemetry_state.set_stt_state(
+            "them",
+            _initial_stt_state(cfg.stt_service, stamp_segment_samples=diarization_on),
+        )
 
     # Build the two capture-branch transports. The branch is the AUDIO_SOURCE
     # swap seam: `portaudio` keeps today's LocalAudioTransport path verbatim;
@@ -734,9 +740,6 @@ async def _record_dual(
         **_stt_callbacks("me"),
     )
     mic_stt = mic_result.service
-    # Resolved once; Phase 7 reuses this bool for `_build_dual_pipeline`. Only
-    # the system ("them") arm stamps VAD spans; the mic arm never does.
-    diarization_on = bool(cfg.diarization)
     system_result = await _create_stt_service(
         config=session_config,
         data_dir=data_dir,

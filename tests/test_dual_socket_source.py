@@ -864,6 +864,56 @@ def test_stt_row_starts_at_starting_only_if_an_event_will_follow(
     )
 
 
+@pytest.mark.parametrize("flag", ["0", "1"])
+@pytest.mark.parametrize("service", ["websocket", "whisper", "deepgram"])
+def test_the_first_stt_state_is_asked_per_arm(service, flag, tmp_path, monkeypatch):
+    """Only ``them`` with diarization on is stamped, and only Deepgram's stamped
+    class sends nothing until its first segment."""
+    from onoats import runtime, ui_telemetry
+
+    monkeypatch.setenv("AUDIO_SOURCE", "socket")
+    monkeypatch.setenv("ONOATS_DIARIZATION", flag)
+    dual_mod, _calls = _dual_spies(monkeypatch, tmp_path, preflight_raises=False)
+    monkeypatch.setenv("STT_SERVICE", service)
+    monkeypatch.setattr(runtime, "pipecat_connects_to_deepgram", lambda: True)
+    asked: list[tuple] = []
+    real = runtime._initial_stt_state
+
+    def initial(name, *, stamp_segment_samples=False):
+        asked.append((name, stamp_segment_samples))
+        return real(name, stamp_segment_samples=stamp_segment_samples)
+
+    monkeypatch.setattr(dual_mod, "_initial_stt_state", initial)
+    states: list[tuple[str, str]] = []
+
+    class _State(ui_telemetry.UITelemetryState):
+        def set_stt_state(self, branch, state, detail=None):
+            states.append((branch, state))
+            super().set_stt_state(branch, state, detail)
+
+    monkeypatch.setattr(ui_telemetry, "UITelemetryState", _State)
+    with pytest.raises(_Stop):
+        asyncio.run(dual_mod.run_onoats_dual(data_dir=tmp_path / "data"))
+
+    stamped = flag == "1"
+    them = "unknown" if service == "deepgram" and stamped else "starting"
+    assert states == [("me", "starting"), ("them", them)]
+    assert sorted(asked) == sorted([(service, False), (service, stamped)])
+
+
+@pytest.mark.parametrize("connects", [False, True])
+@pytest.mark.parametrize("stamp", [False, True])
+@pytest.mark.parametrize("service", ["websocket", "whisper", "deepgram"])
+def test_initial_stt_state_state_space(service, stamp, connects, monkeypatch):
+    from onoats import runtime
+
+    monkeypatch.setattr(runtime, "pipecat_connects_to_deepgram", lambda: connects)
+    silent = service == "deepgram" and (stamp or not connects)
+    assert runtime._initial_stt_state(service, stamp_segment_samples=stamp) == (
+        "unknown" if silent else "starting"
+    )
+
+
 def _dual_spies(monkeypatch, tmp_path, *, preflight_raises: bool):
     import onoats.dual as dual_mod
     from onoats import runtime
@@ -1515,7 +1565,7 @@ _STT_CLASSES = {
 def test_each_arm_gets_its_class_and_only_them_stamps(
     service, flag, tmp_path, monkeypatch
 ):
-    """Real preflight and real construction; Deepgram with the flag is refused."""
+    """Real preflight and real construction."""
     import types
 
     import pipecat.audio.vad.silero as silero
@@ -1566,17 +1616,15 @@ def test_each_arm_gets_its_class_and_only_them_stamps(
 
     monkeypatch.setattr(dual_mod, "_create_stt_service", _spy)
 
-    refused = service == "deepgram" and flag == "1"
-    expected = runtime.DiarizationPreflightError if refused else _Stop
-    with pytest.raises(expected):
+    with pytest.raises(_Stop):
         asyncio.run(dual_mod.run_onoats_dual(data_dir=tmp_path / "data"))
 
-    if refused:
-        assert not built
-        return
+    system = _STT_CLASSES[service]
+    if service == "deepgram" and flag == "1":
+        system = "RecorderDeepgramSegmentedSTTService"
     assert {arm: type(s).__name__ for arm, s in built.items()} == {
         "mic": _STT_CLASSES[service],
-        "system": _STT_CLASSES[service],
+        "system": system,
     }
     assert not getattr(built["mic"], "_stamp_segment_samples", False)
     assert getattr(built["system"], "_stamp_segment_samples", False) is (flag == "1")

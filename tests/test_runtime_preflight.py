@@ -2566,7 +2566,7 @@ def _no_later_probe(monkeypatch):
         )
 
 
-@pytest.mark.parametrize("service", ["websocket", "whisper"])
+@pytest.mark.parametrize("service", ["websocket", "whisper", "deepgram"])
 def test_diarization_preflight_accepts_stamped_services(svc_env, service):
     _preflight(_svc_cfg(service))
 
@@ -2574,8 +2574,6 @@ def test_diarization_preflight_accepts_stamped_services(svc_env, service):
 @pytest.mark.parametrize(
     ("service", "apple", "class_name"),
     [
-        ("deepgram", True, "RecorderDeepgramSTTService"),
-        ("deepgram", False, "RecorderDeepgramSTTService"),
         ("whisper", False, "RecorderWhisperSTTService"),
     ],
 )
@@ -2615,14 +2613,17 @@ def test_diarization_preflight_checks_the_class_of_each_call(svc_env, monkeypatc
 
     _preflight(_svc_cfg("websocket"))
     _preflight(_svc_cfg("whisper"))
+    _preflight(_svc_cfg("deepgram"))
 
     assert checked == [
         None,
         "WebSocketSTTService",
         None,
         "RecorderWhisperSTTServiceMLX",
+        None,
+        "RecorderDeepgramSegmentedSTTService",
     ]
-    assert resolved == [("websocket", True), ("whisper", True)]
+    assert resolved == [("websocket", True), ("whisper", True), ("deepgram", True)]
 
 
 def test_diarization_preflight_class_refusal_comes_before_extra_and_weights(
@@ -2679,7 +2680,7 @@ def test_diarization_preflight_names_a_whisper_package_that_cannot_load(
     ("service", "module"),
     [
         ("websocket", "onoats.stt.websocket_stt_service"),
-        ("deepgram", "onoats.stt.deepgram_service"),
+        ("deepgram", "onoats.stt.deepgram_stamped"),
     ],
 )
 def test_diarization_preflight_names_a_service_that_cannot_load(
@@ -2757,10 +2758,7 @@ runtime._mlx_available = lambda: True
 runtime._diarization_extra_installed = lambda: True
 runtime._diarization_weights_cached = lambda repo: True
 cfg = OnoatsConfig(raw={{"stt": {{"service": {service!r}, "diarization": True}}}})
-try:
-    asyncio.run(runtime._preflight_diarization(cfg))
-except runtime.DiarizationPreflightError:
-    assert {service!r} == "deepgram"
+asyncio.run(runtime._preflight_diarization(cfg))
 loaded = lambda name: any(m == name or m.startswith(name + ".") for m in sys.modules)
 assert not loaded("mlx_audio")
 for other in ("whisper", "deepgram"):

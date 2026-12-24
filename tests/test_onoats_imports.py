@@ -101,6 +101,31 @@ assert not bad, f"loaded by a flag-off websocket build: {{bad}}"
     assert result.returncode == 0, result.stderr
 
 
+def test_flag_off_deepgram_build_loads_no_segmented_module():
+    code = """
+import asyncio, sys
+from onoats import runtime
+from onoats.config import OnoatsConfig
+
+runtime._vocabulary_bias = list
+cfg = OnoatsConfig(raw={"stt": {"service": "deepgram", "diarization": True}})
+
+async def build():
+    for stamp in ({}, {"stamp_segment_samples": False}):
+        await runtime._create_stt_service(config=cfg, **stamp)
+
+asyncio.run(build())
+assert "onoats.stt.deepgram_service" in sys.modules
+assert "onoats.stt.deepgram_stamped" not in sys.modules
+"""
+    env = {k: v for k, v in os.environ.items() if k != "STT_SERVICE"}
+    env["DEEPGRAM_API_KEY"] = "k" * 40
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, env=env
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_config_and_categories_import_is_clean():
     _import_in_subprocess("onoats.config", _FORBIDDEN)
     _import_in_subprocess("onoats.categories", _FORBIDDEN)

@@ -1828,6 +1828,26 @@ _DEEPGRAM_WARNINGS: dict[tuple[SttConnectionState, SttConnectionReason | None], 
 }
 
 
+# The same for the diarized arm, which sends one request per segment. Without a
+# colon or semicolon, which would split the text in the warning grammar.
+_DEEPGRAM_SEGMENT_WARNINGS: dict[
+    tuple[SttConnectionState, SttConnectionReason | None], str
+] = {
+    (SttConnectionState.RECOVERING, None): (
+        "Deepgram did not transcribe a line, so that line is lost. Each new line is "
+        "still tried"
+    ),
+    (SttConnectionState.RECOVERING, SttConnectionReason.NO_CREDIT): (
+        "Deepgram refused a line because the account is out of credit. Lines are lost "
+        "until you add credit"
+    ),
+    (SttConnectionState.FAILED, None): (
+        "Deepgram refused the request and has stopped. Speech is not transcribed. "
+        "Check the API key and model, then stop and start recording"
+    ),
+}
+
+
 # A colon or semicolon would split the text in the status file's warning grammar.
 _WHISPER_FAILED_WARNING = (
     "Whisper is not transcribing. What was said since it failed is lost, and it "
@@ -1859,13 +1879,16 @@ def _connection_event_adapter(
     return _adapt
 
 
-def _initial_stt_state(service: str) -> str:
+def _initial_stt_state(service: str, *, stamp_segment_samples: bool = False) -> str:
     """The panel's STT state before the service's first connection event.
 
     ``starting`` promises that an event follows, which every service keeps except
-    Deepgram before pipecat 1.19.
+    Deepgram before pipecat 1.19 and the segmented Deepgram arm
+    (``stamp_segment_samples``), which sends nothing until the first segment.
     """
-    if service == "deepgram" and not pipecat_connects_to_deepgram():
+    if service == "deepgram" and (
+        stamp_segment_samples or not pipecat_connects_to_deepgram()
+    ):
         return "unknown"
     return "starting"
 
@@ -2033,14 +2056,18 @@ async def _whisper_model_missing(
 def _stt_service_class(service: str, *, stamp_segment_samples: bool) -> type:
     """The class built for ``service``, for the preflight and for construction.
 
-    Imports only that service's module. ``stamp_segment_samples`` does not
-    change the class of any service yet.
+    Imports only that service's module. ``stamp_segment_samples`` changes the
+    class only for Deepgram, whose streaming service cannot stamp spans.
     """
     if service == "websocket":
         from onoats.stt.websocket_stt_service import WebSocketSTTService
 
         return WebSocketSTTService
     if service == "deepgram":
+        if stamp_segment_samples:
+            from onoats.stt.deepgram_stamped import RecorderDeepgramSegmentedSTTService
+
+            return RecorderDeepgramSegmentedSTTService
         from onoats.stt.deepgram_service import RecorderDeepgramSTTService
 
         return RecorderDeepgramSTTService
@@ -2117,8 +2144,9 @@ async def _create_stt_service(
     only the second instance ever produces transcripts, e.g. system-audio
     only, would otherwise leave that warning pinned for the whole session).
 
-    ``stamp_segment_samples`` (websocket and MLX Whisper) makes the service stamp
-    each ``TranscriptionFrame`` with its VAD span for them-channel diarization.
+    ``stamp_segment_samples`` (websocket, MLX Whisper and Deepgram) makes the
+    service stamp each ``TranscriptionFrame`` with its VAD span for them-channel
+    diarization; for Deepgram it also selects the one-request-per-segment class.
     It is passed explicitly by the caller (system arm only) and is never
     derived from config here.
     """
@@ -2289,23 +2317,41 @@ async def _create_stt_service(
 
         display = _connection_event_adapter(on_ready, on_recovering, on_failed)
 
+        warnings = (
+            _DEEPGRAM_SEGMENT_WARNINGS if stamp_segment_samples else _DEEPGRAM_WARNINGS
+        )
+        last_case: tuple | None = None
+
         def _on_deepgram_event(event: SttConnectionEvent) -> None:
+            nonlocal last_case
+            case = (event.state, event.reason)
+            # The segmented service reports every line: act on a change only.
+            if stamp_segment_samples and case == last_case:
+                return
             # Fixed text: a connection error can quote the request.
-            message = _DEEPGRAM_WARNINGS.get(
-                (event.state, event.reason)
-            ) or _DEEPGRAM_WARNINGS.get((event.state, None))
+            message = warnings.get(case) or warnings.get((event.state, None))
             display(replace(event, detail=message))
             # No text is not proof of a connection: only ready clears a warning.
             if write_warning is not None and (
                 message is not None or event.state is SttConnectionState.READY
             ):
                 write_warning(message)
+            last_case = case
 
+        stamping = (
+            {
+                "stamp_segment_samples": True,
+                "stop_drain_sec": SHUTDOWN_DRAIN_TIMEOUT_SEC,
+            }
+            if stamp_segment_samples
+            else {}
+        )
         return SttServiceResult(
             service_class(
                 api_key=api_key,
                 settings=service_class.Settings(**dg_settings),
                 on_connection_event=_on_deepgram_event,
+                **stamping,
             )
         )
 

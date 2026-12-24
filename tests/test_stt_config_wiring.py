@@ -547,45 +547,28 @@ def test_validate_launchd_label_rejects_trailing_newline():
 # --- D. diarization flag + a backend that cannot stamp fails loud ------------
 
 
-def test_diarization_with_non_websocket_backend_fails_loud(monkeypatch):
+def test_diarization_with_cpu_whisper_fails_loud(monkeypatch):
     from onoats.runtime import DiarizationPreflightError, SttPreflightError
 
-    # Even with the extra + weights "present", the backend check must refuse.
+    pytest.importorskip("faster_whisper")
+    # Even with the extra + weights "present", the class check must refuse.
+    monkeypatch.setattr(runtime, "_mlx_available", lambda: False)
     monkeypatch.setattr(runtime, "_diarization_extra_installed", lambda: True)
     monkeypatch.setattr(runtime, "_diarization_weights_cached", lambda repo: True)
-    cfg = OnoatsConfig(raw={"stt": {"service": "deepgram", "diarization": True}})
+    cfg = OnoatsConfig(raw={"stt": {"service": "whisper", "diarization": True}})
     with pytest.raises(DiarizationPreflightError) as ei:
         asyncio.run(runtime._preflight_diarization(cfg))
     assert isinstance(ei.value, SttPreflightError)  # => rc=1 at every boundary
-    assert "STT_SERVICE=deepgram" in str(ei.value)
+    assert "STT_SERVICE=whisper" in str(ei.value)
+    assert "RecorderWhisperSTTService" in str(ei.value)
 
 
-def test_diarization_with_websocket_backend_passes(monkeypatch):
+@pytest.mark.parametrize("service", ["websocket", "deepgram"])
+def test_diarization_with_stamped_backend_passes(monkeypatch, service):
     monkeypatch.setattr(runtime, "_diarization_extra_installed", lambda: True)
     monkeypatch.setattr(runtime, "_diarization_weights_cached", lambda repo: True)
-    cfg = OnoatsConfig(raw={"stt": {"service": "websocket", "diarization": True}})
+    cfg = OnoatsConfig(raw={"stt": {"service": service, "diarization": True}})
     asyncio.run(runtime._preflight_diarization(cfg))
-
-
-# --- Phase 1: diarization flag + a backend that cannot stamp fails loud ------
-
-
-def test_diarization_flag_with_non_websocket_backend_fails_loud(monkeypatch):
-    """Flag on + a backend that cannot stamp segment samples must raise a
-    startup error (SttPreflightError, which every entrypoint maps to rc=1)
-    rather than silently doing nothing. find_spec / cache probe are patched to
-    "present" so ONLY the backend mismatch can be the cause."""
-    import importlib.util
-
-    import huggingface_hub
-
-    monkeypatch.setattr(importlib.util, "find_spec", lambda *a, **k: object())
-    monkeypatch.setattr(
-        huggingface_hub, "try_to_load_from_cache", lambda *a, **k: "/cached/path"
-    )
-    cfg = OnoatsConfig(raw={"stt": {"service": "deepgram", "diarization": True}})
-    with pytest.raises(runtime.SttPreflightError, match="RecorderDeepgramSTTService"):
-        asyncio.run(runtime._preflight_diarization(cfg))
 
 
 def test_diarization_flag_with_websocket_backend_passes(monkeypatch):
@@ -885,7 +868,9 @@ def _build_deepgram(monkeypatch, **kwargs):
     return sent
 
 
-def _build_deepgram_service(monkeypatch, *, vocabulary=(), api_key="k" * 40, **stt):
+def _build_deepgram_service(
+    monkeypatch, *, vocabulary=(), api_key="k" * 40, stamp=False, **stt
+):
     import asyncio
 
     for name in ("STT_SERVICE", "STT_MODEL", "STT_LANGUAGE", "STT_WS_LANGUAGE"):
@@ -893,7 +878,35 @@ def _build_deepgram_service(monkeypatch, *, vocabulary=(), api_key="k" * 40, **s
     monkeypatch.setenv("DEEPGRAM_API_KEY", api_key)
     monkeypatch.setattr(runtime, "_vocabulary_bias", lambda: list(vocabulary))
     cfg = OnoatsConfig(raw={"stt": {"service": "deepgram", **stt}})
-    return asyncio.run(runtime._create_stt_service(config=cfg)).service
+    return asyncio.run(
+        runtime._create_stt_service(config=cfg, stamp_segment_samples=stamp)
+    ).service
+
+
+@pytest.mark.parametrize(
+    ("model", "field"), [("nova-3", "keyterm"), ("nova-2", "keywords")]
+)
+@pytest.mark.parametrize("stamp", [False, True], ids=["streaming", "segmented"])
+def test_both_deepgram_classes_get_the_same_settings(monkeypatch, stamp, model, field):
+    service = _build_deepgram_service(
+        monkeypatch,
+        stamp=stamp,
+        vocabulary=["onoats", "pipecat"],
+        model=model,
+        language="de",
+    )
+    sent: dict = {}
+    for name, value in service._query_params():
+        sent.setdefault(name, []).append(value)
+
+    assert type(service).__name__ == (
+        "RecorderDeepgramSegmentedSTTService" if stamp else "RecorderDeepgramSTTService"
+    )
+    assert sent["model"] == [model]
+    assert sent["language"] == ["de"]
+    assert sent[field] == ["onoats", "pipecat"]
+    assert sent.get("diarize", ["false"]) in (["false"], [False])
+    assert "diarize_model" not in sent
 
 
 def test_deepgram_builds_with_model_language_and_vocabulary(monkeypatch):

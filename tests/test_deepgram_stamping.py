@@ -1,0 +1,1156 @@
+"""Stamped, one-request-per-segment Deepgram for the them channel.
+
+pipecat's real segmented service talks to an aiohttp server on 127.0.0.1. Each
+segment's speech has its own sample value, so a request can be matched to the
+span its transcript carries.
+"""
+
+from __future__ import annotations
+
+import array
+import asyncio
+import inspect
+import io
+import itertools
+import os
+import re
+import subprocess
+import sys
+import time
+import wave
+from contextlib import asynccontextmanager
+
+import pytest
+from aiohttp import web
+from loguru import logger
+from pipecat.frames.frames import (
+    CancelFrame,
+    EndFrame,
+    ErrorFrame,
+    InputAudioRawFrame,
+    TranscriptionFrame,
+    VADUserStartedSpeakingFrame,
+    VADUserStoppedSpeakingFrame,
+)
+from pipecat.services.deepgram.stt import DeepgramSegmentedSTTService
+from pipecat.services.stt_service import SegmentedSTTService
+from pipecat.tests.utils import SleepFrame, run_test
+
+from onoats import runtime, status
+from onoats.config import OnoatsConfig
+from onoats.stt.connection_events import (
+    SttConnectionEvent,
+    SttConnectionReason,
+    SttConnectionState,
+)
+from onoats.stt.diarization_timeline import segmented_stt_orders_spans
+from onoats.stt.segment_spans import (
+    SEGMENT_END_ATTR,
+    SEGMENT_START_ATTR,
+    SegmentSpanMixin,
+)
+
+RATE = 16000
+CHUNK = 1600
+TRAILING = RATE // 2
+_KEY = "dummykey" * 5
+_MODULE = "onoats.stt.deepgram_stamped"
+
+_READY = (SttConnectionState.READY, None)
+_DOWN = (SttConnectionState.RECOVERING, None)
+_NO_CREDIT = (SttConnectionState.RECOVERING, SttConnectionReason.NO_CREDIT)
+_FAILED = (SttConnectionState.FAILED, None)
+
+
+def _cls():
+    from onoats.stt.deepgram_stamped import RecorderDeepgramSegmentedSTTService
+
+    return RecorderDeepgramSegmentedSTTService
+
+
+@pytest.fixture(autouse=True)
+def _no_ambient_proxy(monkeypatch):
+    for name in ("http_proxy", "https_proxy", "all_proxy", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.upper(), raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _restore_log_masking(monkeypatch):
+    monkeypatch.setattr(runtime, "_log_secrets", set())
+    yield
+    logger.configure(patcher=lambda record: None)
+
+
+@pytest.fixture
+def records():
+    seen: list[dict] = []
+    sink = logger.add(lambda m: seen.append(m.record), level=0)
+    yield seen
+    logger.remove(sink)
+
+
+class _Server:
+    """Answers each request with the next ``script`` item.
+
+    A string is a transcript (``""`` for no speech), an int an HTTP error,
+    ``"hang"`` no answer, ``"drop"`` a closed connection; ``(seconds, item)``
+    waits first. ``echo`` goes into every error body.
+    """
+
+    def __init__(self, *script):
+        self.script = list(script)
+        self.requests: list[dict] = []
+        self.echo = ""
+        self.release = asyncio.Event()
+
+    async def handle(self, request):
+        body = await request.read()
+        self.requests.append(
+            {
+                "body": body,
+                "query": list(request.query.items()),
+                "headers": dict(request.headers),
+                "url": str(request.url),
+            }
+        )
+        item = self.script.pop(0) if self.script else "extra"
+        if isinstance(item, tuple):
+            await asyncio.sleep(item[0])
+            item = item[1]
+        if item == "hang":
+            await self.release.wait()
+            item = 503
+        if item == "drop":
+            request.transport.close()
+            return web.Response()
+        if isinstance(item, int):
+            return web.json_response(
+                {"err_code": "X", "err_msg": f"refused {self.echo}"}, status=item
+            )
+        alternative = {"transcript": item}
+        return web.json_response(
+            {"results": {"channels": [{"alternatives": [alternative]}]}}
+        )
+
+
+@asynccontextmanager
+async def _serving(server):
+    app = web.Application(client_max_size=64 * 1024 * 1024)
+    app.router.add_post("/{tail:.*}", server.handle)
+    runner = web.AppRunner(app, shutdown_timeout=1)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    try:
+        yield f"http://127.0.0.1:{runner.addresses[0][1]}"
+    finally:
+        server.release.set()
+        await runner.cleanup()
+
+
+def _build(url, events, *, stamp=True, **kwargs):
+    cls = _cls()
+    return cls(
+        api_key=_KEY,
+        base_url=url,
+        settings=cls.Settings(model="nova-3", language="en"),
+        on_connection_event=events.append,
+        stamp_segment_samples=stamp,
+        **kwargs,
+    )
+
+
+def _kinds(events):
+    return [(e.state, e.reason) for e in events]
+
+
+def _audio(value=0) -> InputAudioRawFrame:
+    return InputAudioRawFrame(
+        audio=array.array("h", [value] * CHUNK).tobytes(),
+        sample_rate=RATE,
+        num_channels=1,
+    )
+
+
+def _segments(count, *, gap=None):
+    """``count`` segments, segment n being n+1 chunks of the value n+1."""
+    frames: list = []
+    spans: list[tuple[int, int]] = []
+    chunks = 0
+    for n in range(count):
+        frames.append(_audio())
+        chunks += 1
+        frames.append(VADUserStartedSpeakingFrame(start_secs=0.0, timestamp=0.0))
+        start = chunks * CHUNK
+        frames.extend(_audio(n + 1) for _ in range(n + 1))
+        chunks += n + 1
+        frames.append(VADUserStoppedSpeakingFrame(stop_secs=0.0, timestamp=0.0))
+        spans.append((start, chunks * CHUNK))
+        if gap is not None:
+            frames.append(SleepFrame(gap))
+    return frames, spans
+
+
+def _samples(body: bytes) -> array.array:
+    with wave.open(io.BytesIO(body)) as wav:
+        return array.array("h", wav.readframes(wav.getnframes()))
+
+
+def _span(frame) -> tuple:
+    return (
+        getattr(frame, SEGMENT_START_ATTR, None),
+        getattr(frame, SEGMENT_END_ATTR, None),
+    )
+
+
+async def _run(service, frames):
+    try:
+        from pipecat.utils.prewarm import warm_deferred_imports
+    except ImportError:
+        pass
+    else:
+        warm_deferred_imports()
+    down, up = await asyncio.wait_for(
+        run_test(service, frames_to_send=frames, send_end_frame=True), 30
+    )
+    return (
+        [f for f in down if isinstance(f, TranscriptionFrame)],
+        [f for f in up if isinstance(f, ErrorFrame)],
+    )
+
+
+async def _until(condition, what):
+    async with asyncio.timeout(10):
+        while not condition():
+            await asyncio.sleep(0.01)
+
+
+def _session_of(service):
+    return service._session
+
+
+# --- the class --------------------------------------------------------------
+
+
+def test_the_class_stamps_reports_and_passes_the_order_check():
+    from onoats.stt.decode_reports import ReportsDecodes
+
+    cls = _cls()
+    assert cls.__bases__ == (
+        SegmentSpanMixin,
+        ReportsDecodes,
+        DeepgramSegmentedSTTService,
+    )
+    assert segmented_stt_orders_spans(cls)
+
+
+def test_the_time_limit_constants():
+    from onoats.stt import deepgram_stamped
+
+    assert deepgram_stamped.REQUEST_TIMEOUT_BASE_SEC == 10.0
+    assert deepgram_stamped.REQUEST_TIMEOUT_PER_AUDIO_SEC == 0.25
+
+
+def test_the_session_uses_the_proxy_settings_and_has_no_total_limit():
+    async def _main():
+        service = _build("http://127.0.0.1:1", [])
+        session = _session_of(service)
+        try:
+            assert session.trust_env is True
+            assert session.timeout.total is None
+            assert not session.closed
+            assert service._stamp_segment_samples is True
+        finally:
+            await service.cleanup()
+
+    asyncio.run(_main())
+
+
+# --- spans ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("stamp", [True, False])
+def test_each_transcript_carries_the_span_of_the_audio_it_was_made_from(stamp):
+    server = _Server("one", "", 500, "four")
+    events: list = []
+
+    async def _main():
+        async with _serving(server) as url:
+            service = _build(url, events, stamp=stamp)
+            frames, spans = _segments(4, gap=0.3)
+            out, errors = await _run(service, frames)
+            return service, spans, out, errors
+
+    service, spans, out, errors = asyncio.run(_main())
+
+    assert [f.text for f in out] == ["one", "four"]
+    expected = [spans[0], spans[3]] if stamp else [(None, None)] * 2
+    assert [_span(f) for f in out] == expected
+    assert len(errors) == 1
+    assert not service._span_queue
+    assert len(server.requests) == 4
+    for n, (request, (start, end)) in enumerate(zip(server.requests, spans)):
+        samples = _samples(request["body"])
+        assert max(samples) == n + 1
+        assert samples.count(n + 1) == end - start
+        assert len(samples) >= end - start + TRAILING
+    assert _kinds(events) == [_READY, _READY, _DOWN, _READY]
+    assert not any("diarize" in name for r in server.requests for name, _ in r["query"])
+
+
+def test_a_run_stt_that_raises_consumes_its_span(monkeypatch):
+    calls: list[bytes] = []
+
+    async def run_stt(self, audio):
+        calls.append(audio)
+        if len(calls) == 1:
+            raise RuntimeError("scripted failure")
+        yield TranscriptionFrame("second", "", "t")
+
+    monkeypatch.setattr(DeepgramSegmentedSTTService, "run_stt", run_stt)
+
+    async def _main():
+        service = _build("http://127.0.0.1:1", [])
+        frames, spans = _segments(2, gap=0.2)
+        out, _ = await _run(service, frames)
+        return service, spans, out
+
+    service, spans, out = asyncio.run(_main())
+
+    assert [_span(f) for f in out] == [spans[1]]
+    assert not service._span_queue
+
+
+# --- the three failure cases ------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("failure", "kind", "usable"),
+    [
+        (400, _FAILED, False),
+        (401, _FAILED, False),
+        (403, _FAILED, False),
+        (404, _FAILED, False),
+        (422, _FAILED, False),
+        (402, _NO_CREDIT, True),
+        (429, _DOWN, True),
+        (500, _DOWN, True),
+        (503, _DOWN, True),
+        ("hang", _DOWN, True),
+    ],
+)
+def test_each_failure_is_reported_as_what_pipecat_does_with_it(
+    monkeypatch, failure, kind, usable
+):
+    from onoats.stt import deepgram_stamped
+
+    if failure == "hang":
+        monkeypatch.setattr(deepgram_stamped, "REQUEST_TIMEOUT_BASE_SEC", 0.2)
+        monkeypatch.setattr(deepgram_stamped, "REQUEST_TIMEOUT_PER_AUDIO_SEC", 0.0)
+    server = _Server(failure, "next")
+    events: list = []
+
+    async def _main():
+        async with _serving(server) as url:
+            service = _build(url, events)
+            frames, spans = _segments(2, gap=0.6)
+            out, errors = await _run(service, frames)
+            return service, spans, out, errors
+
+    service, spans, out, errors = asyncio.run(_main())
+
+    assert bool(service.is_usable) is usable
+    assert len(errors) == 1
+    assert not service._span_queue
+    if usable:
+        assert _kinds(events) == [kind, _READY]
+        assert [(f.text, _span(f)) for f in out] == [("next", spans[1])]
+    else:
+        assert _kinds(events) == [kind]
+        assert not out
+        assert len(server.requests) == 1
+
+
+def test_a_refused_connection_is_recoverable():
+    events: list = []
+
+    async def _main():
+        server = await asyncio.start_server(lambda r, w: None, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        server.close()
+        await server.wait_closed()
+        service = _build(f"http://127.0.0.1:{port}", events)
+        frames, _ = _segments(2, gap=0.4)
+        await _run(service, frames)
+        return service
+
+    service = asyncio.run(_main())
+
+    assert _kinds(events) == [_DOWN, _DOWN]
+    assert service.is_usable
+
+
+@pytest.mark.parametrize("refusal", [403, 407])
+def test_a_proxy_that_refuses_is_not_deepgrams_refusal(monkeypatch, refusal):
+    connects: list[bytes] = []
+    events: list = []
+
+    async def _proxy(reader, writer):
+        connects.append(await reader.readuntil(b"\r\n\r\n"))
+        writer.write(
+            f"HTTP/1.1 {refusal} No\r\nContent-Length: 0\r\n"
+            "Connection: close\r\n\r\n".encode()
+        )
+        await writer.drain()
+        writer.close()
+
+    async def _main():
+        proxy = await asyncio.start_server(_proxy, "127.0.0.1", 0)
+        port = proxy.sockets[0].getsockname()[1]
+        monkeypatch.setenv("https_proxy", f"http://127.0.0.1:{port}")
+        async with proxy:
+            service = _build("https://deepgram.invalid", events)
+            frames, _ = _segments(2, gap=0.4)
+            await _run(service, frames)
+        return service
+
+    service = asyncio.run(_main())
+
+    assert len(connects) == 2
+    assert all(c.startswith(b"CONNECT deepgram.invalid:443") for c in connects)
+    assert _kinds(events) == [_DOWN, _DOWN]
+    assert service.is_usable
+
+
+@pytest.mark.parametrize("queued", ["late", 500], ids=["answered", "failed"])
+def test_a_queued_segment_cannot_replace_the_failed_warning(queued):
+    """The second segment is queued while the first is being refused."""
+    server = _Server((0.3, 401), queued)
+    events: list = []
+
+    async def _main():
+        async with _serving(server) as url:
+            service = _build(url, events)
+            frames, _ = _segments(2)
+            await _run(service, [*frames, SleepFrame(0.8)])
+            return service
+
+    service = asyncio.run(_main())
+
+    assert not service.is_usable
+    assert len(server.requests) == 2
+    assert _kinds(events) and set(_kinds(events)) == {_FAILED}
+
+
+def test_an_error_frame_without_an_exception_is_recoverable():
+    async def _main():
+        service = _build("http://127.0.0.1:1", [])
+        try:
+            return service._failure_event(ErrorFrame(error="x"))
+        finally:
+            await service.cleanup()
+
+    event = asyncio.run(_main())
+
+    assert (event.state, event.reason) == _DOWN
+
+
+# --- the shared reporting mixin ---------------------------------------------
+
+
+@pytest.mark.parametrize("outcome", ["ok", "error-frame", "raise"])
+def test_reports_decodes_lets_a_service_name_its_failure(outcome):
+    from onoats.stt.decode_reports import ReportsDecodes
+
+    class _Parent:
+        async def run_stt(self, audio):
+            if outcome == "raise":
+                raise RuntimeError("scripted")
+            if outcome == "error-frame":
+                yield ErrorFrame(error="scripted")
+
+    seen: list = []
+
+    class _Own(ReportsDecodes, _Parent):
+        def _failure_event(self, error):
+            seen.append(error)
+            return SttConnectionEvent(SttConnectionState.RECOVERING)
+
+    events: list = []
+
+    async def _decode(cls):
+        service = cls(on_connection_event=events.append)
+        return [f async for f in service.run_stt(b"")]
+
+    for cls in (_Own, type("_Plain", (ReportsDecodes, _Parent), {})):
+        if outcome == "raise":
+            with pytest.raises(RuntimeError, match="scripted"):
+                asyncio.run(_decode(cls))
+        else:
+            asyncio.run(_decode(cls))
+
+    if outcome == "ok":
+        assert _kinds(events) == [_READY, _READY]
+        assert not seen
+    else:
+        assert _kinds(events) == [_DOWN, _FAILED]
+        assert [type(e) for e in seen] == [
+            type(None) if outcome == "raise" else ErrorFrame
+        ]
+
+
+# --- the time limit ---------------------------------------------------------
+
+
+def test_a_stuck_request_times_out_and_the_next_keeps_its_own_span(monkeypatch):
+    from onoats.stt import deepgram_stamped
+
+    monkeypatch.setattr(deepgram_stamped, "REQUEST_TIMEOUT_BASE_SEC", 0.3)
+    monkeypatch.setattr(deepgram_stamped, "REQUEST_TIMEOUT_PER_AUDIO_SEC", 0.0)
+    server = _Server("hang", "second")
+    events: list = []
+
+    async def _main():
+        async with _serving(server) as url:
+            service = _build(url, events)
+            # No gap: the second segment waits behind the stuck one.
+            frames, spans = _segments(2)
+            out, errors = await _run(service, [*frames, SleepFrame(1.0)])
+            return service, spans, out, errors
+
+    service, spans, out, errors = asyncio.run(_main())
+
+    assert [(f.text, _span(f)) for f in out] == [("second", spans[1])]
+    assert len(errors) == 1
+    assert _kinds(events) == [_DOWN, _READY]
+    assert not service._span_queue
+
+
+def test_one_time_limit_covers_the_request_and_its_resend(monkeypatch):
+    """Each attempt alone is inside the limit; the two together are not."""
+    from onoats.stt import deepgram_stamped
+
+    monkeypatch.setattr(deepgram_stamped, "REQUEST_TIMEOUT_BASE_SEC", 0.6)
+    monkeypatch.setattr(deepgram_stamped, "REQUEST_TIMEOUT_PER_AUDIO_SEC", 0.0)
+    server = _Server((0.4, "drop"), (0.4, "too late"))
+    events: list = []
+
+    async def _main():
+        async with _serving(server) as url:
+            service = _build(url, events)
+            frames, _ = _segments(1)
+            return await _run(service, [*frames, SleepFrame(1.2)])
+
+    out, errors = asyncio.run(_main())
+
+    assert len(server.requests) == 2
+    assert not out
+    assert len(errors) == 1
+    assert _kinds(events) == [_DOWN]
+
+
+@pytest.mark.parametrize(("per_audio", "transcribed"), [(0.0, False), (5.0, True)])
+def test_the_time_limit_grows_with_the_segments_length(
+    monkeypatch, per_audio, transcribed
+):
+    from onoats.stt import deepgram_stamped
+
+    monkeypatch.setattr(deepgram_stamped, "REQUEST_TIMEOUT_BASE_SEC", 0.1)
+    monkeypatch.setattr(deepgram_stamped, "REQUEST_TIMEOUT_PER_AUDIO_SEC", per_audio)
+    server = _Server((0.5, "slow"))
+
+    async def _main():
+        async with _serving(server) as url:
+            service = _build(url, [])
+            frames, _ = _segments(1)
+            return await _run(service, [*frames, SleepFrame(1.0)])
+
+    out, _ = asyncio.run(_main())
+
+    assert [f.text for f in out] == (["slow"] if transcribed else [])
+
+
+def test_a_longer_segment_gets_a_longer_limit(monkeypatch):
+    from onoats.stt import deepgram_stamped
+
+    monkeypatch.setattr(deepgram_stamped, "REQUEST_TIMEOUT_BASE_SEC", 0.1)
+    monkeypatch.setattr(deepgram_stamped, "REQUEST_TIMEOUT_PER_AUDIO_SEC", 0.5)
+    server = _Server((0.9, "short"), (0.9, "long"))
+
+    def segment(chunks):
+        return [
+            _audio(),
+            VADUserStartedSpeakingFrame(start_secs=0.0, timestamp=0.0),
+            *(_audio(1) for _ in range(chunks)),
+            VADUserStoppedSpeakingFrame(stop_secs=0.0, timestamp=0.0),
+            SleepFrame(1.2),
+        ]
+
+    async def _main():
+        async with _serving(server) as url:
+            service = _build(url, [])
+            return await _run(service, [*segment(1), *segment(40)])
+
+    out, errors = asyncio.run(_main())
+
+    assert [f.text for f in out] == ["long"]
+    assert len(errors) == 1
+
+
+# --- shutdown ---------------------------------------------------------------
+
+
+def test_queued_segments_are_transcribed_before_the_session_closes():
+    server = _Server((0.3, "one"), (0.3, "two"), (0.3, "three"))
+    closed_at_request: list[bool] = []
+    real_handle = server.handle
+
+    async def _main():
+        service = None
+
+        async def handle(request):
+            response = await real_handle(request)
+            closed_at_request.append(_session_of(service).closed)
+            return response
+
+        server.handle = handle
+        async with _serving(server) as url:
+            service = _build(url, [])
+            frames, spans = _segments(3)
+            out, _ = await _run(service, frames)
+            return service, spans, out
+
+    service, spans, out = asyncio.run(_main())
+
+    assert [(f.text, _span(f)) for f in out] == list(
+        zip(["one", "two", "three"], spans)
+    )
+    assert closed_at_request == [False] * 3
+    assert _session_of(service).closed
+
+
+@pytest.mark.parametrize("how", ["raises", "cancelled"])
+def test_the_session_closes_when_the_parent_stop_does_not_finish(monkeypatch, how):
+    async def _main():
+        entered = asyncio.Event()
+
+        async def stop(self, frame):
+            entered.set()
+            assert not _session_of(self).closed
+            if how == "raises":
+                raise RuntimeError("scripted stop failure")
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(SegmentedSTTService, "stop", stop)
+        service = _build("http://127.0.0.1:1", [])
+        task = asyncio.create_task(service.stop(EndFrame()))
+        await entered.wait()
+        if how == "cancelled":
+            task.cancel()
+        with pytest.raises(RuntimeError if how == "raises" else asyncio.CancelledError):
+            await task
+        assert _session_of(service).closed
+
+    asyncio.run(_main())
+
+
+@pytest.mark.parametrize("first", ["stop", "cancel", "cleanup"])
+def test_each_way_out_closes_the_session_and_a_second_close_does_nothing(
+    monkeypatch, first
+):
+    async def _nothing(self, *args):
+        return None
+
+    for name in ("stop", "cancel", "cleanup"):
+        monkeypatch.setattr(SegmentedSTTService, name, _nothing)
+
+    async def _main():
+        service = _build("http://127.0.0.1:1", [])
+        calls = {
+            "stop": lambda: service.stop(EndFrame()),
+            "cancel": lambda: service.cancel(CancelFrame()),
+            "cleanup": service.cleanup,
+        }
+        await calls[first]()
+        assert _session_of(service).closed
+        for call in calls.values():
+            await call()
+        assert _session_of(service).closed
+
+    asyncio.run(_main())
+
+
+def _own_warnings(records):
+    """This module's warnings, without the processor name and its number."""
+    return [
+        re.sub(r"\S+#\d+", "", r["message"])
+        for r in records
+        if r["name"] == _MODULE and r["level"].name == "WARNING"
+    ]
+
+
+@pytest.mark.parametrize("unsent", [0, 1, 3])
+def test_a_cancel_logs_once_how_many_segments_were_not_transcribed(records, unsent):
+    from pipecat.pipeline.pipeline import Pipeline
+    from pipecat.pipeline.runner import PipelineRunner
+    from pipecat.pipeline.task import PipelineTask
+
+    server = _Server("private words", *["hang"] * 3)
+    events: list = []
+
+    async def _main():
+        async with _serving(server) as url:
+            service = _build(url, events)
+            task = PipelineTask(Pipeline([service]), idle_timeout_secs=None)
+            run = asyncio.create_task(PipelineRunner(handle_sigint=False).run(task))
+            frames, _ = _segments(1 + unsent)
+            await task.queue_frames(frames)
+            await _until(
+                lambda: (
+                    len(server.requests) == 1 + min(unsent, 1)
+                    and len(service._span_queue) == max(unsent - 1, 0)
+                    and events
+                ),
+                "the segments to queue",
+            )
+            await asyncio.sleep(0.1)
+            await task.cancel()
+            await asyncio.wait_for(run, 10)
+            assert _session_of(service).closed
+
+    asyncio.run(_main())
+
+    warnings = _own_warnings(records)
+    assert len(warnings) == (1 if unsent else 0), warnings
+    if unsent:
+        assert re.search(rf"\b{unsent}\b", warnings[0]), warnings
+        assert "private words" not in warnings[0]
+        assert "http" not in warnings[0] and "127.0.0.1" not in warnings[0]
+    # A cancelled request says nothing about Deepgram.
+    assert _kinds(events) == [_READY]
+
+
+# --- one time limit for everything left at Stop -----------------------------
+
+
+@asynccontextmanager
+async def _pipeline(service):
+    from pipecat.pipeline.pipeline import Pipeline
+    from pipecat.pipeline.runner import PipelineRunner
+    from pipecat.pipeline.task import PipelineTask
+    from pipecat.processors.frame_processor import FrameProcessor
+
+    lines: list[TranscriptionFrame] = []
+
+    class _Sink(FrameProcessor):
+        async def process_frame(self, frame, direction):
+            await super().process_frame(frame, direction)
+            if isinstance(frame, TranscriptionFrame):
+                lines.append(frame)
+            await self.push_frame(frame, direction)
+
+    task = PipelineTask(Pipeline([service, _Sink()]), idle_timeout_secs=None)
+    run = asyncio.create_task(PipelineRunner(handle_sigint=False).run(task))
+
+    async def stop() -> float:
+        """Seconds from the EndFrame to the end of the pipeline."""
+        began = time.monotonic()
+        await task.queue_frames([EndFrame()])
+        await asyncio.wait_for(asyncio.shield(run), 20)
+        return time.monotonic() - began
+
+    try:
+        yield task, stop, lines
+    finally:
+        if not run.done():
+            await task.cancel()
+            await asyncio.wait_for(run, 10)
+
+
+def _assert_one_count(records, count):
+    warnings = _own_warnings(records)
+    assert len(warnings) == (1 if count else 0), warnings
+    if count:
+        assert re.search(rf"\b{count}\b", warnings[0]), warnings
+        assert "http" not in warnings[0] and "127.0.0.1" not in warnings[0]
+        assert "one" not in warnings[0].split()
+
+
+def _stop_with_three_queued(monkeypatch, script, drain):
+    """Stop while the first of three segments is in flight."""
+    from onoats.stt import deepgram_stamped
+
+    # Far above ``drain``: a limit per request would show as a slow stop.
+    monkeypatch.setattr(deepgram_stamped, "REQUEST_TIMEOUT_BASE_SEC", 5.0)
+    server = _Server(*script)
+
+    async def _main():
+        async with _serving(server) as url:
+            service = _build(url, [], stop_drain_sec=drain)
+            async with _pipeline(service) as (task, stop, lines):
+                frames, spans = _segments(3)
+                await task.queue_frames(frames)
+                await _until(
+                    lambda: server.requests and len(service._span_queue) == 2,
+                    "the segments to queue",
+                )
+                elapsed = await stop()
+                sent = len(server.requests)
+                assert _session_of(service).closed
+                await service.cleanup()
+                await asyncio.sleep(0.2)
+                assert len(server.requests) == sent
+            return [(f.text, _span(f)) for f in lines], spans, sent, elapsed
+
+    return asyncio.run(_main())
+
+
+def test_a_hanging_server_cannot_hold_the_stop_past_its_one_limit(monkeypatch, records):
+    out, _, sent, elapsed = _stop_with_three_queued(monkeypatch, ["hang"] * 3, 0.5)
+
+    assert not out
+    assert sent == 1
+    assert 0.4 <= elapsed < 3
+    _assert_one_count(records, 3)
+
+
+def test_a_fast_server_answers_everything_queued_at_stop(monkeypatch, records):
+    script = [(0.1, "one"), (0.1, "two"), (0.1, "three")]
+    out, spans, sent, _ = _stop_with_three_queued(monkeypatch, script, 5.0)
+
+    assert out == list(zip(["one", "two", "three"], spans))
+    assert sent == 3
+    _assert_one_count(records, 0)
+
+
+@pytest.mark.parametrize(
+    ("script", "drain"),
+    [
+        ([(0.2, "one"), "hang", "three"], 0.8),
+        # Each answer fits the limit alone; two of them do not.
+        ([(0.4, "one"), (0.6, "two"), "three"], 0.7),
+    ],
+    ids=["second-hangs", "the-limit-is-shared"],
+)
+def test_lines_answered_in_time_are_kept_and_the_rest_counted(
+    monkeypatch, records, script, drain
+):
+    out, spans, sent, elapsed = _stop_with_three_queued(monkeypatch, script, drain)
+
+    assert out == [("one", spans[0])]
+    assert sent == 2
+    assert elapsed < 3
+    _assert_one_count(records, 2)
+
+
+def test_no_drain_time_sends_nothing_more(monkeypatch, records):
+    out, _, sent, elapsed = _stop_with_three_queued(monkeypatch, ["hang"] * 3, 0)
+
+    assert not out
+    assert sent == 1
+    assert elapsed < 2
+    _assert_one_count(records, 3)
+
+
+@pytest.mark.parametrize("left", [0, 2])
+def test_a_request_that_timed_out_before_stop_is_not_counted(
+    monkeypatch, records, left
+):
+    from onoats.stt import deepgram_stamped
+
+    monkeypatch.setattr(deepgram_stamped, "REQUEST_TIMEOUT_BASE_SEC", 0.2)
+    monkeypatch.setattr(deepgram_stamped, "REQUEST_TIMEOUT_PER_AUDIO_SEC", 0.0)
+    server = _Server("hang", "hang", "hang")
+    events: list = []
+
+    async def _main():
+        async with _serving(server) as url:
+            service = _build(url, events, stop_drain_sec=0.3)
+            async with _pipeline(service) as (task, stop, _lines):
+                frames, _ = _segments(1 + left)
+                first = 4  # the frames of the first segment
+                await task.queue_frames(frames[:first])
+                await _until(lambda: events, "the first request to time out")
+                monkeypatch.setattr(deepgram_stamped, "REQUEST_TIMEOUT_BASE_SEC", 5.0)
+                if left:
+                    await task.queue_frames(frames[first:])
+                    await _until(
+                        lambda: (
+                            len(server.requests) == 2
+                            and len(service._span_queue) == left - 1
+                        ),
+                        "the rest to queue",
+                    )
+                await stop()
+
+    asyncio.run(_main())
+
+    _assert_one_count(records, left)
+
+
+def test_the_stop_limit_defaults_to_eight_seconds():
+    parameter = inspect.signature(_cls().__init__).parameters["stop_drain_sec"]
+    assert parameter.default == 8.0
+
+
+@pytest.mark.parametrize("stamp", [False, True], ids=["streaming", "segmented"])
+def test_the_recorders_drain_limit_reaches_only_the_segmented_class(monkeypatch, stamp):
+    from onoats.stt import deepgram_service, deepgram_stamped
+
+    module, name = (
+        (deepgram_stamped, "RecorderDeepgramSegmentedSTTService")
+        if stamp
+        else (deepgram_service, "RecorderDeepgramSTTService")
+    )
+    built: list[dict] = []
+
+    class _Wired(getattr(module, name)):
+        def __init__(self, **kwargs):
+            built.append(dict(kwargs))
+            super().__init__(**kwargs)
+
+    monkeypatch.setattr(module, name, _Wired)
+    monkeypatch.setattr(runtime, "SHUTDOWN_DRAIN_TIMEOUT_SEC", 3.5)
+    monkeypatch.setenv("DEEPGRAM_API_KEY", _KEY)
+    monkeypatch.delenv("STT_SERVICE", raising=False)
+
+    async def _main():
+        result = await runtime._create_stt_service(
+            config=OnoatsConfig(raw={"stt": {"service": "deepgram"}}),
+            stamp_segment_samples=stamp,
+        )
+        await result.service.cleanup()
+
+    asyncio.run(_main())
+
+    (kwargs,) = built
+    assert kwargs.get("stop_drain_sec") == (3.5 if stamp else None)
+
+
+# --- proxy and log masking --------------------------------------------------
+
+
+async def _from_runtime(monkeypatch, **kwargs):
+    for name in ("STT_SERVICE", "STT_MODEL", "STT_LANGUAGE", "STT_WS_LANGUAGE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("DEEPGRAM_API_KEY", _KEY)
+    monkeypatch.setattr(runtime, "_vocabulary_bias", list)
+    result = await runtime._create_stt_service(
+        config=OnoatsConfig(raw={"stt": {"service": "deepgram"}}),
+        stamp_segment_samples=True,
+        **kwargs,
+    )
+    return result.service
+
+
+def test_requests_use_the_proxy_and_a_failure_logs_no_secret(monkeypatch, records):
+    server = _Server(500, "through")
+    password = "PROXYSECRET"
+
+    async def _main():
+        async with _serving(server) as url:
+            proxy = url.replace("http://", f"http://user:{password}@")
+            monkeypatch.setenv("http_proxy", proxy)
+            server.echo = f"Token {_KEY} via {proxy} {_KEY}"
+            service = await _from_runtime(monkeypatch)
+            service._base_url = "http://deepgram.invalid"
+            frames, _ = _segments(2, gap=0.4)
+            out, errors = await _run(service, frames)
+            return out, errors
+
+    out, errors = asyncio.run(_main())
+
+    assert [f.text for f in out] == ["through"]
+    assert len(errors) == 1
+    assert server.requests[0]["url"].startswith("http://deepgram.invalid/v1/listen")
+    assert "Proxy-Authorization" in server.requests[0]["headers"]
+    text = "".join(
+        f"{r['message']} {r['extra']} {r['exception'] or ''}" for r in records
+    )
+    assert "refused" in text
+    assert _KEY not in text
+    assert password not in text
+
+
+# --- what the user is told --------------------------------------------------
+
+_EVENTS = [_READY, _DOWN, _NO_CREDIT, _FAILED]
+
+
+def _text(kind):
+    return None if kind == _READY else runtime._DEEPGRAM_SEGMENT_WARNINGS[kind]
+
+
+def test_the_segment_warnings_are_distinct_and_survive_the_status_grammar():
+    warnings = runtime._DEEPGRAM_SEGMENT_WARNINGS
+    assert set(warnings) == {_DOWN, _NO_CREDIT, _FAILED}
+    assert len(set(warnings.values())) == 3
+    assert not set(warnings.values()) & set(runtime._DEEPGRAM_WARNINGS.values())
+    for message in warnings.values():
+        entry = status.format_warning_branch("stt-system", message)
+        assert status.parse_warning_branches(entry) == {"stt-system": message}
+
+
+@pytest.mark.parametrize(
+    "sequence",
+    list(itertools.product(_EVENTS, repeat=3)),
+    ids=lambda s: "-".join((r or st).value for st, r in s),
+)
+def test_the_warning_is_written_and_shown_only_on_a_change(
+    monkeypatch, tmp_path, sequence
+):
+    from onoats.stt import deepgram_stamped
+
+    wired: dict = {}
+
+    class _Wired(_cls()):
+        def __init__(self, *, on_connection_event, **kwargs):
+            wired["send"] = on_connection_event
+            super().__init__(on_connection_event=on_connection_event, **kwargs)
+
+    monkeypatch.setattr(deepgram_stamped, "RecorderDeepgramSegmentedSTTService", _Wired)
+    written: list = []
+    real = status.set_warning_branch
+
+    def _record(data_dir, branch, message):
+        written.append((branch, message))
+        return real(data_dir, branch, message)
+
+    monkeypatch.setattr(status, "set_warning_branch", _record)
+    status.write_running(
+        tmp_path, pid=os.getpid(), audio_source="socket", stt_label="deepgram"
+    )
+    shown: list = []
+
+    async def _main():
+        service = await _from_runtime(
+            monkeypatch,
+            data_dir=tmp_path,
+            branch_instance="system",
+            on_ready=lambda: shown.append("ready"),
+            on_recovering=lambda: shown.append("recovering"),
+            on_failed=lambda detail: shown.append(detail),
+        )
+        for state, reason in sequence:
+            wired["send"](SttConnectionEvent(state, "server text", reason))
+        await service.cleanup()
+
+    asyncio.run(_main())
+
+    changes = [kind for kind, _ in itertools.groupby(sequence)]
+    assert written == [("stt-system", _text(kind)) for kind in changes]
+    assert shown == [
+        _text(kind) if kind == _FAILED else kind[0].value for kind in changes
+    ]
+    record = status.read_status(tmp_path)
+    last = _text(sequence[-1])
+    assert status.parse_warning_branches(record.warning).get("stt-system") == last
+
+
+def test_the_streaming_class_still_passes_on_every_event(monkeypatch):
+    from onoats.stt import deepgram_service
+
+    wired: dict = {}
+
+    class _Wired(deepgram_service.RecorderDeepgramSTTService):
+        def __init__(self, *, on_connection_event, **kwargs):
+            wired["send"] = on_connection_event
+            super().__init__(on_connection_event=on_connection_event, **kwargs)
+
+    monkeypatch.setattr(deepgram_service, "RecorderDeepgramSTTService", _Wired)
+    monkeypatch.setenv("DEEPGRAM_API_KEY", _KEY)
+    monkeypatch.delenv("STT_SERVICE", raising=False)
+    shown: list[str] = []
+
+    async def _main():
+        await runtime._create_stt_service(
+            config=OnoatsConfig(raw={"stt": {"service": "deepgram"}}),
+            on_recovering=lambda: shown.append("recovering"),
+        )
+        for _ in range(2):
+            wired["send"](SttConnectionEvent(SttConnectionState.RECOVERING))
+
+    asyncio.run(_main())
+
+    assert shown == ["recovering", "recovering"]
+
+
+@pytest.mark.parametrize("then", ["a line", ""], ids=["line", "no-speech"])
+@pytest.mark.parametrize(("failure", "kind"), [(402, _NO_CREDIT), (503, _DOWN)])
+def test_the_next_answered_segment_clears_the_warning(
+    monkeypatch, tmp_path, failure, kind, then
+):
+    server = _Server(failure, then)
+    written: list = []
+    real = status.set_warning_branch
+
+    def _record(data_dir, branch, message):
+        written.append(message)
+        return real(data_dir, branch, message)
+
+    monkeypatch.setattr(status, "set_warning_branch", _record)
+    status.write_running(
+        tmp_path, pid=os.getpid(), audio_source="socket", stt_label="deepgram"
+    )
+
+    async def _main():
+        async with _serving(server) as url:
+            service = await _from_runtime(
+                monkeypatch, data_dir=tmp_path, branch_instance="system"
+            )
+            service._base_url = url
+            frames, _ = _segments(2, gap=0.4)
+            await _run(service, frames)
+
+    asyncio.run(_main())
+
+    assert written == [_text(kind), None]
+
+
+# --- weight -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("module", "forbidden"),
+    [
+        (
+            _MODULE,
+            [
+                "mlx",
+                "mlx_audio",
+                "mlx_whisper",
+                "faster_whisper",
+                "pipecat.services.whisper",
+                "onoats.stt.websocket_stt_service",
+                "onoats.stt.whisper_service",
+                "onoats.runtime",
+            ],
+        ),
+        (
+            "onoats.stt.decode_reports",
+            [
+                "pipecat.services.deepgram",
+                "pipecat.services.stt_service",
+                "pipecat.services.whisper",
+                "onoats.stt.whisper_service",
+                "onoats.stt.websocket_stt_service",
+                "onoats.stt.segment_spans",
+                "onoats.runtime",
+                "onoats.config",
+            ],
+        ),
+    ],
+)
+def test_the_new_modules_import_clean(module, forbidden):
+    code = f"""
+import sys
+import {module}
+bad = [m for m in sys.modules
+       if any(m == f or m.startswith(f + ".") for f in {forbidden!r})]
+assert not bad, bad
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr

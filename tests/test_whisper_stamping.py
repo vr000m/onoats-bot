@@ -323,6 +323,8 @@ def test_the_resolver_picks_one_class_per_service(
     mlx, monkeypatch, service, apple, expected, stamp
 ):
     monkeypatch.setattr(runtime, "_mlx_available", lambda: apple)
+    if service == "deepgram" and stamp:
+        expected = "RecorderDeepgramSegmentedSTTService"
     cls = runtime._stt_service_class(service, stamp_segment_samples=stamp)
     assert cls.__name__ == expected
 

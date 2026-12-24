@@ -227,6 +227,21 @@ def test_warnings_go_to_this_runs_record_only(
         assert _on_disk() == left[0]
 
 
+def test_deepgram_with_diarization_on_still_streams(monkeypatch, data_dir):
+    """bot-single has no them arm, so no segment class and no segment warnings."""
+    wired = _fake_service(monkeypatch, "deepgram")
+    monkeypatch.setenv("ONOATS_DIARIZATION", "1")
+    monkeypatch.setitem(sys.modules, "onoats.stt.deepgram_stamped", None)
+
+    async def _script():
+        wired["on_connection_event"](_DOWN)
+        text = runtime._DEEPGRAM_WARNINGS[(SttConnectionState.RECOVERING, None)]
+        assert _stt_warning(data_dir) == {"stt": text}
+
+    _run(monkeypatch, _script)
+    assert "stamp_segment_samples" not in wired
+
+
 def test_a_restart_during_the_preflight_shows_until_the_first_transcript(
     monkeypatch, data_dir
 ):
