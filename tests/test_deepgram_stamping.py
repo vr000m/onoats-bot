@@ -112,6 +112,7 @@ class _Server:
                 "query": list(request.query.items()),
                 "headers": dict(request.headers),
                 "url": str(request.url),
+                "peer": request.transport.get_extra_info("peername"),
             }
         )
         item = self.script.pop(0) if self.script else "extra"
@@ -599,6 +600,21 @@ def test_a_longer_segment_gets_a_longer_limit(monkeypatch):
 
 
 # --- shutdown ---------------------------------------------------------------
+
+
+def test_each_request_opens_its_own_connection():
+    """Deepgram closes a connection after 5 s idle. A request sent on one that is
+    closing is dropped, or hangs to its time limit and the line is lost."""
+
+    async def scenario():
+        server = _Server("one", "two", "three")
+        async with _serving(server) as url:
+            frames, _ = _segments(3, gap=0.1)
+            lines, _ = await _run(_build(url, []), frames)
+        assert [f.text for f in lines] == ["one", "two", "three"]
+        assert len({r["peer"] for r in server.requests}) == 3
+
+    asyncio.run(scenario())
 
 
 def test_queued_segments_are_transcribed_before_the_session_closes():

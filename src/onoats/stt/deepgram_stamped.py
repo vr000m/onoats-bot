@@ -47,8 +47,12 @@ class RecorderDeepgramSegmentedSTTService(
         # trust_env: use the proxy in https_proxy, as the streaming connection does.
         # (That one also reads wss_proxy, which has no meaning for these requests.)
         # No total timeout: each segment has its own limit.
+        # A new connection for each: Deepgram closes one after 5 s idle, about the
+        # length of a sentence, and a request sent as it closes can hang to its limit.
         session = aiohttp.ClientSession(
-            trust_env=True, timeout=aiohttp.ClientTimeout(total=None)
+            connector=aiohttp.TCPConnector(force_close=True),
+            trust_env=True,
+            timeout=aiohttp.ClientTimeout(total=None),
         )
         super().__init__(aiohttp_session=session, **kwargs)
         self._http_session = session
