@@ -56,13 +56,24 @@ class _OnlySocksProxy(ConnectionError):
     """No proxy but a SOCKS one is set, so the request must not be sent."""
 
 
+class _InvalidProxy(ConnectionError):
+    """The proxy that is set has no usable address, so the request must not be sent."""
+
+
 def _env_proxy(url: str) -> str | None:
     """The proxy the environment, or macOS, sets for ``url``, or None.
 
     The order is that of the live stream's lookup (``websockets``' ``get_proxy``),
     with two differences. aiohttp cannot use a SOCKS proxy, so an HTTP one goes
     before it. ``all_proxy`` comes last, because these requests must never bypass a
-    proxy that is set. Raises :class:`_OnlySocksProxy` if only SOCKS is left.
+    proxy that is set.
+
+    The one rule for a usable proxy, for the check before recording and for every
+    request: ``http://`` or ``https://`` with a host name. aiohttp has no such rule.
+    It takes ``http://`` for no proxy, and sends the password unencrypted to a proxy
+    whose scheme it does not know. Raises :class:`_InvalidProxy` if the first proxy
+    that is not SOCKS breaks the rule, without a look at the next one, and
+    :class:`_OnlySocksProxy` if only SOCKS is set.
     """
     parts = urlsplit(url)
     port = parts.port or (443 if parts.scheme == "https" else 80)
@@ -72,43 +83,34 @@ def _env_proxy(url: str) -> str | None:
     if any(urllib.request.proxy_bypass(host) for host in hosts):
         return None
     proxies = urllib.request.getproxies()
-    found = [
+    socks = False
+    for key in ("wss", "socks", parts.scheme, "all"):
+        if key not in proxies:
+            continue
+        proxy = proxies[key]
         # macOS gives its SOCKS proxy as an http:// address.
-        (
-            key == "socks" or bool(re.match(r"socks\w*://", proxies[key], re.I)),
-            proxies[key],
-        )
-        for key in ("wss", "socks", parts.scheme, "all")
-        if key in proxies
-    ]
-    if not found:
-        return None
-    socks, proxy = found[0]
-    if not socks:
-        return proxy
-    for socks, proxy in found:
-        if not socks and re.match(r"https?://", proxy, re.I):
+        if key == "socks" or re.match(r"socks\w*://", proxy, re.I):
+            socks = True
+            continue
+        try:
+            # aiohttp's parser: urlsplit reads some addresses differently.
+            parsed = URL(proxy)
+            usable = parsed.scheme in ("http", "https") and bool(parsed.host)
+        except ValueError:
+            usable = False
+        if usable:
             return proxy
-    raise _OnlySocksProxy(
-        "the audio was not sent, because the only proxy set is a SOCKS proxy, which "
-        "diarization with Deepgram does not support"
-    )
-
-
-def _has_host(proxy: str) -> bool:
-    try:
-        return bool(URL(proxy).host)
-    except ValueError:
-        return False
-
-
-def only_socks_proxy() -> bool:
-    """Whether no request could be sent, for the check before recording."""
-    try:
-        _env_proxy(API_URL)
-    except _OnlySocksProxy:
-        return True
-    return False
+        # Not in the except: yarl's error can quote a part of the password.
+        raise _InvalidProxy(
+            "the audio was not sent, because the proxy that is set is not an http:// "
+            "or https:// address with a host name"
+        )
+    if socks:
+        raise _OnlySocksProxy(
+            "the audio was not sent, because the only proxy set is a SOCKS proxy, "
+            "which diarization with Deepgram does not support"
+        )
+    return None
 
 
 def _proxy_failure(exc: Exception) -> str | None:
@@ -119,8 +121,6 @@ def _proxy_failure(exc: Exception) -> str | None:
     a proxy's HTTP status, pipecat would take a 403 for a refused key and drop every
     later segment.
     """
-    if isinstance(exc, aiohttp.InvalidURL):
-        return "the HTTP proxy address is not a valid URL"
     if isinstance(exc, aiohttp.ClientHttpProxyError):
         return f"the HTTP proxy refused the connection (HTTP {exc.status})"
     if isinstance(exc, aiohttp.ClientResponseError):
@@ -181,10 +181,6 @@ class _EnvProxySession:
         # Looked up each time: the network can change during a recording.
         proxy = _env_proxy(url)
         self.proxied = proxy is not None
-        if self.proxied and not _has_host(proxy):
-            # aiohttp takes some of these, "http://" and " " among them, for no proxy
-            # at all and connects directly.
-            raise aiohttp.InvalidURL("")
         # A 307 or 308 would send the audio on to whatever host it names.
         kwargs.update(proxy=proxy, allow_redirects=False)
         return self._session.request(method, url, **kwargs)

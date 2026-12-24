@@ -1273,9 +1273,13 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   the live stream does not read. An HTTP proxy goes before a SOCKS one, which aiohttp
   cannot use. With only SOCKS left, Start is refused, and during a recording the
   request is not sent and the line is lost. Only `no_proxy` or a macOS exception means
-  direct. A chosen proxy without a host (`http://`, a blank) fails its request in
-  `_EnvProxySession.request`, because aiohttp would take it for no proxy. It is not
-  skipped for the next one; the live stream does not skip it either. onoats allows `websockets` versions that keep `get_proxy` elsewhere or lack
+  direct. The first proxy that is not SOCKS must be `http://` or `https://` with a
+  host name, as yarl (aiohttp's own parser) reads it. Any other value is refused the
+  same way, with fixed text that never holds the value, and the next proxy is not
+  tried; the live stream does not try it either. The rule is only in `_env_proxy`; do
+  not add a second check beside it. aiohttp has none: it takes `http://` for no proxy
+  and goes direct, and it sends the password unencrypted to a proxy with a scheme it
+  does not know, such as `htttps://`. onoats allows `websockets` versions that keep `get_proxy` elsewhere or lack
   it, so a test compares the two lookups instead of one calling the other. Do not use
   aiohttp's `trust_env`, which also reads `~/.netrc` (an entry there fails every
   request) and ignores an `https://` proxy.
@@ -1355,7 +1359,8 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   service.** `runtime._preflight_diarization` runs right after
   `_acquire_instance_lock` in `onoats bot` (supervisor and `run_onoats_dual`),
   only when the flag is on. It checks pipecat's segment order, imports the chosen
-  service's class (`_stt_service_class`) and checks that class, then does
+  service's class (`_stt_service_class`) and checks that class, for Deepgram also
+  that the proxy can be used (`_env_proxy`), then does
   `find_spec` for the extra plus a local HF-cache probe
   (`diarization_model.weights_cached`). It never imports `mlx_audio`, loads a
   model or uses the network. The Whisper import runs through

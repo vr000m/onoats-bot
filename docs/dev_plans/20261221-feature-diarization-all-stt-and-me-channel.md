@@ -458,6 +458,9 @@ Context lifecycle:
   | 0.5 s | 0 | 0 |
 
   - The longest sound of another speaker in these calls was 0.49 s, so 0.5 s acts like no check at all. Real calls are not measured.
+- 2026-12-24 From the review gauntlet, round 6: one rule for a usable proxy (owner decision). For diarized Deepgram a proxy must be `http://` or `https://` with a host name. `_env_proxy` decides, for the check before recording and for every request. It replaces the separate host check from round 5, which only the requests had.
+  - Before, `proxy.corp:3128` passed the check, and then every line from the other side was lost with a warning that did not name the proxy. `htttps://user:password@proxy` sent the password to that proxy unencrypted, because aiohttp uses plain HTTP for a scheme it does not know.
+  - A refused address is not skipped for the next proxy, also when a SOCKS proxy comes first. With SOCKS first, a bad address second and a good one third, onoats used the third before; now it refuses.
 
 ## Promoted Decisions
 

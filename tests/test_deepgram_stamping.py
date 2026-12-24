@@ -1336,8 +1336,6 @@ def test_an_https_proxy_is_used_and_not_passed_by(monkeypatch):
         ({"https_proxy": "http://p:1"}, "http://p:1"),
         ({"http_proxy": "http://p:1"}, None),
         ({"wss_proxy": "http://p:1", "https_proxy": "http://p:2"}, "http://p:1"),
-        # Its scheme is missing: the request fails, and is not sent another way.
-        ({"wss_proxy": "p:1", "https_proxy": "http://p:2"}, "p:1"),
         ({"https_proxy": "http://p:1", "no_proxy": "deepgram.com"}, None),
         ({"https_proxy": "http://p:1", "no_proxy": "api.deepgram.com:443"}, None),
         ({"https_proxy": "http://p:1", "no_proxy": "example.com"}, "http://p:1"),
@@ -1554,6 +1552,7 @@ _BAD_PROXIES = {
     "socks": "socks5://alice:{pw}@127.0.0.1:{junk}",
     "socks-hangs-up": "socks5h://alice:{pw}@127.0.0.1:{close}",
     "unknown-scheme": "ftp://alice:{pw}@127.0.0.1:{close}",
+    "mistyped-scheme": "htttps://alice:{pw}@127.0.0.1:{close}",
     "port-not-a-number": "http://alice:{pw}@127.0.0.1:port",
     "port-too-large": "http://alice:{pw}@127.0.0.1:99999",
     "no-host": "http://alice:{pw}@",
@@ -1640,34 +1639,77 @@ def test_an_unusable_proxy_loses_the_line_and_shows_no_password(
         assert "alice" not in text
 
 
-_FIXED = "the HTTP proxy address is not a valid URL"
-# A value, and whether it names a proxy. {proxy} is a proxy that notes who connects.
+_NOT_SENT = (
+    "the audio was not sent, because the proxy that is set is not an http:// or "
+    "https:// address with a host name"
+)
+_NO_START = (
+    "diarization is enabled but the proxy that is set has no valid address. It must "
+    "begin with http:// or https:// and name a host. Correct it in wss_proxy, "
+    "https_proxy or all_proxy, or in the macOS proxy settings, or disable "
+    "ONOATS_DIARIZATION / [stt].diarization."
+)
+_LOGIN = "alice:PROXYSECRET@"
+# A value, and what it is. {at} is a listener that notes who connects.
 _PROXY_VALUES = {
     "unset": (None, None),
-    "valid": ("http://{proxy}", True),
-    "valid-https": ("https://{proxy}", True),
-    "blank": (" ", False),
-    "only-a-scheme": ("http://", False),
-    "only-a-fragment": ("#", False),
-    "only-a-path": ("http:///", False),
-    "only-a-port": ("http://:1", False),
-    "no-scheme": ("h:1", False),
+    "empty": ("", None),
+    "http": ("http://{at}", "usable"),
+    "http-upper-case": ("HTTP://{at}", "usable"),
+    "http-login": (f"http://{_LOGIN}{{at}}", "usable"),
+    "https": ("https://{at}", "usable"),
+    "https-upper-case": (f"HTTPS://{_LOGIN}{{at}}", "usable"),
+    "socks": ("socks5://{at}", "socks"),
+    "socks-upper-case": (f"SOCKS5H://{_LOGIN}{{at}}", "socks"),
+    "no-scheme": ("h:3128", "bad"),
+    "no-scheme-address": ("{at}", "bad"),
+    "no-scheme-login": (f"{_LOGIN}{{at}}", "bad"),
+    "two-slashes": (f"//{_LOGIN}{{at}}", "bad"),
+    "mistyped-scheme": (f"htttps://{_LOGIN}{{at}}", "bad"),
+    "other-scheme": (f"ftp://{_LOGIN}{{at}}", "bad"),
+    "only-a-scheme": ("http://", "bad"),
+    "only-a-path": ("http:///", "bad"),
+    "only-a-port": ("http://:8080", "bad"),
+    "only-a-login": (f"http://{_LOGIN}", "bad"),
+    "blank": (" ", "bad"),
+    "only-a-fragment": ("#", "bad"),
+    "port-out-of-range": (f"http://{_LOGIN}127.0.0.1:99999", "bad"),
+    "open-bracket": (f"http://{_LOGIN}[::1", "bad"),
+}
+_SECOND = {
+    "none": (None, None),
+    "usable": ("http://{at}", "usable"),
+    "socks": ("socks5h://{at}", "socks"),
 }
 
 
-@pytest.mark.parametrize("excepted", [False, True], ids=["used", "excepted"])
-@pytest.mark.parametrize("other", [False, True], ids=["alone", "another-is-set"])
-@pytest.mark.parametrize("source", ["variable", "macos"])
+@pytest.mark.parametrize("place", ["wss", "https", "all", "macos"])
 @pytest.mark.parametrize("value", _PROXY_VALUES)
-def test_a_proxy_setting_without_a_host_is_not_no_proxy(
-    monkeypatch, value, source, other, excepted
-):
-    """aiohttp connects directly if the proxy's URL is empty, as for ``http://``."""
+def test_one_rule_says_which_proxy_is_usable(monkeypatch, records, value, place):
+    """The check before recording and each request agree, and nothing is sent to, or
+    around, a proxy that is refused: value x place x second proxy and its place x
+    exception."""
     import urllib.request
 
-    setting, is_valid = _PROXY_VALUES[value]
+    import aiohttp
+    from pipecat.utils.errors import classify_http_exception
+
+    from onoats.stt.deepgram_stamped import _EnvProxySession
+
+    for name in ("_diarization_extra_installed", "_diarization_weights_cached"):
+        monkeypatch.setattr(runtime, name, lambda *a: True)
+    # Compared per class elsewhere, and slow for this many cells.
+    monkeypatch.setattr(
+        "onoats.stt.diarization_timeline.segmented_stt_orders_spans", lambda *a: True
+    )
+    monkeypatch.delenv("STT_SERVICE", raising=False)
+    cfg = OnoatsConfig(raw={"stt": {"service": "deepgram", "diarization": True}})
+    macos = place == "macos"
+    first = "https" if macos else place
+    others = {"https", "socks"} if macos else {"wss", "socks", "https", "all"}
+    seconds = [("none", "all")]
+    seconds += itertools.product(("usable", "socks"), sorted(others - {first}))
     reached: set[str] = set()
-    events: list = []
 
     def _note(who):
         async def _handler(reader, writer):
@@ -1676,53 +1718,90 @@ def test_a_proxy_setting_without_a_host_is_not_no_proxy(
 
         return _handler
 
+    def _set(found, excepted):
+        if macos:
+            monkeypatch.setattr(
+                urllib.request, "getproxies", lambda: {k: v for k, v in found if v}
+            )
+            monkeypatch.setattr(urllib.request, "proxy_bypass", lambda host: excepted)
+            return
+        for name in ("wss", "socks", "https", "all"):
+            monkeypatch.delenv(f"{name}_proxy", raising=False)
+        for name, text in found:
+            if text is not None:
+                monkeypatch.setenv(f"{name}_proxy", text)
+        # Never unset, so the settings of this Mac are not read.
+        covered = "127.0.0.1,deepgram.com" if excepted else "example.com"
+        monkeypatch.setenv("no_proxy", covered)
+
     async def _main():
         servers = {
             who: await asyncio.start_server(_note(who), "127.0.0.1", 0)
-            for who in ("deepgram", "proxy", "other")
+            for who in ("deepgram", "first", "second")
         }
         at = {
             who: "127.0.0.1:%d" % server.sockets[0].getsockname()[1]
             for who, server in servers.items()
         }
-        # macOS has no setting that comes after its HTTPS proxy, but its SOCKS proxy
-        # comes before.
-        names = ("wss", "https") if source == "variable" else ("https", "socks")
-        found = {}
-        if setting is not None:
-            found[names[0]] = setting.format(**at)
-        if other:
-            found[names[1]] = f"http://{at['other']}"
-        if source == "variable":
-            for name, proxy in found.items():
-                monkeypatch.setenv(f"{name}_proxy", proxy)
-            monkeypatch.setenv("no_proxy", "127.0.0.1" if excepted else "example.com")
-        else:
-            monkeypatch.setattr(urllib.request, "getproxies", lambda: found)
-            monkeypatch.setattr(urllib.request, "proxy_bypass", lambda host: excepted)
-        service = _build(f"https://{at['deepgram']}", events)
-        frames, _ = _segments(1)
-        _, errors = await _run(service, frames)
+        async with aiohttp.ClientSession() as inner:
+            session = _EnvProxySession(inner)
+            for (second, key), excepted in itertools.product(seconds, (False, True)):
+                cell = (second, key, excepted)
+                found = {first: ("first", *_PROXY_VALUES[value])}
+                if second != "none":
+                    found[key] = ("second", *_SECOND[second])
+                texts = [
+                    (k, text and text.format(at=at[who]))
+                    for k, (who, text, _) in found.items()
+                ]
+                _set(texts, excepted)
+
+                # The rule, from what each value is and not from its text.
+                kinds = {
+                    k: (who, "socks" if k == "socks" else kind)
+                    for k, (who, _, kind) in found.items()
+                    if kind
+                }
+                order = [kinds[k] for k in ("wss", "https", "all") if k in kinds]
+                who, kind = next((c for c in order if c[1] != "socks"), (None, None))
+                if excepted or not kinds:
+                    expected = "deepgram"
+                elif kind == "usable":
+                    expected = who
+                else:
+                    expected = kind or "socks"
+
+                refusal = None
+                try:
+                    await runtime._preflight_diarization(cfg)
+                except runtime.DiarizationPreflightError as exc:
+                    refusal = str(exc)
+                reached.clear()
+                # No listener answers, so every request ends in an error.
+                with pytest.raises((aiohttp.ClientError, OSError)) as ei:
+                    async with session.post(f"https://{at['deepgram']}/", data=b"a"):
+                        pass
+                text = str(ei.value)
+                if expected == "bad":
+                    assert refusal == _NO_START, cell
+                    assert (text, reached) == (_NOT_SENT, set()), cell
+                elif expected == "socks":
+                    assert "only proxy set is a SOCKS" in refusal, cell
+                    assert "only proxy set is a SOCKS" in text, cell
+                    assert not reached, cell
+                else:
+                    assert (refusal, reached) == (None, {expected}), cell
+                if refusal is not None:
+                    assert not classify_http_exception(ei.value).is_permanent
+                    assert len(_chain(ei.value)) == 1, cell
         for server in servers.values():
             server.close()
-        return errors
 
-    [error] = asyncio.run(_main())
+    asyncio.run(_main())
 
-    assert _kinds(events) == [_DOWN]
-    if excepted or (setting is None and not other):
-        assert reached == {"deepgram"}
-    elif is_valid:
-        assert reached == {"proxy"}
-    elif setting is None and source == "variable":
-        assert reached == {"other"}
-    else:
-        assert not reached
-        only_socks = other and source == "macos" and not str(setting).startswith("http")
-        text = str(error.exception)
-        assert error.error.endswith(text)
-        # Fixed text, so without the value.
-        assert ("only proxy set is a SOCKS" in text) if only_socks else text == _FIXED
+    for r in records:
+        text = f"{r['message']} {r['extra']} {r['exception'] or ''}"
+        assert "PROXYSECRET" not in text and "alice" not in text
 
 
 def _only_loopback(real):

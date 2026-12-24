@@ -252,6 +252,12 @@ each spoken segment instead of a live stream. The **me** side still streams.
     read.
   - macOS gets its proxy from an automatic configuration (a PAC file or
     auto-discovery).
+- The address of an HTTP proxy must begin with `http://` or `https://` and name a
+  host, for example `http://proxy.example.com:3128`. With a wrong address, such as
+  `proxy.example.com:3128`, `onoats bot` refuses to start and says how to fix it. If
+  the address becomes wrong during a recording, the lines said meanwhile are lost,
+  with a warning. These requests are never sent to a wrong address, and the next
+  proxy is not tried.
 - They cannot use a SOCKS proxy. If an HTTP proxy is set as well, they use that
   one. If SOCKS is the only kind set, `onoats bot` refuses to start and says so:
   set an HTTP proxy in `https_proxy` or turn diarization off. If the network

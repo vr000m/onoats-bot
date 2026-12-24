@@ -2977,10 +2977,25 @@ async def _preflight_diarization(cfg) -> None:
             "or disable ONOATS_DIARIZATION / [stt].diarization."
         )
     if service == "deepgram":
-        from onoats.stt.deepgram_stamped import only_socks_proxy
+        from onoats.stt.deepgram_stamped import (
+            API_URL,
+            _env_proxy,
+            _InvalidProxy,
+            _OnlySocksProxy,
+        )
 
-        # In a thread: an exception set in macOS can need a host name lookup.
-        if await run_in_own_thread(only_socks_proxy):
+        try:
+            # In a thread: an exception set in macOS can need a host name lookup.
+            await run_in_own_thread(_env_proxy, API_URL)
+        except _InvalidProxy:
+            _fail(
+                "diarization is enabled but the proxy that is set has no valid "
+                "address. It must begin with http:// or https:// and name a host. "
+                "Correct it in wss_proxy, https_proxy or all_proxy, or in the "
+                "macOS proxy settings, or disable ONOATS_DIARIZATION / "
+                "[stt].diarization."
+            )
+        except _OnlySocksProxy:
             _fail(
                 "diarization is enabled but the only proxy set is a SOCKS proxy, "
                 "which diarization with Deepgram does not support. Set an HTTP "
