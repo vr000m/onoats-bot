@@ -134,7 +134,7 @@ This plan merges before the 1.9.0 plan's Phase 2 starts, so the installer work b
 - The adapter in `runtime` writes the status file only when the case changes. A transcribed line, or a segment with no speech in it, clears the warning.
 - `dual` derives `diarization_on` before it sets the panel's first STT state, and asks `_initial_stt_state` once per arm. The stamped Deepgram arm sends nothing until the first segment, so it gets `unknown`; `starting` would promise an event that may never come.
 - The stamped class creates its `aiohttp.ClientSession` with `trust_env=True`, so it uses the same proxy settings as the streaming connection. It closes the session only after `super().stop()` has drained queued segments, in a `finally`; `cancel()` and `cleanup()` close it too, and closing twice is harmless.
-- One time limit covers a segment's whole request, pipecat's one re-send included: 10 s plus a quarter of the segment's length. That allows a 6-minute segment (11.5 MB) on an uplink of about 1 Mbit/s. A request over the limit is the first case above, and the next segment goes on. At Stop the recorder's drain limit (`SHUTDOWN_DRAIN_TIMEOUT_SEC`, 8 s) stays the bound: when it ends, the recorder cancels, the session closes, and the class logs how many segments were not transcribed.
+- One time limit covers a segment's whole request, pipecat's one re-send included: 10 s plus a quarter of the segment's length. That allows a 6-minute segment (11.5 MB) on an uplink of about 1 Mbit/s. A request over the limit is the first case above, and the next segment goes on. At Stop the class gives all unanswered requests together one limit, `SHUTDOWN_DRAIN_TIMEOUT_SEC` (8 s): when it ends, nothing more is sent, the session closes, and the class logs how many segments were not transcribed. The recorder's own cancel cannot do this, because it waits behind the unfinished stop. Each request opens its own connection, because Deepgram closes an idle one after 5 s.
 - Shutdown tests: a segment queued at stop is transcribed before the session closes; the session also closes when the parent stop raises, when the drain is cancelled, on `cancel()`, and through `cleanup()` alone; a second close does nothing; a stuck request times out and the next segment is transcribed with its own span.
 - Other tests: both arms get the right class with the flag on and off; construction with a model, language and vocabulary for both classes; `diarize` is off; the key, and a proxy password, stay masked in the log when a request fails; a request goes through a configured proxy; each of the three cases gives its text, and only the first two clear by themselves; `_initial_stt_state` differs per arm; the no-yield, `ErrorFrame` and raise cases from Phase 2; `onoats.stt.deepgram_stamped` imports clean.
 - Preflight accepts Deepgram only when the resolved class is the stamped segmented one.
@@ -267,6 +267,18 @@ Context lifecycle:
   | 30 minutes | 331 / 352 | 0 | 352 of 352 | 0.42x | 0 |
 
   No crash, no degrade and no queue drop. In the long run 2 of 1827 windows were over 0.8x, not next to each other; one took 4.4 s, 21 minutes in, cause unknown, and no line or label was lost. "Missing" compares the sentence numbers in order. The script and the audio stay local, not committed.
+- 2026-12-23 Phase 3 live gate, Deepgram: **passed** after one fix. The real recorder (pipecat 1.19.0, nova-3-general, the M4 Max), the same stand-in capturer and synthetic voices, diarization on.
+
+  | Run | Lines `me` / `them` | Missing `them` | `them` labelled right | Exit |
+  |-----|--------------------|----------------|-----------------------|------|
+  | 40 s | 13 / 7 | 0 | 7 of 7 | 0 |
+  | Stop with one request unanswered and one segment queued | 7 / 5 | 0 | 5 of 5 | 0 |
+  | 10 minutes, before the fix `8403e9e` | 219 / 115 | **2** | 115 of 115 | 0 |
+  | 2 sessions of 5 minutes, after the fix | 218 / 116 | 0 | 116 of 116 | 0 each |
+  | 45 s through a proxy that never answers, then Stop | 0 / 0 | all, as expected | none | 0; Stop took 8 s and logged 5 lines cut off |
+
+  Every request had a span, and its audio was 1.5 s longer than the span (pipecat's 1.0 s before and 0.5 s after), less for the first one. `me` has more lines because the streaming service splits a sentence. The API key was in no log. After the fix the answer took 0.4-0.6 s in the median and 0.9 s at worst.
+- 2026-12-23 Phase 3 tests: the full suite passed at `ae713b3` (13,548 passed, 0 failed), apart from two wording changes made after it; the phase's Deepgram test files passed again after those and after the fix.
 - 2026-12-23 Phase 2 tests: the full suite passed with 0 failures before two small review fixes; the phase's test files passed again after them. The real-model Whisper case in `tests/test_diarization_integration.py` passed on the same two-voice audio.
 
 ### Edge Cases to Test
@@ -290,7 +302,7 @@ Context lifecycle:
 - `AGENTS.md`, `CHANGELOG.md`, `README.md`, `docs/configuration.md` and the decision record match the code.
 - Full local suite, `ruff format` and `ruff check` clean; code reviewed.
 
-<!-- reviewed: 2026-12-23 @ f140cbd9fbdff66e05962dd658b812be7b290e26 -->
+<!-- reviewed: 2026-12-23 @ 81897fec4b5ddc718befd0af89bcce312756eaa4 -->
 
 <!-- /review-plan writes the marker line above. Everything below is the workspace: edits here do NOT invalidate the marker. -->
 
@@ -299,11 +311,23 @@ Context lifecycle:
 - [ ] Research (by hand): everything but the word-timestamp matrix is recorded
 - [x] Phase 1: Extract segment-span stamping into a leaf mixin
 - [x] Phase 2: Whisper stamping and a service-aware preflight
-- [ ] Phase 3: Deepgram stamping
+- [x] Phase 3: Deepgram stamping
 - [ ] Phase 4: Docs, drift watch and close
 
 ## Findings
 
+- 2026-12-23 Phase 3 done in `ae713b3` and `8403e9e`. The text above the marker changed in two places, so it was re-hashed: the gate record, and the sentence on Stop and connections in Phase 3, which now says what the code does.
+- 2026-12-23 Deepgram closes an idle connection after 5 s, about the length of a sentence. A request sent as it closes is dropped, or never answered. Synthetic speech, 25-35 requests side by side for about a minute; "hung" is no answer in 8 s:
+
+  | Audio | Gap | Reused: sent / dropped / hung | New: sent / failed |
+  |-------|-----|-------------------------------|--------------------|
+  | 2 s | 4.60-5.40 s | 369 / 20 / 0 | 369 / 0 |
+  | 2 s | 4.88-5.02 s | 342 / 49 / 0 | 332 / 0 |
+  | 5 s | 3.70-4.70 s | 316 / 0 / 0 | 293 / 0 |
+  | 5 s | 4.89-5.01 s | 219 / 46 / 7 | 226 / 0 |
+
+  pipecat's own `DeepgramSegmentedSTTService` has this with any shared session. Not reported upstream yet.
+- 2026-12-23 For Phase 4, from the Phase 3 review: say in the docs that diarized Deepgram takes its proxy from `https_proxy` (the streaming side also reads `wss_proxy`). Won't fix: a Start that fails after the service is built logs one "Unclosed client session" line, because the process is exiting.
 - 2026-12-23 Phase 2 done in `7fb15bf`; the gate is in `### Test Results` (its text is above the marker, so the marker was re-hashed for that record only). For Phase 4: `pipecat-drift.yml` must also list `segment_spans.py`, and `diarization_timeline.py` now imports `segment_spans` inside one function, so AGENTS.md should say it has no `onoats` imports at import time.
 - 2026-12-23 Decision (owner): D1 is approved. With diarization on, the `them` side sends Deepgram one pre-recorded request per segment.
 - 2026-12-23 D1 numbers (nova-3, synthetic speech, a new connection for each request, from this Mac). From sending a segment to its text:
