@@ -599,13 +599,19 @@ which would hand the abandoned task more turns — and the process hard-exits.
   thing more: at `stop()` pipecat cancels its receive task before the answer to
   `Finalize` is here, so `RecorderDeepgramSTTService.stop` first waits until every request
   on the current connection is answered, at most until `LAST_WORDS_SEC` after the last
-  one. Requests and answers are counted, because an answer does not name its request.
+  one was sent. The limit starts after the send, which can take up to 5 s, and not in
+  `request_finalize`, which pipecat calls before it. `stop()` cannot begin during that
+  send: the VAD stop is a system frame, which pipecat handles to its end before it
+  hands on the `EndFrame` behind it. A send that failed starts no limit.
+  Requests and answers are counted, because an answer does not name its request.
   Never let time close a request: a late answer looks like a missing one, and a Stop
   that ends too early loses words, while one that waits costs 2 s. Deepgram does not
   promise an answer, so after a missing one each Stop soon after speech waits until the
-  limit, until the next connection. Pinned by `tests/test_speech_open_at_stop.py`
-  (service x pipeline x speech x end, both arms; and requests x answers x connection x
-  Stop time on a fast clock).
+  limit, until the next connection. pipecat marks at most one answer to several open
+  requests as final; only `--live-terminal` reads that mark. Do not mark the others by
+  hand: a late one can then be marked after new speech has begun. Pinned by
+  `tests/test_speech_open_at_stop.py` (service x pipeline x speech x end, both arms; and
+  requests x send x answers x connection x Stop time on a fast clock).
 - **A Start that could never transcribe is refused before capture.** `runtime.check_stt_at_start`
   runs right after the instance lock: in the socket supervisor before it spawns the
   capturer, in `run_onoats_dual` when no supervisor passed a session config, and in

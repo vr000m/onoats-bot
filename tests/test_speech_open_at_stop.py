@@ -744,6 +744,14 @@ def test_a_stop_long_after_the_last_speech_does_not_wait(
 
 LIMIT = 2.0  # LAST_WORDS_SEC
 _ANSWERS = {"at once": 0.1, "after the next request": 0.93, "late": 2.2, "never": None}
+# How long sending the last request takes, and whether it is sent in the end. pipecat
+# drops a connection on which a send stalls for 5 s.
+_SENDS = {
+    "at once": (0.0, True),
+    "slow": (2.5, True),
+    "fails": (0.0, False),
+    "stalls": (5.0, False),
+}
 
 
 class _Clock(selectors.DefaultSelector):
@@ -777,14 +785,18 @@ class _Connection:
     def __init__(self):
         self._inbox: asyncio.Queue = asyncio.Queue()
         self._closed = asyncio.Event()
-        self.send_fails = False
+        self.finalize = _SENDS["at once"]
 
     @property
     def state(self):
         return State.CLOSED if self._closed.is_set() else State.OPEN
 
-    async def send(self, _message):
-        if self.send_fails:
+    async def send(self, message):
+        if "Finalize" not in message:
+            return
+        takes, is_sent = self.finalize
+        await asyncio.sleep(takes)
+        if not is_sent:
             self.drop()
             raise ConnectionError("the send failed")
 
@@ -873,99 +885,164 @@ class _LiveStream:
         await self.source.push_frame(cls())
 
 
-def _answered(gap, delays, dropped_after):
-    """When each request is sent and when its answer arrives, or None if it does not.
+def _answered(gap, delays, dropped_after, send):
+    """When each request is made, when it is on its way, when its answer arrives (None
+    if it does not) and when the connection drops.
 
     Deepgram answers the requests on one connection in their order, so a slow answer
     holds up the next one. A drop loses what is still due on that connection.
     """
-    sent = [1.0 + gap * i for i in range(len(delays))]
-    drop = math.inf if dropped_after is None else sent[dropped_after] + 0.25
+    made = [1.0 + gap * i for i in range(len(delays))]
+    takes, is_sent = _SENDS[send]
+    sent = [*made[:-1], made[-1] + takes]
+    if not is_sent:
+        drop = sent[-1]
+    else:
+        drop = math.inf if dropped_after is None else sent[dropped_after] + 0.25
     arrives: list[float | None] = []
-    for at, delay in zip(sent, delays, strict=True):
-        earlier = [t for t in arrives if t and (t < drop) == (at < drop)]
+    for asked, at, delay in zip(made, sent, delays, strict=True):
+        earlier = [t for t in arrives if t and (t < drop) == (asked < drop)]
         due = max([at + (delay or 0), *(t + 0.01 for t in earlier)])
-        lost = delay is None or at < drop < due
+        unsent = asked == made[-1] and not is_sent
+        lost = delay is None or unsent or asked < drop < due
         arrives.append(None if lost else due)
-    return sent, arrives, drop
+    return made, sent, arrives, drop
 
 
-def _stop_ends(sent, arrives, drop, stop) -> float:
+def _stop_ends(made, sent, arrives, drop, stop, is_sent) -> float:
     """The contract: once every request on the last one's connection is answered, and
-    else at the limit."""
-    limit = sent[-1] + LIMIT
-    asked = [t for at, t in zip(sent, arrives) if (at < drop) == (sent[-1] < drop)]
+    else at the limit, which runs from the end of the last send that worked. An
+    ``EndFrame`` never overtakes a send."""
+    worked = sent if is_sent else sent[:-1]
+    limit = worked[-1] + LIMIT if worked else 0.0
+    asked = [t for at, t in zip(made, arrives) if (at < drop) == (made[-1] < drop)]
     answered = limit if None in asked else min(max(asked), limit)
-    return max(stop, answered)
+    return max(stop, sent[-1], answered)
+
+
+def _marked(made, answers):
+    """Which answers pipecat marks as the last: the first one after a request, unless
+    new speech has begun since."""
+    asked = False
+    marks = []
+    events = [(at - 0.15, False) for at in made] + [(at, True) for at in made]
+    for at, what in sorted(events + [(t, None) for t in answers]):
+        if what is None:
+            marks.append(asked)
+            asked = False
+        else:
+            asked = what
+    return marks
 
 
 async def _play(events):
     loop = asyncio.get_running_loop()
     async with _LiveStream() as stream:
         began = loop.time()
-        for at, what, text in events:
+        for at, what, detail in events:
             await asyncio.sleep(began + at - loop.time())
-            if what in ("start", "request"):
-                await stream.speech(ends=what == "request")
+            if what == "start":
+                await stream.speech(ends=False)
+            elif what == "request":
+                stream.connections[-1].finalize = _SENDS[detail]
+                await stream.speech(ends=True)
             elif what == "drop":
                 stream.connections[-1].drop()
             elif what == "answer":
-                stream.connections[-1].answer(text)
+                stream.connections[-1].answer(detail)
             else:
                 await stream.task.queue_frame(EndFrame())
         await stream.run
         return stream.pushed, stream.ended_at - began
 
 
-@pytest.mark.parametrize("requests", [1, 2, 3])
-def test_a_stop_ends_early_only_when_every_request_is_answered(monkeypatch, requests):
+@pytest.mark.filterwarnings("ignore:`Pipeline(Task|Runner)` is:DeprecationWarning")
+@pytest.mark.parametrize(
+    "requests, send, cases",
+    [
+        (1, "at once", 80),
+        (1, "slow", 80),
+        (1, "fails", 5),
+        (1, "stalls", 5),
+        (2, "at once", 1920),
+        (2, "slow", 480),
+        (2, "fails", 40),
+        (2, "stalls", 40),
+        (3, "at once", 5120),
+    ],
+)
+def test_a_stop_ends_early_only_when_every_request_is_answered(
+    monkeypatch, requests, send, cases
+):
     from onoats.stt import deepgram_service
 
     monkeypatch.setattr(deepgram_service, "LAST_WORDS_SEC", LIMIT)
     words = ["one", "two", "three"][:requests]
+    is_sent = _SENDS[send][1]
+    answers = [list(_ANSWERS)] * requests
     kinds = itertools.product([True, False], repeat=requests)
+    drops = [None, *range(requests)]
     if requests == 3:
         kinds = [(True,) * 3, (True, False, True)]
+    elif not is_sent:  # no answer to it, and the send itself drops the connection
+        answers[-1] = ["never"]
+        drops = [None]
+    if send != "at once" and (requests == 2 or not is_sent):
+        kinds = [(True,) * requests]
 
     async def _all():
-        cases = 0
+        count = 0
         for case in itertools.product(
             [0.5, 2.05] if requests > 1 else [0.5],  # between two requests
-            itertools.product(_ANSWERS, repeat=requests),
+            itertools.product(*answers),
             kinds,
-            [None, *range(requests)],  # the connection drops after this request
+            drops,  # the connection drops after this request
             [0.0, 0.3, 1.5, 2.1, 10.0],  # the Stop, after the last request
         ):
             gap, when, spoken, dropped_after, stop_after = case
             texts = [w if has_text else "" for w, has_text in zip(words, spoken)]
-            sent, arrives, drop = _answered(
-                gap, [_ANSWERS[name] for name in when], dropped_after
+            made, sent, arrives, drop = _answered(
+                gap, [_ANSWERS[name] for name in when], dropped_after, send
             )
-            stop = sent[-1] + stop_after
-            end = _stop_ends(sent, arrives, drop, stop)
-            events = [(at - 0.15, "start", None) for at in sent]
-            events += [(at, "request", None) for at in sent]
+            stop = made[-1] + stop_after
+            end = _stop_ends(made, sent, arrives, drop, stop, is_sent)
+            events = [(at - 0.15, "start", None) for at in made]
+            events += [(at, "request", "at once") for at in made[:-1]]
+            events += [(made[-1], "request", send), (stop, "stop", None)]
             events += [(t, "answer", w) for t, w in zip(arrives, texts) if t]
-            events += [(stop, "stop", None)] + [(drop, "drop", None)] * (drop < end)
+            if is_sent and drop < end:
+                events.append((drop, "drop", None))
             pushed, ended = await _play(sorted(events, key=lambda e: e[0]))
             assert ended == pytest.approx(end, abs=0.005), case
             heard = [(t, w) for t, w in zip(arrives, texts) if t and t <= end]
-            assert [w for w, _ in pushed if w] == [w for _, w in heard if w], case
-            # Each answer after the last request is marked, also with two open.
-            last = sum(t > sent[-1] for t, _ in heard)
-            assert [mark for _, mark in pushed[len(pushed) - last :]] == (
-                [True] * last
-            ), case
-            cases += 1
-        return cases
+            marks = _marked(made, [t for t, _ in heard])
+            # An answer without words gives a frame only if it is marked.
+            expected = [(w, m) for (_, w), m in zip(heard, marks) if w or m]
+            assert pushed == expected, case
+            count += 1
+        return count
 
-    assert _run_on_a_fast_clock(_all()) == {1: 80, 2: 1920, 3: 5120}[requests]
+    assert _run_on_a_fast_clock(_all()) == cases
+
+
+def test_a_late_answer_during_new_speech_is_not_marked_as_the_last():
+    async def _main():
+        async with _LiveStream() as stream:
+            for ends in (True, False, True, False):  # both answers are due
+                await stream.speech(ends=ends)
+            await asyncio.sleep(0.1)
+            for text in ("one", "two"):
+                stream.connections[0].answer(text)
+            await asyncio.sleep(0.1)
+            return stream.pushed
+
+    assert _run_on_a_fast_clock(_main()) == [("one", False), ("two", False)]
 
 
 @pytest.mark.parametrize(
     "trouble, took",
     [
-        ("the send fails", LIMIT),  # pipecat counts a request before it sends it
+        ("the send fails", 0),  # nothing was asked, so no answer can come
         ("the send fails, the next request is answered", 0.1),
         ("a drop, then a permanent refusal", LIMIT),
         ("a drop, then no answer to the handshake", LIMIT),
@@ -987,7 +1064,8 @@ def test_trouble_with_the_connection_never_holds_a_stop_past_the_limit(
         loop = asyncio.get_running_loop()
         async with _LiveStream() as stream:
             first = stream.connections[0]
-            first.send_fails = "send" in trouble
+            if "send" in trouble:
+                first.finalize = _SENDS["fails"]
             await stream.speech(ends=True)
             await asyncio.sleep(0)
             if "refusal" in trouble:

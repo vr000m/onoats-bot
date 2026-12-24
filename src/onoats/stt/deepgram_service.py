@@ -22,7 +22,8 @@ import math
 from collections.abc import Callable
 
 from loguru import logger
-from pipecat.frames.frames import EndFrame
+from pipecat.frames.frames import EndFrame, Frame, VADUserStoppedSpeakingFrame
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.deepgram.stt import DeepgramSTTService
 from websockets import exceptions as _ws_exceptions
 from websockets.protocol import State
@@ -44,7 +45,7 @@ RETRY_PAUSE_SEC = 5.0
 # How long a new connection must last before it is reported as ready.
 SETTLE_SEC = 1.0
 
-# How long after the end of speech a Stop still waits for that speech's last words.
+# How long a Stop still waits for the last words after Deepgram was asked for them.
 # Deepgram answers in about 0.05 s.
 LAST_WORDS_SEC = 2.0
 
@@ -61,12 +62,14 @@ class RecorderDeepgramSTTService(DeepgramSTTService):
 
     pipecat asks Deepgram for the last words when the VAD reports the end of speech,
     but at a Stop it stops listening before they arrive. So :meth:`stop` waits for
-    them first, for at most ``LAST_WORDS_SEC`` after that request. It ends the wait
-    early only once every request on the connection has its answer. An answer does not
-    name its request, so they are counted, and time says nothing: a late answer looks
-    like a missing one. Deepgram may leave a request unanswered. A Stop soon after
-    speech then waits until the limit for as long as that connection lasts, because
-    ending too early would lose words.
+    them first, for at most ``LAST_WORDS_SEC`` after that request was sent. (A stop
+    cannot begin during the send: pipecat handles a VAD stop to its end before it
+    takes up the ``EndFrame``.) It ends the wait early only once every request on the
+    connection has its answer. An answer does not name its request, so they are
+    counted, and time says nothing: a late answer looks like a missing one. Deepgram
+    may leave a request unanswered. A Stop soon after speech then waits until the
+    limit for as long as that connection lasts, because ending too early would lose
+    words.
     """
 
     # At its limit pipecat stops recording the wait before the next handshake,
@@ -84,6 +87,7 @@ class RecorderDeepgramSTTService(DeepgramSTTService):
         self._last_words_due = 0.0
         self._answers_due = 0
         self._asked_on = None  # the connection they are due on
+        self._asked = False  # the VAD stop being handled led to a request
         self._no_credit = False
         self._retry_summary = None
         self._settling = None
@@ -150,16 +154,24 @@ class RecorderDeepgramSTTService(DeepgramSTTService):
             self._answers_due = 0
         self._answers_due += 1
         self._last_words.clear()
-        self._last_words_due = asyncio.get_running_loop().time() + LAST_WORDS_SEC
+        self._asked = True
         super().request_finalize()
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        if not isinstance(frame, VADUserStoppedSpeakingFrame):
+            await super().process_frame(frame, direction)
+            return
+        self._asked = False
+        await super().process_frame(frame, direction)
+        # Not in request_finalize: pipecat calls that before the send, which can take
+        # seconds. A send that failed raised: its connection is gone, and no answer
+        # can come.
+        if self._asked:
+            self._last_words_due = asyncio.get_running_loop().time() + LAST_WORDS_SEC
 
     def confirm_finalize(self) -> None:
         self._answers_due = max(0, self._answers_due - 1)
         super().confirm_finalize()
-        if self._answers_due:
-            # pipecat remembers one request only; without this it would not mark
-            # the answer to the next one.
-            super().request_finalize()
 
     async def _on_message(self, message: dict) -> None:
         await super()._on_message(message)

@@ -443,6 +443,7 @@ Context lifecycle:
   - The queue delay is the audio waiting for the diarizer. It was 0.8 to 1.4 s in the 24 s starts too, so the model load at the start most likely sets it. How the old run measured it is not recorded. Other programs caused the load peaks. "Wrong" means that fewer than half of a line's words were in what the voice said.
   - 12 starts of 24 s on 0.32.5 and 12 on 0.33.0, with speech on both sides from the first second: 114 of 114 lines each, none wrong, no crash, degrade, drop or stream error; the highest p95 was 0.70x and 0.72x. `tests/test_diarization_integration.py`: 12 of 12 on 0.32.5 and 10 of 10 on 0.33.0.
   - Not tested: real calls, slower Macs, other models, macOS 14 and 15.
+- 2026-12-24 From the review gauntlet, round 5: the 2 s for streaming Deepgram's last words now start once the request has been sent (owner decision: keep the wait, simplify it). They started before the send, and a send into a stalled connection can take up to 5 s, so the limit could be over before Deepgram had the request. The code that marked the later of several open answers as final is gone, because it could mark one after new speech had begun. Then pipecat marks at most the first of them, which only `--live-terminal` shows.
 
 ## Promoted Decisions
 
