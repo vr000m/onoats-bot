@@ -17,8 +17,11 @@ from __future__ import annotations
 import ast
 import asyncio
 import importlib
+import importlib.util
+import inspect
 import pkgutil
 import sys
+import textwrap
 import types
 import threading
 from pathlib import Path
@@ -2087,6 +2090,119 @@ def test_class_order_check_accepts_the_allowed_overrides(cls):
 )
 def test_class_order_check_refuses_everything_else(cls):
     assert dt.segmented_stt_orders_spans(cls) is False
+
+
+_SPAN_CLASS = """
+from pipecat.services.stt_service import SegmentedSTTService
+
+from onoats.stt.segment_spans import SegmentSpanMixin
+
+
+class Subject({base}):
+{body}
+
+{after}
+"""
+
+
+def _span_class(tmp_path, monkeypatch, *, ahead, body):
+    """A real file's class with ``body``, ahead of the mixin or behind it."""
+    source = _SPAN_CLASS.format(
+        base="SegmentSpanMixin, SegmentedSTTService"
+        if ahead
+        else "SegmentedSTTService",
+        body=textwrap.indent(textwrap.dedent(body), "    "),
+        after="" if ahead else "class Outer(SegmentSpanMixin, Subject):\n    pass\n",
+    )
+    path = tmp_path / "span_class_under_test.py"
+    path.write_text(source)
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, path.stem, module)
+    spec.loader.exec_module(module)
+    return module.Subject if ahead else module.Outer
+
+
+@pytest.mark.parametrize("ahead", [True, False], ids=["ahead", "behind"])
+@pytest.mark.parametrize("overrides", [True, False], ids=["run_stt", "other"])
+@pytest.mark.parametrize("takes", [True, False], ids=["takes", ""])
+@pytest.mark.parametrize("delegates", [True, False], ids=["delegates", ""])
+def test_class_order_check_wants_each_span_taken_once(
+    tmp_path, monkeypatch, ahead, overrides, takes, delegates
+):
+    """The mixin's ``run_stt`` takes one span, so reaching it and taking is two."""
+    lines = [f"async def {'run_stt' if overrides else 'poke'}(self, audio):"]
+    if takes:
+        lines.append("    span = self._take_segment_span()")
+    if delegates:
+        lines.append("    async for frame in super().run_stt(audio):")
+        lines.append("        yield frame")
+    lines.append("    yield None")
+    cls = _span_class(tmp_path, monkeypatch, ahead=ahead, body="\n".join(lines))
+
+    if ahead and overrides:
+        expected = takes != delegates
+    elif overrides:
+        # Behind it, the mixin has already taken the span.
+        expected = not takes
+    else:
+        expected = not takes and not delegates
+    assert dt.segmented_stt_orders_spans(cls) is expected
+
+
+@pytest.mark.parametrize("ahead", [True, False], ids=["ahead", "behind"])
+@pytest.mark.parametrize(
+    "body",
+    [
+        "def poke(self):\n    self._span_queue.clear()",
+        "def poke(self):\n    return len(self._span_queue)",
+        "def poke(self):\n    self._vad_start_sample = None",
+        "def poke(self):\n    self._sample_counter.reset()",
+        "def poke(self):\n    getattr(self, '_span_queue').clear()",
+        "def poke(self):\n    getattr(self, '_take_segment_span')()",
+        "_span_queue = None",
+        "def _track_segment_span(self, frame):\n    return None",
+        "def _drop_span_of_empty_segment(self, count_before):\n    pass",
+        "def _take_segment_span(self):\n    return None",
+        "def _stamp_segment_span(self, frame, span):\n    pass",
+        "def _drop_pending_spans(self):\n    return 0",
+        "_take_segment_span = None",
+    ],
+)
+def test_class_order_check_refuses_a_second_owner_of_the_spans(
+    tmp_path, monkeypatch, ahead, body
+):
+    cls = _span_class(tmp_path, monkeypatch, ahead=ahead, body=body)
+    assert dt.segmented_stt_orders_spans(cls) is False
+
+
+@pytest.mark.parametrize("ahead", [True, False], ids=["ahead", "behind"])
+def test_class_order_check_lets_a_class_drop_spans_through_the_mixin(
+    tmp_path, monkeypatch, ahead
+):
+    body = "def poke(self, frame):\n    return self._drop_pending_spans()"
+    cls = _span_class(tmp_path, monkeypatch, ahead=ahead, body=body)
+    assert dt.segmented_stt_orders_spans(cls) is True
+
+
+def test_the_list_of_span_helpers_is_the_mixins_own():
+    public = {"__init__", "process_frame", "run_stt"}
+    helpers = {n for n, v in vars(SegmentSpanMixin).items() if inspect.isfunction(v)}
+    assert helpers - public == set(dt._SPAN_HELPER_NAMES)
+
+
+def test_class_order_check_refuses_a_second_take_ahead_of_a_real_service():
+    """``WebSocketSTTService.run_stt`` takes the span itself, so this is two."""
+    from onoats.stt.websocket_stt_service import WebSocketSTTService
+
+    class _TakesTwice(WebSocketSTTService):
+        async def run_stt(self, audio):  # pragma: no cover - never run
+            self._take_segment_span()
+            async for frame in super().run_stt(audio):
+                yield frame
+
+    assert dt.segmented_stt_orders_spans(WebSocketSTTService) is True
+    assert dt.segmented_stt_orders_spans(_TakesTwice) is False
 
 
 def test_class_order_check_refuses_unreadable_source():

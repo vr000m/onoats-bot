@@ -183,8 +183,7 @@ class RecorderDeepgramSegmentedSTTService(
             super()._report(event)
 
     def _log_dropped(self) -> None:
-        dropped = len(self._span_queue) + self._in_flight + self._cut_off
-        self._span_queue.clear()
+        dropped = self._drop_pending_spans() + self._in_flight + self._cut_off
         self._in_flight = False
         self._cut_off = 0
         if dropped:

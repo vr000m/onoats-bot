@@ -939,6 +939,18 @@ _SEGMENT_PATH_NAMES = (
     "_segment_queue",
 )
 
+#: The span data of ``SegmentSpanMixin``, which no other class may name.
+_SPAN_STATE_NAMES = ("_span_queue", "_vad_start_sample", "_sample_counter")
+
+#: Its helpers, which no other class may redefine.
+_SPAN_HELPER_NAMES = (
+    "_drop_span_of_empty_segment",
+    "_track_segment_span",
+    "_take_segment_span",
+    "_drop_pending_spans",
+    "_stamp_segment_span",
+)
+
 
 def _class_keeps_stamping_order(cls: type) -> bool:
     """True iff ``cls`` stamps spans and leaves pipecat's segment path alone.
@@ -946,9 +958,11 @@ def _class_keeps_stamping_order(cls: type) -> bool:
     ``cls`` must be a ``SegmentedSTTService`` with ``SegmentSpanMixin`` ahead of
     it in the MRO. No class ahead of it may redefine or name the segment path
     (:data:`_SEGMENT_PATH_NAMES`) or call ``self.run_stt``, which would run a
-    segment out of turn. A ``run_stt`` override ahead of the mixin is outside
-    the mixin's wrapper, so it must call ``super().run_stt`` or take the span
-    itself. Fails closed on a class whose source cannot be read.
+    segment out of turn. Only the mixin may name the span data or define its
+    helpers. Each segment's span is taken once: a ``run_stt`` override ahead of the
+    mixin is outside the mixin's wrapper, so it must either call ``super().run_stt``
+    or take the span itself, not both, and no other class may take it. Fails closed
+    on a class whose source cannot be read.
     """
     import ast
     import inspect
@@ -965,8 +979,12 @@ def _class_keeps_stamping_order(cls: type) -> bool:
     ahead = mro[: mro.index(SegmentedSTTService)]
     if SegmentSpanMixin not in ahead:
         return False
+    mixin_position = ahead.index(SegmentSpanMixin)
     for position, klass in enumerate(ahead):
-        if any(name in vars(klass) for name in _SEGMENT_PATH_NAMES):
+        owner = klass is SegmentSpanMixin
+        reserved = _SEGMENT_PATH_NAMES + (() if owner else _SPAN_STATE_NAMES)
+        helpers = () if owner else _SPAN_HELPER_NAMES
+        if any(name in vars(klass) for name in reserved + helpers):
             return False
         try:
             tree = ast.parse(textwrap.dedent(inspect.getsource(klass)))
@@ -979,27 +997,31 @@ def _class_keeps_stamping_order(cls: type) -> bool:
             isinstance(definition, ast.ClassDef) and definition.name == klass.__name__
         ):
             return False
-        takes_span = False
+        takes_span = delegates = False
         for node in ast.walk(tree):
             if isinstance(node, ast.Constant):
                 # A getattr / setattr the walk cannot follow.
-                if node.value in (*_SEGMENT_PATH_NAMES, "run_stt"):
+                if node.value in (*reserved, *helpers, "run_stt"):
                     return False
             elif isinstance(node, ast.Attribute):
-                if node.attr in _SEGMENT_PATH_NAMES or _is_self_attr(node, "run_stt"):
+                if node.attr in reserved or _is_self_attr(node, "run_stt"):
                     return False
-                takes_span = takes_span or _is_self_attr(node, "_take_segment_span")
-                takes_span = takes_span or (
+                takes_span = takes_span or node.attr == "_take_segment_span"
+                delegates = delegates or (
                     node.attr == "run_stt"
                     and isinstance(node.value, ast.Call)
                     and isinstance(node.value.func, ast.Name)
                     and node.value.func.id == "super"
                 )
-        if (
-            position < ahead.index(SegmentSpanMixin)
-            and "run_stt" in vars(klass)
-            and not takes_span
-        ):
+        if owner:
+            continue
+        if "run_stt" not in vars(klass):
+            in_turn = not takes_span and not delegates
+        elif position < mixin_position:
+            in_turn = takes_span != delegates
+        else:
+            in_turn = not takes_span
+        if not in_turn:
             return False
     return True
 

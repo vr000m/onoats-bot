@@ -392,6 +392,22 @@ def test_startframe_resets_counter_open_start_and_queue(stub_parent):
     assert len(svc._span_queue) == 0
 
 
+@pytest.mark.parametrize("pending", [0, 1, 3])
+def test_dropping_the_pending_spans_counts_them_and_ends_the_stamping(
+    stub_parent, errors, pending
+):
+    """A segment that runs all the same must not take a later one's span."""
+    stub_parent()
+    svc = _stamped()
+    for _ in range(pending):
+        _drive(svc, _segment(1, 1))
+    assert svc._drop_pending_spans() == pending
+    _drive(svc, _segment(1, 1))
+    assert [_span(f) for f in _collect(svc)] == [(None, None)]
+    assert svc._drop_pending_spans() == 0
+    assert errors == []
+
+
 # ------------------------------------------------------- one implementation
 
 

@@ -137,6 +137,16 @@ class SegmentSpanMixin:
             return None
         return self._span_queue.popleft()
 
+    def _drop_pending_spans(self) -> int:
+        """Drop the spans no ``run_stt`` has taken, and return how many there were.
+
+        Stamping ends here: a segment that still ran would take a later one's span.
+        """
+        dropped = len(self._span_queue)
+        self._span_queue.clear()
+        self._stamp_segment_samples = False
+        return dropped
+
     def _stamp_segment_span(self, frame: Frame, span: tuple[int, int] | None) -> None:
         if span is not None:
             setattr(frame, SEGMENT_START_ATTR, span[0])
