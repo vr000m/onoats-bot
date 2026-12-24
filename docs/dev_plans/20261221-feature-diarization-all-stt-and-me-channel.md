@@ -407,7 +407,7 @@ Context lifecycle:
 - 2026-12-24 From the review gauntlet, round 3: a segment that the limit at Stop cuts off, sent or not, no longer reports "did not transcribe a line". That warning stayed in the stopped record after a clean Stop. The log still counts these segments, and an earlier warning stays. Every other outcome during Stop is reported as before.
 - 2026-12-24 Decisions (owner) on the points the review gauntlet left open. "Fix all", with four choices made one at a time:
   - Speech still going on at Stop is transcribed, for every service that works per segment and on both sides. This is the one allowed change to the flag-off pipeline (Requirement 6).
-  - Diarized Deepgram never bypasses a proxy that is set. It uses `wss_proxy` as the live stream does. With only a SOCKS proxy, Start refuses; if the network changes to one during a recording, those lines are lost with a warning.
+  - Diarized Deepgram never bypasses a proxy that is set for `https://` addresses (`http_proxy` is not: see round 7). It uses `wss_proxy` as the live stream does. With only a SOCKS proxy, Start refuses; if the network changes to one during a recording, those lines are lost with a warning.
   - No limit on the finished segments that wait while Deepgram is slow. Non-stop speech is about 115 MB an hour, and a limit would drop speech that can still be transcribed.
   - A line gets no label when the diarizer hears another speaker in the audio kept from before the VAD reported speech (up to 1 s). This changes `websocket` too, and replaces the 20261007 plan's choice to ignore that audio.
   - Fixed without a choice to make: the API key in the exception on Deepgram's error frame, a failed status write after a permanent refusal, the second Ctrl+C during Deepgram's drain, and `trust_env=True` in this plan's Phase 3 text.
@@ -462,6 +462,11 @@ Context lifecycle:
   - Before, `proxy.corp:3128` passed the check, and then every line from the other side was lost with a warning that did not name the proxy. `htttps://user:password@proxy` sent the password to that proxy unencrypted, because aiohttp uses plain HTTP for a scheme it does not know.
   - A refused address is not skipped for the next proxy, also when a SOCKS proxy comes first. With SOCKS first, a bad address second and a good one third, onoats used the third before; now it refuses.
 - 2026-12-24 Also from round 6: a limit just above 1 s could still remove a label. The diarizer's 10 ms rows count whole, so an unaligned second of audio touches 101 rows and counted as 1.01 s. The count is now at most the length of that audio. No label changes at a limit up to 1 s, unless the old count was longer than the audio itself.
+- 2026-12-24 From the review gauntlet, round 7:
+  - The time of another speaker before a line was rounded down to whole milliseconds before the comparison with the limit, so 100.5 ms kept the label at a limit of 0.1005. The exact time is compared now. Counts of whole 10 ms rows give the same result as before, so the default and the measurements above stand.
+  - With only `http_proxy` set, or in macOS only "Web proxy (HTTP)", diarized Deepgram and the live stream both go straight to Deepgram, because its addresses are `https://`. This stays, as Python's rule (owner decision). The docs now name it as the third such case.
+  - After a `Finalize` that could not be sent, a Stop can wait for an answer that will not come, at most until 2 s after the last send that worked. No words are lost. Recorded in the Review Checklist in AGENTS.md, not changed.
+  - The Dependencies line above names `mlx` 0.31.2, the version when the plan was written. The lock now holds 0.32.5.
 
 ## Promoted Decisions
 

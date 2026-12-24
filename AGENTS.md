@@ -1267,15 +1267,18 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   is Python's rule (`urllib`'s `getproxies`), which the live stream follows too: the
   proxy variables, and the macOS settings only if there are none, not even `no_proxy`.
   An automatic proxy configuration in macOS (PAC file, auto-discovery) is not in what
-  `getproxies` returns, so neither stream sees it and the audio goes direct.
+  `getproxies` returns, so neither stream sees it and the audio goes direct. The same
+  holds for a proxy that is set only for `http://` addresses (`http_proxy`, or "Web
+  proxy (HTTP)" in macOS), because Deepgram's are `https://`.
   `_env_proxy` is the one lookup, for the requests and for the refusal in `runtime._preflight_diarization`:
   the order of `websockets`' `get_proxy` (wss, socks, https), then `all_proxy`, which
   the live stream does not read. An HTTP proxy goes before a SOCKS one, which aiohttp
   cannot use. With only SOCKS left, Start is refused, and during a recording the
-  request is not sent and the line is lost. Only `no_proxy` or a macOS exception means
-  direct. The first proxy that is not SOCKS must be `http://` or `https://` with a
-  host name, as yarl (aiohttp's own parser) reads it. Any other value is refused the
-  same way, with fixed text that never holds the value, and the next proxy is not
+  request is not sent and the line is lost. When one of those is set, only `no_proxy`
+  or a macOS exception means direct. The first proxy that is not SOCKS must be
+  `http://` or `https://` with a host name, as yarl (aiohttp's own parser) reads it.
+  Any other value is refused the same way, with fixed text that never holds the value,
+  and the next proxy is not
   tried; the live stream does not try it either. The rule is only in `_env_proxy`; do
   not add a second check beside it. aiohttp has none: it takes `http://` for no proxy
   and goes direct, and it sends the password unencrypted to a proxy with a scheme it
@@ -1794,5 +1797,7 @@ should NOT re-flag go here, one per line:
 - **[Logic] won't-fix**: less than `OTHER_BEFORE_MIN_SEC` (0.1 s) of another speaker before a line leaves the line its label, so a very short word of theirs can stand under the wrong speaker. Owner decision: 0.1 s is the default and `[stt].diarization_other_speaker_sec` changes it. The default was measured (plan Findings, 2026-12-24) and is a trade-off: changing it needs new measurements, not a new review opinion. (2026-12-24)
 - **[Security] won't-fix**: with any proxy variable set in the environment, even only `no_proxy`, the proxy in the macOS settings is not read, so diarized Deepgram can go straight to Deepgram. This is Python's own rule (`urllib.request.getproxies`), the live stream follows it too, and `docs/configuration.md` says so. (2026-12-24)
 - **[Security] won't-fix**: an automatic proxy configuration in the macOS settings (a PAC file or auto-discovery) is not seen, by diarized Deepgram or by the live stream, so the audio goes straight to Deepgram. Owner decision: keep Python's rule (`urllib.request.getproxies`) so that both sides behave alike, and have the docs tell users to set `https_proxy`. (2026-12-24)
+- **[Security] won't-fix**: with only `http_proxy` set, or in macOS only "Web proxy (HTTP)" and not "Secure web proxy (HTTPS)", diarized Deepgram and the live stream both go straight to Deepgram. That proxy is for `http://` addresses and Deepgram's are `https://`. Owner decision: keep Python's rule, and have `docs/configuration.md` tell users to set `https_proxy`. (2026-12-24)
 - **[Documentation] won't-fix**: the "Deepgram stopped" warning keeps "or could not be reached". An HTTP proxy that answers 403 also ends the live stream's retries, because pipecat classes any 403 as permanent (checked with pipecat 1.19), and then Deepgram was never reached. (2026-12-24)
 - **[Security] won't-fix**: if Deepgram's own error text repeats the API key, the text stays in `ErrorFrame.error` and `ErrorFrame.exception` inside the process. Nothing stores or shows it unmasked. onoats's class reads only the exception's category, pipecat logs the text and the log mask covers it (as it is and as `repr()` writes it), and pipecat's RTVI processor copies it into a transport message that no onoats pipeline has an output for. Look again if an `on_error` or `on_pipeline_error` handler, an error observer, tracing or an output transport is added. (2026-12-24)
+- **[Logic] won't-fix**: after a `Finalize` that could not be sent, a Stop of the live Deepgram stream can wait although every request that was sent has its answer, because `request_finalize` counts the request before the send. The wait still ends at most 2 s after the last send that worked, and no words are lost. The first request on the next connection starts a new count. The owner accepted that a Stop soon after speech can wait up to 2 s when a request on that connection stays unanswered. Pinned by `tests/test_speech_open_at_stop.py`. (2026-12-24)

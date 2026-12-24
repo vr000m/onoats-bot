@@ -66,7 +66,7 @@ def _env_proxy(url: str) -> str | None:
     The order is that of the live stream's lookup (``websockets``' ``get_proxy``),
     with two differences. aiohttp cannot use a SOCKS proxy, so an HTTP one goes
     before it. ``all_proxy`` comes last, because these requests must never bypass a
-    proxy that is set.
+    proxy that is set for them. ``http_proxy`` is not: it is for ``http://`` addresses.
 
     The one rule for a usable proxy, for the check before recording and for every
     request: ``http://`` or ``https://`` with a host name. aiohttp has no such rule.

@@ -246,12 +246,15 @@ each spoken segment instead of a live stream. The **me** side still streams.
 - These requests take their proxy from `wss_proxy`, then `https_proxy`, then
   `all_proxy`. If none of the proxy variables is set, they use the proxy named in
   the macOS settings.
-- In two cases neither these requests nor the live stream see the proxy that macOS
-  uses. Set `https_proxy` then, or the audio goes straight to Deepgram:
+- In three cases neither these requests nor the live stream use the proxy you have
+  set up. Set `https_proxy` then, or the audio goes straight to Deepgram:
   - Any proxy variable is set, even only `no_proxy`. The macOS settings are then not
     read.
   - macOS gets its proxy from an automatic configuration (a PAC file or
     auto-discovery).
+  - The only proxy is one for `http://` addresses: `http_proxy`, or in the macOS
+    settings "Web proxy (HTTP)" without "Secure web proxy (HTTPS)". Deepgram's
+    addresses are `https://`.
 - The address of an HTTP proxy must begin with `http://` or `https://` and name a
   host, for example `http://proxy.example.com:3128`. With a wrong address, such as
   `proxy.example.com:3128`, `onoats bot` refuses to start and says how to fix it. If
@@ -266,7 +269,7 @@ each spoken segment instead of a live stream. The **me** side still streams.
 - The live stream of the **me** side differs in two ways. It does not read
   `all_proxy`. And it takes a SOCKS proxy before `https_proxy`, but then fails: that
   needs the `python-socks` package, which onoats does not install.
-- Apart from those two cases, they go straight to Deepgram only if no proxy is set,
+- Apart from those three cases, they go straight to Deepgram only if no proxy is set,
   or if `no_proxy` or an exception in the macOS settings covers it. A proxy that
   cannot be used loses the line; the audio is not sent another way.
 - The check before recording tests the live stream only. A custom model name that

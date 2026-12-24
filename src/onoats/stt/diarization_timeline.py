@@ -116,7 +116,7 @@ except Exception:  # pragma: no cover - documented literal fallback
 #: hold window) cannot be evicted before its frame arrives. Sized from the
 #: websocket limits; Whisper and Deepgram get no such guarantee, and a transcript
 #: that arrives after its span has left the ring goes out unlabelled by design.
-#: The longest queue delay in the MLX Whisper soak was 0.24 s.
+#: The longest queue delay in the MLX Whisper soaks of 2026-12-24 was 1.12 s.
 RING_CAPACITY_SEC: float = (
     MAX_TURN_SEC * (1 + DECODE_TIMEOUT_RATIO) + HOLD_SEC + RING_HEADROOM_SEC
 )

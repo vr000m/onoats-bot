@@ -1386,6 +1386,7 @@ _PROXY_SETTINGS = {
     "socks": [None, "http://socks:1", "socks5://socks:1"],
     "https": [None, "https://https:1", "socks5://https:1"],
     "all": [None, "HTTP://all:1", "SOCKS5H://all:1"],
+    "http": [None, "http://http:1"],  # for http:// addresses, so for neither side
 }
 _REFUSED = "refused"
 
@@ -1450,7 +1451,7 @@ def test_no_request_bypasses_a_proxy_that_is_set(monkeypatch, source, bypass, mo
     for values in itertools.product(*_PROXY_SETTINGS.values()):
         current.clear()
         current.update({k: v for k, v in zip(_PROXY_SETTINGS, values) if v})
-        if source == "macos" and current.keys() - {"socks", "https"}:
+        if source == "macos" and current.keys() - {"socks", "https", "http"}:
             continue
         expected = _expected()
         outcomes.add(expected)
