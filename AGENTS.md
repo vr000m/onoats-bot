@@ -1184,13 +1184,18 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   `segmented_stt_orders_spans` probe and its fail-closed cases).
 - **The order check is per class too.** `segmented_stt_orders_spans(cls)` also
   requires `SegmentSpanMixin` ahead of `SegmentedSTTService` in `cls`'s MRO, and
-  that no class ahead of it redefines or names pipecat's segment path or calls
-  `self.run_stt`. Only the mixin may name the span data (`_span_queue`,
-  `_vad_start_sample`, `_sample_counter`) or define its helpers. Each span is taken
-  once: a `run_stt` override ahead of the mixin either calls `super().run_stt` or
-  takes the span itself, never both, and no other class takes one. A service that
-  gives up its queued segments calls `_drop_pending_spans`, which also ends the
-  stamping. Unreadable source is False.
+  that no class ahead of it redefines or names pipecat's segment path or reaches
+  `run_stt` except as `super().run_stt`. Only the mixin may use its own names. The
+  check reads them from the mixin (`_span_names`: all it defines or sets on `self`),
+  so a new one is reserved at once; do not keep a list. In the mixin, use `self` only
+  as `self.name` or `getattr(self, ...)`, and give it no base class, or the check
+  cannot tell the names and refuses every service. Other classes may call
+  `_SPAN_CALLS` and nothing else of the mixin's. Each span is taken once: a
+  `run_stt` override ahead of the mixin has exactly one `super().run_stt` or one
+  `_take_segment_span`, and no other class takes one. A service that gives up its
+  queued segments calls `_drop_pending_spans`, which also ends the stamping.
+  Unreadable source is False. Pinned by `tests/test_diarization_timeline.py`
+  (name x use x position, takes x delegates x position).
 - **The diarized Deepgram arm sends one request per segment.**
   `RecorderDeepgramSegmentedSTTService` (`stt/deepgram_stamped.py`) owns its
   `aiohttp.ClientSession` and closes it only after the parent stop has drained

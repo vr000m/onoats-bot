@@ -33,8 +33,9 @@ from loguru import logger
 from pipecat.services.stt_service import SegmentedSTTService
 
 import onoats
-from onoats.stt.segment_spans import SegmentSpanMixin
 from onoats.stt import diarization_timeline as dt
+from onoats.stt import segment_spans
+from onoats.stt.segment_spans import SegmentSpanMixin
 from onoats.stt.diarization_timeline import DiarizationTimeline
 
 SR = 16000
@@ -2015,6 +2016,13 @@ class _CallsRunStt(_Ordered):
             pass
 
 
+class _DelegatesPastTheMixin(_Ordered):
+    async def run_stt(self, audio):  # pragma: no cover - never run
+        self._take_segment_span()
+        async for frame in SegmentSpanMixin.run_stt(self, audio):
+            yield frame
+
+
 class _InheritsAnOffence(_NamesQueue):
     pass
 
@@ -2078,6 +2086,7 @@ def test_class_order_check_accepts_the_allowed_overrides(cls):
         _NamesTask,
         _NamesQueue,
         _CallsRunStt,
+        _DelegatesPastTheMixin,
         _InheritsAnOffence,
         _OffenceFromAMixin,
         _RunSttOutsideTheMixin,
@@ -2105,6 +2114,16 @@ class Subject({base}):
 """
 
 
+def _load(tmp_path, monkeypatch, name, source):
+    path = tmp_path / f"{name}.py"
+    path.write_text(source)
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, module)
+    spec.loader.exec_module(module)
+    return module
+
+
 def _span_class(tmp_path, monkeypatch, *, ahead, body):
     """A real file's class with ``body``, ahead of the mixin or behind it."""
     source = _SPAN_CLASS.format(
@@ -2114,81 +2133,129 @@ def _span_class(tmp_path, monkeypatch, *, ahead, body):
         body=textwrap.indent(textwrap.dedent(body), "    "),
         after="" if ahead else "class Outer(SegmentSpanMixin, Subject):\n    pass\n",
     )
-    path = tmp_path / "span_class_under_test.py"
-    path.write_text(source)
-    spec = importlib.util.spec_from_file_location(path.stem, path)
-    module = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, path.stem, module)
-    spec.loader.exec_module(module)
+    module = _load(tmp_path, monkeypatch, "span_class_under_test", source)
     return module.Subject if ahead else module.Outer
+
+
+#: Found by running the mixin, not by reading it as the check does.
+_SPAN_STATE = sorted(vars(SegmentSpanMixin()))
+_SPAN_METHODS = sorted(
+    name
+    for name, value in vars(SegmentSpanMixin).items()
+    if inspect.isfunction(value)
+    and name not in ("__init__", "process_frame", "run_stt")
+)
+#: Every way for another class to touch one of the mixin's names.
+_SPAN_USES = {
+    "reads": "def poke(self):\n    return self.{name}",
+    "writes": "def poke(self):\n    self.{name} = None",
+    "deletes": "def poke(self):\n    del self.{name}",
+    "getattr": "def poke(self):\n    return getattr(self, '{name}')",
+    "setattr": "def poke(self):\n    setattr(self, '{name}', None)",
+    "class-attribute": "{name} = None",
+    "defines": "def {name}(self, *args):\n    return None",
+}
+_SPAN_CALLABLE = {"_take_segment_span", "_stamp_segment_span", "_drop_pending_spans"}
+
+
+@pytest.mark.parametrize("ahead", [True, False], ids=["ahead", "behind"])
+@pytest.mark.parametrize("use", _SPAN_USES)
+@pytest.mark.parametrize("name", _SPAN_STATE + _SPAN_METHODS)
+def test_class_order_check_keeps_the_mixins_names_to_the_mixin(
+    tmp_path, monkeypatch, name, use, ahead
+):
+    body = _SPAN_USES[use].format(name=name)
+    cls = _span_class(tmp_path, monkeypatch, ahead=ahead, body=body)
+    # A take is a call too, but only a ``run_stt`` override may make it.
+    allowed = use == "reads" and name in _SPAN_CALLABLE - {"_take_segment_span"}
+    assert dt.segmented_stt_orders_spans(cls) is allowed
 
 
 @pytest.mark.parametrize("ahead", [True, False], ids=["ahead", "behind"])
 @pytest.mark.parametrize("overrides", [True, False], ids=["run_stt", "other"])
-@pytest.mark.parametrize("takes", [True, False], ids=["takes", ""])
-@pytest.mark.parametrize("delegates", [True, False], ids=["delegates", ""])
+@pytest.mark.parametrize("takes", [0, 1, 2])
+@pytest.mark.parametrize("delegates", [0, 1, 2])
 def test_class_order_check_wants_each_span_taken_once(
     tmp_path, monkeypatch, ahead, overrides, takes, delegates
 ):
     """The mixin's ``run_stt`` takes one span, so reaching it and taking is two."""
     lines = [f"async def {'run_stt' if overrides else 'poke'}(self, audio):"]
-    if takes:
-        lines.append("    span = self._take_segment_span()")
-    if delegates:
-        lines.append("    async for frame in super().run_stt(audio):")
-        lines.append("        yield frame")
+    lines += ["    span = self._take_segment_span()"] * takes
+    lines += [
+        "    async for frame in super().run_stt(audio):",
+        "        yield frame",
+    ] * delegates
     lines.append("    yield None")
     cls = _span_class(tmp_path, monkeypatch, ahead=ahead, body="\n".join(lines))
 
     if ahead and overrides:
-        expected = takes != delegates
+        expected = takes + delegates == 1
     elif overrides:
         # Behind it, the mixin has already taken the span.
-        expected = not takes
+        expected = takes == 0
     else:
-        expected = not takes and not delegates
+        expected = takes == delegates == 0
     assert dt.segmented_stt_orders_spans(cls) is expected
 
 
-@pytest.mark.parametrize("ahead", [True, False], ids=["ahead", "behind"])
+_INIT_END = "self._span_queue: deque[tuple[int, int] | None] = deque()\n"
+_LAST_METHOD = "    async def run_stt("
+
+
+def _stand_in(tmp_path, monkeypatch, old, new):
+    """Put a copy of the mixin with one edit in its place."""
+    source = inspect.getsource(segment_spans)
+    assert source.count(old) == 1
+    module = _load(
+        tmp_path, monkeypatch, "span_mixin_stand_in", source.replace(old, new)
+    )
+    monkeypatch.setattr(segment_spans, "SegmentSpanMixin", module.SegmentSpanMixin)
+
+
+@pytest.mark.parametrize("use", _SPAN_USES)
 @pytest.mark.parametrize(
-    "body",
+    ("old", "new"),
     [
-        "def poke(self):\n    self._span_queue.clear()",
-        "def poke(self):\n    return len(self._span_queue)",
-        "def poke(self):\n    self._vad_start_sample = None",
-        "def poke(self):\n    self._sample_counter.reset()",
-        "def poke(self):\n    getattr(self, '_span_queue').clear()",
-        "def poke(self):\n    getattr(self, '_take_segment_span')()",
-        "_span_queue = None",
-        "def _track_segment_span(self, frame):\n    return None",
-        "def _drop_span_of_empty_segment(self, count_before):\n    pass",
-        "def _take_segment_span(self):\n    return None",
-        "def _stamp_segment_span(self, frame, span):\n    pass",
-        "def _drop_pending_spans(self):\n    return 0",
-        "_take_segment_span = None",
+        (_INIT_END, _INIT_END + "        self._added = 0\n"),
+        ("counter.reset()\n", "counter.reset()\n            self._added = 0\n"),
+        (_LAST_METHOD, "    def _added(self):\n        pass\n\n" + _LAST_METHOD),
+        (_LAST_METHOD, "    _added = 0\n\n" + _LAST_METHOD),
     ],
+    ids=["init", "other-method", "method", "class-attribute"],
 )
-def test_class_order_check_refuses_a_second_owner_of_the_spans(
-    tmp_path, monkeypatch, ahead, body
+def test_class_order_check_reserves_a_name_added_to_the_mixin(
+    tmp_path, monkeypatch, old, new, use
 ):
-    cls = _span_class(tmp_path, monkeypatch, ahead=ahead, body=body)
+    body = _SPAN_USES[use].format(name="_added")
+    cls = _span_class(tmp_path, monkeypatch, ahead=True, body=body)
+    assert dt.segmented_stt_orders_spans(cls) is True
+
+    _stand_in(tmp_path, monkeypatch, old, new)
+    cls = _span_class(tmp_path, monkeypatch, ahead=True, body=body)
     assert dt.segmented_stt_orders_spans(cls) is False
 
 
-@pytest.mark.parametrize("ahead", [True, False], ids=["ahead", "behind"])
-def test_class_order_check_lets_a_class_drop_spans_through_the_mixin(
-    tmp_path, monkeypatch, ahead
+@pytest.mark.parametrize(
+    ("old", "new", "expected"),
+    [
+        (_INIT_END, _INIT_END + "        # no change\n", True),
+        (_INIT_END, _INIT_END + "        setattr(self, '_a' + 'b', 0)\n", False),
+        (_INIT_END, _INIT_END + "        self.__dict__['_a' + 'b'] = 0\n", False),
+        (_INIT_END, _INIT_END + "        me = self\n        me._ab = 0\n", False),
+        (
+            "class SegmentSpanMixin:",
+            "class Base:\n    _ab = 0\n\n\nclass SegmentSpanMixin(Base):",
+            False,
+        ),
+    ],
+    ids=["control", "setattr", "dict", "alias", "base-class"],
+)
+def test_class_order_check_refuses_a_mixin_whose_names_it_cannot_tell(
+    tmp_path, monkeypatch, old, new, expected
 ):
-    body = "def poke(self, frame):\n    return self._drop_pending_spans()"
-    cls = _span_class(tmp_path, monkeypatch, ahead=ahead, body=body)
-    assert dt.segmented_stt_orders_spans(cls) is True
-
-
-def test_the_list_of_span_helpers_is_the_mixins_own():
-    public = {"__init__", "process_frame", "run_stt"}
-    helpers = {n for n, v in vars(SegmentSpanMixin).items() if inspect.isfunction(v)}
-    assert helpers - public == set(dt._SPAN_HELPER_NAMES)
+    _stand_in(tmp_path, monkeypatch, old, new)
+    cls = _span_class(tmp_path, monkeypatch, ahead=True, body="pass")
+    assert dt.segmented_stt_orders_spans(cls) is expected
 
 
 def test_class_order_check_refuses_a_second_take_ahead_of_a_real_service():
