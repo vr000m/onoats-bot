@@ -1325,7 +1325,9 @@ class DiarizationTimeline:
             gens = {s: list(g) for s, g in self._gens.items()}
             parts, covered = self._recorded(start_sample, end_sample)
             before: _Rows = []
+            before_samples = 0
             if audio_start is not None:
+                before_samples = start_sample - int(audio_start)
                 before, _ = self._recorded(int(audio_start), start_sample)
         if covered <= 0 or covered / window < MIN_COVERAGE_FRACTION:
             return None, f"low_coverage: window={ms}ms covered={covered / window:.2f}"
@@ -1376,7 +1378,9 @@ class DiarizationTimeline:
                         for s in np.flatnonzero(heard[row])
                     }
                     other += not names <= set(label.speakers)
-            other_ms = other * FRAME_SAMPLES * 1000 // SAMPLE_RATE_HZ
+            # The rows at both ends can reach beyond the audio, but count whole.
+            other_samples = min(other * FRAME_SAMPLES, before_samples)
+            other_ms = other_samples * 1000 // SAMPLE_RATE_HZ
             if other_ms / 1000 < self.other_speaker_sec:
                 return label, None
             return None, f"other_speaker_before: window={ms}ms other={other_ms}ms"

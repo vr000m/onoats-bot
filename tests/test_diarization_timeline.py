@@ -373,6 +373,29 @@ def test_the_other_speaker_limit_is_per_timeline(setting, limit_ms, off_by_ms):
         assert (label.speakers, why) == (["S1"], None)
 
 
+@pytest.mark.parametrize("off_grid", [0, 1, 80, dt.FRAME_SAMPLES - 1])
+@pytest.mark.parametrize("audio_ms", [50, 95, 100, 995, 1000])
+@pytest.mark.parametrize("setting", [0.05, 0.1, 0.99, 1.0, 1.005, 1.01])
+def test_no_more_is_counted_before_a_line_than_there_is(setting, audio_ms, off_grid):
+    """Somebody else speaks through all of it. Off the row grid, the rows it touches
+    are longer than it is."""
+    t = DiarizationTimeline(other_speaker_sec=setting)
+    t.set_slot_count(5)
+    t.record(0, probs(FPS, s0=ON))
+    t.record(seconds(1), probs(2 * FPS, s1=ON))
+    t.record(seconds(3), probs(2 * FPS, s0=ON))
+    start = seconds(3) - off_grid
+    audio_start = start - seconds(audio_ms / 1000)
+
+    label, why = t.label_for_reason(start, start + seconds(2), audio_start)
+
+    if audio_ms / 1000 >= setting:
+        assert label is None
+        assert why == f"other_speaker_before: window=2000ms other={audio_ms}ms"
+    else:
+        assert (label.speakers, why) == (["S1"], None)
+
+
 def test_one_of_two_overlapping_speakers_before_the_window_keeps_the_label(tl):
     tl.record(0, probs(FPS, s0=ON))
     tl.record(seconds(1), probs(FPS, s0=ON, s1=ON))

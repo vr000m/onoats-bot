@@ -1177,7 +1177,7 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   label. That limit is `[stt].diarization_other_speaker_sec`
   (`ONOATS_DIARIZATION_OTHER_SPEAKER_SEC` > the key >
   `ONOATS_DIARIZATION_OTHER_SPEAKER_SEC_DEFAULT` > `OTHER_BEFORE_MIN_SEC`, 0.1 s); above
-  1 s it turns the rule off. It goes from `RecorderSessionConfig` through `dual` to the
+  1 s it turns the rule off, because the count never exceeds the length of that audio. It goes from `RecorderSessionConfig` through `dual` to the
   timeline and is not in `session_meta`. The default comes from synthetic calls (numbers
   at the constant and in the plan's Findings); measure again before changing it.
 - **An unlabelled line says why.** `label_for_reason` is the one owner of the policy
