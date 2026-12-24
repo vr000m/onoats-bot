@@ -134,11 +134,14 @@ def _proxy_failure(exc: Exception) -> str | None:
 
 
 def _without_request(exc: Exception) -> Exception:
-    """``exc`` as it can go on an error frame, for anyone to print or keep.
+    """``exc`` for the error frame, without the request it came from.
 
     aiohttp's error for an HTTP status holds the request's headers, API key included,
     and so do the frames of its traceback. pipecat's re-send chains the first error
     to the second.
+
+    The message stays, and it is Deepgram's own text. If that repeats the key, only
+    the log mask takes it out.
     """
     if isinstance(exc, aiohttp.ClientResponseError):
         return aiohttp.ClientResponseError(
