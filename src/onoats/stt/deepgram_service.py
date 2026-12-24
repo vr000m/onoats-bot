@@ -19,17 +19,10 @@ from __future__ import annotations
 
 import asyncio
 import math
-from collections import deque
 from collections.abc import Callable
 
 from loguru import logger
-from pipecat.frames.frames import (
-    EndFrame,
-    Frame,
-    TranscriptionFinalizedFrame,
-    TranscriptionFrame,
-)
-from pipecat.processors.frame_processor import FrameDirection
+from pipecat.frames.frames import EndFrame
 from pipecat.services.deepgram.stt import DeepgramSTTService
 from websockets import exceptions as _ws_exceptions
 from websockets.protocol import State
@@ -68,9 +61,12 @@ class RecorderDeepgramSTTService(DeepgramSTTService):
 
     pipecat asks Deepgram for the last words when the VAD reports the end of speech,
     but at a Stop it stops listening before they arrive. So :meth:`stop` waits for
-    them first, for at most ``LAST_WORDS_SEC`` after that request. It counts the
-    requests, because the answer to an earlier one can still be on its way, and
-    forgets one that Deepgram left unanswered for that long.
+    them first, for at most ``LAST_WORDS_SEC`` after that request. It ends the wait
+    early only once every request on the connection has its answer. An answer does not
+    name its request, so they are counted, and time says nothing: a late answer looks
+    like a missing one. Deepgram may leave a request unanswered. A Stop soon after
+    speech then waits until the limit for as long as that connection lasts, because
+    ending too early would lose words.
     """
 
     # At its limit pipecat stops recording the wait before the next handshake,
@@ -86,7 +82,8 @@ class RecorderDeepgramSTTService(DeepgramSTTService):
         super().__init__(**kwargs)
         self._last_words = asyncio.Event()
         self._last_words_due = 0.0
-        self._answers_due: deque[float] = deque()  # one deadline for each request
+        self._answers_due = 0
+        self._asked_on = None  # the connection they are due on
         self._no_credit = False
         self._retry_summary = None
         self._settling = None
@@ -147,32 +144,27 @@ class RecorderDeepgramSTTService(DeepgramSTTService):
             self.add_event_handler("on_usable_changed", _usable_changed)
 
     def request_finalize(self) -> None:
+        if self._websocket is not self._asked_on:
+            # What the old connection still owed cannot come over this one.
+            self._asked_on = self._websocket
+            self._answers_due = 0
+        self._answers_due += 1
         self._last_words.clear()
         self._last_words_due = asyncio.get_running_loop().time() + LAST_WORDS_SEC
-        self._answers_due.append(self._last_words_due)
         super().request_finalize()
 
     def confirm_finalize(self) -> None:
-        now = asyncio.get_running_loop().time()
-        while self._answers_due and self._answers_due[0] < now:
-            self._answers_due.popleft()
-        if self._answers_due:
-            self._answers_due.popleft()
+        self._answers_due = max(0, self._answers_due - 1)
         super().confirm_finalize()
         if self._answers_due:
             # pipecat remembers one request only; without this it would not mark
             # the answer to the next one.
             super().request_finalize()
 
-    async def push_frame(
-        self, frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM
-    ) -> None:
-        await super().push_frame(frame, direction)
-        # After the push: a Stop that waits here ends the task that is pushing.
-        last = isinstance(frame, TranscriptionFinalizedFrame) or (
-            isinstance(frame, TranscriptionFrame) and frame.finalized
-        )
-        if last and not self._answers_due:
+    async def _on_message(self, message: dict) -> None:
+        await super()._on_message(message)
+        # Not before its words are pushed: a Stop that waits here ends this task.
+        if not self._answers_due:
             self._last_words.set()
 
     async def stop(self, frame: EndFrame) -> None:
@@ -180,7 +172,7 @@ class RecorderDeepgramSTTService(DeepgramSTTService):
             async with asyncio.timeout_at(self._last_words_due):
                 await self._last_words.wait()
         except TimeoutError:
-            pass  # no speech lately, or no answer
+            pass  # no speech lately, or an answer is missing
         await super().stop(frame)
 
     async def _report_error(self, error, force_treat_as_permanent: bool = False):

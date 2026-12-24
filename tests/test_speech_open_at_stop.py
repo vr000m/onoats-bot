@@ -12,7 +12,10 @@ from __future__ import annotations
 import array
 import asyncio
 import io
+import itertools
 import json
+import math
+import selectors
 import sys
 import threading
 import time
@@ -30,6 +33,8 @@ from pipecat.frames.frames import (
     Frame,
     InputAudioRawFrame,
     StartFrame,
+    TranscriptionFinalizedFrame,
+    TranscriptionFrame,
     UserSpeakingFrame,
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
@@ -38,6 +43,7 @@ from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.runner import PipelineRunner
 from pipecat.pipeline.task import PipelineTask
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from websockets.protocol import State
 
 from onoats.processors.recorder_vad import RecorderVADProcessor
 
@@ -272,7 +278,6 @@ class _Scene:
 
     def __init__(self, monkeypatch):
         self.answer_after = 0.03
-        self.unanswered = 0  # how many ``Finalize`` get no answer at first
         self.commands: list[str] = []
         self._patch = monkeypatch
         self._url = ""
@@ -412,9 +417,7 @@ class _Scene:
             if command == "KeepAlive":
                 continue
             self.commands.append(command)
-            if command == "Finalize" and self.unanswered:
-                self.unanswered -= 1
-            elif self.answer_after < 60:
+            if self.answer_after < 60:
                 await _result(from_finalize=command == "Finalize")
             if command == "CloseStream":
                 break
@@ -651,29 +654,279 @@ def test_a_stop_long_after_the_last_speech_does_not_wait(
     assert asyncio.run(_main()) < 2.0
 
 
-def test_a_request_deepgram_never_answered_does_not_hold_up_a_later_stop(
-    monkeypatch, scene, tmp_path
-):
+# --- the same wait, over every order of requests, answers and Stop ---------------
+
+LIMIT = 2.0  # LAST_WORDS_SEC
+_ANSWERS = {"at once": 0.1, "after the next request": 0.93, "late": 2.2, "never": None}
+
+
+class _Clock(selectors.DefaultSelector):
+    """Time that jumps to the next timer, so a wait costs nothing and is exact."""
+
+    now = 1000.0
+
+    def select(self, timeout=None):
+        found = super().select(0 if timeout else timeout)
+        if not found and timeout:
+            self.now += timeout
+        return found
+
+
+def _run_on_a_fast_clock(coroutine):
+    def _loop():
+        clock = _Clock()
+        loop = asyncio.SelectorEventLoop(clock)
+        loop.time = lambda: clock.now
+        return loop
+
+    with asyncio.Runner(loop_factory=_loop) as runner:
+        return runner.run(coroutine)
+
+
+class _Connection:
+    """The client's end of one connection to Deepgram."""
+
+    response = None
+
+    def __init__(self):
+        self._inbox: asyncio.Queue = asyncio.Queue()
+        self._closed = asyncio.Event()
+        self.send_fails = False
+
+    @property
+    def state(self):
+        return State.CLOSED if self._closed.is_set() else State.OPEN
+
+    async def send(self, _message):
+        if self.send_fails:
+            self.drop()
+            raise ConnectionError("the send failed")
+
+    async def ping(self):
+        pass
+
+    async def close(self):
+        self.drop()
+
+    async def wait_closed(self):
+        await self._closed.wait()
+
+    def drop(self):
+        self._closed.set()
+        self._inbox.put_nowait(None)
+
+    def answer(self, text):
+        channel = {"alternatives": [{"transcript": text}]}
+        message = {"type": "Results", "is_final": True, "from_finalize": True}
+        self._inbox.put_nowait(json.dumps(message | {"channel": channel}))
+
+    async def __aiter__(self):
+        while (message := await self._inbox.get()) is not None:
+            yield message
+
+
+class _LiveStream:
+    """The real service in a pipeline, on scripted connections."""
+
+    def __init__(self):
+        from onoats.stt.deepgram_service import RecorderDeepgramSTTService as cls
+
+        async def _slowly(text, _type):
+            """A wait that ended on the answer alone would cancel the push here."""
+            await asyncio.sleep(0.001)
+            return text
+
+        self.stt = cls(
+            api_key="k" * 40,
+            settings=cls.Settings(model="nova-3", language="en"),
+            text_transforms=[("*", _slowly)],
+        )
+        self.stt._websocket_connect = self._connect
+        self.connections: list[_Connection] = []
+        self.refuse: Exception | None = None
+        self.ended_at = None
+        self.pushed: list[tuple[str, bool]] = []  # text, and is it marked as the last
+        self.source = _Input()
+        stream = self
+
+        class _Sink(FrameProcessor):
+            async def process_frame(self, frame, direction):
+                await super().process_frame(frame, direction)
+                if isinstance(frame, TranscriptionFrame):
+                    stream.pushed.append((frame.text, frame.finalized))
+                elif isinstance(frame, TranscriptionFinalizedFrame):
+                    stream.pushed.append(("", True))
+                elif isinstance(frame, EndFrame):
+                    stream.ended_at = asyncio.get_running_loop().time()
+                await self.push_frame(frame, direction)
+
+        self.task = PipelineTask(
+            Pipeline([self.source, self.stt, _Sink()]), idle_timeout_secs=None
+        )
+
+    async def _connect(self, _uri, **_kwargs):
+        if self.refuse is not None:
+            raise self.refuse
+        self.connections.append(_Connection())
+        return self.connections[-1]
+
+    async def __aenter__(self):
+        self.run = asyncio.create_task(
+            PipelineRunner(handle_sigint=False).run(self.task)
+        )
+        await self.source.started.wait()
+        return self
+
+    async def __aexit__(self, *_exc):
+        if not self.run.done():
+            await self.task.cancel()
+        await self.run
+
+    async def speech(self, *, ends: bool):
+        cls = VADUserStoppedSpeakingFrame if ends else VADUserStartedSpeakingFrame
+        await self.source.push_frame(cls())
+
+
+def _answered(gap, delays, dropped_after):
+    """When each request is sent and when its answer arrives, or None if it does not.
+
+    Deepgram answers the requests on one connection in their order, so a slow answer
+    holds up the next one. A drop loses what is still due on that connection.
+    """
+    sent = [1.0 + gap * i for i in range(len(delays))]
+    drop = math.inf if dropped_after is None else sent[dropped_after] + 0.25
+    arrives: list[float | None] = []
+    for at, delay in zip(sent, delays, strict=True):
+        earlier = [t for t in arrives if t and (t < drop) == (at < drop)]
+        due = max([at + (delay or 0), *(t + 0.01 for t in earlier)])
+        lost = delay is None or at < drop < due
+        arrives.append(None if lost else due)
+    return sent, arrives, drop
+
+
+def _stop_ends(sent, arrives, drop, stop) -> float:
+    """The contract: once every request on the last one's connection is answered, and
+    else at the limit."""
+    limit = sent[-1] + LIMIT
+    asked = [t for at, t in zip(sent, arrives) if (at < drop) == (sent[-1] < drop)]
+    answered = limit if None in asked else min(max(asked), limit)
+    return max(stop, answered)
+
+
+async def _play(events):
+    loop = asyncio.get_running_loop()
+    async with _LiveStream() as stream:
+        began = loop.time()
+        for at, what, text in events:
+            await asyncio.sleep(began + at - loop.time())
+            if what in ("start", "request"):
+                await stream.speech(ends=what == "request")
+            elif what == "drop":
+                stream.connections[-1].drop()
+            elif what == "answer":
+                stream.connections[-1].answer(text)
+            else:
+                await stream.task.queue_frame(EndFrame())
+        await stream.run
+        return stream.pushed, stream.ended_at - began
+
+
+@pytest.mark.parametrize("requests", [1, 2, 3])
+def test_a_stop_ends_early_only_when_every_request_is_answered(monkeypatch, requests):
     from onoats.stt import deepgram_service
 
-    monkeypatch.setattr(deepgram_service, "LAST_WORDS_SEC", 1.0)
-    scene.unanswered = 1
+    monkeypatch.setattr(deepgram_service, "LAST_WORDS_SEC", LIMIT)
+    words = ["one", "two", "three"][:requests]
+    kinds = itertools.product([True, False], repeat=requests)
+    if requests == 3:
+        kinds = [(True,) * 3, (True, False, True)]
+
+    async def _all():
+        cases = 0
+        for case in itertools.product(
+            [0.5, 2.05] if requests > 1 else [0.5],  # between two requests
+            itertools.product(_ANSWERS, repeat=requests),
+            kinds,
+            [None, *range(requests)],  # the connection drops after this request
+            [0.0, 0.3, 1.5, 2.1, 10.0],  # the Stop, after the last request
+        ):
+            gap, when, spoken, dropped_after, stop_after = case
+            texts = [w if has_text else "" for w, has_text in zip(words, spoken)]
+            sent, arrives, drop = _answered(
+                gap, [_ANSWERS[name] for name in when], dropped_after
+            )
+            stop = sent[-1] + stop_after
+            end = _stop_ends(sent, arrives, drop, stop)
+            events = [(at - 0.15, "start", None) for at in sent]
+            events += [(at, "request", None) for at in sent]
+            events += [(t, "answer", w) for t, w in zip(arrives, texts) if t]
+            events += [(stop, "stop", None)] + [(drop, "drop", None)] * (drop < end)
+            pushed, ended = await _play(sorted(events, key=lambda e: e[0]))
+            assert ended == pytest.approx(end, abs=0.005), case
+            heard = [(t, w) for t, w in zip(arrives, texts) if t and t <= end]
+            assert [w for w, _ in pushed if w] == [w for _, w in heard if w], case
+            # Each answer after the last request is marked, also with two open.
+            last = sum(t > sent[-1] for t, _ in heard)
+            assert [mark for _, mark in pushed[len(pushed) - last :]] == (
+                [True] * last
+            ), case
+            cases += 1
+        return cases
+
+    assert _run_on_a_fast_clock(_all()) == {1: 80, 2: 1920, 3: 5120}[requests]
+
+
+@pytest.mark.parametrize(
+    "trouble, took",
+    [
+        ("the send fails", LIMIT),  # pipecat counts a request before it sends it
+        ("the send fails, the next request is answered", 0.1),
+        ("a drop, then a permanent refusal", LIMIT),
+        ("a drop, then no answer to the handshake", LIMIT),
+        ("a cancel during the wait", LIMIT),  # pipecat runs it after the EndFrame
+    ],
+)
+def test_trouble_with_the_connection_never_holds_a_stop_past_the_limit(
+    monkeypatch, trouble, took
+):
+    from websockets.datastructures import Headers
+    from websockets.exceptions import InvalidStatus
+    from websockets.http11 import Response
+
+    from onoats.stt import deepgram_service
+
+    monkeypatch.setattr(deepgram_service, "LAST_WORDS_SEC", LIMIT)
 
     async def _main():
-        async with scene.serving():
-            async with _Session(scene, tmp_path, "deepgram", "single", False) as s:
-                await s.say("just closed")
-                await _until(lambda: scene.commands)
-                await asyncio.sleep(1.1)
-                await s.say("open")
-                began = time.monotonic()
-                await s.task.stop_when_done()
-                await _until(lambda: "CloseStream" in scene.commands)
-                took = time.monotonic() - began
-                await asyncio.wait_for(s.run, 20)
-        return took
+        loop = asyncio.get_running_loop()
+        async with _LiveStream() as stream:
+            first = stream.connections[0]
+            first.send_fails = "send" in trouble
+            await stream.speech(ends=True)
+            await asyncio.sleep(0)
+            if "refusal" in trouble:
+                stream.refuse = InvalidStatus(Response(401, "Unauthorized", Headers()))
+            elif "handshake" in trouble:
+                stream.stt._websocket_connect = lambda *_a, **_k: asyncio.sleep(3600)
+            if "drop" in trouble:
+                first.drop()
+            if "answered" in trouble:
+                await asyncio.sleep(0.5)
+                await stream.speech(ends=True)
+                loop.call_later(0.1, stream.connections[1].answer, "last")
+            began = loop.time()
+            await stream.task.queue_frame(EndFrame())
+            if "cancel" in trouble:
+                await asyncio.sleep(0.3)
+                await stream.task.cancel()
+            await stream.run
+            if "refusal" in trouble:
+                assert not stream.stt.is_usable
+            return loop.time() - began, [text for text, _ in stream.pushed]
 
-    assert asyncio.run(_main()) < 0.8
+    ended, lines = _run_on_a_fast_clock(_main())
+    assert ended == pytest.approx(took, abs=0.01)
+    assert lines == (["last"] if "answered" in trouble else [])
 
 
 def test_open_speech_stays_inside_the_limit_that_diarized_deepgram_has_at_stop(
