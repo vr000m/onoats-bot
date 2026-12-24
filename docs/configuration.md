@@ -237,11 +237,18 @@ each spoken segment instead of a live stream. The **me** side still streams.
 - If Deepgram refuses the key, model or request for good, that side stops
   transcribing: fix the setting, then stop and start the recording.
 - Each request has a time limit of 10 seconds plus a quarter of the segment's
-  length. When you stop, all unanswered requests share 8 seconds
+  length. When you stop, all unanswered requests share 8 seconds by default
   (`SHUTDOWN_DRAIN_TIMEOUT_SEC`), and the run log says how many segments were not
   transcribed.
-- These requests take their proxy from `https_proxy`. They do not read
-  `wss_proxy`, which the live stream also reads.
+- Only finished segments are sent. Speech that has not yet ended when you stop is
+  not transcribed, as with the other services that work per segment.
+- These requests take their proxy from `https_proxy`, or from the macOS settings
+  if no proxy variable is set. If any is set, even only `no_proxy` or `wss_proxy`,
+  the macOS settings are not read.
+- If `https_proxy` does not apply, these requests go straight to Deepgram. They
+  use neither `wss_proxy` nor a SOCKS proxy, which the live stream does. A proxy
+  in `https_proxy` that cannot be used loses the line; the audio is not sent
+  another way.
 - The check before recording tests the live stream only. A custom model name that
   works there but not for pre-recorded audio shows up as the "stopped" warning.
 

@@ -396,6 +396,12 @@ Context lifecycle:
 - 2026-12-23 Contract brought in line with those PRs, so the review marker is removed until `/review-plan` runs again. Three points change earlier owner decisions, and the owner approved them on 2026-12-23: the soak rule (0.6x to 0.8x), the pipecat floor (1.17.0 in the 1.9.0 plan to 1.19.0 here) and the order (this plan now lands before the 1.9.0 plan's Phase 2).
 - 2026-12-23 From the code review: the stamped Deepgram class no longer uses aiohttp's `trust_env=True`, which the Requirements name. It also reads `~/.netrc`, where a `default` entry or one for Deepgram made every request fail, and it ignores an `https://` proxy and sent the audio directly. Each request now gets its proxy from `_env_proxy` (environment, then the macOS settings with their exceptions). The intent is unchanged: the same proxy settings as the streaming connection, except `wss_proxy` and SOCKS. An `https://` proxy was tested only with a local server, not against Deepgram.
 
+- 2026-12-23 From the review gauntlet, round 1. Three points go beyond or against the contract's text:
+  - `aiohttp` is declared in `pyproject.toml`, with pipecat's own bounds, because `deepgram_stamped.py` imports it. Requirement 10 says no new dependencies; the resolved package set is unchanged.
+  - The per-class order check is stricter than the seam table: no class but the mixin may name the span data or redefine its helpers, and each span is taken exactly once.
+  - The status file is written on a change of case, and again with each further event until a write succeeds.
+  - Open, for the owner: speech still going on at Stop is not transcribed, by any service that works per segment; and a proxy set only in `wss_proxy` hides the macOS proxy from the diarized requests, which then go straight to Deepgram. The docs now say both.
+
 ## Promoted Decisions
 
 Links to the `docs/decisions/` records `/update-docs` promoted from this plan, one line per approved record. This section sits below the marker, so adding a link does not invalidate the review.
