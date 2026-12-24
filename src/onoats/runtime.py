@@ -1879,6 +1879,36 @@ def _connection_event_adapter(
     return _adapt
 
 
+def _report_changes(
+    display: Callable[[SttConnectionEvent], None],
+    write_warning: Callable[[str | None], bool] | None,
+) -> Callable[[SttConnectionEvent, str | None], None]:
+    """Act on a change only, for a service that reports every line.
+
+    The two are followed apart: ``display`` gets each change once, but a warning
+    counts as written only when ``write_warning`` says so. Until then each further
+    event writes it again, or one failed write would hide a whole outage.
+    """
+    shown: tuple | None = None
+    written: tuple | None = None
+
+    def _report(event: SttConnectionEvent, message: str | None) -> None:
+        nonlocal shown, written
+        case = (event.state, event.reason)
+        if case != shown:
+            display(replace(event, detail=message))
+            shown = case
+        # No text is not proof of a connection: only ready clears a warning.
+        if (
+            write_warning is not None
+            and case != written
+            and (message is not None or event.state is SttConnectionState.READY)
+        ):
+            written = case if write_warning(message) else None
+
+    return _report
+
+
 def _initial_stt_state(service: str, *, stamp_segment_samples: bool = False) -> str:
     """The panel's STT state before the service's first connection event.
 
@@ -2167,8 +2197,9 @@ async def _create_stt_service(
             + ", ".join(VALID_STT_SERVICES)
         )
 
-    def _branch_writer(branch: str) -> Callable[[str | None], None]:
-        def _write(msg: str | None) -> None:
+    def _branch_writer(branch: str) -> Callable[[str | None], bool]:
+        def _write(msg: str | None) -> bool:
+            """Whether the status file now says ``msg``."""
             # Best-effort, like every other status write in this module.
             # For websocket it fires from inside `_preflight_stt_ws`'s and
             # `_ensure_connected`'s own exception handlers, on the one code
@@ -2179,13 +2210,15 @@ async def _create_stt_service(
                 status_publication_enabled is not None
                 and not status_publication_enabled()
             ):
-                return
+                return False
             try:
-                _status_mod.set_warning_branch(data_dir, branch, msg)
+                path = _status_mod.set_warning_branch(data_dir, branch, msg)
             except Exception as exc:
                 logger.warning(
                     f"STT: could not write connection status ({safe_exc_text(exc)})"
                 )
+                return False
+            return path is not None
 
         return _write
 
@@ -2320,23 +2353,22 @@ async def _create_stt_service(
         warnings = (
             _DEEPGRAM_SEGMENT_WARNINGS if stamp_segment_samples else _DEEPGRAM_WARNINGS
         )
-        last_case: tuple | None = None
+        report_changes = _report_changes(display, write_warning)
 
         def _on_deepgram_event(event: SttConnectionEvent) -> None:
-            nonlocal last_case
-            case = (event.state, event.reason)
-            # The segmented service reports every line: act on a change only.
-            if stamp_segment_samples and case == last_case:
-                return
             # Fixed text: a connection error can quote the request.
-            message = warnings.get(case) or warnings.get((event.state, None))
+            message = warnings.get((event.state, event.reason)) or warnings.get(
+                (event.state, None)
+            )
+            if stamp_segment_samples:
+                report_changes(event, message)
+                return
             display(replace(event, detail=message))
             # No text is not proof of a connection: only ready clears a warning.
             if write_warning is not None and (
                 message is not None or event.state is SttConnectionState.READY
             ):
                 write_warning(message)
-            last_case = case
 
         stamping = (
             {
@@ -2380,20 +2412,13 @@ async def _create_stt_service(
         if data_dir is not None
         else None
     )
-    display = _connection_event_adapter(on_ready, on_recovering, on_failed)
-    last_state: SttConnectionState | None = None
+    report_changes = _report_changes(
+        _connection_event_adapter(on_ready, on_recovering, on_failed), write_warning
+    )
 
     def _on_whisper_event(event: SttConnectionEvent) -> None:
-        # One event per spoken line: act on a change only.
-        nonlocal last_state
-        if event.state is last_state:
-            return
         failed = event.state is SttConnectionState.FAILED
-        message = _WHISPER_FAILED_WARNING if failed else None
-        display(replace(event, detail=message))
-        if write_warning is not None:
-            write_warning(message)
-        last_state = event.state
+        report_changes(event, _WHISPER_FAILED_WARNING if failed else None)
 
     from onoats.stt.whisper_download import (
         WhisperModelError,

@@ -1212,6 +1212,13 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   A failed request loses that line only (RECOVERING, with its own text for no
   credit), and a segment that is answered clears the warning; only a permanent
   category is FAILED. Pinned by `tests/test_deepgram_stamping.py`.
+- **A per-line service writes its warning on a change, and until it is written.**
+  `runtime._report_changes` serves segmented Deepgram and Whisper, which report
+  every line. The display gets each change once. A warning, or its clearing, counts
+  as written only when `set_warning_branch` returned a path; after a failed or
+  skipped write each further event tries again. Streaming Deepgram and the
+  websocket service do not go through it. Pinned by `tests/test_deepgram_stamping.py`
+  (service x event sequence x write outcome).
 - **Shutdown closes the websocket only after the parent drain.**
   `WebSocketSTTService.stop()` awaits `super().stop()` first (on pipecat 1.9+
   that drains still-queued segments through `run_stt` over the still-open
