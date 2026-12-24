@@ -401,6 +401,9 @@ Context lifecycle:
   - The per-class order check is stricter than the seam table: no class but the mixin may name the span data or redefine its helpers, and each span is taken exactly once.
   - The status file is written on a change of case, and again with each further event until a write succeeds.
   - Open, for the owner: speech still going on at Stop is not transcribed, by any service that works per segment; and a proxy set only in `wss_proxy` hides the macOS proxy from the diarized requests, which then go straight to Deepgram. The docs now say both.
+- 2026-12-24 From the review gauntlet, round 2:
+  - The per-class order check reads the mixin's names from the mixin instead of a copied list, which had missed `_stamp_segment_samples`. Other classes may call only its three span methods, and a `run_stt` override ahead of it has exactly one `super().run_stt` or one take.
+  - A pipecat whose `DeepgramSegmentedSTTService.run_stt` does not call `_transcribe` is refused before recording, because the time limits and the proxy-error text live in an override of it.
 
 ## Promoted Decisions
 
