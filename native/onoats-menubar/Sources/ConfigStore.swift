@@ -1,4 +1,4 @@
-// Read + surgically write ~/.config/onoats/config.toml — the SAME file the
+// Read + surgically write the same config.toml the
 // Python CLI reads, so GUI settings and terminal sessions can never diverge.
 //
 // The writer is deliberately a single-key line editor, not a TOML serializer:
@@ -39,10 +39,24 @@ struct ConfigWriteError: Error, CustomStringConvertible {
 }
 
 enum ConfigStore {
-    // NSHomeDirectory() consults the user database, NOT the $HOME env var —
-    // a HOME override does not redirect this path (verified the hard way).
     static var configURL: URL {
-        URL(fileURLWithPath: NSHomeDirectory() + "/.config/onoats/config.toml")
+        configBase(environment: ProcessInfo.processInfo.environment)
+            .appendingPathComponent("onoats/config.toml")
+    }
+
+    /// Matches Python's XDG_CONFIG_HOME resolution. Resolve relative paths
+    /// here so helpers can use the same config from their own working directory.
+    static func configBase(environment: [String: String], home: String = NSHomeDirectory()) -> URL {
+        let recorderHome = environment["HOME"] ?? home
+        let raw = (environment["XDG_CONFIG_HOME"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.isEmpty {
+            return URL(fileURLWithPath: recorderHome, isDirectory: true)
+                .appendingPathComponent(".config", isDirectory: true)
+        }
+        let expanded = raw == "~" || raw.hasPrefix("~/")
+            ? recorderHome + raw.dropFirst() : (raw as NSString).expandingTildeInPath
+        return URL(fileURLWithPath: expanded, isDirectory: true)
     }
 
     /// Largest config.toml this editor will read. The file is a handful of

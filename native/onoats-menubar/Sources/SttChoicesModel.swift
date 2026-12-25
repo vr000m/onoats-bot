@@ -49,6 +49,7 @@ final class SttChoicesModel: ObservableObject {
     @Published var manualHost = ""
     @Published var manualPort = ""
     @Published private(set) var manualError: String?
+    private var heldEndpoint: (host: String, port: Int)?
 
     // Deepgram key
     /// Bound to a hidden field; cleared the moment the key is handed to the sink.
@@ -56,8 +57,9 @@ final class SttChoicesModel: ObservableObject {
     @Published private(set) var keySaved: Bool?
     @Published private(set) var keyState: CommitState = .idle
     @Published private(set) var keyFromEnvironment: Bool
-    @Published private(set) var commandsTooOld = false
+    @Published private(set) var keyCommandTooOld = false
     private var pendingKey: SecretText?
+    private var keyStatusGeneration = 0
 
     // Language
     @Published private(set) var language: String
@@ -168,13 +170,7 @@ final class SttChoicesModel: ObservableObject {
     /// (stopped, no loopback address) writes nothing.
     func pick(_ model: ToolbarModel) {
         guard model.isPickable, let host = model.host, let port = model.port else { return }
-        pickedModel = model.id
-        sink.commit(.webSocketModel(host: host, port: port)) { [weak self] state in
-            guard let self else { return }
-            self.modelState = state
-            // A failed save leaves the old address in force, so the mark follows it.
-            if case .failed = state { self.updatePickedModel() }
-        }
+        commitEndpoint(host: host, port: port)
     }
 
     /// The toolbar model whose address is the configured `ws_host` and `ws_port`, as
@@ -182,15 +178,14 @@ final class SttChoicesModel: ObservableObject {
     /// them applies, which the notes already say). Waits for the toolbar's answer
     /// and never invents a mark from a list it does not have.
     private func updatePickedModel() {
-        guard case .models(let models) = toolbar else { return }
-        guard !endpointIsOutranked(),
-            let host = readConfig(["stt", "ws_host"])?.trimmingCharacters(in: .whitespaces),
-            let port = readConfig(["stt", "ws_port"]).flatMap({
-                Int($0.trimmingCharacters(in: .whitespaces))
-            })
-        else {
+        guard case .models(let models) = toolbar, !endpointIsOutranked() else {
             pickedModel = nil
             return
+        }
+        let host = heldEndpoint?.host
+            ?? readConfig(["stt", "ws_host"])?.trimmingCharacters(in: .whitespaces)
+        let port = heldEndpoint?.port ?? readConfig(["stt", "ws_port"]).flatMap {
+            Int($0.trimmingCharacters(in: .whitespaces))
         }
         pickedModel = models.first { $0.isPickable && $0.host == host && $0.port == port }?.id
     }
@@ -217,8 +212,17 @@ final class SttChoicesModel: ObservableObject {
             return
         }
         manualError = nil
+        commitEndpoint(host: host, port: port)
+    }
+
+    private func commitEndpoint(host: String, port: Int) {
+        guard !modelState.isBusy else { return }
         sink.commit(.webSocketModel(host: host, port: port)) { [weak self] state in
-            self?.modelState = state
+            guard let self else { return }
+            self.modelState = state
+            if state == .held { self.heldEndpoint = (host, port) }
+            if state == .saved { self.heldEndpoint = nil }
+            self.updatePickedModel()
         }
     }
 
@@ -258,10 +262,19 @@ final class SttChoicesModel: ObservableObject {
 
     func refreshKeyStatus() {
         keyFromEnvironment = !(environment["DEEPGRAM_API_KEY"] ?? "").isEmpty
+        guard !keyState.isBusy else { return }
+        keyStatusGeneration += 1
+        let generation = keyStatusGeneration
         commands.deepgramKeyIsSaved { [weak self] saved, tooOld in
-            guard let self else { return }
+            guard let self, generation == self.keyStatusGeneration else { return }
+            // An unreadable answer is "unknown", not the last answer.
             self.keySaved = saved
-            if tooOld { self.commandsTooOld = true }
+            if saved != nil {
+                self.keyCommandTooOld = false
+                if self.keyState == .cliTooOld { self.keyState = .idle }
+            } else if tooOld {
+                self.keyCommandTooOld = true
+            }
         }
     }
 
@@ -269,47 +282,46 @@ final class SttChoicesModel: ObservableObject {
     /// held (for `set --skip-check`) only until the next result.
     func saveKey() {
         let typed = keyField.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !typed.isEmpty else { return }
+        guard !keyState.isBusy, !typed.isEmpty else { return }
         let key = SecretText(typed)
         keyField = ""
         pendingKey = key
-        commitKey(key, skipCheck: false)
+        commitKeyMutation(.deepgramKey(key, skipCheck: false))
     }
 
     /// After "could not be checked": keep the key without a check.
     func saveKeyWithoutCheck() {
-        guard let key = pendingKey else { return }
-        commitKey(key, skipCheck: true)
+        guard case .notChecked = keyState, let key = pendingKey else { return }
+        commitKeyMutation(.deepgramKey(key, skipCheck: true))
     }
 
     func removeKey() {
-        pendingKey = nil
-        sink.commit(.deepgramKeyRemoval) { [weak self] state in
-            guard let self else { return }
-            self.keyState = state
-            if state == .saved { self.keySaved = false }
-            if state == .cliTooOld { self.commandsTooOld = true }
-        }
+        commitKeyMutation(.deepgramKeyRemoval)
     }
 
     func discardPendingKey() {
+        guard !keyState.isBusy else { return }
         pendingKey = nil
         keyField = ""
         keyState = .idle
     }
 
-    private func commitKey(_ key: SecretText, skipCheck: Bool) {
-        sink.commit(.deepgramKey(key, skipCheck: skipCheck)) { [weak self] state in
+    private func commitKeyMutation(_ choice: SttChoice) {
+        guard !keyState.isBusy else { return }
+        keyStatusGeneration += 1
+        keyState = .saving
+        let removing = choice == .deepgramKeyRemoval
+        if removing { pendingKey = nil }
+        sink.commit(choice) { [weak self] state in
             guard let self else { return }
             self.keyState = state
             switch state {
-            case .saved, .savedNotChecked:
-                self.keySaved = true
+            case .saved, .savedNotChecked, .held:
+                self.keySaved = !removing
+                self.keyCommandTooOld = false
                 self.pendingKey = nil
-            case .held:
-                self.keySaved = true
             case .cliTooOld:
-                self.commandsTooOld = true
+                self.keyCommandTooOld = true
                 self.pendingKey = nil
             case .rejected, .failed:
                 self.pendingKey = nil
@@ -321,14 +333,22 @@ final class SttChoicesModel: ObservableObject {
 
     // MARK: Language
 
+    var effectiveService: String {
+        let override = (environment["STT_SERVICE"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return override.isEmpty ? service : override
+    }
+
     var languageChoices: [LanguageChoice] {
         // The recorder's own rule (`file_stt_model`): a shared `[stt].model` that
         // names another service's model is not this service's. `STT_MODEL` in the
         // environment outranks the file, and an app started from the Dock does not
         // see a shell's, so `languageNote` says so.
+        let service = effectiveService
         var model: String?
         if service == "deepgram" || service == "whisper" {
-            let fromEnvironment = (environment["STT_MODEL"] ?? "").trimmingCharacters(in: .whitespaces)
+            let fromEnvironment = (environment["STT_MODEL"] ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             let named = fromEnvironment.isEmpty
                 ? SttLanguages.fileModel(service: service, read: readConfig) : fromEnvironment
             model = named.isEmpty ? nil : named
@@ -336,10 +356,9 @@ final class SttChoicesModel: ObservableObject {
         return SttLanguages.choices(service: service, model: model, current: language)
     }
 
-    /// Shown under the language menu: the menu follows the model in `config.toml`.
     var languageNote: String? {
-        service == "deepgram" || service == "whisper"
-            ? "The list follows the model in config.toml. A STT_MODEL set in a shell is not visible to this app and replaces it for the recorder."
+        effectiveService == "deepgram" || effectiveService == "whisper"
+            ? "The list follows the model set for this app. A CLI started from a shell can use a different STT_MODEL."
             : nil
     }
 
@@ -385,7 +404,6 @@ final class SttChoicesModel: ObservableObject {
                 self.downloadStartedAt = nil
                 self.labelsHandle = nil
             case .failed, .cliTooOld:
-                if state == .cliTooOld { self.commandsTooOld = true }
                 self.downloadStartedAt = nil
                 self.labelsHandle = nil
             default:

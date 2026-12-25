@@ -188,12 +188,14 @@ final class SttCommands {
     static let exitRejected: Int32 = 3
     static let exitNotChecked: Int32 = 4
     static let exitUsage: Int32 = 2
-    /// Environment names forwarded for the Deepgram check's proxy rule. The check
-    /// reads them the way the recorder does, and nothing else is forwarded.
+    /// HTTP_PROXY also matters for the HTTPS-only key check: urllib sees it
+    /// when deciding whether to skip the macOS system proxy settings.
     static let proxyNames = [
+        "http_proxy", "HTTP_PROXY",
         "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY",
         "wss_proxy", "WSS_PROXY", "socks_proxy", "SOCKS_PROXY",
     ]
+    private static let cacheNames = ["HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "XDG_CACHE_HOME"]
 
     private let runner: any SttCommandRunning
     private let cliPath: @MainActor () -> String
@@ -221,16 +223,34 @@ final class SttCommands {
         self.hop = hop
     }
 
-    /// The child's whole environment: `HOME` and `XDG_CONFIG_HOME` (so it finds the
-    /// `config.toml` and `secrets.env` the app edits), a fixed `PATH`, and the proxy
-    /// names above. Never `DEEPGRAM_API_KEY`, or any other variable.
-    func environment() -> [String: String] {
+    /// Keep the key helper's environment small. Only diarizer commands need
+    /// the Hugging Face cache variables, so a download lands where the recorder looks,
+    /// and the Xet override.
+    private func environment(for command: String?) -> [String: String] {
         var env = [
-            "HOME": home, "XDG_CONFIG_HOME": home + "/.config",
+            "HOME": source["HOME"] ?? home,
             "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8",
         ]
         for name in Self.proxyNames {
             if let value = source[name], !value.contains("\0") { env[name] = value }
+        }
+        if command == "diarizer" {
+            for name in Self.cacheNames {
+                if let value = source[name], !value.contains("\0") {
+                    // Model helpers run from HOME, while the recorder inherits
+                    // the app's working directory.
+                    if value.hasPrefix("/") || value.hasPrefix("~") || value.hasPrefix("$") {
+                        env[name] = value
+                    } else {
+                        env[name] = URL(fileURLWithPath: value, isDirectory: true).path
+                    }
+                }
+            }
+            // The spike found hf_xet rejects a custom root certificate and
+            // stalls; huggingface_hub's own hosts work (plan, requirement 6).
+            env["HF_HUB_DISABLE_XET"] = "1"
+        } else {
+            env["XDG_CONFIG_HOME"] = ConfigStore.configBase(environment: source, home: home).path
         }
         return env
     }
@@ -238,7 +258,8 @@ final class SttCommands {
     func spec(_ arguments: [String], input: Data? = nil) -> SessionSpec {
         SessionSpec(
             executable: URL(fileURLWithPath: cliPath()), arguments: arguments,
-            environment: environment(), workingDirectory: URL(fileURLWithPath: home),
+            environment: environment(for: arguments.first),
+            workingDirectory: URL(fileURLWithPath: home),
             standardInput: input, inheritedDescriptors: [], maxOutputBytes: 4096)
     }
 
@@ -250,24 +271,28 @@ final class SttCommands {
         onStart: (@Sendable (SttRunningCommand) -> Void)? = nil,
         completion: @escaping @Sendable @MainActor (Result<SessionResult, Error>) -> Void
     ) -> Bool {
+        guard let generation = admission.openGeneration else {
+            completion(.failure(SttAppQuitting()))
+            return false
+        }
         let spec = spec(arguments, input: input)
         let runner = runner
         let hop = hop
         let admission = admission
         background.submit {
-            // Quit closes the gate before it signals the registry. A command that
-            // would start after that is refused, and one that registered after the
-            // signal was sent is ended here, since Quit's snapshot missed it.
-            if admission.isClosed {
+            // The admission remains pending until start publishes the child in
+            // the registry or fails. Quit checks pending spawns before the registry.
+            guard admission.beginSpawn(generation) else {
                 hop.submit { completion(.failure(SttAppQuitting())) }
                 return
             }
             let command: any SttRunningCommand
             do { command = try runner.start(spec) } catch {
+                admission.finishSpawn(generation)
                 hop.submit { completion(.failure(error)) }
                 return
             }
-            if admission.isClosed { command.cancel() }
+            if admission.finishSpawn(generation) { command.cancel() }
             onStart?(command)
             var timer: DispatchWorkItem?
             let limit = TimeoutFlag()
@@ -319,7 +344,9 @@ final class SttCommands {
 
     /// `saved` / `none`, or nil when it could not be read.
     func deepgramKeyIsSaved(completion: @escaping @MainActor (Bool?, Bool) -> Void) {
-        run(["deepgram-key", "status"], timeout: Self.statusTimeout) { result in
+        let executable = cliPath()
+        run(["deepgram-key", "status"], timeout: Self.statusTimeout) { [weak self] result in
+            guard self?.cliPath() == executable else { return }
             guard case .success(let r) = result else { return completion(nil, false) }
             if r.status == Self.exitUsage { return completion(nil, true) }
             let text = Self.lastLine(r.outputTail)
@@ -507,20 +534,54 @@ struct SttAppQuitting: Error, CustomStringConvertible {
     var description: String { "the app is quitting" }
 }
 
-/// Closed by Quit. Read on a background queue, so it is its own lock.
+/// Atomically stops admitting commands and tracks spawns that are still being
+/// registered. A timed-out Quit reopens admission for the next generation.
 final class AdmissionGate: @unchecked Sendable {
     private let lock = NSLock()
     private var closed = false
+    private var generation = 0
+    private var pending = 0
 
-    var isClosed: Bool {
+    var hasPendingSpawns: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return closed
+        return pending > 0
+    }
+
+    var openGeneration: Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        return closed ? nil : generation
+    }
+
+    func beginSpawn(_ requestedGeneration: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed, requestedGeneration == generation else { return false }
+        pending += 1
+        return true
+    }
+
+    /// True if Quit began after this spawn was admitted. That child may have
+    /// missed Quit's snapshot, even if the gate has since reopened.
+    @discardableResult
+    func finishSpawn(_ admittedGeneration: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        pending -= 1
+        return admittedGeneration != generation
     }
 
     func close() {
         lock.lock()
         closed = true
+        generation += 1
+        lock.unlock()
+    }
+
+    func reopen() {
+        lock.lock()
+        closed = false
         lock.unlock()
     }
 }

@@ -606,6 +606,62 @@ private func testQuitWaitsForSettingsCommands(_ root: URL) throws {
     try require(SessionRegistry.shared.isEmpty, "cleanup reaped the command")
 }
 
+private struct DelayedSettingsSpawn: SttCommandRunning {
+    let started = DispatchSemaphore(value: 0)
+    let resume = DispatchSemaphore(value: 0)
+    let fail: Bool
+
+    func start(_ spec: SessionSpec) throws -> any SttRunningCommand {
+        let delayed = spec.arguments == ["delayed"]
+        if delayed {
+            started.signal()
+            _ = resume.wait(timeout: .now() + 5)
+        }
+        return try SessionCommandRunner().start(SessionSpec(
+            executable: URL(fileURLWithPath: delayed && fail ? "/nonexistent/onoats" : "/bin/sh"),
+            arguments: ["-c", delayed ? "sleep 60" : "exit 0"],
+            environment: ["PATH": "/usr/bin:/bin"], workingDirectory: spec.workingDirectory,
+            standardInput: nil, inheritedDescriptors: [], maxOutputBytes: 4096))
+    }
+}
+
+@MainActor
+private func testQuitWaitsForSettingsSpawn(_ root: URL) throws {
+    for (timeout, fails) in [(false, false), (false, true), (true, false)] {
+        let suite = "onoats.harness.quit.settings-pending.\(timeout).\(fails)"
+        defer { cleanupSuite(suite) }
+        let ops = FakeSystemOps()
+        ops.readOffMain(ops.backgroundReader, on: .concurrent)
+        let model = makeModel(ops, suite: suite, directory: DirectoryChoice(root.appendingPathComponent(suite)))
+        let runner = DelayedSettingsSpawn(fail: fails)
+        defer { runner.resume.signal() }
+        model.sttCommandRunner = runner
+        var finished = false
+        model.sttCommands.run(["delayed"], timeout: 3) { _ in finished = true }
+        try require(runner.started.wait(timeout: .now() + 2) == .success, "the helper reached spawn")
+        try require(SessionRegistry.shared.isEmpty, "the pending helper is not yet registered")
+        model.quitApp()
+        try require(model.isQuitting && ops.applicationTerminations == 0, "Quit waits for an admitted spawn")
+
+        if timeout {
+            ops.nowValue = ops.nowValue.addingTimeInterval(15)
+            for action in ops.pollActions { action() }
+            try require(!model.isQuitting && ops.applicationTerminations == 0, "Quit timed out with a pending spawn")
+            var accepted = false
+            model.sttCommands.run(["new"], timeout: 2) { result in
+                accepted = (try? result.get().status) == 0
+            }
+            try require(waitUntil(2) { accepted }, "new Settings commands work after a Quit timeout")
+        }
+
+        runner.resume.signal()
+        try require(waitUntil(2) { finished }, "a late spawn was failed or cancelled and reaped")
+        try require(SessionRegistry.shared.isEmpty, "a late spawn left no registered child")
+        for action in ops.pollActions { action() }
+        try require(ops.applicationTerminations == (timeout ? 0 : 1), "Quit completes only if still requested")
+    }
+}
+
 @MainActor
 private func testDirectoryAuthority(_ root: URL) throws {
     let old = root.appendingPathComponent("old")
@@ -4464,6 +4520,7 @@ struct RecorderModelHarness {
         try testConfigStoreReadIsBoundedAndNeverOverwritesUnreadable(root)
         try testModelDeallocation(root)
         try testQuitWaitsForSettingsCommands(root)
+        try testQuitWaitsForSettingsSpawn(root)
         try runSttChoicesHarness()
         for suite in [
             "onoats.harness.directory", "onoats.harness.publication-association",

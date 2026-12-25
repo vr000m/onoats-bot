@@ -18,6 +18,7 @@ import sys
 import threading
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
@@ -235,6 +236,38 @@ def test_remove_with_no_key_leaves_the_file_alone(_isolated, capsys):
     assert _run(["remove"]) == 0
     assert capsys.readouterr().out.strip() == "none"
     assert not _secrets(_isolated).exists()
+
+
+@pytest.mark.parametrize("action", ["status", "remove", "set"])
+@pytest.mark.parametrize(
+    "bad_encoding", [False, True], ids=["unreadable", "invalid-utf8"]
+)
+def test_key_commands_fail_closed_on_secrets_read_errors(
+    action, bad_encoding, _isolated, monkeypatch, capsys
+):
+    path = _secrets(_isolated)
+    path.parent.mkdir()
+    stored = f'DEEPGRAM_API_KEY="{KEY}"\n'.encode()
+    if bad_encoding:
+        stored += b"\xff"
+    path.write_bytes(stored)
+    if not bad_encoding:
+        open_path = Path.open
+
+        def deny_secrets_read(self, *args, **kwargs):
+            if self == path and kwargs.get("encoding") == "utf-8":
+                raise PermissionError(f"cannot open {path} with {KEY}")
+            return open_path(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", deny_secrets_read)
+
+    args = [action, "--skip-check"] if action == "set" else [action]
+    assert _run(args) == deepgram_key.EXIT_FAILED
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert KEY not in out.err and str(path) not in out.err
+    assert "secrets.env" in out.err
+    assert path.read_bytes() == stored
 
 
 def test_status_never_prints_the_key(monkeypatch, stub, _isolated, capsys):

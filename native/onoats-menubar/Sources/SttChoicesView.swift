@@ -128,10 +128,11 @@ struct SttChoicesView: View {
     @ViewBuilder
     private var deepgramKey: some View {
         VStack(alignment: .leading, spacing: 4) {
-            if choices.commandsTooOld {
+            if choices.keyCommandTooOld {
                 Text("The installed onoats is too old to save a key. Update it, then try again.")
                     .font(.caption).foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
+                Button("Retry") { choices.refreshKeyStatus() }.buttonStyle(.link)
             } else {
                 if choices.keyFromEnvironment {
                     caption("DEEPGRAM_API_KEY is set in the environment and is used instead of a saved key.")
@@ -143,6 +144,7 @@ struct SttChoicesView: View {
                                 ? "Key saved but not checked" : "Key saved")
                                 .foregroundStyle(.secondary)
                             Button("Remove") { choices.removeKey() }.buttonStyle(.link)
+                                .disabled(choices.keyState.isBusy)
                         }
                     }
                 }
@@ -150,6 +152,7 @@ struct SttChoicesView: View {
                     SecureField(choices.keySaved == true ? "Replace key" : "Deepgram API key",
                         text: $choices.keyField)
                         .textFieldStyle(.roundedBorder)
+                        .disabled(choices.keyState.isBusy)
                         .onSubmit { choices.saveKey() }
                     Button("Save") { choices.saveKey() }
                         .disabled(choices.keyField.isEmpty || choices.keyState.isBusy)
@@ -181,7 +184,7 @@ struct SttChoicesView: View {
                 .pickerStyle(.menu)
                 .labelsHidden()
             }
-            if choices.service == "websocket" {
+            if choices.effectiveService == "websocket" {
                 caption("The WebSocket server chooses its own languages; here it detects the language.")
             }
             if let note = choices.languageNote { caption(note) }
@@ -203,7 +206,9 @@ struct SttChoicesView: View {
                 .disabled(choices.labelsState.isBusy || !cliAvailable)
             }
             caption("Labels the other people in a call (Them: S1, S2). Turning this on downloads a 199 MB model once.")
-            if choices.service == "deepgram" {
+            if choices.effectiveService == "whisper" {
+                caption("Speaker labels require MLX Whisper. With CPU Whisper, the recorder refuses to start while labels are on.")
+            } else if choices.effectiveService == "deepgram" {
                 caption("With Deepgram, speech from the other side is sent one sentence at a time while labels are on.")
             }
             if choices.labelsState == .saving, let started = choices.downloadStartedAt {

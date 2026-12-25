@@ -1484,6 +1484,10 @@ are easy to break:
   (CLI vs Onoats.app). `data_root.cli` is always the CLI rule over the caller's own
   env, also under `--app-view`; `data_root.used` names the root the runtime blocks
   were read from.
+  The app's config path follows `$XDG_CONFIG_HOME` over the app's own environment
+  (`ConfigStore.configBase`, mirrored by `effective.app_config_path`), so under
+  `--app-view` `config_path.app` and `data_root.app` are resolved from the probed
+  launchctl environment, not from a fixed `~/.config`.
 - **The package `.env` is a known unmodelled input** (recorder loads it at import,
   `resolve_effective` does not); the contract page says so.
 - **Paths and sources are reported in one form.** Every reported path (config path,

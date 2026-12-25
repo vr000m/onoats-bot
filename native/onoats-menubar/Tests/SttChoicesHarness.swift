@@ -379,8 +379,8 @@ private func testDeepgramKeyHandling() throws {
     let stage = Stage()
     let runner = FakeCommandRunner()
     let sink = RecordingSink()
-    let environment = ["DEEPGRAM_API_KEY": "from-env", "HOME": "/elsewhere", "https_proxy": "http://p:1",
-                       "STT_WS_TOKEN": "t", "PATH": "/evil"]
+    let environment = ["DEEPGRAM_API_KEY": "from-env", "HOME": "/elsewhere", "http_proxy": "http://p:1",
+                       "XDG_CONFIG_HOME": " ~/settings ", "HF_HOME": "/cache", "STT_WS_TOKEN": "t", "PATH": "/evil"]
     let defaultsSuite = "onoats.harness.stt-key"
     let defaults = UserDefaults(suiteName: defaultsSuite)!
     defaults.removePersistentDomain(forName: defaultsSuite)
@@ -391,7 +391,6 @@ private func testDeepgramKeyHandling() throws {
             runner: runner, cliPath: { "/fake/onoats" }, home: "/fake/home",
             environment: environment, background: stage.runner, hop: stage.hop)),
         runner: runner, stage: stage, config: ["stt.service": "deepgram"], environment: environment)
-    _ = commands
     try check(model.keyFromEnvironment, "the view learns DEEPGRAM_API_KEY is set in the environment")
 
     var everyState: [String] = []
@@ -411,12 +410,13 @@ private func testDeepgramKeyHandling() throws {
     let call = runner.calls[0]
     try check(call.arguments == ["deepgram-key", "set"], "the key is not an argument: \(call.arguments)")
     try check(call.input == Data((sentinel + "\n").utf8), "the key reaches standard input, trimmed")
-    try check(call.environment["HOME"] == "/fake/home" && call.environment["XDG_CONFIG_HOME"] == "/fake/home/.config",
+    try check(call.environment["HOME"] == "/elsewhere" && call.environment["XDG_CONFIG_HOME"] == "/elsewhere/settings",
               "HOME and XDG_CONFIG_HOME locate the same secrets.env")
     try check(call.environment["DEEPGRAM_API_KEY"] == nil && call.environment["STT_WS_TOKEN"] == nil,
               "no secret from the app's environment reaches the command")
-    try check(Set(call.environment.keys) == ["HOME", "XDG_CONFIG_HOME", "PATH", "LANG", "https_proxy"],
+    try check(Set(call.environment.keys) == ["HOME", "XDG_CONFIG_HOME", "PATH", "LANG", "http_proxy"],
               "only the fixed names and the proxy rule's names are forwarded: \(call.environment.keys.sorted())")
+    try check(call.environment["http_proxy"] == "http://p:1", "HTTP proxy presence suppresses macOS proxy fallback")
     try check(call.environment["PATH"] == "/usr/bin:/bin:/usr/sbin:/sbin", "PATH is fixed")
     try check(call.inherited.isEmpty && call.directory == "/fake/home", "no descriptor is inherited")
     try check(!call.environment.values.contains { $0.contains(sentinel) }, "the key is not in the environment")
@@ -439,7 +439,7 @@ private func testDeepgramKeyHandling() throws {
     try check(!failure.contains(sentinel) && !failure.contains("\u{7}") && !failure.contains("next"),
               "a failure shows one clean line without the key: \(failure)")
     try run(exit: 2)
-    try check(model.keyState == .cliTooOld && model.commandsTooOld, "exit 2 is the too-old CLI")
+    try check(model.keyState == .cliTooOld && model.keyCommandTooOld, "exit 2 is the too-old CLI")
     runner.failToStart = true
     try run(exit: 0)
     try check({ if case .failed = model.keyState { return true } else { return false } }(), "a spawn failure is a failure")
@@ -481,7 +481,72 @@ private func testDeepgramKeyHandling() throws {
     runner.script = { args in args.contains("status") ? result(2) : result(0) }
     model.refreshKeyStatus()
     try stage.settle()
-    try check(model.commandsTooOld, "a CLI without the command disables its actions")
+    try check(model.keyCommandTooOld, "a CLI without the command disables its actions")
+    runner.script = { _ in result(0, "saved\n") }
+    model.refreshKeyStatus()
+    try stage.settle()
+    try check(model.keySaved == true && !model.keyCommandTooOld, "an upgraded CLI restores its actions")
+    let locations = runner.calls.filter { $0.arguments.first == "deepgram-key" }
+    try check(locations.allSatisfy { $0.environment["XDG_CONFIG_HOME"] == "/elsewhere/settings" },
+              "set, status, and remove all resolve the same file")
+    let fallback = SttCommands(cliPath: { "/fake/onoats" }, home: "/fake/home", environment: [:])
+    try check(fallback.spec(["deepgram-key", "status"]).environment["XDG_CONFIG_HOME"] == "/fake/home/.config",
+              "the unset override uses the default config base")
+    try check(commands.spec(["deepgram-key", "status"]).environment["HF_HOME"] == nil,
+              "the key helper does not inherit the model cache environment")
+}
+
+@MainActor
+private func testKeyMutationSerializesAndInvalidatesStatus() throws {
+    let stage = Stage()
+    let runner = FakeCommandRunner()
+    let statusStarted = Flag()
+    let saveStarted = Flag()
+    let releaseStatus = DispatchSemaphore(value: 0)
+    let releaseSave = DispatchSemaphore(value: 0)
+    defer {
+        releaseStatus.signal()
+        releaseSave.signal()
+    }
+    runner.script = { args in
+        switch args.last {
+        case "status":
+            statusStarted.set()
+            releaseStatus.wait()
+            return result(0, "none\n")
+        case "set":
+            saveStarted.set()
+            releaseSave.wait()
+            return result(0)
+        default:
+            return result(0)
+        }
+    }
+    let commands = SttCommands(
+        runner: runner, cliPath: { "/fake/onoats" },
+        background: stage.runner, hop: stage.hop)
+    let (model, _) = makeChoices(
+        sink: CommandSink(writer: RecordingSink(), commands: commands),
+        runner: runner, stage: stage)
+    model.refreshKeyStatus()
+    try stage.settleWhile { !statusStarted.isSet }
+    model.keyField = sentinel
+    model.saveKey()
+    try stage.settleWhile { !saveStarted.isSet }
+    model.keyField = "second"
+    model.saveKey()
+    model.saveKeyWithoutCheck()
+    model.discardPendingKey()
+    model.removeKey()
+    model.refreshKeyStatus()
+    try check(model.keyState == .saving && model.keyField == "second", "other actions cannot interrupt a save")
+    releaseSave.signal()
+    try stage.settleWhile { model.keyState.isBusy }
+    releaseStatus.signal()
+    try stage.settle()
+    try check(runner.calls.map(\.arguments) == [["deepgram-key", "status"], ["deepgram-key", "set"]],
+              "only one mutation reached the CLI")
+    try check(model.keySaved == true, "a status read before the mutation cannot hide the saved key")
 }
 
 @MainActor
@@ -541,6 +606,11 @@ private func testSpeakerLabelsSequence() throws {
     let writer = RecordingSink()
     let commands = SttCommands(
         runner: runner, cliPath: { "/fake/onoats" }, home: "/fake/home",
+        environment: [
+            "HF_HOME": "/cache/root", "HF_HUB_CACHE": "/cache/hub",
+            "HUGGINGFACE_HUB_CACHE": "/cache/legacy", "XDG_CACHE_HOME": "/cache/xdg",
+            "HF_HUB_DISABLE_XET": "0", "HF_TOKEN": "ignore", "DEEPGRAM_API_KEY": "ignore",
+        ],
         background: stage.runner, hop: stage.hop)
     let sink = CommandSink(writer: writer, commands: commands)
     let (model, _) = makeChoices(sink: sink, runner: runner, stage: stage)
@@ -558,6 +628,14 @@ private func testSpeakerLabelsSequence() throws {
     try check(runner.calls.map(\.arguments) == [
         ["diarizer", "status", "--json"], ["diarizer", "download"], ["diarizer", "status", "--json"],
     ], "status, download, status: \(runner.calls.map(\.arguments))")
+    for call in runner.calls {
+        try check(call.environment == [
+            "HOME": "/fake/home", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8",
+            "HF_HOME": "/cache/root", "HF_HUB_CACHE": "/cache/hub",
+            "HUGGINGFACE_HUB_CACHE": "/cache/legacy", "XDG_CACHE_HOME": "/cache/xdg",
+            "HF_HUB_DISABLE_XET": "1",
+        ], "every diarizer command uses the recorder's cache without forwarding unrelated secrets")
+    }
     try check(writer.choices == [.speakerLabels(true)] && model.speakerLabels && model.labelsState == .saved,
               "true is written only after the status reads cached")
 
@@ -622,7 +700,7 @@ private func testSpeakerLabelsSequence() throws {
     runner.script = { _ in result(2) }
     model.setSpeakerLabels(true)
     try stage.settle()
-    try check(model.labelsState == .cliTooOld && model.commandsTooOld && writer.choices.count == afterOff,
+    try check(model.labelsState == .cliTooOld && !model.keyCommandTooOld && writer.choices.count == afterOff,
               "a CLI that exits 2 shows the too-old state and writes nothing")
 
     // Cancel during the download writes nothing and leaves the switch off.
@@ -940,6 +1018,10 @@ private func testLanguageMenuFollowsTheModelThatIsTheServices() throws {
               env: ["STT_MODEL": "nova"])
             == codes(base.merging(["stt.service": "deepgram", "stt.model": "nova"]) { $1 }),
         "STT_MODEL outranks the file")
+    try check(
+        !codes(base.merging(["stt.service": "whisper", "stt.deepgram.model": "nova-3"]) { $1 },
+               env: ["STT_SERVICE": " Deepgram ", "STT_MODEL": "\nnova-2-phonecall\n"]).contains("fr"),
+        "the effective service and env model control the available languages")
 }
 
 /// The radio follows the configured address, not the last click.
@@ -977,17 +1059,41 @@ private func testPickedModelFollowsTheConfig() throws {
         try check(outranked.pickedModel == nil, "\(outranking) outranks host and port: no mark")
     }
 
-    // A failed save puts the mark back on what is configured.
-    let sink = RecordingSink()
-    let failing = build(configured, sink: sink)
-    failing.refresh()
+    var config = configured
+    var failWrite = true
+    let writer = WriteNowSink { edits in
+        if failWrite { throw SttFailure(description: "disk full") }
+        for edit in edits { config["\(edit.section).\(edit.key)"] = edit.value }
+    }
+    let commands = SttCommands(cliPath: { "/fake/onoats" }, environment: [:])
+    let model = SttChoicesModel(
+        sink: writer, commands: commands, background: stage.runner, hop: stage.hop,
+        fetchToolbar: { .models([a, b, stopped]) },
+        readConfig: { config[$0.joined(separator: ".")] }, environment: [:])
+    model.refresh()
     try stage.settle()
-    sink.state = .failed("disk full")
-    failing.pick(a)
-    try check(failing.pickedModel == "b", "a failed save reverts the mark: \(String(describing: failing.pickedModel))")
-    sink.state = .saved
-    failing.pick(a)
-    try check(failing.pickedModel == "a", "a saved pick shows at once")
+    model.pick(a)
+    try check(model.pickedModel == "b", "a failed save keeps the saved selection")
+    failWrite = false
+    model.pick(a)
+    try check(model.pickedModel == "a", "a saved pick shows at once")
+    model.manualHost = "127.0.0.1"
+    model.manualPort = "9865"
+    model.saveManualAddress()
+    try check(model.pickedModel == "b", "a manual save updates the selection")
+    model.manualPort = "1"
+    model.saveManualAddress()
+    try check(model.pickedModel == nil, "a saved address outside the list clears the selection")
+
+    let (held, _) = makeChoices(
+        sink: HoldSink(), runner: FakeCommandRunner(), stage: stage,
+        config: configured, toolbar: .models([a, b]))
+    held.refresh()
+    try stage.settle()
+    held.pick(a)
+    held.refresh()
+    try stage.settle()
+    try check(held.pickedModel == "a", "first run selects the held endpoint after refresh")
 }
 
 @MainActor
@@ -1059,6 +1165,7 @@ func runSttChoicesHarness() throws {
     try testToolbarClient()
     try testPicksWriteOnlyHostAndPort()
     try testDeepgramKeyHandling()
+    try testKeyMutationSerializesAndInvalidatesStatus()
     try testLanguageMenus()
     try testSpeakerLabelsSequence()
     try testEachChoiceWritesOnlyItsOwnKey()

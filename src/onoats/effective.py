@@ -130,11 +130,22 @@ def normalize_path(raw: str, home: str | None = None) -> str:
     return os.path.abspath(raw)
 
 
-def app_config_path(home: str | None = None) -> Resolved:
+def app_config_path(
+    home: str | None = None, *, environment: Mapping[str, str] | None = None
+) -> Resolved:
+    """The default app config, or the config over a probed app environment."""
     home = app_home() if home is None else home
+    env = {} if environment is None else environment
+    raw = env.get("XDG_CONFIG_HOME", "").strip()
+    recorder_home = env.get("HOME", home)
+    base = (
+        normalize_path(raw, recorder_home)
+        if raw
+        else os.path.join(recorder_home, ".config")
+    )
     return Resolved(
-        os.path.abspath(os.path.join(home, ".config", "onoats", "config.toml")),
-        "app-default",
+        os.path.abspath(os.path.join(base, "onoats", "config.toml")),
+        "env:XDG_CONFIG_HOME" if raw else "app-default",
     )
 
 
@@ -252,14 +263,16 @@ def _read_bounded_text(path: str) -> tuple[str | None, str | None]:
         return None, "unreadable: invalid UTF-8"
 
 
-def app_data_root(home: str | None = None) -> tuple[Resolved, str | None]:
+def app_data_root(
+    home: str | None = None, *, environment: Mapping[str, str] | None = None
+) -> tuple[Resolved, str | None]:
     """The app rule: config ``[storage].data_dir`` > ``~/.local/share/onoats``.
 
     Env, ``XDG_DATA_HOME`` and ``KODA_DATA_DIR`` are ignored. Returns the
     resolved root and, when the config file could not be used, a note.
     """
     home = app_home() if home is None else home
-    config = app_config_path(home).value
+    config = app_config_path(home, environment=environment).value
     text, note = _read_bounded_text(config)
     if text is not None:
         value = read_app_config_value(text, "storage", "data_dir")

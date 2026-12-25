@@ -162,7 +162,7 @@ def _set(args: argparse.Namespace, stdin: TextIO) -> int:
             return EXIT_UNCHECKED
     try:
         _write_secrets_env(secrets_env_path(), {KEY_NAME: key}, merge_existing=True)
-    except (OSError, RuntimeError) as exc:
+    except (OSError, UnicodeError, RuntimeError) as exc:
         print(
             f"deepgram-key: could not write secrets.env ({_name(exc)})",
             file=sys.stderr,
@@ -172,29 +172,30 @@ def _set(args: argparse.Namespace, stdin: TextIO) -> int:
     return 0
 
 
-def _saved() -> bool:
-    from onoats.config import _load_secrets, secrets_env_path
+def _status_or_remove(args: argparse.Namespace, _stdin: TextIO) -> int:
+    from onoats.config import _read_secrets, secrets_env_path
 
-    return bool(_load_secrets(secrets_env_path()).get(KEY_NAME))
-
-
-def _status(_args: argparse.Namespace, _stdin: TextIO) -> int:
-    print("saved" if _saved() else "none")
-    return 0
-
-
-def _remove(_args: argparse.Namespace, _stdin: TextIO) -> int:
-    from onoats.config import secrets_env_path
-    from onoats.init import _write_secrets_env
-
-    if not _saved():
+    path = secrets_env_path()
+    try:
+        saved = bool(_read_secrets(path).get(KEY_NAME))
+    except (OSError, UnicodeError) as exc:
+        print(
+            f"deepgram-key: could not read secrets.env ({_name(exc)})",
+            file=sys.stderr,
+        )
+        return EXIT_FAILED
+    if not saved:
         print("none")
         return 0
+    if args.action == "status":
+        print("saved")
+        return 0
+
+    from onoats.init import _write_secrets_env
+
     try:
-        _write_secrets_env(
-            secrets_env_path(), {}, merge_existing=True, remove=[KEY_NAME]
-        )
-    except (OSError, RuntimeError) as exc:
+        _write_secrets_env(path, {}, merge_existing=True, remove=[KEY_NAME])
+    except (OSError, UnicodeError, RuntimeError) as exc:
         print(
             f"deepgram-key: could not write secrets.env ({_name(exc)})",
             file=sys.stderr,
@@ -225,10 +226,10 @@ def _parser() -> argparse.ArgumentParser:
     set_p.set_defaults(run=_set)
     sub.add_parser(
         "status", help="Print 'saved' or 'none'; never the key."
-    ).set_defaults(run=_status)
+    ).set_defaults(run=_status_or_remove)
     sub.add_parser(
         "remove", help="Delete the saved key; other entries stay."
-    ).set_defaults(run=_remove)
+    ).set_defaults(run=_status_or_remove)
     return parser
 
 

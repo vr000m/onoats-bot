@@ -54,7 +54,7 @@ swiftc -parse-as-library \
   "$ROOT/native/onoats-menubar/Tests/SttChoicesHarness.swift" \
   -o "$BUILD_DIR/recorder-model-harness"
 
-CFFIXED_USER_HOME="$BUILD_DIR/home" HOME="$BUILD_DIR/home" \
+CFFIXED_USER_HOME="$BUILD_DIR/home" HOME="$BUILD_DIR/home" XDG_CONFIG_HOME="$BUILD_DIR/home/.config" \
   "$BUILD_DIR/recorder-model-harness" "$BUILD_DIR/home"
 
 cleanup_harness_defaults

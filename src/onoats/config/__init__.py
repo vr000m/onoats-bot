@@ -733,20 +733,20 @@ def _load_toml(path: Path) -> dict[str, Any]:
         return {}
 
 
-def _load_secrets(path: Path) -> dict[str, str]:
-    if not path.exists():
-        return {}
+def _read_secrets(path: Path) -> dict[str, str]:
+    """Read literal dotenv values. Only a missing file counts as empty."""
     try:
-        # `interpolate=False`: `init._write_secrets_env` double-quotes every
-        # value (the only dotenv form that round-trips escapes), and
-        # `dotenv_values` expands `${VAR}` inside double quotes by default.
-        # A secret containing `${...}` must reach the client byte-for-byte as
-        # stored, not as whatever that env var happens to hold here.
-        return {
-            k: v
-            for k, v in dotenv_values(path, interpolate=False).items()
-            if v is not None
-        }
+        with path.open(encoding="utf-8") as stream:
+            # The writer quotes literal values, including any ${VAR} references.
+            values = dotenv_values(stream=stream, interpolate=False)
+    except FileNotFoundError:
+        return {}
+    return {k: v for k, v in values.items() if v is not None}
+
+
+def _load_secrets(path: Path) -> dict[str, str]:
+    try:
+        return _read_secrets(path)
     except OSError as exc:
         logger.warning(f"config: could not read {path}: {exc}")
         return {}

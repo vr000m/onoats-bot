@@ -116,7 +116,7 @@ Screen Time controls it, so the switch cannot be changed), the warning says so
 and asks whoever manages the Mac to allow it. System-audio access cannot be
 checked ahead of time; see the permission prompts above.
 
-The app and CLI share `~/.config/onoats/config.toml` for recorder settings. A
+The app and CLI share `$XDG_CONFIG_HOME/onoats/config.toml` (normally `~/.config/onoats/config.toml`) for recorder settings. A
 running session keeps its captured configuration. Edits apply at the next Start.
 Appearance and transcript preview are local app preferences.
 

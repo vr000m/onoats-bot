@@ -205,24 +205,10 @@ final class SessionRegistry: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// Signal each child's group, wait up to `grace` for the leaders, kill the
-    /// groups of those still running and reap them all. Blocking: call it off
-    /// the main actor. Returns once the registry is empty.
-    func terminateAll(grace: TimeInterval) {
-        let snapshot: [SessionChild] = {
-            lock.lock()
-            defer { lock.unlock() }
-            return Array(children.values)
-        }()
-        let group = DispatchGroup()
-        for child in snapshot {
-            group.enter()
-            DispatchQueue.global(qos: .userInitiated).async {
-                child.terminate(grace: grace)
-                group.leave()
-            }
-        }
-        group.wait()
+    func snapshot() -> [SessionChild] {
+        lock.lock()
+        defer { lock.unlock() }
+        return Array(children.values)
     }
 }
 

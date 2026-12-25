@@ -942,13 +942,11 @@ final class RecorderModel: ObservableObject {
         guard quitRequestedAt == nil else { return }
         quitRequestedAt = ops.now()
         retirePendingStart()
-        // Helper commands (the Deepgram key, the diarizer download) are ended by
-        // group, off the main actor; Quit waits until the registry is empty. The
-        // gate closes first, so a command asked for after this is refused and one
-        // that registers after the snapshot below is ended by its own runner.
+        // Close admission before taking the snapshot. A spawn still in flight
+        // ends itself after registering, and Quit waits for it as well.
         sttAdmission.close()
-        if !SessionRegistry.shared.isEmpty {
-            ops.backgroundRunner.submit { SessionRegistry.shared.terminateAll(grace: 2) }
+        for child in SessionRegistry.shared.snapshot() {
+            ops.backgroundRunner.submit { child.terminate(grace: 2) }
         }
         if automaticRecoveryActive, proc?.isRunning != true {
             cancelAutomaticRecovery()
@@ -964,7 +962,7 @@ final class RecorderModel: ObservableObject {
         guard let requested = quitRequestedAt else { return }
         // Only retained children are ours. An external recorder keeps running.
         if proc?.isRunning != true && !auxiliary.values.contains(where: { $0.isRunning })
-            && SessionRegistry.shared.isEmpty {
+            && !sttAdmission.hasPendingSpawns && SessionRegistry.shared.isEmpty {
             quitPoll?.cancel()
             quitPoll = nil
             quitRequestedAt = nil
@@ -975,6 +973,7 @@ final class RecorderModel: ObservableObject {
             quitPoll?.cancel()
             quitPoll = nil
             quitRequestedAt = nil
+            sttAdmission.reopen()
             flushNote = "Quit timed out waiting for recorder cleanup. Check the run log and retry."
         }
     }

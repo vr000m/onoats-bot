@@ -266,14 +266,8 @@ def test_data_root_agree_true_when_paths_match(home):
 def test_data_root_agree_false_under_app_view_cli_rule_uses_caller_env(
     home, monkeypatch
 ):
-    seen = {}
-
-    def fake_probe(caller_env, *, app_data_root, **kw):
-        seen["app_data_root"] = app_data_root
-        pinned = {"HOME": str(home), "ONOATS_DATA_DIR": app_data_root}
-        return _probe(home, env=pinned, env_keys=("HOME", "ONOATS_DATA_DIR"))
-
-    monkeypatch.setattr(status_json._app_view, "probe_app_view", fake_probe)
+    probe = _probe(home, env={"HOME": str(home)})
+    monkeypatch.setattr(status_json._app_view, "probe_app_view", lambda *a, **k: probe)
     env = _env(home, ONOATS_DATA_DIR=str(home / "caller-root"))
     obj = _build(home, env, app_view=True)
     dr = obj["data_root"]
@@ -281,7 +275,6 @@ def test_data_root_agree_false_under_app_view_cli_rule_uses_caller_env(
     assert dr["cli"]["source"] == "env:ONOATS_DATA_DIR"
     assert dr["agree"] is False
     assert dr["used"] == "app"
-    assert seen["app_data_root"] == dr["app"]["value"]
     assert obj["status_file"]["path"].startswith(dr["app"]["value"])
 
 
@@ -1570,6 +1563,10 @@ def test_app_view_resolves_recorder_values_over_probe_env(home, monkeypatch):
 
 
 def test_app_view_attributes_launchctl_supplied_values_to_launchctl(home, monkeypatch):
+    xdg = home / "xdg"
+    config = xdg / "onoats" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text('[storage]\ndata_dir = "/from-app-config"\n', encoding="utf-8")
     probe = _probe(
         home,
         env={
@@ -1578,7 +1575,7 @@ def test_app_view_attributes_launchctl_supplied_values_to_launchctl(home, monkey
             "STT_WS_HOST": "h",
             "STT_WS_PORT": "9",
             "ONOATS_CATEGORIES": "a,b",
-            "XDG_CONFIG_HOME": str(home / ".config"),
+            "XDG_CONFIG_HOME": str(xdg),
         },
         sources={
             "HOME": "caller",
@@ -1594,6 +1591,9 @@ def test_app_view_attributes_launchctl_supplied_values_to_launchctl(home, monkey
     assert obj["stt"]["service"]["source"] == "launchctl:STT_SERVICE"
     assert obj["category_set"]["source"] == "launchctl:ONOATS_CATEGORIES"
     assert obj["config_path"]["recorder"]["source"] == "launchctl:XDG_CONFIG_HOME"
+    assert obj["config_path"]["app"] == obj["config_path"]["recorder"]
+    assert obj["config_path"]["agree"] is True
+    assert obj["data_root"]["app"]["value"] == "/from-app-config"
     ep = obj["stt"]["endpoint"]
     assert ep["kind"] == "tcp"
     assert ep["source"] == "launchctl:STT_WS_HOST"
