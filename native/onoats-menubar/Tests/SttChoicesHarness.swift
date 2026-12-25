@@ -900,6 +900,54 @@ private func testRefreshKeepsHeldChoices() throws {
 }
 
 /// The language picker's selection always names one of its entries.
+/// The radio follows the configured address, not the last click.
+@MainActor
+private func testPickedModelFollowsTheConfig() throws {
+    let stage = Stage()
+    let a = ToolbarModel(id: "a", state: "ready", host: "127.0.0.1", port: 10065, apiStartAvailable: false)
+    let b = ToolbarModel(id: "b", state: "ready", host: "127.0.0.1", port: 9865, apiStartAvailable: false)
+    let stopped = ToolbarModel(id: "c", state: "stopped", host: nil, port: nil, apiStartAvailable: true)
+    @MainActor func build(_ config: [String: String], env: [String: String] = [:], sink: RecordingSink? = nil)
+        -> SttChoicesModel
+    {
+        let sink = sink ?? RecordingSink()
+        let (model, _) = makeChoices(
+            sink: sink, runner: FakeCommandRunner(), stage: stage,
+            config: config, environment: env, toolbar: .models([a, b, stopped]))
+        return model
+    }
+    let configured = ["stt.service": "websocket", "stt.ws_host": "127.0.0.1", "stt.ws_port": "9865"]
+    let reopened = build(configured)
+    try check(reopened.pickedModel == nil, "no mark before the toolbar has answered")
+    reopened.refresh()
+    try stage.settle()
+    try check(reopened.pickedModel == "b", "a reopened Settings marks the configured model: \(String(describing: reopened.pickedModel))")
+
+    let none = build(["stt.service": "websocket", "stt.ws_host": "127.0.0.1", "stt.ws_port": "1"])
+    none.refresh()
+    try stage.settle()
+    try check(none.pickedModel == nil, "an address the toolbar does not list marks nothing")
+
+    for outranking in [["STT_WS_HOST": "10.0.0.2"], ["STT_WS_URI": "ws://x/"], ["STT_WS_SOCKET": "/s"]] {
+        let outranked = build(configured, env: outranking)
+        outranked.refresh()
+        try stage.settle()
+        try check(outranked.pickedModel == nil, "\(outranking) outranks host and port: no mark")
+    }
+
+    // A failed save puts the mark back on what is configured.
+    let sink = RecordingSink()
+    let failing = build(configured, sink: sink)
+    failing.refresh()
+    try stage.settle()
+    sink.state = .failed("disk full")
+    failing.pick(a)
+    try check(failing.pickedModel == "b", "a failed save reverts the mark: \(String(describing: failing.pickedModel))")
+    sink.state = .saved
+    failing.pick(a)
+    try check(failing.pickedModel == "a", "a saved pick shows at once")
+}
+
 @MainActor
 private func testLanguageSelectionMatchesAnEntry() throws {
     let stage = Stage()
@@ -976,6 +1024,7 @@ func runSttChoicesHarness() throws {
     try testTimeLimitMarksTheResult()
     try testRefreshKeepsHeldChoices()
     try testLanguageSelectionMatchesAnEntry()
+    try testPickedModelFollowsTheConfig()
     try testNoisyOutputAndCancelDuringStatus()
     print("SttChoicesHarness: ok")
 }

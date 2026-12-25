@@ -122,6 +122,7 @@ final class SttChoicesModel: ObservableObject {
             speakerLabels = Self.isTrue(readConfig(["stt", "diarization"]))
         }
         webSocketNotes = computeWebSocketNotes()
+        updatePickedModel()
         if service == "websocket" { refreshToolbar() }
         if service == "deepgram" { refreshKeyStatus() }
     }
@@ -158,6 +159,7 @@ final class SttChoicesModel: ObservableObject {
                 case .models(let models): self.toolbar = .models(models)
                 case .unavailable(let failure): self.toolbar = .unavailable(failure)
                 }
+                self.updatePickedModel()
             }
         }
     }
@@ -168,8 +170,37 @@ final class SttChoicesModel: ObservableObject {
         guard model.isPickable, let host = model.host, let port = model.port else { return }
         pickedModel = model.id
         sink.commit(.webSocketModel(host: host, port: port)) { [weak self] state in
-            self?.modelState = state
+            guard let self else { return }
+            self.modelState = state
+            // A failed save leaves the old address in force, so the mark follows it.
+            if case .failed = state { self.updatePickedModel() }
         }
+    }
+
+    /// The toolbar model whose address is the configured `ws_host` and `ws_port`, as
+    /// the recorder would connect, or nil when none is (or a setting that outranks
+    /// them applies, which the notes already say). Waits for the toolbar's answer
+    /// and never invents a mark from a list it does not have.
+    private func updatePickedModel() {
+        guard case .models(let models) = toolbar else { return }
+        guard !endpointIsOutranked(),
+            let host = readConfig(["stt", "ws_host"])?.trimmingCharacters(in: .whitespaces),
+            let port = readConfig(["stt", "ws_port"]).flatMap({
+                Int($0.trimmingCharacters(in: .whitespaces))
+            })
+        else {
+            pickedModel = nil
+            return
+        }
+        pickedModel = models.first { $0.isPickable && $0.host == host && $0.port == port }?.id
+    }
+
+    /// `ws_uri`, `ws_socket` or `STT_WS_*` decide the endpoint before host and port.
+    private func endpointIsOutranked() -> Bool {
+        let set: ([String]) -> Bool = { !(self.readConfig($0) ?? "").isEmpty }
+        let envSet: (String) -> Bool = { !(self.environment[$0] ?? "").isEmpty }
+        return envSet("STT_WS_URI") || set(["stt", "ws_uri"]) || envSet("STT_WS_SOCKET")
+            || set(["stt", "ws_socket"]) || envSet("STT_WS_HOST") || envSet("STT_WS_PORT")
     }
 
     /// The address field shown when no toolbar answers.
