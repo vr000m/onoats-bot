@@ -1388,3 +1388,41 @@ def test_init_stt_model_goes_to_the_service_that_will_run(
     # The environment's service is never written to the file.
     flag_service = {"hosted": "deepgram"}.get(flag, flag)
     assert stt["service"] == (flag_service or file or "whisper")
+
+
+def test_write_secrets_env_removes_only_the_named_entries(tmp_path):
+    """``remove`` keeps the file's one writer: every other entry survives, the file
+    stays 0600, and a name that is not there is a no-op."""
+    import stat
+
+    from onoats.init import _write_secrets_env
+
+    path = tmp_path / "secrets.env"
+    _write_secrets_env(
+        path,
+        {
+            "DEEPGRAM_API_KEY": "dg-key-sentinel-0123456789",
+            "STT_WS_TOKEN": "ws-token-sentinel-0123456789",
+        },
+        merge_existing=False,
+    )
+    _write_secrets_env(
+        path, {}, merge_existing=True, remove=["DEEPGRAM_API_KEY", "NOT_THERE"]
+    )
+    text = path.read_text()
+    assert "DEEPGRAM_API_KEY" not in text
+    assert "ws-token-sentinel-0123456789" in text
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_write_secrets_env_remove_wins_over_a_value_given_in_the_same_call(tmp_path):
+    from onoats.init import _write_secrets_env
+
+    path = tmp_path / "secrets.env"
+    _write_secrets_env(
+        path,
+        {"DEEPGRAM_API_KEY": "dg-key-sentinel-0123456789"},
+        merge_existing=False,
+        remove=["DEEPGRAM_API_KEY"],
+    )
+    assert "DEEPGRAM_API_KEY" not in path.read_text()

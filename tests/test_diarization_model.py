@@ -62,7 +62,7 @@ def test_partial_cache_is_a_miss_for_both_preflight_and_loader(monkeypatch, cach
     the preflight probe, so the two cannot disagree on "cached"."""
     _cache(monkeypatch, cached)
     assert dm.weights_cached() is False
-    with pytest.raises(RuntimeError, match=f"hf download {dm.REPO_ID}"):
+    with pytest.raises(RuntimeError, match="onoats diarizer download"):
         dm.cached_snapshot_dir()
 
 
@@ -72,7 +72,7 @@ def test_loader_fails_on_partial_cache_before_importing_mlx_audio(monkeypatch):
     # RuntimeError proves the cache check ran first.
     monkeypatch.setitem(sys.modules, "mlx_audio", None)
     monkeypatch.setitem(sys.modules, "mlx_audio.vad", None)
-    with pytest.raises(RuntimeError, match="hf download"):
+    with pytest.raises(RuntimeError, match="onoats diarizer download"):
         diarization_feeder.load_mlx_diarizer()
 
 

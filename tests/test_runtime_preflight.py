@@ -2388,7 +2388,7 @@ def test_diarization_preflight_cold_cache_names_download_and_never_downloads(
     with pytest.raises(runtime.DiarizationPreflightError) as ei:
         _preflight(_diar_cfg)
     msg = str(ei.value)
-    assert "not downloaded" in msg and "hf download" in msg
+    assert "not downloaded" in msg and "onoats diarizer download" in msg
     assert runtime.DIARIZATION_REPO_ID in msg
 
 

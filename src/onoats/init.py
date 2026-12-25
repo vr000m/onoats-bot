@@ -36,6 +36,7 @@ import os
 import re
 import sys
 import tomllib
+from collections.abc import Iterable
 from pathlib import Path
 
 from onoats.config import (
@@ -569,8 +570,19 @@ def _env_quote(value: str) -> str:
     return f'"{escaped}"'
 
 
-def _write_secrets_env(path: Path, secrets: dict, *, merge_existing: bool) -> None:
-    """Write ``secrets.env`` with mode 0600. Merges with existing values."""
+def _write_secrets_env(
+    path: Path,
+    secrets: dict,
+    *,
+    merge_existing: bool,
+    remove: Iterable[str] = (),
+) -> None:
+    """Write ``secrets.env`` with mode 0600. Merges with existing values.
+
+    ``remove`` names entries to drop after the merge, so this stays the only
+    writer of the file (``onoats deepgram-key remove`` calls it). Every other
+    entry survives. A name in both ``secrets`` and ``remove`` is removed.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     merged: dict[str, str] = {}
     if merge_existing and path.exists():
@@ -591,6 +603,8 @@ def _write_secrets_env(path: Path, secrets: dict, *, merge_existing: bool) -> No
             }
         )
     merged.update({k: v for k, v in secrets.items() if v})
+    for name in remove:
+        merged.pop(name, None)
     # The file is always (re)created below with 0600 perms, even when empty,
     # so the path exists with correct perms for later edits.
     writable = {k: v for k, v in merged.items() if _ENV_KEY_RE.match(k)}

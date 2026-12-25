@@ -20,9 +20,10 @@ from __future__ import annotations
 REPO_ID = "mlx-community/Nemotron-3-Diarization"
 #: The files ``mlx_audio``'s loader reads (Phase 0); all must be cached.
 WEIGHT_FILES = ("config.json", "model.safetensors")
-# ``uvx`` rather than a bare ``hf``: ``uv tool install onoats[...]`` links only
-# ``onoats`` onto PATH, so the ``hf`` inside the tool venv is not reachable.
-DOWNLOAD_HINT = f"uvx --from huggingface_hub hf download {REPO_ID}"
+#: What a refusal tells the user to run. ``onoats`` is the one command that
+#: ``uv tool install onoats[...]`` links onto PATH (the ``hf`` inside the tool venv
+#: is not reachable), and it downloads through :func:`download` below.
+DOWNLOAD_HINT = "onoats diarizer download"
 #: Input samples per output row the timeline assumes (10 ms at 16 kHz). A copy
 #: of ``diarization_timeline.FRAME_SAMPLES`` (this leaf cannot import it),
 #: pinned equal by ``tests/test_diarization_model.py``.
@@ -77,6 +78,22 @@ def weights_cached(repo_id: str = REPO_ID) -> bool:
     return _cached_paths(repo_id) is not None
 
 
+def download(repo_id: str = REPO_ID) -> None:
+    """Download the model into the local Hugging Face cache (the one network call).
+
+    Raises whatever ``huggingface_hub`` raises; the caller redacts it for display.
+    A cancelled or failed download leaves no complete file, which
+    :func:`weights_cached` reads as not cached: it counts only finished snapshot
+    files, never an ``.incomplete`` blob.
+    """
+    from huggingface_hub import snapshot_download
+    from huggingface_hub.utils import disable_progress_bars
+
+    # The app reads a bounded tail of stderr; a progress bar would fill it.
+    disable_progress_bars()
+    snapshot_download(repo_id)
+
+
 def cached_snapshot_dir(repo_id: str = REPO_ID) -> str:
     """Absolute path of the locally cached model snapshot (no network).
 
@@ -93,7 +110,7 @@ def cached_snapshot_dir(repo_id: str = REPO_ID) -> str:
     if paths is None:
         raise RuntimeError(
             f"diarization weights ({repo_id}) are not in the local "
-            "Hugging Face cache; run: uvx --from huggingface_hub hf download " + repo_id
+            f"Hugging Face cache; run: {DOWNLOAD_HINT}"
         )
     # abspath, not resolve(): the files inside a snapshot are symlinks into
     # ``blobs/``, and resolving would walk out of the snapshot directory.
