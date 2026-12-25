@@ -680,7 +680,7 @@ def test_status_json_app_view_flag_reaches_probe(capsys, _isolate_env, monkeypat
 
     seen = {}
 
-    def fake_probe(caller_env, *, app_data_root, **kw):
+    def fake_probe(caller_env, *, app_data_root=None, **kw):
         seen["env"] = dict(caller_env)
         return app_view.AppViewProbe(
             env={},

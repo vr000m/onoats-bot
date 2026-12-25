@@ -73,12 +73,18 @@ status file's `STATUS_SCHEMA_VERSION` (`src/onoats/status.py`) and starts at `1`
   directory, with no `~` expansion (a quoted `'~/x'` names a directory called `~`;
   the shell expands an unquoted `~`). The runtime blocks are read from that same
   directory.
-- **Two config-path rules.** The app reads the fixed `~/.config/onoats/config.toml`
-  with its home taken from the user database (`pwd`), not `$HOME`, ignoring
-  `XDG_CONFIG_HOME`. The recorder uses `$XDG_CONFIG_HOME/onoats/config.toml` over the
-  env in force (the app-view env under `--app-view`, so a launchctl `XDG_CONFIG_HOME`
-  applies). `category_set` and `stt` come from the recorder's file and their sources
-  name the file or env that decided them, so a consumer edits the right one.
+- **Two config-path rules.** The app reads `$XDG_CONFIG_HOME/onoats/config.toml`
+  over its own environment: a blank or unset value means `$HOME/.config`, `$HOME`
+  is the app's `HOME` (the user database's home when it has none), and `~` and a
+  relative value are resolved as the recorder resolves them. Under `--app-view` that
+  environment is the one probed from `launchctl`, so `config_path.app` and
+  `data_root.app` follow a launchctl `XDG_CONFIG_HOME`, and a path it supplied is
+  labelled `launchctl:<NAME>`. Without `--app-view` the app's environment is not
+  known and the default `~/.config/onoats/config.toml` is reported. The recorder
+  uses `$XDG_CONFIG_HOME/onoats/config.toml` over the env in force (the app-view env
+  under `--app-view`). `category_set` and `stt` come from the recorder's file and
+  their sources name the file or env that decided them, so a consumer edits the
+  right one.
 - **Unmodelled input: the package `.env`.** The recorder entrypoints load a `.env`
   next to the installed package (`src/.env` in a checkout) at import, without
   overriding env already set. This report does not read it, so in a checkout with

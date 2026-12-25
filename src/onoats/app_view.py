@@ -76,6 +76,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from onoats.effective import Resolved, app_home, normalize_path
+from onoats.effective import app_data_root as resolve_app_data_root
 
 LAUNCHCTL_PATH = "/bin/launchctl"
 DEFAULTS_PATH = "/usr/bin/defaults"
@@ -518,7 +519,7 @@ def read_app_cli_path(
 def probe_app_view(
     caller_env: Mapping[str, str] | None = None,
     *,
-    app_data_root: str,
+    app_data_root: str | None = None,
     runner: Runner | None = None,
     allowlist: Sequence[str] | None = None,
     overall_timeout: float = OVERALL_TIMEOUT_SEC,
@@ -621,6 +622,8 @@ def probe_app_view(
         sources[key] = "launchctl"
     env[PINNED_AUDIO_SOURCE] = PINNED_AUDIO_SOURCE_VALUE
     sources[PINNED_AUDIO_SOURCE] = "app-pinned"
+    if app_data_root is None:
+        app_data_root = resolve_app_data_root(home_dir, environment=env)[0].value
     env[PINNED_DATA_DIR] = app_data_root
     sources[PINNED_DATA_DIR] = "app-pinned"
 

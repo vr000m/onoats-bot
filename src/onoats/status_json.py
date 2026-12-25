@@ -503,11 +503,6 @@ def build_status(
     # Stripped as ``runtime._resolve_stt_ws_target`` strips it before sending.
     token = (caller_env.get("STT_WS_TOKEN") or "").strip()
 
-    app_root, app_root_note = _effective.app_data_root()
-    if app_root_note:
-        note("data_root.app", app_root_note)
-    app_config = _effective.app_config_path()
-
     # data_root.cli is always the CLI rule over the caller's own pre-apply env:
     # under --app-view the pinned ONOATS_DATA_DIR would make it equal the app root
     # by construction, and the report exists to show when they differ.
@@ -517,7 +512,7 @@ def build_status(
     report_cli_rule_errors = not data_dir_flag
     probe: _app_view.AppViewProbe | None = None
     if app_view:
-        probe = _app_view.probe_app_view(caller_env, app_data_root=app_root.value)
+        probe = _app_view.probe_app_view(caller_env)
         recorder_snapshot = _effective.resolve_effective(probe.env)
         # A caller config failure that changed data_root.cli (effective owns the
         # precedence; --data-dir overrides it) is otherwise lost, unless the
@@ -546,6 +541,11 @@ def build_status(
                 )
     else:
         recorder_snapshot = caller_snapshot
+    app_env = probe.env if probe is not None else None
+    app_root, app_root_note = _effective.app_data_root(environment=app_env)
+    if app_root_note:
+        note("data_root.app", app_root_note)
+    app_config = _effective.app_config_path(environment=app_env)
     errors.extend(
         err
         for err in recorder_snapshot.errors
@@ -615,7 +615,7 @@ def build_status(
             "legacy_env_used": legacy_used,
         },
         "config_path": {
-            "app": _pair(app_config),
+            "app": _pair(app_config, attribute),
             "recorder": _pair(config_recorder, attribute),
             "agree": app_config.value == config_recorder.value,
         },
