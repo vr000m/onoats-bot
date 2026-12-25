@@ -624,6 +624,8 @@ Links to the `docs/decisions/` records `/update-docs` promoted from this plan, o
 
 - `docs/decisions/20261223-one-diarizer-for-every-stt-service.md`: One diarizer labels every STT service, matched by segment order
 - `docs/decisions/20261223-lock-only-the-whisper-decode.md`: Only the MLX Whisper decode is locked, not all MLX work
+- `docs/decisions/20261224-end-open-speech-at-stop-in-one-place.md`: Speech still open at Stop is ended in one place
+- `docs/decisions/20261224-diarized-deepgram-never-skips-a-set-proxy.md`: Diarized Deepgram never goes around a proxy that is set
 
 ## Issues & Solutions
 
