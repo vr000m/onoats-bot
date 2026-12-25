@@ -123,9 +123,8 @@ not transcribed. If your Deepgram account is out of credit, the warning says so;
 onoats keeps trying and reconnects once you add credit. It also keeps trying when
 Deepgram is busy or down. If Deepgram refuses the connection for good during a
 recording, for example because the key was revoked, onoats stops trying: fix the
-setting, then stop and start the recording. All of this needs pipecat 1.19 or newer. Older
-versions follow their own rule and show no warning while they reconnect: some give up
-after a few failed attempts, and 1.3.0 keeps trying even when the key is wrong.
+setting, then stop and start the recording. With diarization on, the **them** side
+works differently: see [Deepgram with diarization](#deepgram-with-diarization).
 
 ### Websocket endpoint
 
@@ -204,7 +203,7 @@ Set:
 
 ~~~toml
 [stt]
-service = "websocket"
+service = "websocket"  # or "whisper" or "deepgram"
 diarization = true
 ~~~
 
@@ -213,8 +212,68 @@ Or export `ONOATS_DIARIZATION=1`. Accepted values are
 environment value falls through to `config.toml`; any other non-empty value
 wins, logs one warning, and disables diarization.
 
-Diarization requires websocket STT. Other backends exit non-zero at startup,
-while `onoats bot-single` ignores the flag with a warning.
+Diarization itself needs an Apple Silicon Mac. It works with these STT services:
+
+- `websocket`;
+- `whisper`, when it runs on MLX; and
+- `deepgram`.
+
+Anything else, such as Whisper on a CPU, is refused: `onoats bot` exits non-zero
+at startup and names the service. `onoats bot-single` ignores the flag with a
+warning.
+
+Whisper with diarization was measured only on an M4 Max with `large-v3-turbo`.
+On a slower Mac or with a larger model, labels may stop while transcription goes
+on.
+
+### Deepgram with diarization
+
+With diarization on, the **them** side sends Deepgram one pre-recorded request for
+each spoken segment instead of a live stream. The **me** side still streams.
+
+- If a request fails, that line is lost, a warning appears and the next line is
+  still tried. The warning clears once a line is answered. If the account is out
+  of credit, the warning says so.
+- If Deepgram refuses the key, model or request for good, that side stops
+  transcribing: fix the setting, then stop and start the recording.
+- Each request has a time limit of 10 seconds plus a quarter of the segment's
+  length. When you stop, all unanswered requests share 8 seconds by default
+  (`SHUTDOWN_DRAIN_TIMEOUT_SEC`), and the run log says how many segments were not
+  transcribed. A second Ctrl+C ends them at once and keeps the lines already
+  saved.
+- Speech that is still going on when you stop is sent too, inside those same
+  limits.
+- These requests take their proxy from `wss_proxy`, then `https_proxy`, then
+  `all_proxy`. If none of the proxy variables is set, they use the proxy named in
+  the macOS settings.
+- In three cases neither these requests nor the live stream use the proxy you have
+  set up. Set `https_proxy` then, or the audio goes straight to Deepgram:
+  - Any proxy variable is set, even only `no_proxy`. The macOS settings are then not
+    read.
+  - macOS gets its proxy from an automatic configuration (a PAC file or
+    auto-discovery).
+  - The only proxy is one for `http://` addresses: `http_proxy`, or in the macOS
+    settings "Web proxy (HTTP)" without "Secure web proxy (HTTPS)". Deepgram's
+    addresses are `https://`.
+- The address of an HTTP proxy must begin with `http://` or `https://` and name a
+  host, for example `http://proxy.example.com:3128`. With a wrong address, such as
+  `proxy.example.com:3128`, `onoats bot` refuses to start and says how to fix it. If
+  the address becomes wrong during a recording, the lines said meanwhile are lost,
+  with a warning. These requests are never sent to a wrong address, and the next
+  proxy is not tried.
+- They cannot use a SOCKS proxy. If an HTTP proxy is set as well, they use that
+  one. If SOCKS is the only kind set, `onoats bot` refuses to start and says so:
+  set an HTTP proxy in `https_proxy` or turn diarization off. If the network
+  changes to a SOCKS proxy during a recording, the lines said meanwhile are lost,
+  with a warning.
+- The live stream of the **me** side differs in two ways. It does not read
+  `all_proxy`. And it takes a SOCKS proxy before `https_proxy`, but then fails: that
+  needs the `python-socks` package, which onoats does not install.
+- Apart from those three cases, they go straight to Deepgram only if no proxy is set,
+  or if `no_proxy` or an exception in the macOS settings covers it. A proxy that
+  cannot be used loses the line; the audio is not sent another way.
+- The check before recording tests the live stream only. A custom model name that
+  works there but not for pre-recorded audio shows up as the "stopped" warning.
 
 ### Install and cache the model
 
@@ -245,8 +304,8 @@ Download the weights explicitly; onoats never downloads them:
 uvx --from huggingface_hub hf download mlx-community/Nemotron-3-Diarization
 ~~~
 
-If the extra, weights, or required STT ordering contract is missing, startup
-fails before audio capture and prints the remediation.
+If the extra, weights, service packages or required STT ordering contract is
+missing, startup fails before audio capture and prints the remediation.
 
 ### Labels and limitations
 
@@ -260,6 +319,17 @@ fails before audio capture and prints the remediation.
   file's `session_meta` as `diarization_idle_remint_sec`.
 - A speaker may split across slots, and quiet or overlapped speech may remain
   unlabelled.
+- A line has no label if the diarizer heard somebody else for 0.1 seconds or more in
+  the last second before the line's speech was detected. That audio is transcribed with
+  the line, so the line may hold their words too. The words are always kept.
+  Change the 0.1 seconds with `[stt].diarization_other_speaker_sec` or
+  `ONOATS_DIARIZATION_OTHER_SPEAKER_SEC`. A wrapper can set
+  `ONOATS_DIARIZATION_OTHER_SPEAKER_SEC_DEFAULT`, as for the 20 minutes above.
+  - A higher value keeps more labels, but more lines can then hold a word from
+    somebody else under the wrong name. A lower value does the opposite.
+  - A value above 1 turns the check off, because no more than 1 second is looked at.
+    A value that is not a number above 0 is ignored with a warning.
+  - The default was measured on synthetic speech, not on real calls.
 - Runtime failure is fail-open: onoats logs once and continues transcription
   without labels.
 - Labelling can delay a them-channel line by about 1.5 seconds.
@@ -406,3 +476,7 @@ before rotation. If draining stalls, onoats asks the pipeline to cancel. Speech
 already queued may still be transcribed first, so the stop can take longer than
 the two values together. The second value limits only the cancel step itself. In
 the menu-bar app, a stop that is still running after 30 s ends with exit code 1.
+
+Speech that is still going on when you stop is transcribed too, with every
+speech-to-text service and on both sides. Speech that began less than about 0.2
+seconds before the stop is not: onoats does not yet count it as speech.

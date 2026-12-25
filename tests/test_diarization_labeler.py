@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+import types
 
 import numpy as np
 import pytest
@@ -188,6 +189,27 @@ def test_covered_frame_labelled_immediately(monkeypatch):
     run(go())
 
 
+def test_span_evicted_from_the_coverage_ring_goes_out_unlabelled(monkeypatch):
+    tl = make_timeline(capacity_sec=1.0)
+    for i in range(30):
+        tl.record(i * 10 * FRAME_SAMPLES, rows(10, 0))
+    h, _ = make(monkeypatch, tl, hold_sec=30.0)
+    old = tframe("late", 0, 20 * FRAME_SAMPLES)
+    recent = tframe("recent", 280 * FRAME_SAMPLES, 300 * FRAME_SAMPLES)
+
+    async def go():
+        await h.start()
+        await h.send(old)
+        assert h.out[-1] is old  # not held: coverage is already past its end
+        await h.send(recent)
+        await h.close()
+
+    run(go())
+    assert label_of(old) == (None, None)
+    assert label_of(recent) == (["S1"], False)
+    assert h.labeler.unlabelled_reasons == {"low_coverage": 1}
+
+
 # ------------------------------------------------------------------ hold/release
 
 
@@ -319,8 +341,8 @@ def test_unlabelled_line_is_counted_and_logged_without_its_text(monkeypatch):
     # the policy declined it, the diarizer was not late.
     assert any("caught_up=True at_deadline=False" in m for m in lines)
     assert any(
-        "1 line(s) unlabelled (0 of them 1-2 words), 0 labelled; by reason: "
-        "low_coverage=1" in m
+        "(other-speaker limit 0.1 s): 1 line(s) unlabelled (0 of them 1-2 words), "
+        "0 labelled; by reason: low_coverage=1" in m
         for m in seen
     )
 
@@ -554,10 +576,10 @@ def test_retried_frame_that_is_now_unlabelled_carries_no_old_label(monkeypatch):
     real_label = tl.label_for_reason
     calls = [0]
 
-    def label_once(start, end):
+    def label_once(start, end, audio_start):
         calls[0] += 1
         if calls[0] == 1:
-            return real_label(start, end)
+            return real_label(start, end, audio_start)
         return None, "low_coverage: window=100ms covered=0.00"
 
     monkeypatch.setattr(tl, "label_for_reason", label_once)
@@ -1462,3 +1484,78 @@ def test_stop_task_still_absorbs_the_release_tasks_own_cancellation(monkeypatch)
         assert h.labeler._task is None
 
     run(scenario())
+
+
+# ----------------------------------------------- speech from before the segment
+
+
+class _ByVoice:
+    """A diarizer that tells the speakers apart by their sample value."""
+
+    sample_rate = 16000
+
+    def __init__(self, voices):
+        self.config = types.SimpleNamespace(
+            num_speakers=SLOTS,
+            output_subsampling_factor=1,
+            processor_config=types.SimpleNamespace(hop_length=FRAME_SAMPLES),
+        )
+        self._voices = voices
+
+    def set_streaming_config(self, preset):
+        pass
+
+    def feed(self, audio, state, sample_rate=16000, final=False):
+        heard = np.round(audio[::FRAME_SAMPLES] * 32768).astype(int)
+        probs = np.zeros((len(heard), SLOTS), dtype=np.float32)
+        for slot, voice in enumerate(self._voices):
+            probs[heard == voice, slot] = 0.99
+        return types.SimpleNamespace(speaker_probs=probs), state
+
+
+@pytest.mark.parametrize("name", ["mlx", "websocket", "deepgram"])
+@pytest.mark.parametrize(
+    "aside, labels",
+    [
+        (0, ("S1",)),
+        (2, ("S1",)),  # 40 ms: a click, not a word
+        (8, ()),  # 160 ms: a word, but too short for the VAD
+    ],
+)
+def test_a_line_that_holds_another_speakers_words_gets_no_label(
+    monkeypatch, tmp_path, name, aside, labels
+):
+    """The VAD misses the short word, and the STT gets it with the next segment."""
+    if name == "mlx":
+        pytest.importorskip("faster_whisper")
+    from test_speech_open_at_stop import THEM, _audio, _finish, _Scene, _Session
+
+    other = 3000
+    for scheme in ("https", "wss", "all"):
+        monkeypatch.delenv(f"{scheme}_proxy", raising=False)
+        monkeypatch.delenv(f"{scheme}_proxy".upper(), raising=False)
+    scene = _Scene(monkeypatch)
+
+    async def _main():
+        async with scene.serving():
+            async with _Session(
+                scene, tmp_path, name, "dual", True, lambda: _ByVoice([THEM, other])
+            ) as session:
+                source = session.arms[THEM].source
+                for value, chunks in (
+                    (0, 20),
+                    (THEM, 30),
+                    (0, 20),
+                    (other, aside),
+                    (0, 5),
+                    (THEM, 30),
+                ):
+                    for _ in range(chunks):
+                        await source.push_frame(_audio(value))
+                await _finish(session.task, session.run, "end")
+        return session.side(THEM)
+
+    first, second = asyncio.run(_main())
+    assert (first[0].strip(), first[2]) == (f"{THEM}:9600", ("S1",))
+    words = f"{THEM}:9600" + (f" {other}:{aside * 320}" if aside else "")
+    assert (second[0].strip(), second[2]) == (words, labels)

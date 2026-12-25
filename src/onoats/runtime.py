@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import enum
+import functools
 import importlib
 import importlib.util
 import math
@@ -74,6 +75,7 @@ from onoats.stt.connection_events import (
 )
 from onoats.stt.deepgram_models import (
     DEEPGRAM_ANY_LANGUAGE,
+    UnsupportedPipecatError,
     deepgram_model_languages,
     pipecat_connects_to_deepgram,
 )
@@ -203,6 +205,7 @@ class RecorderSessionConfig:
     stt_launchd_label: str | None
     diarization: bool
     diarization_idle_remint_sec: float | None
+    diarization_other_speaker_sec: float | None
     display_label: str
     secrets: Mapping[str, str] = field(repr=False)
     heartbeat_sec: float = HEARTBEAT_DEFAULT_SEC
@@ -215,6 +218,8 @@ class RecorderSessionConfig:
             from onoats.config import load_config
 
             config = load_config()
+        # Also with no secret to mask: it keeps what is said out of the run log.
+        _clean_every_log_record()
         # First: the key can be pasted into any other setting by mistake, and what
         # follows logs settings and puts them in the status file.
         _keep_deepgram_key_out_of_logs(config)
@@ -250,6 +255,7 @@ class RecorderSessionConfig:
             stt_launchd_label=config.stt_launchd_label,
             diarization=bool(config.diarization),
             diarization_idle_remint_sec=config.diarization_idle_remint_sec,
+            diarization_other_speaker_sec=config.diarization_other_speaker_sec,
             display_label=stt_banner(config),
             secrets=secrets,
             heartbeat_sec=resolve_heartbeat_sec(config),
@@ -447,7 +453,11 @@ async def wait_or_force(coro_or_future, label: str, *, force_exit_event) -> None
 
 
 async def stop_pipeline_for_shutdown(
-    task, force_exit_event, *, drain_timeout_sec: float = SHUTDOWN_DRAIN_TIMEOUT_SEC
+    task,
+    force_exit_event,
+    *,
+    drain_timeout_sec: float = SHUTDOWN_DRAIN_TIMEOUT_SEC,
+    on_force: Callable[[], None] | None = None,
 ) -> None:
     """Graceful two-phase pipeline shutdown shared by both recorders.
 
@@ -466,6 +476,11 @@ async def stop_pipeline_for_shutdown(
     does not bound that wait. Queued segments may still be transcribed, but nothing
     guarantees it: best-effort teardown only.
 
+    ``on_force`` is called once if a force exit comes before the pipeline has
+    finished, also after the drain has timed out. It ends what the EndFrame waits
+    for, which the cancel cannot do (diarized Deepgram's requests). The other
+    services have no such call, and finish their work as described above.
+
     The caller flushes (rotates the buffer into pending/) AFTER this returns —
     in the drained case that flush captures the final segment.
     """
@@ -481,28 +496,38 @@ async def stop_pipeline_for_shutdown(
         while not task.has_finished():
             await asyncio.sleep(0.05)
 
-    finished_task = asyncio.ensure_future(_await_finished())
-    force_task = asyncio.ensure_future(force_exit_event.wait())
-    try:
-        await asyncio.wait(
-            {finished_task, force_task},
-            timeout=drain_timeout_sec,
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-    finally:
-        # Cancel the loser AND await both so a still-pending task settles its
-        # CancelledError this turn (no "Task was destroyed but it is pending").
-        for t in (finished_task, force_task):
-            if not t.done():
-                t.cancel()
-        await asyncio.gather(finished_task, force_task, return_exceptions=True)
+    async def _finished_or_forced(timeout: float | None) -> None:
+        finished_task = asyncio.ensure_future(_await_finished())
+        force_task = asyncio.ensure_future(force_exit_event.wait())
+        try:
+            await asyncio.wait(
+                {finished_task, force_task},
+                timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            # Cancel the loser AND await both so a still-pending task settles its
+            # CancelledError this turn (no "Task was destroyed but it is pending").
+            for t in (finished_task, force_task):
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(finished_task, force_task, return_exceptions=True)
 
+    await _finished_or_forced(drain_timeout_sec)
     if task.has_finished():
         return
 
-    reason = "forced (2nd Ctrl+C)" if force_exit_event.is_set() else "drain timed out"
+    forced = force_exit_event.is_set()
+    reason = "forced (2nd Ctrl+C)" if forced else "drain timed out"
     logger.info(f"Shutdown: {reason} — hard-cancelling pipeline")
+    if forced and on_force is not None:
+        on_force()
     await task.cancel()
+    if forced or on_force is None:
+        return
+    await _finished_or_forced(None)
+    if not task.has_finished():
+        on_force()
 
 
 # Map simple model name strings to MLXModel enum member names
@@ -1724,12 +1749,30 @@ def _mask_log_extra(value):
             return "[unprintable]"
 
 
+# What pipecat puts around the words it logs: after each decode, in the text of a
+# transcription frame or of the message its RTVI processor makes of one (both at
+# TRACE), and for an answer from Deepgram that it cannot read.
+_LOGGED_WORDS = re.compile(
+    r"(?<=\ATranscription: \[).*(?=\]\Z)"
+    r"|(?<=, text: \[).*(?=\], language: )"
+    r"|(?<=\(message: )\{.*\}(?=\))"
+    r"|(?<=: received non-JSON message: ).*",
+    re.DOTALL,
+)
+
+
+def _count_logged_words(match: re.Match) -> str:
+    count = f"{len(match[0])} chars"
+    return count if match.string[: match.start()].endswith("[") else f"[{count}]"
+
+
 def _mask_log_secrets(record: dict) -> None:
-    """Loguru patcher: remove ``_log_secrets`` from a record, for every sink.
+    """Loguru patcher: remove what is said and ``_log_secrets``, for every sink.
 
     ``message``, ``exception`` and ``extra`` are the fields that hold run-time
     values. The others name the code, level, thread, process and time.
     """
+    record["message"] = _LOGGED_WORDS.sub(_count_logged_words, record["message"])
     if record["exception"] is not None:
         # Rendered here because sinks format it later, out of the patcher's
         # reach, and loguru's own format prints local variables such as headers.
@@ -1754,6 +1797,10 @@ def _keep_out_of_logs(secret: str) -> None:
     """
     # repr() doubles a backslash in it, for example.
     _log_secrets.update((secret, repr(secret)[1:-1]))
+    _clean_every_log_record()
+
+
+def _clean_every_log_record() -> None:
     logger.configure(patcher=_mask_log_secrets)
 
 
@@ -1828,11 +1875,35 @@ _DEEPGRAM_WARNINGS: dict[tuple[SttConnectionState, SttConnectionReason | None], 
 }
 
 
+# The same for the diarized arm, which sends one request per segment. Without a
+# colon or semicolon, which would split the text in the warning grammar.
+_DEEPGRAM_SEGMENT_WARNINGS: dict[
+    tuple[SttConnectionState, SttConnectionReason | None], str
+] = {
+    (SttConnectionState.RECOVERING, None): (
+        "Deepgram did not transcribe a line, so that line is lost. Each new line is "
+        "still tried"
+    ),
+    (SttConnectionState.RECOVERING, SttConnectionReason.NO_CREDIT): (
+        "Deepgram refused a line because the account is out of credit. Lines are lost "
+        "until you add credit"
+    ),
+    (SttConnectionState.FAILED, None): (
+        "Deepgram refused the request and has stopped. Speech is not transcribed. "
+        "Check the API key and model, then stop and start recording"
+    ),
+}
+
+
 # A colon or semicolon would split the text in the status file's warning grammar.
 _WHISPER_FAILED_WARNING = (
     "Whisper is not transcribing. What was said since it failed is lost, and it "
     "tries again with each new line. The run log has the reason"
 )
+
+
+# How long an STT warning that could not be written waits for its next try.
+STATUS_RETRY_SEC = 5.0
 
 
 def _connection_event_adapter(
@@ -1859,13 +1930,39 @@ def _connection_event_adapter(
     return _adapt
 
 
-def _initial_stt_state(service: str) -> str:
+def _report_changes(
+    display: Callable[[SttConnectionEvent], None],
+    write_warning: Callable[[str | None], None] | None,
+) -> Callable[[SttConnectionEvent, str | None], None]:
+    """Act on a change only, for a service that reports every line."""
+    last: tuple | None = None
+
+    def _report(event: SttConnectionEvent, message: str | None) -> None:
+        nonlocal last
+        case = (event.state, event.reason)
+        if case == last:
+            return
+        last = case
+        display(replace(event, detail=message))
+        # No text is not proof of a connection: only ready clears a warning.
+        if write_warning is not None and (
+            message is not None or event.state is SttConnectionState.READY
+        ):
+            write_warning(message)
+
+    return _report
+
+
+def _initial_stt_state(service: str, *, stamp_segment_samples: bool = False) -> str:
     """The panel's STT state before the service's first connection event.
 
     ``starting`` promises that an event follows, which every service keeps except
-    Deepgram before pipecat 1.19.
+    the segmented Deepgram arm (``stamp_segment_samples``), which sends nothing
+    until the first segment.
     """
-    if service == "deepgram" and not pipecat_connects_to_deepgram():
+    if service == "deepgram" and (
+        stamp_segment_samples or not pipecat_connects_to_deepgram()
+    ):
         return "unknown"
     return "starting"
 
@@ -2030,6 +2127,34 @@ async def _whisper_model_missing(
     return None
 
 
+def _stt_service_class(service: str, *, stamp_segment_samples: bool) -> type:
+    """The class built for ``service``, for the preflight and for construction.
+
+    Imports only that service's module. ``stamp_segment_samples`` changes the
+    class only for Deepgram, whose streaming service cannot stamp spans.
+    """
+    if service == "websocket":
+        from onoats.stt.websocket_stt_service import WebSocketSTTService
+
+        return WebSocketSTTService
+    if service == "deepgram":
+        if stamp_segment_samples:
+            from onoats.stt.deepgram_stamped import RecorderDeepgramSegmentedSTTService
+
+            return RecorderDeepgramSegmentedSTTService
+        from onoats.stt.deepgram_service import RecorderDeepgramSTTService
+
+        return RecorderDeepgramSTTService
+    from onoats.stt.whisper_service import (
+        RecorderWhisperSTTService,
+        RecorderWhisperSTTServiceMLX,
+    )
+
+    return (
+        RecorderWhisperSTTServiceMLX if _mlx_available() else RecorderWhisperSTTService
+    )
+
+
 async def _create_stt_service(
     *,
     config: OnoatsConfig | RecorderSessionConfig | None = None,
@@ -2093,8 +2218,9 @@ async def _create_stt_service(
     only the second instance ever produces transcripts, e.g. system-audio
     only, would otherwise leave that warning pinned for the whole session).
 
-    ``stamp_segment_samples`` (websocket backend only) makes the service stamp
-    each ``TranscriptionFrame`` with its VAD span for them-channel diarization.
+    ``stamp_segment_samples`` (websocket, MLX Whisper and Deepgram) makes the
+    service stamp each ``TranscriptionFrame`` with its VAD span for them-channel
+    diarization; for Deepgram it also selects the one-request-per-segment class.
     It is passed explicitly by the caller (system arm only) and is never
     derived from config here.
     """
@@ -2115,31 +2241,46 @@ async def _create_stt_service(
             + ", ".join(VALID_STT_SERVICES)
         )
 
+    # Per branch, as two writers can share one (the preflight's and the live one).
+    retries: dict[str, asyncio.TimerHandle] = {}
+
     def _branch_writer(branch: str) -> Callable[[str | None], None]:
-        def _write(msg: str | None) -> None:
+        def _write(msg: str | None, *, again: bool = False) -> None:
+            """Put ``msg`` in the status file, now or as soon as that works."""
+            # Also the retry's own entry: that timer has run.
+            pending = retries.pop(branch, None)
+            if pending is not None:
+                pending.cancel()
             # Best-effort, like every other status write in this module.
             # For websocket it fires from inside `_preflight_stt_ws`'s and
             # `_ensure_connected`'s own exception handlers, on the one code
             # path that just recovered — a status-file failure must not
             # turn a successful self-heal into an uncaught crash, and must
             # not be misread by `_ensure_connected` as a failed connect.
-            if (
-                status_publication_enabled is not None
-                and not status_publication_enabled()
-            ):
-                return
-            try:
-                _status_mod.set_warning_branch(data_dir, branch, msg)
-            except Exception as exc:
-                logger.warning(
-                    f"STT: could not write connection status ({safe_exc_text(exc)})"
-                )
+            if status_publication_enabled is None or status_publication_enabled():
+                late = {"own_running_only": True} if again else {}
+                try:
+                    if _status_mod.set_warning_branch(data_dir, branch, msg, **late):
+                        return
+                except Exception as exc:
+                    if not again:
+                        logger.warning(
+                            "STT: could not write connection status, trying again "
+                            f"every {STATUS_RETRY_SEC:g}s ({safe_exc_text(exc)})"
+                        )
+            # A timer, not a task: it holds up neither a stop nor the process, and
+            # the last event of a service that has given up is written too.
+            retries[branch] = asyncio.get_running_loop().call_later(
+                STATUS_RETRY_SEC, functools.partial(_write, msg, again=True)
+            )
 
         return _write
 
     if service == "websocket":
         try:
-            from onoats.stt.websocket_stt_service import WebSocketSTTService
+            service_class = _stt_service_class(
+                service, stamp_segment_samples=stamp_segment_samples
+            )
         except ImportError as exc:
             raise RuntimeError(
                 "STT_SERVICE=websocket requires the 'websockets' package, "
@@ -2221,7 +2362,7 @@ async def _create_stt_service(
                 on_ready, on_recovering, on_failed
             )
 
-        service = WebSocketSTTService(
+        service = service_class(
             language=language,
             launchd_label=launchd_label,
             # Stable cross-instance identity for the shared unhealthy
@@ -2245,8 +2386,9 @@ async def _create_stt_service(
         return SttServiceResult(service, recovery_holder.get("message"))
 
     if service == "deepgram":
-        from onoats.stt.deepgram_service import RecorderDeepgramSTTService
-
+        service_class = _stt_service_class(
+            service, stamp_segment_samples=stamp_segment_samples
+        )
         api_key, dg_settings = _deepgram_options(cfg, language, vocabulary)
         bias = dg_settings.get("keyterm") or dg_settings.get("keywords") or []
         logger.info(
@@ -2262,11 +2404,19 @@ async def _create_stt_service(
 
         display = _connection_event_adapter(on_ready, on_recovering, on_failed)
 
+        warnings = (
+            _DEEPGRAM_SEGMENT_WARNINGS if stamp_segment_samples else _DEEPGRAM_WARNINGS
+        )
+        report_changes = _report_changes(display, write_warning)
+
         def _on_deepgram_event(event: SttConnectionEvent) -> None:
             # Fixed text: a connection error can quote the request.
-            message = _DEEPGRAM_WARNINGS.get(
-                (event.state, event.reason)
-            ) or _DEEPGRAM_WARNINGS.get((event.state, None))
+            message = warnings.get((event.state, event.reason)) or warnings.get(
+                (event.state, None)
+            )
+            if stamp_segment_samples:
+                report_changes(event, message)
+                return
             display(replace(event, detail=message))
             # No text is not proof of a connection: only ready clears a warning.
             if write_warning is not None and (
@@ -2274,11 +2424,20 @@ async def _create_stt_service(
             ):
                 write_warning(message)
 
+        stamping = (
+            {
+                "stamp_segment_samples": True,
+                "stop_drain_sec": SHUTDOWN_DRAIN_TIMEOUT_SEC,
+            }
+            if stamp_segment_samples
+            else {}
+        )
         return SttServiceResult(
-            RecorderDeepgramSTTService(
+            service_class(
                 api_key=api_key,
-                settings=RecorderDeepgramSTTService.Settings(**dg_settings),
+                settings=service_class.Settings(**dg_settings),
                 on_connection_event=_on_deepgram_event,
+                **stamping,
             )
         )
 
@@ -2298,9 +2457,8 @@ async def _create_stt_service(
 
     # Default: Whisper (MLX on Apple Silicon, CPU otherwise). The MLX import
     # lives inside this branch so the off-mac baseline never imports it.
-    from onoats.stt.whisper_service import (
-        RecorderWhisperSTTService,
-        RecorderWhisperSTTServiceMLX,
+    service_class = _stt_service_class(
+        service, stamp_segment_samples=stamp_segment_samples
     )
 
     write_warning = (
@@ -2308,20 +2466,13 @@ async def _create_stt_service(
         if data_dir is not None
         else None
     )
-    display = _connection_event_adapter(on_ready, on_recovering, on_failed)
-    last_state: SttConnectionState | None = None
+    report_changes = _report_changes(
+        _connection_event_adapter(on_ready, on_recovering, on_failed), write_warning
+    )
 
     def _on_whisper_event(event: SttConnectionEvent) -> None:
-        # One event per spoken line: act on a change only.
-        nonlocal last_state
-        if event.state is last_state:
-            return
         failed = event.state is SttConnectionState.FAILED
-        message = _WHISPER_FAILED_WARNING if failed else None
-        display(replace(event, detail=message))
-        if write_warning is not None:
-            write_warning(message)
-        last_state = event.state
+        report_changes(event, _WHISPER_FAILED_WARNING if failed else None)
 
     from onoats.stt.whisper_download import (
         WhisperModelError,
@@ -2356,10 +2507,9 @@ async def _create_stt_service(
         # language=None reaches mlx_whisper.transcribe unchanged, which then
         # auto-detects per segment.
         return SttServiceResult(
-            RecorderWhisperSTTServiceMLX(
-                settings=RecorderWhisperSTTServiceMLX.Settings(
-                    model=folder, language=language
-                ),
+            service_class(
+                settings=service_class.Settings(model=folder, language=language),
+                stamp_segment_samples=stamp_segment_samples,
                 on_connection_event=_on_whisper_event,
             )
         )
@@ -2368,11 +2518,9 @@ async def _create_stt_service(
     # device/compute_type are WhisperSTTService constructor kwargs, NOT
     # Settings fields — passing device into Settings raises TypeError.
     def load() -> STTService:
-        return RecorderWhisperSTTService(
+        return service_class(
             device="cpu",
-            settings=RecorderWhisperSTTService.Settings(
-                model=folder, language=language
-            ),
+            settings=service_class.Settings(model=folder, language=language),
             on_connection_event=_on_whisper_event,
         )
 
@@ -2759,13 +2907,14 @@ def _diarization_extra_installed() -> bool:
 _diarization_weights_cached = _diarization_model.weights_cached
 
 
-def _preflight_diarization(cfg) -> None:
+async def _preflight_diarization(cfg) -> None:
     """Fail loud (before any capture side effect) if diarization can't run.
 
-    Import-free and non-downloading: ``find_spec`` for the extra plus a local
-    cache probe for the weights; no ``mlx_audio`` import, no model held, no
-    network. Called right after ``_acquire_instance_lock`` and ONLY when the
-    flag is on, once per Start. The worker does the real model load.
+    Non-downloading: the selected service's class is imported and checked, then
+    ``find_spec`` for the extra plus a local cache probe for the weights; no
+    ``mlx_audio`` import, no model held, no network. Called right after
+    ``_acquire_instance_lock`` and ONLY when the flag is on, once per Start. The
+    worker does the real model load.
 
     Raises :class:`DiarizationPreflightError` (an ``SttPreflightError``, so
     callers map it to rc=1) after logging an ERROR with the remedy.
@@ -2775,14 +2924,6 @@ def _preflight_diarization(cfg) -> None:
         logger.error(message)
         raise DiarizationPreflightError(message)
 
-    if cfg.stt_service != "websocket":
-        _fail(
-            "diarization is enabled but STT_SERVICE="
-            f"{cfg.stt_service!r}: only the 'websocket' backend can stamp "
-            "segment samples, so the flag would silently do nothing. Set "
-            "STT_SERVICE=websocket or disable ONOATS_DIARIZATION / "
-            "[stt].diarization."
-        )
     # First, so a user on an unrecognised pipecat is not sent off to install the
     # extra and download the weights only to hit this wall. Lazy import: the
     # leaf pulls pipecat in only when the flag is on.
@@ -2797,6 +2938,70 @@ def _preflight_diarization(cfg) -> None:
             "land on the wrong utterance. Upgrade onoats, or disable "
             "ONOATS_DIARIZATION / [stt].diarization."
         )
+    service = cfg.stt_service
+    if service not in VALID_STT_SERVICES:
+        _fail(
+            _mask_log_text(f"Unknown STT_SERVICE {service!r} — valid values: ")
+            + ", ".join(VALID_STT_SERVICES)
+        )
+
+    def _class() -> type:
+        return _stt_service_class(service, stamp_segment_samples=True)
+
+    if service == "whisper":
+        # A stop must not have to wait for an import that takes long.
+        missing = await run_in_own_thread(_whisper_packages_missing)
+        if missing is not None:
+            _fail(missing)
+        service_class = await run_in_own_thread(_class)
+    else:
+        try:
+            service_class = _class()
+        except UnsupportedPipecatError as exc:
+            _fail(
+                f"diarization is enabled but STT_SERVICE={service} cannot be used "
+                f"with it: {exc}. Upgrade onoats, or disable ONOATS_DIARIZATION / "
+                "[stt].diarization."
+            )
+        except Exception as exc:  # a missing package, or one that is broken
+            _fail(
+                f"STT_SERVICE={service} cannot be loaded ({type(exc).__name__}). "
+                "Install onoats again: `uv tool install --reinstall onoats`, with "
+                "the extras you use."
+            )
+    if not segmented_stt_orders_spans(service_class):
+        _fail(
+            f"diarization is enabled but STT_SERVICE={service} "
+            f"({service_class.__name__}) cannot be used with diarization: a VAD "
+            "span cannot be matched to its segment. Choose another STT service, "
+            "or disable ONOATS_DIARIZATION / [stt].diarization."
+        )
+    if service == "deepgram":
+        from onoats.stt.deepgram_stamped import (
+            API_URL,
+            _env_proxy,
+            _InvalidProxy,
+            _OnlySocksProxy,
+        )
+
+        try:
+            # In a thread: an exception set in macOS can need a host name lookup.
+            await run_in_own_thread(_env_proxy, API_URL)
+        except _InvalidProxy:
+            _fail(
+                "diarization is enabled but the proxy that is set has no valid "
+                "address. It must begin with http:// or https:// and name a host. "
+                "Correct it in wss_proxy, https_proxy or all_proxy, or in the "
+                "macOS proxy settings, or disable ONOATS_DIARIZATION / "
+                "[stt].diarization."
+            )
+        except _OnlySocksProxy:
+            _fail(
+                "diarization is enabled but the only proxy set is a SOCKS proxy, "
+                "which diarization with Deepgram does not support. Set an HTTP "
+                "proxy in https_proxy, or disable ONOATS_DIARIZATION / "
+                "[stt].diarization."
+            )
     if not _diarization_extra_installed():
         _fail(
             "diarization is enabled but the 'mlx_audio' package is not "

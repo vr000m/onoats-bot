@@ -148,9 +148,14 @@ backend and endpoint, launchd self-healing, shutdown timing, and storage option.
 
 ### Speaker diarization (opt-in)
 
-Diarization labels speakers only on the **them** channel and requires websocket
-STT plus the `diarization` extra and locally cached model weights. It fails
-open during a session: transcription continues without labels.
+Diarization labels speakers only on the **them** channel. It needs an Apple
+Silicon Mac, the `diarization` extra and locally cached model weights. It works
+with the websocket server, Whisper on MLX and Deepgram. Other setups, such as
+Whisper on a CPU, are refused at startup. With Deepgram, the them side then sends
+one request per spoken segment instead of a live stream. Whisper with diarization
+was measured only on an M4 Max with `large-v3-turbo`: on a slower Mac or with a
+larger model, labels may stop while transcription goes on. Diarization fails open
+during a session: transcription continues without labels.
 
 See [speaker diarization](https://github.com/vr000m/onoats-bot/blob/main/docs/configuration.md#speaker-diarization-opt-in)
 for

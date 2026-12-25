@@ -13,52 +13,26 @@ chosen service.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Callable
 
 import numpy as np
 from loguru import logger
-from pipecat.frames.frames import ErrorFrame, Frame, StartFrame
+from pipecat.frames.frames import StartFrame
 from pipecat.services.whisper.stt import WhisperSTTService, WhisperSTTServiceMLX
 
 from onoats._event_loop import run_in_own_thread
 from onoats._redact import safe_exc_text
 from onoats.stt.connection_events import SttConnectionEvent, SttConnectionState
+from onoats.stt.decode_reports import ReportsDecodes
+from onoats.stt.segment_spans import SegmentSpanMixin
 
 
-class _ReportsDecodes:
-    """Mixin: ``on_connection_event`` gets the outcome of each decode."""
+class RecorderWhisperSTTServiceMLX(
+    SegmentSpanMixin, ReportsDecodes, WhisperSTTServiceMLX
+):
+    """MLX Whisper that loads its model at the start and reports each decode.
 
-    def __init__(
-        self,
-        *,
-        on_connection_event: Callable[[SttConnectionEvent], None] | None = None,
-        **kwargs,
-    ):
-        super().__init__(**kwargs)
-        self._on_connection_event = on_connection_event
-        self._reported = False
-
-    async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame | None, None]:
-        failed = False
-        try:
-            async for frame in super().run_stt(audio):
-                failed = failed or isinstance(frame, ErrorFrame)
-                yield frame
-        except Exception:
-            # CPU Whisper raises; pipecat's segment task logs it and goes on.
-            self._report(SttConnectionState.FAILED)
-            raise
-        # A cancelled decode gets here through neither path: it says nothing.
-        self._report(SttConnectionState.FAILED if failed else SttConnectionState.READY)
-
-    def _report(self, state: SttConnectionState) -> None:
-        self._reported = True
-        if self._on_connection_event is not None:
-            self._on_connection_event(SttConnectionEvent(state))
-
-
-class RecorderWhisperSTTServiceMLX(_ReportsDecodes, WhisperSTTServiceMLX):
-    """MLX Whisper that loads its model at the start and reports each decode."""
+    With ``stamp_segment_samples`` each transcript carries its VAD span.
+    """
 
     _load_task: asyncio.Task | None = None
 
@@ -95,8 +69,8 @@ class RecorderWhisperSTTServiceMLX(_ReportsDecodes, WhisperSTTServiceMLX):
             state = SttConnectionState.READY
         # A spoken line can be decoded first, and its outcome is the newer one.
         if not self._reported:
-            self._report(state)
+            self._report(SttConnectionEvent(state))
 
 
-class RecorderWhisperSTTService(_ReportsDecodes, WhisperSTTService):
+class RecorderWhisperSTTService(ReportsDecodes, WhisperSTTService):
     """CPU Whisper that reports each decode."""

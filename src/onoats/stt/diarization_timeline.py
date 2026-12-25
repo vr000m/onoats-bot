@@ -1,7 +1,7 @@
 """Them-channel diarization timeline: correlation clock, coverage ring, label policy.
 
-Leaf module: no ``onoats`` imports and no ``mlx_audio`` import (a third-party
-import of ``stt_server.protocol`` is allowed and optional). Both the upstream
+Leaf module: no ``onoats`` imports at import time and no ``mlx_audio`` import (a
+third-party import of ``stt_server.protocol`` is allowed and optional). Both the upstream
 feeder/worker and the STT service import from here without either importing
 the other, and ``import onoats.dual`` stays native-free.
 
@@ -9,7 +9,7 @@ It is the **single owner** of:
 
 * **The correlation clock.** The clock is the count of 16 kHz mono PCM16
   samples seen since ``StartFrame`` (:class:`SampleCounter`). The feeder and
-  ``WebSocketSTTService`` each count independently with this one helper; that
+  the stamped STT service each count independently with this one helper; that
   is valid only because the feeder is a pure pass-through (no drop, no
   re-chunk between them). The clock is monotonic for the session and is NOT
   reset by ``onoats flush``.
@@ -64,6 +64,14 @@ DOMINANT_MARGIN = 0.15
 OVERLAP_MIN_FRACTION = 0.2
 #: Minimum fraction of the window that must be recorded (not GAP/evicted/pending).
 MIN_COVERAGE_FRACTION = 0.5
+#: A line loses its label when speakers other than the label's were active for at
+#: least this long in the audio before the VAD start that the STT transcribes too.
+#: Measured with the real model on synthetic calls (``say``, two voices, pauses of
+#: 0-1.3 s): at this limit 4 of 312 lines lost their label in ordinary turn-taking,
+#: 2 of those a wrong one, and so they did at any limit from 30 to 180 ms. Real calls
+#: are noisier, and below 100 ms there is hardly a word to hear.
+#: ``[stt].diarization_other_speaker_sec`` overrides it.
+OTHER_BEFORE_MIN_SEC = 0.1
 #: Max time the labeler holds a TranscriptionFrame waiting for coverage.
 #: `low` preset lag (~1.04 s) + margin. The dev plan's ``LATENCY_BUDGET_SEC``
 #: (2.0 s) is this + margin - a plan acceptance threshold, not a code constant.
@@ -105,7 +113,10 @@ except Exception:  # pragma: no cover - documented literal fallback
     MAX_TURN_SEC = 300.0
 
 #: Ring capacity in seconds: a maximum-length turn (plus its decode time and the
-#: hold window) cannot be evicted before its frame arrives.
+#: hold window) cannot be evicted before its frame arrives. Sized from the
+#: websocket limits; Whisper and Deepgram get no such guarantee, and a transcript
+#: that arrives after its span has left the ring goes out unlabelled by design.
+#: The longest queue delay in the MLX Whisper soaks of 2026-12-24 was 1.12 s.
 RING_CAPACITY_SEC: float = (
     MAX_TURN_SEC * (1 + DECODE_TIMEOUT_RATIO) + HOLD_SEC + RING_HEADROOM_SEC
 )
@@ -113,7 +124,18 @@ RING_CAPACITY_SEC: float = (
 Listener = Callable[[], None]
 
 
-def segmented_stt_orders_spans() -> bool:
+def segmented_stt_orders_spans(cls: type | None = None) -> bool:
+    """True when stamped spans reach the segments they were taken from.
+
+    Without ``cls``: :func:`_base_orders_spans`, about pipecat's own class. With
+    ``cls``: that, and ``cls`` keeps it (:func:`_class_keeps_stamping_order`).
+    """
+    if not _base_orders_spans():
+        return False
+    return cls is None or _class_keeps_stamping_order(cls)
+
+
+def _base_orders_spans() -> bool:
     """True when ``SegmentedSTTService`` hands segments to ``run_stt`` in VAD-stop order.
 
     The STT's span queue (one entry per VAD-stop, popped at the head of
@@ -136,7 +158,7 @@ def segmented_stt_orders_spans() -> bool:
     than a missing one - so the startup preflight refuses it.
 
     Fails closed: an unreadable source or an unrecognised shape is "not
-    ordered". Third-party import only (lazy), so this stays a leaf helper.
+    ordered". Third-party import only (lazy).
     """
     import inspect
 
@@ -444,7 +466,7 @@ def _is_empty_segment_guard(stmt: object, segment_names: set[str]) -> bool:
     with no audio kept (a turn spoken while muted) queues nothing, so no
     ``run_stt`` call will pop the span the STT appended for it. The body must
     be exactly the count decrement then a bare ``return``:
-    ``WebSocketSTTService._drop_span_of_empty_segment`` recognises the drop by
+    ``SegmentSpanMixin._drop_span_of_empty_segment`` recognises the drop by
     that decrement, so the probe pins the same two statements.
     """
     import ast
@@ -916,6 +938,144 @@ def _helper_runs_stt_once(tree: object) -> bool:
     return all(_is_harmless(stmt) for stmt in _without_docstring(fn.body[: loops[0]]))
 
 
+#: ``SegmentedSTTService``'s own way from a VAD stop to ``run_stt``.
+_SEGMENT_PATH_NAMES = (
+    "_handle_user_stopped_speaking",
+    "_segment_task_handler",
+    "_segment_task",
+    _SEGMENT_PUSH_HELPER,
+    "_segment_queue",
+)
+
+#: What ``SegmentSpanMixin`` defines and other classes may define too.
+_SPAN_OVERRIDES = ("run_stt", "process_frame")
+
+#: The mixin's methods that other classes may call.
+_SPAN_CALLS = ("_take_segment_span", "_stamp_segment_span", "_drop_pending_spans")
+
+
+def _class_tree(klass: type) -> object | None:
+    """The definition of ``klass``, or None if its source cannot be read."""
+    import ast
+    import inspect
+    import textwrap
+
+    try:
+        tree = ast.parse(textwrap.dedent(inspect.getsource(klass)))
+    except (OSError, TypeError, SyntaxError):
+        return None
+    # For a class that no file defines, getsource can return other lines of its
+    # module's file instead of raising.
+    definition = tree.body[0] if tree.body else None
+    if isinstance(definition, ast.ClassDef) and definition.name == klass.__name__:
+        return definition
+    return None
+
+
+def _span_names(mixin: type) -> set[str] | None:
+    """The names only ``mixin`` may use: all it defines or sets on ``self``.
+
+    Read from the mixin, so that a name added there is reserved at once. None if
+    it could have others: a base class, or a use of ``self`` other than
+    ``self.name`` and ``getattr(self, ...)``.
+    """
+    import ast
+
+    tree = _class_tree(mixin)
+    if tree is None or mixin.__bases__ != (object,):
+        return None
+    names = {name for name in vars(mixin) if not name.startswith("__")}
+    names -= set(_SPAN_OVERRIDES)
+    followed = set()
+    for node in ast.walk(tree):  # a parent always comes before its children
+        if isinstance(node, ast.Attribute):
+            if node.attr == "__dict__":
+                return None
+            followed.add(node.value)
+            if _is_self_attr(node, node.attr) and not isinstance(node.ctx, ast.Load):
+                names.add(node.attr)
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id == "getattr":
+                followed.update(node.args[:1])
+        elif isinstance(node, ast.Name) and node.id == "self" and node not in followed:
+            return None
+    return names
+
+
+def _class_keeps_stamping_order(cls: type) -> bool:
+    """True iff each segment ``cls`` transcribes takes its own span, once.
+
+    ``cls`` must be a ``SegmentedSTTService`` with ``SegmentSpanMixin`` ahead of it
+    in the MRO. These rules hold for every class ahead of ``SegmentedSTTService``:
+
+    - None defines or names pipecat's segment path (:data:`_SEGMENT_PATH_NAMES`),
+      and none reaches ``run_stt`` except as ``super().run_stt``.
+    - Only the mixin uses its own names (:func:`_span_names`). Others may call
+      :data:`_SPAN_CALLS`.
+    - Ahead of the mixin, a ``run_stt`` override has exactly one
+      ``super().run_stt`` or one ``_take_segment_span``. Behind it, an override
+      takes no span, because the mixin has.
+    - A class without a ``run_stt`` override does neither.
+
+    False if a class or the mixin's names cannot be read.
+    """
+    import ast
+
+    from pipecat.services.stt_service import SegmentedSTTService
+
+    # Imported here: segment_spans imports this module.
+    from onoats.stt.segment_spans import SegmentSpanMixin
+
+    mro = cls.__mro__
+    if SegmentedSTTService not in mro:
+        return False
+    ahead = mro[: mro.index(SegmentedSTTService)]
+    if SegmentSpanMixin not in ahead:
+        return False
+    span_names = _span_names(SegmentSpanMixin)
+    if span_names is None:
+        return False
+    mixin_position = ahead.index(SegmentSpanMixin)
+    for position, klass in enumerate(ahead):
+        reserved = set(_SEGMENT_PATH_NAMES)
+        if klass is not SegmentSpanMixin:
+            reserved |= span_names
+        tree = _class_tree(klass)
+        if tree is None or not reserved.isdisjoint(vars(klass)):
+            return False
+        takes = delegates = 0
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant):
+                # A getattr / setattr the walk cannot follow.
+                if node.value == "run_stt" or node.value in reserved:
+                    return False
+            elif not isinstance(node, ast.Attribute):
+                continue
+            elif node.attr == "run_stt":
+                if not (
+                    isinstance(node.value, ast.Call)
+                    and isinstance(node.value.func, ast.Name)
+                    and node.value.func.id == "super"
+                ):
+                    return False
+                delegates += 1
+            elif node.attr in reserved:
+                if node.attr not in _SPAN_CALLS or not isinstance(node.ctx, ast.Load):
+                    return False
+                takes += node.attr == "_take_segment_span"
+        if klass is SegmentSpanMixin:
+            continue
+        if "run_stt" not in vars(klass):
+            in_turn = takes == delegates == 0
+        elif position < mixin_position:
+            in_turn = takes + delegates == 1
+        else:
+            in_turn = takes == 0
+        if not in_turn:
+            return False
+    return True
+
+
 class SampleCounter:
     """The one counter used by the feeder and the STT service.
 
@@ -962,6 +1122,10 @@ class _Segment:
         return self.start + self.length
 
 
+#: Recorded rows as (probabilities, unmappable flags, sample position of each row).
+_Rows = list[tuple[np.ndarray, np.ndarray, np.ndarray]]
+
+
 class DiarizationTimeline:
     """Session-scoped speaker-probability timeline. See module docstring."""
 
@@ -969,10 +1133,17 @@ class DiarizationTimeline:
         self,
         capacity_sec: float | None = None,
         idle_remint_sec: float | None = None,
+        other_speaker_sec: float | None = None,
     ) -> None:
         cap = RING_CAPACITY_SEC if capacity_sec is None else float(capacity_sec)
         idle = effective_idle_remint_sec(idle_remint_sec)
         self._idle_remint_samples = int(idle * SAMPLE_RATE_HZ)
+        #: The limit in force for the ``other_speaker_before`` rule.
+        self.other_speaker_sec = (
+            OTHER_BEFORE_MIN_SEC
+            if other_speaker_sec is None
+            else float(other_speaker_sec)
+        )
         self._capacity_samples = int(cap * SAMPLE_RATE_HZ)
         self._lock = threading.RLock()
         self._segments: list[_Segment] = []  # sorted by start
@@ -1101,23 +1272,24 @@ class DiarizationTimeline:
         with self._lock:
             return self._high_water
 
-    def label_for(self, start_sample: int, end_sample: int) -> Label | None:
+    def label_for(
+        self, start_sample: int, end_sample: int, audio_start: int | None = None
+    ) -> Label | None:
         """Label ``[start_sample, end_sample)``, or ``None`` if unlabelable.
 
         The policy and its reasons live in :meth:`label_for_reason`.
         """
-        return self.label_for_reason(start_sample, end_sample)[0]
+        return self.label_for_reason(start_sample, end_sample, audio_start)[0]
 
     def label_for_reason(
-        self, start_sample: int, end_sample: int
+        self, start_sample: int, end_sample: int, audio_start: int | None = None
     ) -> tuple[Label | None, str | None]:
         """``(label, None)``, or ``(None, why)`` when the window is unlabelable.
 
         ``why`` is ``<code>: <numbers>`` (codes: ``not_ready``, ``empty_window``,
         ``low_coverage``, ``bad_rows``, ``no_active_frames``, ``no_mapped_slot``,
-        ``margin``) so a log line says WHICH rule left a line unlabelled. It
-        carries only counts and scores, never transcript text. The label
-        decision is identical to what ``label_for`` always returned.
+        ``margin``, ``other_speaker_before``) so a log line says WHICH rule left
+        a line unlabelled. It carries only counts and scores, never transcript text.
 
         A *candidate* is a mapped slot active for ``>= OVERLAP_MIN_FRACTION``
         of the covered rows. Two+ candidates => overlap (top two by
@@ -1126,6 +1298,19 @@ class DiarizationTimeline:
         candidate scored lower) it must lead the runner-up by
         ``>= DOMINANT_MARGIN`` or the window is left unlabelled. A top slot that
         IS the sole candidate is labelled without a margin check.
+
+        ``audio_start`` is where the audio that the STT got begins, which is up to
+        1 s before the window (the VAD start). Words said there are in the line, but
+        do not vote on its label. So a label is withdrawn (``other_speaker_before``)
+        when speakers it does not name were active there for at least
+        ``other_speaker_sec`` in total. Only recorded frames count:
+
+        - Missing coverage (not recorded, a GAP, evicted) is no reason to drop a
+          label: nobody is known to have spoken there.
+        - Activity in an unmappable slot is somebody else's, as it has no number.
+        - Speakers are compared by their S number in force at each frame, so a slot
+          that got a new number in between counts as another speaker.
+        - A line that has no label keeps its own reason.
         """
         end_sample = int(end_sample)
         start_sample = int(start_sample)
@@ -1138,24 +1323,12 @@ class DiarizationTimeline:
             if self._slot_count is None:
                 return None, "not_ready: slot count not set"
             gens = {s: list(g) for s, g in self._gens.items()}
-            parts: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
-            covered = 0
-            for seg in self._segments:
-                if seg.end <= start_sample:
-                    continue
-                if seg.start >= end_sample:
-                    break
-                lo = max(seg.start, start_sample)
-                hi = min(seg.end, end_sample)
-                if seg.probs is None:
-                    continue
-                covered += hi - lo
-                i0 = max(0, (lo - seg.start) // FRAME_SAMPLES)
-                i1 = min(
-                    seg.probs.shape[0], -(-(hi - seg.start) // FRAME_SAMPLES)
-                )  # ceil
-                pos = seg.start + (i0 + np.arange(i1 - i0)) * FRAME_SAMPLES
-                parts.append((seg.probs[i0:i1], seg.bad[i0:i1], pos))
+            parts, covered = self._recorded(start_sample, end_sample)
+            before: _Rows = []
+            before_samples = 0
+            if audio_start is not None:
+                before_samples = start_sample - int(audio_start)
+                before, _ = self._recorded(int(audio_start), start_sample)
         if covered <= 0 or covered / window < MIN_COVERAGE_FRACTION:
             return None, f"low_coverage: window={ms}ms covered={covered / window:.2f}"
         if any(bad.any() for _, bad, _ in parts):
@@ -1183,22 +1356,43 @@ class DiarizationTimeline:
             if fractions[s] >= OVERLAP_MIN_FRACTION and s in gens
         ]
 
-        def label_number(s: int) -> int:
-            # The generation in force at the slot's last active frame in the window.
-            last = int(positions[np.flatnonzero(active[:, s])[-1]])
+        def number_at(s: int, pos: int) -> int:
+            # The generation of slot ``s`` in force at sample ``pos``.
             number = gens[s][0][1]
             for start, n in gens[s]:
-                if start > last:
+                if start > pos:
                     break
                 number = n
             return number
+
+        def label_number(s: int) -> int:
+            return number_at(s, int(positions[np.flatnonzero(active[:, s])[-1]]))
+
+        def unless_other_before(label: Label) -> tuple[Label | None, str | None]:
+            other = 0
+            for probs, _, pos in before:
+                heard = probs >= ACTIVITY_THRESHOLD
+                for row in np.flatnonzero(heard.any(axis=1)):
+                    names = {
+                        f"S{number_at(int(s), int(pos[row]))}" if int(s) in gens else ""
+                        for s in np.flatnonzero(heard[row])
+                    }
+                    other += not names <= set(label.speakers)
+            # The rows at both ends can reach beyond the audio, but count whole.
+            other_samples = min(other * FRAME_SAMPLES, before_samples)
+            if other_samples / SAMPLE_RATE_HZ < self.other_speaker_sec:
+                return label, None
+            other_ms = other_samples * 1000 // SAMPLE_RATE_HZ
+            return None, f"other_speaker_before: window={ms}ms other={other_ms}ms"
 
         def key(s: int) -> tuple[float, int]:
             return (-float(scores[s]), label_number(s))
 
         if len(candidates) >= 2:
             top2 = sorted(candidates, key=key)[:2]
-            return Label([f"S{label_number(s)}" for s in top2], True), None
+            return unless_other_before(
+                Label([f"S{label_number(s)}" for s in top2], True)
+            )
         mapped = [s for s in range(rows.shape[1]) if s in gens and active[:, s].any()]
         if not mapped:
             return None, f"no_mapped_slot: window={ms}ms"
@@ -1215,9 +1409,30 @@ class DiarizationTimeline:
                     f"margin: window={ms}ms lead={lead:.2f} "
                     f"active={n_active_frames}/{rows.shape[0]}"
                 )
-        return Label([f"S{label_number(top)}"], False), None
+        return unless_other_before(Label([f"S{label_number(top)}"], False))
 
     # ---------------------------------------------------------------- internal
+
+    def _recorded(self, start: int, end: int) -> tuple[_Rows, int]:
+        """Caller holds ``_lock``. The recorded rows in ``[start, end)``, and how many
+        samples of it they cover. A GAP is not recorded."""
+        parts: _Rows = []
+        covered = 0
+        for seg in self._segments:
+            if seg.end <= start:
+                continue
+            if seg.start >= end:
+                break
+            if seg.probs is None:
+                continue
+            lo = max(seg.start, start)
+            hi = min(seg.end, end)
+            covered += hi - lo
+            i0 = max(0, (lo - seg.start) // FRAME_SAMPLES)
+            i1 = min(seg.probs.shape[0], -(-(hi - seg.start) // FRAME_SAMPLES))  # ceil
+            pos = seg.start + (i0 + np.arange(i1 - i0)) * FRAME_SAMPLES
+            parts.append((seg.probs[i0:i1], seg.bad[i0:i1], pos))
+        return parts, covered
 
     def _insert(self, seg: _Segment) -> None:
         """Caller holds ``_lock``. Keep sorted, evict, advance high-water."""

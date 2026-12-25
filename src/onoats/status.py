@@ -771,7 +771,13 @@ def _is_well_formed_warning(warning: str) -> bool:
     return rebuilt == warning
 
 
-def set_warning_branch(data_dir: Path, branch: str, message: str | None) -> Path | None:
+def set_warning_branch(
+    data_dir: Path,
+    branch: str,
+    message: str | None,
+    *,
+    own_running_only: bool = False,
+) -> Path | None:
     """Set (or clear, with ``None``) one branch's slice of the ``warning`` field.
 
     The single public writer of the ``warning`` field: it reads the current
@@ -849,9 +855,16 @@ def set_warning_branch(data_dir: Path, branch: str, message: str | None) -> Path
     followed by a same-process ``set_warning_branch`` call that must still
     succeed) — so adding it would reject legitimate same-process calls in
     every test that uses that shorthand without closing any real gap.
+
+    ``own_running_only`` is for a write that comes late, on a timer
+    (``runtime._create_stt_service``'s retry): it writes only while this process's
+    own record says ``running``, so neither a stopped record nor a successor's gets
+    a warning after the fact.
     """
     current = read_status(data_dir)
     if current is None:
+        return None
+    if own_running_only and not (current.running and current.pid == os.getpid()):
         return None
     if not current.running and current.pid != os.getpid():
         return None

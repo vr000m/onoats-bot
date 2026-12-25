@@ -207,6 +207,7 @@ def _build_dual_pipeline(
     diarization: bool = False,
     diarizer_factory=None,
     idle_remint_sec: float | None = None,
+    other_speaker_sec: float | None = None,
 ):
     from pipecat.pipeline.parallel_pipeline import ParallelPipeline
     from pipecat.pipeline.pipeline import Pipeline
@@ -296,7 +297,9 @@ def _build_dual_pipeline(
         from onoats.processors.diarization_labeler import DiarizationLabeler
         from onoats.stt.diarization_timeline import DiarizationTimeline
 
-        timeline = DiarizationTimeline(idle_remint_sec=idle_remint_sec)
+        timeline = DiarizationTimeline(
+            idle_remint_sec=idle_remint_sec, other_speaker_sec=other_speaker_sec
+        )
         system_arm.extend(
             [
                 DiarizationFeeder(timeline, diarizer_factory),
@@ -495,7 +498,7 @@ async def run_onoats_dual(
         )
         start_record.audio_source = session_config.audio_source
         if session_config.diarization:
-            runtime._preflight_diarization(session_config)
+            await runtime._preflight_diarization(session_config)
         await start_record.check_stt(session_config)
         return await record(session_config)
 
@@ -515,9 +518,9 @@ async def _record_dual(
     from pipecat.audio.vad.silero import SileroVADAnalyzer
     from pipecat.pipeline.runner import PipelineRunner
     from pipecat.pipeline.task import PipelineParams, PipelineTask
-    from pipecat.processors.audio.vad_processor import VADProcessor
 
     from onoats.processors.dual_silence_detector import DualSilenceDetector
+    from onoats.processors.recorder_vad import RecorderVADProcessor
     from onoats.processors.transcript_buffer import TranscriptBuffer
 
     cfg = session_config
@@ -576,6 +579,10 @@ async def _record_dual(
         on_transcript=_publish_transcript if audio_source == "socket" else None,
     )
 
+    # Resolved once, for the STT arms and `_build_dual_pipeline`. Only the system
+    # ("them") arm stamps VAD spans; the mic arm never does.
+    diarization_on = bool(cfg.diarization)
+
     # Display-only state exists before transports/services so every callback has
     # a target, but no publisher (and therefore no file) exists until PID and
     # running status publication both succeed below.
@@ -589,9 +596,11 @@ async def _record_dual(
             transcript_buffer.run_id,
             locked_category=locked_category,
         )
-        initial_stt_state = _initial_stt_state(cfg.stt_service)
-        telemetry_state.set_stt_state("me", initial_stt_state)
-        telemetry_state.set_stt_state("them", initial_stt_state)
+        telemetry_state.set_stt_state("me", _initial_stt_state(cfg.stt_service))
+        telemetry_state.set_stt_state(
+            "them",
+            _initial_stt_state(cfg.stt_service, stamp_segment_samples=diarization_on),
+        )
 
     # Build the two capture-branch transports. The branch is the AUDIO_SOURCE
     # swap seam: `portaudio` keeps today's LocalAudioTransport path verbatim;
@@ -691,10 +700,10 @@ async def _record_dual(
         heartbeat_threshold=cfg.heartbeat_sec,
     )
 
-    mic_vad = VADProcessor(
+    mic_vad = RecorderVADProcessor(
         vad_analyzer=SileroVADAnalyzer(sample_rate=PIPELINE_SAMPLE_RATE)
     )
-    system_vad = VADProcessor(
+    system_vad = RecorderVADProcessor(
         vad_analyzer=SileroVADAnalyzer(sample_rate=PIPELINE_SAMPLE_RATE)
     )
 
@@ -734,9 +743,6 @@ async def _record_dual(
         **_stt_callbacks("me"),
     )
     mic_stt = mic_result.service
-    # Resolved once; Phase 7 reuses this bool for `_build_dual_pipeline`. Only
-    # the system ("them") arm stamps VAD spans; the mic arm never does.
-    diarization_on = bool(cfg.diarization)
     system_result = await _create_stt_service(
         config=session_config,
         data_dir=data_dir,
@@ -772,6 +778,7 @@ async def _record_dual(
         call_id=call_id,
         diarization=diarization_on,
         idle_remint_sec=cfg.diarization_idle_remint_sec,
+        other_speaker_sec=cfg.diarization_other_speaker_sec,
     )
 
     task = PipelineTask(
@@ -948,7 +955,12 @@ async def _record_dual(
         # Graceful drain first (EndFrame) so an in-flight transcription reaches
         # TranscriptBuffer before the flush; hard-cancel fallback on stall/force.
         logger.info("Shutdown: draining dual pipeline (Ctrl+C again to force)")
-        await stop_pipeline_for_shutdown(task, force_exit_event)
+        await stop_pipeline_for_shutdown(
+            task,
+            force_exit_event,
+            # Only diarized Deepgram has it.
+            on_force=getattr(system_stt, "end_requests_now", None),
+        )
 
     asyncio.create_task(_shutdown_watcher(), name="shutdown_watcher_dual")
 

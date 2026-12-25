@@ -2,7 +2,8 @@
 
 The one list of them: ``onoats.config`` reads it to tell whose model a name is, and
 ``onoats.runtime`` to check ``[stt].language``. Also which pipecat connects to
-Deepgram itself. A leaf module (stdlib only).
+Deepgram itself, and the error for one that onoats does not support. A leaf module
+(stdlib only).
 """
 
 from __future__ import annotations
@@ -64,6 +65,10 @@ def is_published_deepgram_model(name: str) -> bool:
 def deepgram_model_languages(model: str) -> frozenset[str] | None:
     """The languages ``model`` has, or ``None`` when they are not known."""
     return DEEPGRAM_LANGUAGES.get(model.lower().removesuffix("-general"))
+
+
+class UnsupportedPipecatError(ImportError):
+    """The installed pipecat lacks something onoats needs. The text is safe to show."""
 
 
 def pipecat_connects_to_deepgram() -> bool:

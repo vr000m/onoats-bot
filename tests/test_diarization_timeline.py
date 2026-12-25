@@ -16,6 +16,13 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import importlib
+import importlib.util
+import inspect
+import pkgutil
+import sys
+import textwrap
+import types
 import threading
 from pathlib import Path
 
@@ -23,7 +30,12 @@ import numpy as np
 import pytest
 from loguru import logger
 
+from pipecat.services.stt_service import SegmentedSTTService
+
+import onoats
 from onoats.stt import diarization_timeline as dt
+from onoats.stt import segment_spans
+from onoats.stt.segment_spans import SegmentSpanMixin
 from onoats.stt.diarization_timeline import DiarizationTimeline
 
 SR = 16000
@@ -73,7 +85,20 @@ def warnings_log():
 
 def test_module_imports_no_onoats_or_mlx():
     src = Path(dt.__file__).read_text()
-    for node in ast.walk(ast.parse(src)):
+    tree = ast.parse(src)
+    # ``segment_spans`` imports this module, so the class check may only reach
+    # back for the mixin from inside a function.
+    deferred = {
+        node
+        for fn in ast.walk(tree)
+        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
+        for node in ast.walk(fn)
+        if isinstance(node, ast.ImportFrom)
+        and node.module == "onoats.stt.segment_spans"
+    }
+    for node in ast.walk(tree):
+        if node in deferred:
+            continue
         names = []
         if isinstance(node, ast.Import):
             names = [a.name for a in node.names]
@@ -265,6 +290,174 @@ def test_label_for_reason_is_none_for_a_labelled_window_and_matches_label_for(tl
     label, why = tl.label_for_reason(0, seconds(2))
     assert why is None
     assert label == tl.label_for(0, seconds(2))
+
+
+_BEFORE = {
+    "nobody": {},
+    "same": {0},
+    "other": {2},
+    "both": {0, 2},
+    "two others": {2, 3},
+    "unmapped": {6},
+    "gap": None,
+    "not recorded": None,
+}
+_WINDOWS = {"single": {0}, "overlap": {0, 1}, "none": set()}
+
+
+@pytest.mark.parametrize("span_ms", [0, 50, 300, 1000])
+@pytest.mark.parametrize("active_ms", [10, 90, 100, 110, 400, 1500])
+@pytest.mark.parametrize("window", list(_WINDOWS))
+@pytest.mark.parametrize("before", list(_BEFORE))
+def test_a_label_needs_the_audio_before_it_to_be_its_speakers(
+    before, window, active_ms, span_ms
+):
+    """``active_ms`` of activity up to the window; the transcribed audio begins
+    ``span_ms`` before the window, so activity ahead of that is another line's."""
+    t = DiarizationTimeline()
+    t.set_slot_count(5)
+    for slot in range(4):  # S1..S4 have spoken
+        t.record(seconds(slot), probs(FPS, **{f"s{slot}": ON}))
+    start = seconds(8)
+    lead = active_ms // 10
+    rows = probs(2 * FPS)
+    if _BEFORE[before] is not None:
+        rows[2 * FPS - lead :, list(_BEFORE[before])] = ON
+        t.record(start - seconds(2), rows)
+    elif before == "gap":
+        t.record_gap(start - seconds(2), start)
+    speakers = probs(2 * FPS)
+    speakers[:, list(_WINDOWS[window])] = ON
+    t.record(start, speakers)
+    end = start + seconds(2)
+
+    plain = t.label_for_reason(start, end)
+    label, why = t.label_for_reason(start, end, start - seconds(span_ms / 1000))
+    someone_else = before in ("other", "both", "two others", "unmapped")
+    if window != "none" and someone_else and min(active_ms, span_ms) >= 100:
+        heard = min(active_ms, span_ms)
+        assert plain[0] is not None
+        assert (label, why) == (
+            None,
+            f"other_speaker_before: window=2000ms other={heard}ms",
+        )
+    else:
+        assert (label, why) == plain
+        assert (label is None) == (window == "none")
+    assert t.label_for(start, end, start - seconds(span_ms / 1000)) == label
+
+
+@pytest.mark.parametrize(
+    ("setting", "limit_ms"),
+    [(None, 100), (0.07, 70), (0.3, 300), (1.0, 1000), (1.01, None), (1e300, None)],
+)
+@pytest.mark.parametrize("off_by_ms", [-10, 0, 10])
+def test_the_other_speaker_limit_is_per_timeline(setting, limit_ms, off_by_ms):
+    """Just under the limit keeps the label, at the limit loses it. Above 1 s, all
+    there is before a line, nothing does."""
+    t = DiarizationTimeline(other_speaker_sec=setting)
+    t.set_slot_count(5)
+    t.record(0, probs(FPS, s0=ON))
+    heard_ms = min(1000, (limit_ms or 1000) + off_by_ms)
+    before = probs(FPS)
+    before[FPS - heard_ms // 10 :, 1] = ON
+    t.record(seconds(1), before)
+    t.record(seconds(2), probs(2 * FPS, s0=ON))
+
+    label, why = t.label_for_reason(seconds(2), seconds(4), seconds(1))
+
+    if limit_ms is not None and heard_ms >= limit_ms:
+        assert label is None
+        assert why == f"other_speaker_before: window=2000ms other={heard_ms}ms"
+    else:
+        assert (label.speakers, why) == (["S1"], None)
+
+
+@pytest.mark.parametrize("off_grid", [0, 1, 80, dt.FRAME_SAMPLES - 1])
+@pytest.mark.parametrize("audio_ms", [50, 95, 100, 995, 1000])
+@pytest.mark.parametrize("setting", [0.05, 0.1, 0.99, 1.0, 1.005, 1.01])
+def test_no_more_is_counted_before_a_line_than_there_is(setting, audio_ms, off_grid):
+    """Somebody else speaks through all of it. Off the row grid, the rows it touches
+    are longer than it is."""
+    t = DiarizationTimeline(other_speaker_sec=setting)
+    t.set_slot_count(5)
+    t.record(0, probs(FPS, s0=ON))
+    t.record(seconds(1), probs(2 * FPS, s1=ON))
+    t.record(seconds(3), probs(2 * FPS, s0=ON))
+    start = seconds(3) - off_grid
+    audio_start = start - seconds(audio_ms / 1000)
+
+    label, why = t.label_for_reason(start, start + seconds(2), audio_start)
+
+    if audio_ms / 1000 >= setting:
+        assert label is None
+        assert why == f"other_speaker_before: window=2000ms other={audio_ms}ms"
+    else:
+        assert (label.speakers, why) == (["S1"], None)
+
+
+def _other_before(setting, samples, rows):
+    """Somebody else speaks in the last ``rows`` rows before a line, whose audio
+    begins ``samples`` before it."""
+    t = DiarizationTimeline(other_speaker_sec=setting)
+    t.set_slot_count(5)
+    t.record(0, probs(FPS, s0=ON))
+    before = probs(2 * FPS)
+    before[2 * FPS - rows :, 1] = ON
+    t.record(seconds(1), before)
+    t.record(seconds(3), probs(FPS, s0=ON))
+    return t.label_for_reason(seconds(3), seconds(4), seconds(3) - samples)
+
+
+@pytest.mark.parametrize("off_by", [-1, 0, 1])
+@pytest.mark.parametrize(
+    ("setting", "limit"),
+    [(0.05, 800), (0.1, 1600), (0.1005, 1608), (0.10075, 1612), (0.9999375, 15999)],
+)
+def test_the_other_speaker_limit_is_exact_to_the_sample(setting, limit, off_by):
+    """Only the reason rounds the time to whole milliseconds."""
+    samples = limit + off_by
+    label, why = _other_before(setting, samples, 2 * FPS)
+    if off_by >= 0:
+        assert label is None
+        assert why.endswith(f" other={samples * 1000 // SR}ms")
+    else:
+        assert (label.speakers, why) == (["S1"], None)
+
+
+@pytest.mark.parametrize("rows", range(1, FPS + 1))
+def test_whole_rows_meet_a_limit_given_in_whole_rows(rows):
+    """Division by the sample rate gives the same number as the setting's own text."""
+    limit = float(f"{rows / FPS:.2f}")
+    for setting, kept in [
+        (np.nextafter(limit, 0), False),
+        (limit, False),
+        (np.nextafter(limit, 2), True),
+    ]:
+        label, why = _other_before(setting, SR, rows)
+        assert (label is not None) == kept
+        assert why == (
+            None if kept else f"other_speaker_before: window=1000ms other={rows * 10}ms"
+        )
+
+
+def test_one_of_two_overlapping_speakers_before_the_window_keeps_the_label(tl):
+    tl.record(0, probs(FPS, s0=ON))
+    tl.record(seconds(1), probs(FPS, s0=ON, s1=ON))
+    label, _why = tl.label_for_reason(seconds(1), seconds(2), 0)
+    assert label.overlap and sorted(label.speakers) == ["S1", "S2"]
+
+
+def test_a_slot_that_got_a_new_number_before_the_window_is_another_speaker():
+    t = DiarizationTimeline(idle_remint_sec=0.3)
+    t.set_slot_count(8)
+    t.record(0, probs(20, s0=ON))  # S1, then 0.4 s of nothing
+    t.record(seconds(0.2), probs(40))
+    t.record(seconds(0.6), probs(FPS, s0=ON))  # S2
+    start = seconds(0.6)
+    assert t.label_for(start, start + seconds(1)).speakers == ["S2"]
+    label, why = t.label_for_reason(start, start + seconds(1), 0)
+    assert label is None and why.endswith("other=200ms")
 
 
 def test_slot_mapping_by_first_activity(tl):
@@ -1897,3 +2090,397 @@ def test_label_for_reason_survives_a_recording_with_no_slot_columns():
     label, why = t.label_for_reason(0, seconds(1))
     assert label is None and why.startswith("no_active_frames")
     assert "peak=0.00" in why
+
+
+# --- segmented_stt_orders_spans(cls): the per-class rule -----------------------
+
+
+class _Ordered(SegmentSpanMixin, SegmentedSTTService):
+    pass
+
+
+class _AllowedRunStt(_Ordered):
+    async def run_stt(self, audio):  # pragma: no cover - never run
+        async for frame in super().run_stt(audio):
+            yield frame
+
+
+class _AllowedProcessFrame(_Ordered):
+    async def process_frame(self, frame, direction):  # pragma: no cover
+        await super().process_frame(frame, direction)
+
+
+class _AllowedStart(_Ordered):
+    async def start(self, frame):  # pragma: no cover - never run
+        await super().start(frame)
+
+
+class _AllowedStop(_Ordered):
+    async def stop(self, frame):  # pragma: no cover - never run
+        await super().stop(frame)
+
+
+class _AllowedCancel(_Ordered):
+    async def cancel(self, frame):  # pragma: no cover - never run
+        await super().cancel(frame)
+
+
+class _AllowedCleanup(_Ordered):
+    async def cleanup(self):  # pragma: no cover - never run
+        await super().cleanup()
+
+
+class _RedefinesStopHandler(_Ordered):
+    async def _handle_user_stopped_speaking(self, frame):  # pragma: no cover
+        await super()._handle_user_stopped_speaking(frame)
+
+
+class _RedefinesReader(_Ordered):
+    async def _segment_task_handler(self):  # pragma: no cover - never run
+        pass
+
+
+class _RedefinesHelper(_Ordered):
+    async def _push_segment_frames(self, audio):  # pragma: no cover - never run
+        pass
+
+
+class _RedefinesTask(_Ordered):
+    _segment_task = None
+
+
+class _RedefinesQueue(_Ordered):
+    _segment_queue = None
+
+
+class _NamesStopHandler(_Ordered):
+    def poke(self):  # pragma: no cover - never run
+        return self._handle_user_stopped_speaking
+
+
+class _NamesReader(_Ordered):
+    def poke(self):  # pragma: no cover - never run
+        return self._segment_task_handler
+
+
+class _NamesHelper(_Ordered):
+    async def poke(self):  # pragma: no cover - never run
+        await self._push_segment_frames(b"")
+
+
+class _NamesTask(_Ordered):
+    def poke(self):  # pragma: no cover - never run
+        self._segment_task = None
+
+
+class _NamesQueue(_Ordered):
+    async def poke(self):  # pragma: no cover - never run
+        await self._segment_queue.put(b"")
+
+
+class _CallsRunStt(_Ordered):
+    async def poke(self):  # pragma: no cover - never run
+        async for _ in self.run_stt(b""):
+            pass
+
+
+class _DelegatesPastTheMixin(_Ordered):
+    async def run_stt(self, audio):  # pragma: no cover - never run
+        self._take_segment_span()
+        async for frame in SegmentSpanMixin.run_stt(self, audio):
+            yield frame
+
+
+class _InheritsAnOffence(_NamesQueue):
+    pass
+
+
+class _OffendingMixin:
+    async def poke(self):  # pragma: no cover - never run
+        await self._segment_queue.put(b"")
+
+
+class _OffenceFromAMixin(_OffendingMixin, _Ordered):
+    pass
+
+
+class _RunSttOutsideTheMixin(_Ordered):
+    async def run_stt(self, audio):  # pragma: no cover - never run
+        yield None
+
+
+class _NoMixin(SegmentedSTTService):
+    async def run_stt(self, audio):  # pragma: no cover - never run
+        yield None
+
+
+class _MixinTooLate(SegmentedSTTService, SegmentSpanMixin):
+    async def run_stt(self, audio):  # pragma: no cover - never run
+        yield None
+
+
+class _NotSegmented(SegmentSpanMixin):
+    async def run_stt(self, audio):  # pragma: no cover - never run
+        yield None
+
+
+@pytest.mark.parametrize(
+    "cls",
+    [
+        _Ordered,
+        _AllowedRunStt,
+        _AllowedProcessFrame,
+        _AllowedStart,
+        _AllowedStop,
+        _AllowedCancel,
+        _AllowedCleanup,
+    ],
+)
+def test_class_order_check_accepts_the_allowed_overrides(cls):
+    assert dt.segmented_stt_orders_spans(cls) is True
+
+
+@pytest.mark.parametrize(
+    "cls",
+    [
+        _RedefinesStopHandler,
+        _RedefinesReader,
+        _RedefinesHelper,
+        _RedefinesTask,
+        _RedefinesQueue,
+        _NamesStopHandler,
+        _NamesReader,
+        _NamesHelper,
+        _NamesTask,
+        _NamesQueue,
+        _CallsRunStt,
+        _DelegatesPastTheMixin,
+        _InheritsAnOffence,
+        _OffenceFromAMixin,
+        _RunSttOutsideTheMixin,
+        _NoMixin,
+        _MixinTooLate,
+        _NotSegmented,
+        SegmentedSTTService,
+        object,
+    ],
+)
+def test_class_order_check_refuses_everything_else(cls):
+    assert dt.segmented_stt_orders_spans(cls) is False
+
+
+_SPAN_CLASS = """
+from pipecat.services.stt_service import SegmentedSTTService
+
+from onoats.stt.segment_spans import SegmentSpanMixin
+
+
+class Subject({base}):
+{body}
+
+{after}
+"""
+
+
+def _load(tmp_path, monkeypatch, name, source):
+    path = tmp_path / f"{name}.py"
+    path.write_text(source)
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, module)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _span_class(tmp_path, monkeypatch, *, ahead, body):
+    """A real file's class with ``body``, ahead of the mixin or behind it."""
+    source = _SPAN_CLASS.format(
+        base="SegmentSpanMixin, SegmentedSTTService"
+        if ahead
+        else "SegmentedSTTService",
+        body=textwrap.indent(textwrap.dedent(body), "    "),
+        after="" if ahead else "class Outer(SegmentSpanMixin, Subject):\n    pass\n",
+    )
+    module = _load(tmp_path, monkeypatch, "span_class_under_test", source)
+    return module.Subject if ahead else module.Outer
+
+
+#: Found by running the mixin, not by reading it as the check does.
+_SPAN_STATE = sorted(vars(SegmentSpanMixin()))
+_SPAN_METHODS = sorted(
+    name
+    for name, value in vars(SegmentSpanMixin).items()
+    if inspect.isfunction(value)
+    and name not in ("__init__", "process_frame", "run_stt")
+)
+#: Every way for another class to touch one of the mixin's names.
+_SPAN_USES = {
+    "reads": "def poke(self):\n    return self.{name}",
+    "writes": "def poke(self):\n    self.{name} = None",
+    "deletes": "def poke(self):\n    del self.{name}",
+    "getattr": "def poke(self):\n    return getattr(self, '{name}')",
+    "setattr": "def poke(self):\n    setattr(self, '{name}', None)",
+    "class-attribute": "{name} = None",
+    "defines": "def {name}(self, *args):\n    return None",
+}
+_SPAN_CALLABLE = {"_take_segment_span", "_stamp_segment_span", "_drop_pending_spans"}
+
+
+@pytest.mark.parametrize("ahead", [True, False], ids=["ahead", "behind"])
+@pytest.mark.parametrize("use", _SPAN_USES)
+@pytest.mark.parametrize("name", _SPAN_STATE + _SPAN_METHODS)
+def test_class_order_check_keeps_the_mixins_names_to_the_mixin(
+    tmp_path, monkeypatch, name, use, ahead
+):
+    body = _SPAN_USES[use].format(name=name)
+    cls = _span_class(tmp_path, monkeypatch, ahead=ahead, body=body)
+    # A take is a call too, but only a ``run_stt`` override may make it.
+    allowed = use == "reads" and name in _SPAN_CALLABLE - {"_take_segment_span"}
+    assert dt.segmented_stt_orders_spans(cls) is allowed
+
+
+@pytest.mark.parametrize("ahead", [True, False], ids=["ahead", "behind"])
+@pytest.mark.parametrize("overrides", [True, False], ids=["run_stt", "other"])
+@pytest.mark.parametrize("takes", [0, 1, 2])
+@pytest.mark.parametrize("delegates", [0, 1, 2])
+def test_class_order_check_wants_each_span_taken_once(
+    tmp_path, monkeypatch, ahead, overrides, takes, delegates
+):
+    """The mixin's ``run_stt`` takes one span, so reaching it and taking is two."""
+    lines = [f"async def {'run_stt' if overrides else 'poke'}(self, audio):"]
+    lines += ["    span = self._take_segment_span()"] * takes
+    lines += [
+        "    async for frame in super().run_stt(audio):",
+        "        yield frame",
+    ] * delegates
+    lines.append("    yield None")
+    cls = _span_class(tmp_path, monkeypatch, ahead=ahead, body="\n".join(lines))
+
+    if ahead and overrides:
+        expected = takes + delegates == 1
+    elif overrides:
+        # Behind it, the mixin has already taken the span.
+        expected = takes == 0
+    else:
+        expected = takes == delegates == 0
+    assert dt.segmented_stt_orders_spans(cls) is expected
+
+
+_INIT_END = "self._span_queue: deque[SegmentSpan | None] = deque()\n"
+_LAST_METHOD = "    async def run_stt("
+
+
+def _stand_in(tmp_path, monkeypatch, old, new):
+    """Put a copy of the mixin with one edit in its place."""
+    source = inspect.getsource(segment_spans)
+    assert source.count(old) == 1
+    module = _load(
+        tmp_path, monkeypatch, "span_mixin_stand_in", source.replace(old, new)
+    )
+    monkeypatch.setattr(segment_spans, "SegmentSpanMixin", module.SegmentSpanMixin)
+
+
+@pytest.mark.parametrize("use", _SPAN_USES)
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        (_INIT_END, _INIT_END + "        self._added = 0\n"),
+        ("counter.reset()\n", "counter.reset()\n            self._added = 0\n"),
+        (_LAST_METHOD, "    def _added(self):\n        pass\n\n" + _LAST_METHOD),
+        (_LAST_METHOD, "    _added = 0\n\n" + _LAST_METHOD),
+    ],
+    ids=["init", "other-method", "method", "class-attribute"],
+)
+def test_class_order_check_reserves_a_name_added_to_the_mixin(
+    tmp_path, monkeypatch, old, new, use
+):
+    body = _SPAN_USES[use].format(name="_added")
+    cls = _span_class(tmp_path, monkeypatch, ahead=True, body=body)
+    assert dt.segmented_stt_orders_spans(cls) is True
+
+    _stand_in(tmp_path, monkeypatch, old, new)
+    cls = _span_class(tmp_path, monkeypatch, ahead=True, body=body)
+    assert dt.segmented_stt_orders_spans(cls) is False
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "expected"),
+    [
+        (_INIT_END, _INIT_END + "        # no change\n", True),
+        (_INIT_END, _INIT_END + "        setattr(self, '_a' + 'b', 0)\n", False),
+        (_INIT_END, _INIT_END + "        self.__dict__['_a' + 'b'] = 0\n", False),
+        (_INIT_END, _INIT_END + "        me = self\n        me._ab = 0\n", False),
+        (
+            "class SegmentSpanMixin:",
+            "class Base:\n    _ab = 0\n\n\nclass SegmentSpanMixin(Base):",
+            False,
+        ),
+    ],
+    ids=["control", "setattr", "dict", "alias", "base-class"],
+)
+def test_class_order_check_refuses_a_mixin_whose_names_it_cannot_tell(
+    tmp_path, monkeypatch, old, new, expected
+):
+    _stand_in(tmp_path, monkeypatch, old, new)
+    cls = _span_class(tmp_path, monkeypatch, ahead=True, body="pass")
+    assert dt.segmented_stt_orders_spans(cls) is expected
+
+
+def test_class_order_check_refuses_a_second_take_ahead_of_a_real_service():
+    """``WebSocketSTTService.run_stt`` takes the span itself, so this is two."""
+    from onoats.stt.websocket_stt_service import WebSocketSTTService
+
+    class _TakesTwice(WebSocketSTTService):
+        async def run_stt(self, audio):  # pragma: no cover - never run
+            self._take_segment_span()
+            async for frame in super().run_stt(audio):
+                yield frame
+
+    assert dt.segmented_stt_orders_spans(WebSocketSTTService) is True
+    assert dt.segmented_stt_orders_spans(_TakesTwice) is False
+
+
+def test_class_order_check_refuses_unreadable_source():
+    namespace = {"base": _Ordered, "__name__": "_no_such_module"}
+    exec(  # noqa: S102 - a class whose source cannot be read
+        "class _Sourceless(base):\n    def helper(self):\n        pass\n", namespace
+    )
+    assert dt.segmented_stt_orders_spans() is True
+    assert dt.segmented_stt_orders_spans(namespace["_Sourceless"]) is False
+
+
+def test_class_order_check_needs_the_base_shape_too(monkeypatch):
+    _force_inline_shape(monkeypatch, _inline_early_return)
+    assert dt.segmented_stt_orders_spans(_Ordered) is False
+
+
+def test_class_order_check_on_the_recorders_services(monkeypatch):
+    # Not skipped without MLX: CI and the drift job run this on Linux, where
+    # pipecat never imports mlx_whisper; the fake covers a Mac without the extra.
+    monkeypatch.setitem(sys.modules, "mlx_whisper", types.ModuleType("mlx_whisper"))
+    from onoats.stt.deepgram_service import RecorderDeepgramSTTService
+    from onoats.stt.deepgram_stamped import RecorderDeepgramSegmentedSTTService
+    from onoats.stt.websocket_stt_service import WebSocketSTTService
+    from onoats.stt.whisper_service import (
+        RecorderWhisperSTTService,
+        RecorderWhisperSTTServiceMLX,
+    )
+
+    stamped = {
+        WebSocketSTTService,
+        RecorderWhisperSTTServiceMLX,
+        RecorderDeepgramSegmentedSTTService,
+    }
+    # A new stamped class must join this set, and the drift job's probe step.
+    for module in pkgutil.walk_packages(onoats.__path__, "onoats."):
+        if module.name.startswith("onoats.stt."):
+            importlib.import_module(module.name)
+    assert {
+        cls
+        for cls in SegmentSpanMixin.__subclasses__()
+        if cls.__module__.startswith("onoats.")
+    } == stamped
+    for cls in stamped:
+        assert dt.segmented_stt_orders_spans(cls) is True, cls.__name__
+    assert dt.segmented_stt_orders_spans(RecorderWhisperSTTService) is False
+    assert dt.segmented_stt_orders_spans(RecorderDeepgramSTTService) is False

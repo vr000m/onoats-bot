@@ -163,8 +163,10 @@ Deepgram refuses the connection for good (a wrong key, an unknown model or a req
 it rejects) it shows as failed. Whisper on Apple Silicon shows as starting while
 its model loads; speech in that time is kept and transcribed afterwards. Whisper
 shows as failed, with a warning, when it cannot transcribe a line, and as ready again
-once one works. Deepgram with pipecat older than 1.19 displays **status not
-reported**, unless it gives up.
+once one works. With Deepgram and diarization on, the them side connects only when
+it has a line to send, so the row can show **status not reported** until its first
+line is transcribed. When Deepgram does not answer a line, the row shows recovering
+until it answers a later one.
 
 Before it records, Onoats checks that transcription can work, and refuses to start
 with the reason if it cannot: Deepgram rejects the key, model or request, Whisper
@@ -184,6 +186,8 @@ owned process exit and run log.
 The latest-transcript preview is off by default. When enabled, it is bounded
 and display-only; complete utterances remain in the canonical session JSONL.
 The app never renders the run log in the panel.
+The run log holds the length of each transcribed line, not its words. Run logs
+written by Onoats 1.8 and older, with Whisper, do hold them.
 
 ## Warnings
 

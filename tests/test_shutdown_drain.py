@@ -81,6 +81,53 @@ def test_drain_timeout_falls_back_to_cancel():
     assert task.cancel_called is True
 
 
+@pytest.mark.parametrize(
+    ("finishes", "forced", "calls"),
+    [
+        ("before", False, 0),
+        ("draining", False, 0),
+        ("after-timeout", False, 0),
+        ("after-force", "draining", 1),
+        ("after-force", "after-timeout", 1),
+        ("after-force", "before", 1),
+    ],
+)
+def test_on_force_is_called_once_for_a_force_exit_until_the_pipeline_ends(
+    finishes, forced, calls
+):
+    class _KeepsRunning(FakeTask):
+        async def cancel(self) -> None:  # pipecat's waits behind the EndFrame
+            self.cancel_called = True
+
+    task = _KeepsRunning(finished=finishes == "before")
+    called: list[bool] = []
+
+    def on_force():
+        called.append(task.has_finished())
+        task.finish_now()
+
+    async def scenario():
+        force = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        at = {"before": 0, "draining": 0.05, "after-timeout": 0.4}
+        if forced == "before":
+            force.set()
+        elif forced:
+            loop.call_later(at[forced], force.set)
+        elif finishes in at:
+            loop.call_later(at[finishes], task.finish_now)
+        await asyncio.wait_for(
+            stop_pipeline_for_shutdown(
+                task, force, drain_timeout_sec=0.2, on_force=on_force
+            ),
+            5,
+        )
+
+    asyncio.run(scenario())
+    assert called == [False] * calls
+    assert task.cancel_called is (forced is not False or finishes == "after-timeout")
+
+
 def test_force_exit_during_drain_cancels_immediately():
     """A second Ctrl+C (force_exit_event) short-circuits the drain wait."""
     task = FakeTask()

@@ -47,6 +47,7 @@ from onoats.stt.diarization_timeline import (
     SampleCounter,
     segmented_stt_orders_spans,
 )
+from onoats.stt.segment_spans import SegmentSpan
 from onoats.stt.websocket_stt_service import WebSocketSTTService
 
 START_ATTR = "onoats_segment_start_sample"
@@ -261,7 +262,7 @@ def test_startframe_resets_the_sample_clock_and_open_state():
 
     for f in _segment(pre=1, speech=1):
         svc._track_segment_span(f)
-    assert list(svc._span_queue) == [(1 * CHUNK, 2 * CHUNK)]
+    assert list(svc._span_queue) == [(1 * CHUNK, 2 * CHUNK, 0)]
 
 
 def test_kwarg_false_sets_no_attributes():
@@ -414,6 +415,19 @@ def test_run_stt_with_empty_slot_is_unstamped_without_crash():
     assert not hasattr(texts[0], START_ATTR)
 
 
+def test_empty_audio_still_consumes_its_span():
+    """The span is taken before the empty-audio early return, so the next
+    segment does not inherit it."""
+    svc = _svc()
+    svc._span_queue.extend([(0, 10), (20, 30)])
+
+    async def _go():
+        return [f async for f in svc.run_stt(b"")]
+
+    assert asyncio.run(_go()) == []
+    assert list(svc._span_queue) == [(20, 30)]
+
+
 def test_vad_stop_without_vad_start_is_unstamped_not_guessed():
     svc = _svc()
     errors: list[str] = []
@@ -449,12 +463,12 @@ def test_reconnect_keeps_queued_spans_and_each_run_stt_pops_one():
     """A reconnect/discard must not touch queued spans (their segments have not
     reached ``run_stt`` yet); each ``run_stt`` pops exactly its own."""
     svc = _svc()
-    svc._span_queue.extend([(1, 2), (3, 4)])
+    svc._span_queue.extend([SegmentSpan(1, 2, 0), SegmentSpan(3, 4, 2)])
 
     async def _go():
         await svc._ensure_connected()
         await svc._discard_stale()
-        assert list(svc._span_queue) == [(1, 2), (3, 4)]
+        assert list(svc._span_queue) == [(1, 2, 0), (3, 4, 2)]
         out = []
         for _ in range(2):
             async for f in svc.run_stt(b"\x01\x00" * CHUNK):

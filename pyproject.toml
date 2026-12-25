@@ -27,12 +27,14 @@ classifiers = [
     "Topic :: Multimedia :: Sound/Audio :: Capture/Recording",
 ]
 dependencies = [
-    # >=1.3.0: the diarization stamping relies on SegmentedSTTService handing
-    # segments to run_stt in VAD-stop order - inline on 1.3.0-1.8.x, via one
-    # in-order queue task from 1.9 (pinned by tests/test_websocket_stt_stamping.py;
-    # the preflight probe `diarization_timeline.segmented_stt_orders_spans`
-    # refuses any pipecat that does neither).
-    "pipecat-ai[deepgram,google,local,runner,silero,soundfile,webrtc,whisper]>=1.3.0,<2.0.0",
+    # >=1.19.0: the recorder's Deepgram connection reporting and start check, and
+    # the managed runtime, need it (and DeepgramSegmentedSTTService first appears
+    # in 1.17). The diarization stamping relies on SegmentedSTTService handing
+    # segments to run_stt in VAD-stop order (pinned by
+    # tests/test_websocket_stt_stamping.py; the preflight probe
+    # `diarization_timeline.segmented_stt_orders_spans` refuses any pipecat that
+    # does not).
+    "pipecat-ai[deepgram,google,local,runner,silero,soundfile,webrtc,whisper]>=1.19.0,<2.0.0",
     # Kept in lockstep with the running server generation. 0.3.3 added UDS
     # trust-boundary hardening (0700 socket-dir enforcement + peer-cred 403);
     # 0.4.0 added `serve --supervised`, a single-server flock on `<socket>.lock`
@@ -47,6 +49,9 @@ dependencies = [
     # already a hard pipecat-ai requirement; same bounds so this adds no
     # constraint of its own.
     "numpy>=1.26.4,<3",
+    # Imported directly by stt/deepgram_stamped.py. Also a hard pipecat-ai
+    # requirement; same bounds, for the same reason.
+    "aiohttp>=3.14.4,<4",
     "python-dotenv>=1.2.1",
     "loguru>=0.7.0",
 ]
@@ -65,6 +70,11 @@ Issues = "https://github.com/vr000m/onoats-bot/issues"
 # documented in docs/blackhole-fallback.md.
 macos = [
     "mlx-whisper>=0.4.0",
+    # >=0.32.1: up to 0.32.0, two threads that use a new Metal kernel at the same
+    # time can hang or crash the process (ml-explore/mlx#4043). The Whisper decode
+    # and the diarizer are two such threads. mlx-whisper and mlx-audio allow older
+    # releases, so each extra states the floor. Pinned by tests/test_mlx_threads.py.
+    "mlx>=0.32.1",
     "kokoro-onnx>=0.4.0",
 ]
 # Optional them-channel speaker diarization (mlx-audio). macOS / Apple-Silicon
@@ -75,6 +85,7 @@ macos = [
 # `runtime._DIARIZATION_INSTALL_HINT`.
 diarization = [
     "mlx-audio>=0.5.8,<0.6",
+    "mlx>=0.32.1",  # same reason as in `macos`
 ]
 
 [project.scripts]

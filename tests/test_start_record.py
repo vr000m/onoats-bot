@@ -287,9 +287,10 @@ def start(monkeypatch, tmp_path):
                 os.kill(os.getpid(), signal.SIGTERM)
             return True
 
-        def diarization(cfg):
+        async def diarization(cfg):
             if here("diarization") and outcome == "refused":
                 raise runtime.DiarizationPreflightError("no weights")
+            await asyncio.sleep(0.05)  # a signal is handled here
 
         async def check(cfg, *, on_wait=None):
             await asyncio.sleep(0.05)  # a signal is handled here
@@ -426,6 +427,24 @@ def test_every_way_out_of_a_start(start, mode, phase, waited, outcome):
         "recorder": "no server",
     }[phase]
     assert ("LookupError" if outcome == "error" else says) in record.last_error
+
+
+@posix
+@pytest.mark.parametrize("mode", MODES)
+def test_every_recorder_keeps_what_is_said_out_of_the_log(start, monkeypatch, mode):
+    from loguru import logger
+
+    monkeypatch.delenv("DEEPGRAM_API_KEY", raising=False)
+    logger.configure(patcher=lambda record: None)
+    try:
+        assert start(mode, "recording", False, "stop") == 0
+        seen: list[str] = []
+        sink = logger.add(lambda message: seen.append(str(message)), level=0)
+        logger.debug("Transcription: [hello there]")
+        logger.remove(sink)
+    finally:
+        logger.configure(patcher=lambda record: None)
+    assert seen[0].endswith("Transcription: [11 chars]\n")
 
 
 @posix
@@ -810,6 +829,7 @@ def model_folder(*args, **kwargs):
 whisper_download.model_folder = model_folder
 runtime._whisper_packages_missing = stuck if call == "packages" else lambda: None
 runtime._whisper_model = lambda cfg: ("org/model", False)
+runtime._mlx_available = lambda: False
 if call == "lookup":
     socket.getaddrinfo = stuck
 if call == "devices":

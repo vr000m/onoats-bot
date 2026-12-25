@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shutil
 import sys
@@ -51,11 +52,12 @@ def data_dir(monkeypatch):
     shutil.rmtree(root, ignore_errors=True)
 
 
-def _run(monkeypatch, script, *, on_publish=None):
+def _run(monkeypatch, script, *, on_publish=None, analyzer=None):
     """Run the recorder; ``script()`` runs once it has tried to write its record,
-    and the recorder stops when the script returns."""
+    and the recorder stops when the script returns. With ``analyzer`` the recorder's
+    own VAD runs on it, and the script gets the audio input to push frames from."""
     import pipecat.audio.vad.silero as silero
-    import pipecat.processors.audio.vad_processor as vad
+    import onoats.processors.recorder_vad as vad
     from pipecat.processors.frame_processor import FrameProcessor
 
     from onoats import __main__ as single
@@ -66,18 +68,21 @@ def _run(monkeypatch, script, *, on_publish=None):
             super().__init__()
 
         def input(self):
+            inputs.append(self)
             return self
 
         async def process_frame(self, frame, direction):
             await super().process_frame(frame, direction)
             await self.push_frame(frame, direction)
 
+    inputs: list[FrameProcessor] = []
     audio = types.ModuleType("pipecat.transports.local.audio")
     audio.LocalAudioTransport = _PassThrough
     audio.LocalAudioTransportParams = lambda **_kwargs: None
     monkeypatch.setitem(sys.modules, "pipecat.transports.local.audio", audio)
-    monkeypatch.setattr(vad, "VADProcessor", _PassThrough)
-    monkeypatch.setattr(silero, "SileroVADAnalyzer", lambda **_kwargs: None)
+    if analyzer is None:
+        monkeypatch.setattr(vad, "RecorderVADProcessor", _PassThrough)
+    monkeypatch.setattr(silero, "SileroVADAnalyzer", lambda **_kwargs: analyzer)
     monkeypatch.setattr(audio_devices, "select_input_device", lambda **_kwargs: None)
     monkeypatch.setattr(single, "_start_keypress_reader", lambda *_args: None)
 
@@ -104,7 +109,7 @@ def _run(monkeypatch, script, *, on_publish=None):
         async def _drive():
             await published.wait()
             try:
-                await script()
+                await (script() if analyzer is None else script(inputs[0]))
             finally:
                 shutdown[0].set()
 
@@ -227,6 +232,21 @@ def test_warnings_go_to_this_runs_record_only(
         assert _on_disk() == left[0]
 
 
+def test_deepgram_with_diarization_on_still_streams(monkeypatch, data_dir):
+    """bot-single has no them arm, so no segment class and no segment warnings."""
+    wired = _fake_service(monkeypatch, "deepgram")
+    monkeypatch.setenv("ONOATS_DIARIZATION", "1")
+    monkeypatch.setitem(sys.modules, "onoats.stt.deepgram_stamped", None)
+
+    async def _script():
+        wired["on_connection_event"](_DOWN)
+        text = runtime._DEEPGRAM_WARNINGS[(SttConnectionState.RECOVERING, None)]
+        assert _stt_warning(data_dir) == {"stt": text}
+
+    _run(monkeypatch, _script)
+    assert "stamp_segment_samples" not in wired
+
+
 def test_a_restart_during_the_preflight_shows_until_the_first_transcript(
     monkeypatch, data_dir
 ):
@@ -303,3 +323,30 @@ def test_deepgram_down_from_the_start_is_on_the_record(
     assert server.attempts > 0
     record = status.read_status(data_dir)
     assert (record.pid, record.running) == (os.getpid(), False)
+
+
+def test_speech_that_goes_on_through_the_stop_is_in_the_transcript(
+    monkeypatch, data_dir
+):
+    pytest.importorskip("faster_whisper")
+    from test_speech_open_at_stop import ME, _audio, _LoudnessVAD, _Scene
+
+    from onoats import __main__ as single
+
+    scene = _Scene(monkeypatch)
+
+    async def _create(**_kwargs):
+        return runtime.SttServiceResult(scene.service("mlx"))
+
+    async def _script(source):
+        for _ in range(30):
+            await source.push_frame(_audio(ME))
+
+    monkeypatch.setattr(single, "_create_stt_service", _create)
+    _run(monkeypatch, _script, analyzer=_LoudnessVAD())
+    lines = [
+        json.loads(line)
+        for path in data_dir.rglob("*.jsonl")
+        for line in path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [e["text"] for e in lines if e["type"] == "utterance"] == [f"{ME}:9600"]

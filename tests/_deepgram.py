@@ -22,6 +22,7 @@ _PRIVATE_NAMES = (
     "_disconnecting",
     "_quick_failure_tracker",
     "_websocket",
+    "_on_message",
     "is_usable",
     "set_usable",
     "_websocket_connect",

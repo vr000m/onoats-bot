@@ -1138,6 +1138,7 @@ def test_whisper_loads_from_the_folder_that_was_checked(
     sys.modules["mlx_whisper"].transcribe = lambda audio, **kwargs: {"segments": []}
     monkeypatch.setattr(WhisperSTTService, "_load", lambda self: None)
     monkeypatch.setattr(runtime, "_whisper_model", lambda cfg: ("org/model", mlx))
+    monkeypatch.setattr(runtime, "_mlx_available", lambda: mlx)
     monkeypatch.setattr(whisper_download, "model_folder", lambda *a, **k: "/folder")
     service = asyncio.run(
         runtime._create_stt_service(config=_config("whisper"))
@@ -1158,6 +1159,7 @@ def test_a_failed_cpu_load_quotes_only_the_models_own_errors(
 
     monkeypatch.setattr(WhisperSTTService, "_load", load)
     monkeypatch.setattr(runtime, "_whisper_model", lambda cfg: ("org/model", False))
+    monkeypatch.setattr(runtime, "_mlx_available", lambda: False)
     monkeypatch.setattr(whisper_download, "model_folder", lambda *a, **k: "/folder")
     with pytest.raises(RuntimeError) as info:
         asyncio.run(runtime._create_stt_service(config=_config("whisper")))

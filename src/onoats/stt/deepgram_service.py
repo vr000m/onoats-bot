@@ -8,10 +8,8 @@ for the rest of the session. Here only an error pipecat classes as permanent
 most 10 s after a failed one, or 30 s if Deepgram asked for that long a wait in a
 ``Retry-After`` given in seconds (pipecat ignores one given as a date).
 
-Before 1.19 pipecat ran Deepgram through its SDK in one connection task, and the
-overrides below are never called. Those versions follow their own retry rule
-(1.3.0 never stops, 1.18.0 stops after three failures in a row or a refusal) and
-do not report a drop. Giving up is reported where pipecat has a usability state.
+onoats needs pipecat 1.19 or newer. Checks for older versions are still in the
+code, but no supported install reaches them.
 
 It imports pipecat's Deepgram service, so import it only when Deepgram is the
 chosen service.
@@ -24,6 +22,8 @@ import math
 from collections.abc import Callable
 
 from loguru import logger
+from pipecat.frames.frames import EndFrame, Frame, VADUserStoppedSpeakingFrame
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.deepgram.stt import DeepgramSTTService
 from websockets import exceptions as _ws_exceptions
 from websockets.protocol import State
@@ -45,6 +45,10 @@ RETRY_PAUSE_SEC = 5.0
 # How long a new connection must last before it is reported as ready.
 SETTLE_SEC = 1.0
 
+# How long a Stop still waits for the last words after Deepgram was asked for them.
+# Deepgram answers in about 0.05 s.
+LAST_WORDS_SEC = 2.0
+
 # How long the check at Start waits for Deepgram before recording starts anyway.
 CHECK_TIMEOUT_SEC = 5.0
 
@@ -55,6 +59,17 @@ class RecorderDeepgramSTTService(DeepgramSTTService):
     ``on_connection_event`` gets an :class:`SttConnectionEvent` for each connection
     that lasts, drop, failed attempt and permanent rejection. An event repeats:
     every failed attempt reports.
+
+    pipecat asks Deepgram for the last words when the VAD reports the end of speech,
+    but at a Stop it stops listening before they arrive. So :meth:`stop` waits for
+    them first, for at most ``LAST_WORDS_SEC`` after that request was sent. (A stop
+    cannot begin during the send: pipecat handles a VAD stop to its end before it
+    takes up the ``EndFrame``.) It ends the wait early only once every request on the
+    connection has its answer. An answer does not name its request, so they are
+    counted, and time says nothing: a late answer looks like a missing one. Deepgram
+    may leave a request unanswered. A Stop soon after speech then waits until the
+    limit for as long as that connection lasts, because ending too early would lose
+    words.
     """
 
     # At its limit pipecat stops recording the wait before the next handshake,
@@ -68,6 +83,11 @@ class RecorderDeepgramSTTService(DeepgramSTTService):
         **kwargs,
     ):
         super().__init__(**kwargs)
+        self._last_words = asyncio.Event()
+        self._last_words_due = 0.0
+        self._answers_due = 0
+        self._asked_on = None  # the connection they are due on
+        self._asked = False  # the VAD stop being handled led to a request
         self._no_credit = False
         self._retry_summary = None
         self._settling = None
@@ -127,6 +147,46 @@ class RecorderDeepgramSTTService(DeepgramSTTService):
         if hasattr(self, "set_usable"):  # pipecat 1.3 has neither
             self.add_event_handler("on_usable_changed", _usable_changed)
 
+    def request_finalize(self) -> None:
+        if self._websocket is not self._asked_on:
+            # What the old connection still owed cannot come over this one.
+            self._asked_on = self._websocket
+            self._answers_due = 0
+        self._answers_due += 1
+        self._last_words.clear()
+        self._asked = True
+        super().request_finalize()
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        if not isinstance(frame, VADUserStoppedSpeakingFrame):
+            await super().process_frame(frame, direction)
+            return
+        self._asked = False
+        await super().process_frame(frame, direction)
+        # Not in request_finalize: pipecat calls that before the send, which can take
+        # seconds. A send that failed raised: its connection is gone, and no answer
+        # can come.
+        if self._asked:
+            self._last_words_due = asyncio.get_running_loop().time() + LAST_WORDS_SEC
+
+    def confirm_finalize(self) -> None:
+        self._answers_due = max(0, self._answers_due - 1)
+        super().confirm_finalize()
+
+    async def _on_message(self, message: dict) -> None:
+        await super()._on_message(message)
+        # Not before its words are pushed: a Stop that waits here ends this task.
+        if not self._answers_due:
+            self._last_words.set()
+
+    async def stop(self, frame: EndFrame) -> None:
+        try:
+            async with asyncio.timeout_at(self._last_words_due):
+                await self._last_words.wait()
+        except TimeoutError:
+            pass  # no speech lately, or an answer is missing
+        await super().stop(frame)
+
     async def _report_error(self, error, force_treat_as_permanent: bool = False):
         # The flag means "out of attempts". An error that is permanent in itself
         # still makes the service unusable, through its category. pipecat's retry
@@ -162,11 +222,11 @@ async def refused_at_start(
 ) -> int | None:
     """The HTTP status if Deepgram refuses this key or request for good, else None.
 
-    It sends the request the recording will send. None also covers everything that
-    can clear up by itself (no network, no answer in time, no credit, a busy
-    server) and an HTTP proxy that refuses, which is not Deepgram's answer: the
-    recording starts, and its own retries and warning take over.
-    Before pipecat 1.19 nothing is checked, because the SDK owns the connection.
+    It opens the live stream, so it does not test the pre-recorded requests of the
+    diarized them side. None also covers everything that can clear up by itself (no
+    network, no answer in time, no credit, a busy server) and an HTTP proxy that
+    refuses, which is not Deepgram's answer: the recording starts, and its own
+    retries and warning take over.
     """
     if not pipecat_connects_to_deepgram():
         return None

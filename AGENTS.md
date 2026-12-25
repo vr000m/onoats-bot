@@ -298,10 +298,10 @@ GitHub renders a newline inside a release body as a line break. So new entries:
   recorder's running record could not be written, none is made up later
   (`runtime.recorder_wrote_status_since`), and the record of a wait ends as
   `recording-failed`, not `start-failed`. `--category` is checked before the lock,
-  so it leaves no record. Do not write a prestart record anywhere else. What costs
-  nothing to refuse (diarization, a missing capturer path) comes before the STT check,
-  which can download. Pinned by `tests/test_start_record.py`: every entrypoint x phase
-  x waited or not x outcome.
+  so it leaves no record. Do not write a prestart record anywhere else. What can be
+  refused without a download (diarization, a missing capturer path) comes before the
+  STT check, which can download. Pinned by `tests/test_start_record.py`: every
+  entrypoint x phase x waited or not x outcome.
 - `onoats flush` and `onoats stop` share `cli._send_generation_bound_command`, so
   argument checks, generation verification and stale-pid cleanup cannot drift.
 - Shared recorder arg handling lives in `dual._apply_recorder_args` — both
@@ -579,14 +579,39 @@ which would hand the abandoned task more turns — and the process hard-exits.
   writes its warnings to the plain `stt` branch, once its own status record is on
   disk. The panel's STT row begins at "starting" only for a service that reports its
   state (`runtime._initial_stt_state`: websocket, Whisper, which reports its model load
-  and each decode, and Deepgram from 1.19 on, which
-  `deepgram_models.pipecat_connects_to_deepgram` decides from the version);
-  otherwise no event would ever end it. `tests/test_dual_socket_source.py` pins that.
-  Before 1.19 the overrides are never called: 1.3.0 retries for ever, even a
-  refused key, and reports nothing; 1.18.0 gives up after three failures in a row or a
-  refusal, and only that is reported. The tests skip by pipecat version, never by
-  looking for a private name, so a rename fails them (`tests/_deepgram.py`). Pinned by
-  `tests/test_deepgram_reconnect.py` and `tests/test_bot_single_warnings.py`.
+  and each decode, and streaming Deepgram); otherwise no event would ever end it.
+  `tests/test_dual_socket_source.py` pins that. The stamped `them` arm of a diarized
+  Deepgram recording works per request instead (see "Them-channel diarization
+  invariants"): it has no connection to keep up, sends nothing until its first
+  segment, and so begins at "unknown". The pipecat floor is 1.19.0, so
+  `deepgram_models.pipecat_connects_to_deepgram` is true on every supported install.
+  The tests never look for a private name to decide whether to skip, so a rename
+  fails them (`tests/_deepgram.py`). Pinned by `tests/test_deepgram_reconnect.py` and
+  `tests/test_bot_single_warnings.py`.
+- **Speech that is open at Stop is ended, not dropped.** pipecat's segmented services
+  throw away a segment that has no VAD stop when the `EndFrame` arrives. So every arm
+  uses `onoats.processors.recorder_vad.RecorderVADProcessor`, never pipecat's
+  `VADProcessor`: on `EndFrame` with speech open it broadcasts the VAD stop first, and
+  after that it lets no audio and no VAD frame through. Each start gets exactly one
+  stop, so the STT services, the span queue, the labeler and the silence detectors need
+  nothing of their own. A `CancelFrame` ends no speech. Speech the VAD has not confirmed
+  (`start_secs`, 0.2 s) stays untranscribed. The streaming Deepgram service needs one
+  thing more: at `stop()` pipecat cancels its receive task before the answer to
+  `Finalize` is here, so `RecorderDeepgramSTTService.stop` first waits until every request
+  on the current connection is answered, at most until `LAST_WORDS_SEC` after the last
+  one was sent. The limit starts after the send, which can take up to 5 s, and not in
+  `request_finalize`, which pipecat calls before it. `stop()` cannot begin during that
+  send: the VAD stop is a system frame, which pipecat handles to its end before it
+  hands on the `EndFrame` behind it. A send that failed starts no limit.
+  Requests and answers are counted, because an answer does not name its request.
+  Never let time close a request: a late answer looks like a missing one, and a Stop
+  that ends too early loses words, while one that waits costs 2 s. Deepgram does not
+  promise an answer, so after a missing one each Stop soon after speech waits until the
+  limit, until the next connection. pipecat marks at most one answer to several open
+  requests as final; only `--live-terminal` reads that mark. Do not mark the others by
+  hand: a late one can then be marked after new speech has begun. Pinned by
+  `tests/test_speech_open_at_stop.py` (service x pipeline x speech x end, both arms; and
+  requests x send x answers x connection x Stop time on a fast clock).
 - **A Start that could never transcribe is refused before capture.** `runtime.check_stt_at_start`
   runs right after the instance lock: in the socket supervisor before it spawns the
   capturer, in `run_onoats_dual` when no supervisor passed a session config, and in
@@ -595,10 +620,9 @@ which would hand the abandoned task more turns — and the process hard-exits.
   starts the recording, whose own retries and warning take over. An error from an HTTP
   proxy is not Deepgram's answer and never stops it. Every message and the download
   note go through `_mask_log_text`, because the key can be pasted as the model name.
-  Whisper: only that its packages import (on the CPU path `faster_whisper` by name:
-  pipecat 1.3 imports it only to load the model, and goes on without a model if it
-  cannot) and that the model's required files are here,
-  looked for again after a download, because huggingface_hub offline returns a partial
+  Whisper: only that its packages import (on the CPU path `faster_whisper` also by name,
+  because pipecat's module may import it only to load the model) and that the model's
+  required files are here, looked for again after a download, because huggingface_hub offline returns a partial
   folder without an error. The service then loads that folder, not the model name: given
   a name, `mlx_whisper` contacts Hugging Face at every load. No error text from the
   download is shown, only its type, since it can hold part of a proxy password.
@@ -609,10 +633,9 @@ which would hand the abandoned task more turns — and the process hard-exits.
   meanwhile is `onoats.start_record`'s (see "One Start, one owner of its signals and its
   status").
 - **The Deepgram key is masked in every log sink.** pipecat logs connection
-  errors. Before pipecat 1.19 they came from the Deepgram SDK, which puts the
-  request headers, key included, in them. 1.19 connects without the SDK, but the
-  masking stays: older versions are allowed, and pipecat's own redaction catches
-  only a labelled key (`Authorization: ...`).
+  errors. pipecat 1.19, the floor, connects without the Deepgram SDK, but the
+  masking stays: pipecat's own redaction catches only a labelled key
+  (`Authorization: ...`).
   `RecorderSessionConfig.capture` registers the key before it reads any other setting,
   whichever service is chosen, because the key can be pasted into another setting; the
   STT label, every text `StartRecord` writes and the refusal that each entrypoint prints
@@ -621,13 +644,23 @@ which would hand the abandoned task more turns — and the process hard-exits.
   them and not only whole. Secrets can
   overlap, so `_mask_log_text` replaces the longest first, and each is also registered
   as `repr()` writes it.
-  `runtime._keep_out_of_logs` sets loguru's one global patcher.
+  `runtime._clean_every_log_record` sets loguru's one global patcher.
   `logger.configure(patcher=...)` anywhere else would replace it. It masks
   the message and `record["extra"]` (keyword arguments, `bind()`,
   `contextualize()`) in a copy, never the caller's objects, and renders tracebacks
   itself, without loguru's local variable values. loguru does not catch a patcher's
   exception, so it must never raise. `config.looks_like_bearer_token`
   refuses a key holding characters that are escaped when printed. Pinned by `tests/test_stt_config_wiring.py`.
+- **What is said stays out of the run log.** The app keeps a recorder's output as a run
+  log. pipecat logs the text after each decode at DEBUG, and each transcription frame at
+  TRACE. The patcher from the entry above, `runtime._mask_log_secrets`, puts a character
+  count in place of the words, for every service and sink, and leaves the record.
+  `RecorderSessionConfig.capture` installs it for every recorder, also with no key to
+  mask. `runtime._LOGGED_WORDS` lists the wordings of pipecat's records. When pipecat
+  changes one, `test_no_log_record_holds_what_was_said` in
+  `tests/test_speech_open_at_stop.py` fails: it runs each service's own `run_stt` and
+  looks for the words in every record. `--live-terminal` still prints the lines to
+  stdout, as asked.
 - **One immutable recorder configuration per Start.** Both entrypoints capture
   `RecorderSessionConfig` once after the instance lock and initial config read.
   STT construction for both arms, banner/display text, telemetry, diarization
@@ -1090,8 +1123,10 @@ Regression tests: `tests/test_stt_launchd.py`, `tests/test_runtime_preflight.py`
 
 `[stt].diarization` / `ONOATS_DIARIZATION` (default **off**) labels `them`
 utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
-`system_stt` -> `WebSocketSTTService` (stamps VAD spans) -> `SourceTagger` ->
-`DiarizationLabeler`, system arm only. Load-bearing invariants:
+`system_stt` -> a stamped STT service (stamps VAD spans) -> `SourceTagger` ->
+`DiarizationLabeler`, system arm only. The stamped services are
+`WebSocketSTTService`, `RecorderWhisperSTTServiceMLX` and
+`RecorderDeepgramSegmentedSTTService`. Load-bearing invariants:
 
 - **Off means absent.** Flag off: `mlx_audio` is never imported (it is in
   `_FORBIDDEN` in `tests/test_onoats_imports.py`; the processors import it only
@@ -1108,6 +1143,14 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   thread-safe flag either side may set (worker failures; the feeder's start
   failure / bounded join in `cleanup()`; the labeler's stall guard and
   fail-open). Don't add a loop-side coverage write or a cross-thread model call.
+- **Whisper and the diarizer use MLX at the same time, so the `mlx` floor is a
+  safety rule.** The Whisper lock does not cover the diarizer
+  (`docs/decisions/20261223-lock-only-the-whisper-decode.md`). Up to mlx 0.32.0, two
+  threads that use a new Metal kernel together can hang or crash the process
+  (ml-explore/mlx#4043). `mlx-whisper` and `mlx-audio` allow those releases, so the
+  `macos` and `diarization` extras each say `mlx>=0.32.1`; keep both. `uv.lock` holds
+  0.32.5, the newest release with macOS 14 wheels. Before you lock another `mlx`,
+  repeat the 30-minute test in that decision. Pinned by `tests/test_mlx_threads.py`.
 - **Fail open: never lose a transcript.** A runtime diarizer failure
   (loader/`feed()` raising, consecutive over-budget windows, a hung `feed()`)
   degrades with exactly one WARNING and never a fatal `ErrorFrame`; `them`
@@ -1127,7 +1170,16 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   top-scored slot, and **`DOMINANT_MARGIN` over the runner-up is required
   whenever the top slot is not the sole `OVERLAP_MIN_FRACTION` candidate**
   (not merely when there is no candidate). A top slot that is the sole
-  candidate is labelled with no margin check.
+  candidate is labelled with no margin check. The segment's audio begins up to 1 s
+  before that window, so a label is withdrawn (`other_speaker_before`) when speakers
+  it does not name, an unmappable slot included, were active in that earlier audio for
+  the timeline's `other_speaker_sec` in total. Missing coverage there never costs a
+  label. That limit is `[stt].diarization_other_speaker_sec`
+  (`ONOATS_DIARIZATION_OTHER_SPEAKER_SEC` > the key >
+  `ONOATS_DIARIZATION_OTHER_SPEAKER_SEC_DEFAULT` > `OTHER_BEFORE_MIN_SEC`, 0.1 s); above
+  1 s it turns the rule off, because the count never exceeds the length of that audio. It goes from `RecorderSessionConfig` through `dual` to the
+  timeline and is not in `session_meta`. The default comes from synthetic calls (numbers
+  at the constant and in the plan's Findings); measure again before changing it.
 - **An unlabelled line says why.** `label_for_reason` is the one owner of the policy
   above and returns `(label, why)`; `label_for` is its label half. The labeler logs
   `why` (counts and scores only, never transcript text) at DEBUG per line, with
@@ -1143,15 +1195,31 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   the me/them x flag x source matrix in `tests/test_dual_socket_source.py`.
 - **One flag, two consumers.** `dual` derives a single `diarization_on` bool
   and passes it to both `stamp_segment_samples` (STT) and `diarization` (the
-  pipeline builder), so stamping and the labeler can't disagree. The STT's
+  pipeline builder), so stamping and the labeler can't disagree.
+- **The stamp flag, not the config flag, picks the class.**
+  `runtime._stt_service_class` is the one resolver, used by the preflight and by
+  `_create_stt_service`. It imports only the chosen service's module. The flag
+  changes the class only for Deepgram (streaming
+  `RecorderDeepgramSTTService` without it, segmented
+  `RecorderDeepgramSegmentedSTTService` with it), so the mic arm and
+  `bot-single` keep their classes when diarization is on. Deepgram's own
+  `diarize` setting stays off.
+- **One mixin owns the spans.** `SegmentSpanMixin` (`stt/segment_spans.py`) is
+  first in the bases of every stamped service and is the only owner of the span
+  queue and the frame attribute names. A span is consumed when `run_stt` starts,
+  whatever it yields or raises. It also stamps where the segment's audio begins:
+  `PRE_SPEECH_SEC` (1 s) before the VAD start, but not before the last VAD stop, the
+  `StartFrame` or a mute change, where pipecat's buffer starts empty. A test compares
+  that with the audio pipecat hands over, because the 1 s is private to pipecat. The STT's
   `_span_queue` is an ordered queue with one entry per VAD-stop, appended
   **before** delegating VAD-stop to `super()` and popped at the head of
-  `run_stt` (pipecat 1.3.0-1.8.x run `run_stt` inline; 1.9+ queue segments and
+  `run_stt` (1.9+ queue segments and
   ONE task awaits `run_stt` for each in order (1.17 queues `(audio, number)`
-  and that task awaits `_push_segment_frames`, the sole `run_stt` site) - either way segments reach
+  and that task awaits `_push_segment_frames`, the sole `run_stt` site) - so segments reach
   `run_stt` in VAD-stop order; `runtime._preflight_diarization` refuses any
   pipecat for which `diarization_timeline.segmented_stt_orders_spans` cannot
-  see one of those two shapes - for the queue shape that means one plain
+  see that shape, or the inline one of pipecat below 1.9, which the floor makes
+  unreachable - for the queue shape that means one plain
   `asyncio.Queue()` built in `__init__`, one handler task created by `start`,
   that handler as the queue's only reader, one unconditional segment `put`
   per VAD stop (only the `not self.is_usable` drop, which the STT mirrors,
@@ -1165,9 +1233,89 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   feeder and the STT
   each count samples with `SampleCounter`, and the feeder's `start_sample` is
   the worker's position authority. Pinned by
-  `tests/test_websocket_stt_stamping.py` (span queue) and
-  `tests/test_diarization_timeline.py` (the `segmented_stt_orders_spans`
-  probe and its fail-closed cases).
+  `tests/test_segment_spans.py`, `tests/test_websocket_stt_stamping.py` (span
+  queue) and `tests/test_diarization_timeline.py` (the
+  `segmented_stt_orders_spans` probe and its fail-closed cases).
+- **The order check is per class too.** `segmented_stt_orders_spans(cls)` also
+  requires `SegmentSpanMixin` ahead of `SegmentedSTTService` in `cls`'s MRO, and
+  that no class ahead of it redefines or names pipecat's segment path or reaches
+  `run_stt` except as `super().run_stt`. Only the mixin may use its own names. The
+  check reads them from the mixin (`_span_names`: all it defines or sets on `self`),
+  so a new one is reserved at once; do not keep a list. In the mixin, use `self` only
+  as `self.name` or `getattr(self, ...)`, and give it no base class, or the check
+  cannot tell the names and refuses every service. Other classes may call
+  `_SPAN_CALLS` and nothing else of the mixin's. Each span is taken once: a
+  `run_stt` override ahead of the mixin has exactly one `super().run_stt` or one
+  `_take_segment_span`, and no other class takes one. A service that gives up its
+  queued segments calls `_drop_pending_spans`, which also ends the stamping.
+  Unreadable source is False. Pinned by `tests/test_diarization_timeline.py`
+  (name x use x position, takes x delegates x position).
+- **The diarized Deepgram arm sends one request per segment.**
+  `RecorderDeepgramSegmentedSTTService` (`stt/deepgram_stamped.py`) owns its
+  `aiohttp.ClientSession` and closes it only after the parent stop has drained
+  the queued segments (in a `finally`; `cancel()` and `cleanup()` close it too).
+  Each request opens a new connection (`force_close`), because Deepgram closes an
+  idle one after about 5 s. Each segment has its own limit, 10 s plus a quarter of
+  its length. At Stop all unanswered requests share `stop_drain_sec`
+  (`SHUTDOWN_DRAIN_TIMEOUT_SEC`, 8 s by default), because the recorder's cancel
+  waits behind the unfinished stop; the class logs how many segments were not
+  transcribed. A force exit ends them at once, during the drain or after it timed out:
+  `stop_pipeline_for_shutdown` calls `end_requests_now` (`on_force`, passed by `dual`),
+  and the pipeline then ends in its normal order, so the lines that were answered are
+  written. A force exit skips the final save, so a line whose write failed stays lost.
+  No other service has that call. A request never bypasses a proxy that is set. "Set"
+  is Python's rule (`urllib`'s `getproxies`), which the live stream follows too: the
+  proxy variables, and the macOS settings only if there are none, not even `no_proxy`.
+  An automatic proxy configuration in macOS (PAC file, auto-discovery) is not in what
+  `getproxies` returns, so neither stream sees it and the audio goes direct. The same
+  holds for a proxy that is set only for `http://` addresses (`http_proxy`, or "Web
+  proxy (HTTP)" in macOS), because Deepgram's are `https://`.
+  `_env_proxy` is the one lookup, for the requests and for the refusal in `runtime._preflight_diarization`:
+  the order of `websockets`' `get_proxy` (wss, socks, https), then `all_proxy`, which
+  the live stream does not read. An HTTP proxy goes before a SOCKS one, which aiohttp
+  cannot use. With only SOCKS left, Start is refused, and during a recording the
+  request is not sent and the line is lost. When one of those is set, only `no_proxy`
+  or a macOS exception means direct. The first proxy that is not SOCKS must be
+  `http://` or `https://` with a host name, as yarl (aiohttp's own parser) reads it.
+  Any other value is refused the same way, with fixed text that never holds the value,
+  and the next proxy is not
+  tried; the live stream does not try it either. The rule is only in `_env_proxy`; do
+  not add a second check beside it. aiohttp has none: it takes `http://` for no proxy
+  and goes direct, and it sends the password unencrypted to a proxy with a scheme it
+  does not know, such as `htttps://`. onoats allows `websockets` versions that keep `get_proxy` elsewhere or lack
+  it, so a test compares the two lookups instead of one calling the other. Do not use
+  aiohttp's `trust_env`, which also reads `~/.netrc` (an entry there fails every
+  request) and ignores an `https://` proxy.
+  `_EnvProxySession.request` is the one way to the session: it adds the proxy and
+  forbids redirects, because a 307 would send the audio to another host. Do not add
+  a general `__getattr__` to it. A request that fails on the way through a proxy
+  gets fixed text (`_proxy_failure`), because aiohttp's errors quote the proxy URL
+  with the password spelled as yarl writes it, which the log mask does not know;
+  it never counts as Deepgram refusing the key and is never sent directly instead.
+  No error leaves `_transcribe` with the request's headers, which hold the API key:
+  `_without_request` rebuilds aiohttp's error and drops the traceback and the chained
+  errors, and the raise is outside the `except`, where Python would chain them again.
+  A failed request loses that line only (RECOVERING, with its own text for no
+  credit), and a segment that is answered clears the warning; only a permanent
+  category is FAILED. A segment that the Stop limit cut off, sent or not, is counted
+  in the log line and reports nothing (`_CutOffByStop`): the stopped record would
+  keep a warning, and it says nothing about Deepgram. Every other outcome is
+  reported during Stop too. The time limits and that fixed text live in an override of
+  pipecat's private `_transcribe`, so the module raises `UnsupportedPipecatError` at
+  import if pipecat's `run_stt` does not call it, and the preflight shows that text.
+  Pinned by `tests/test_deepgram_stamping.py`.
+- **An STT warning that could not be written is tried again until it is.**
+  `_branch_writer` in `runtime._create_stt_service` owns this for every service. A
+  warning, or its clearing, counts as written only when `set_warning_branch` returned
+  a path. Otherwise a timer tries again every `STATUS_RETRY_SEC`, one attempt a time,
+  so it needs no further event (after a permanent refusal none comes). A newer text
+  for the same branch replaces the one that waits; the two writers of a websocket
+  service can share a branch, so the timers are kept per branch. A retry passes
+  `own_running_only`, so it never writes into a stopped record or a successor's. It
+  is a timer and not a task, so it holds up neither a stop nor the process. Segmented
+  Deepgram and Whisper report every line, so `_report_changes` passes on a change
+  only. Pinned by `tests/test_deepgram_stamping.py` (service x event sequence x write
+  outcome x how the recording ends).
 - **Shutdown closes the websocket only after the parent drain.**
   `WebSocketSTTService.stop()` awaits `super().stop()` first (on pipecat 1.9+
   that drains still-queued segments through `run_stt` over the still-open
@@ -1208,13 +1356,21 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   are stored on the utterance (omitted when empty); the `Them (S1)` string is
   composed at render/live-terminal/UI-adapter time by
   `display_labels.compose_speaker_label` and never by `TranscriptBuffer` or
-  persisted (`tests/test_speaker_labels.py`). Websocket STT publishes neutral
+  persisted (`tests/test_speaker_labels.py`). The STT services publish neutral
   connection events; runtime/dual adapters translate them to UI telemetry.
-- **Preflight is hoisted, import-free and non-downloading.**
-  `runtime._preflight_diarization` runs right after `_acquire_instance_lock` in
-  `onoats bot` (supervisor and `run_onoats_dual`), only when the flag is on:
+- **Preflight is hoisted and non-downloading, and imports only the chosen
+  service.** `runtime._preflight_diarization` runs right after
+  `_acquire_instance_lock` in `onoats bot` (supervisor and `run_onoats_dual`),
+  only when the flag is on. It checks pipecat's segment order, imports the chosen
+  service's class (`_stt_service_class`) and checks that class, for Deepgram also
+  that the proxy can be used (`_env_proxy`), then does
   `find_spec` for the extra plus a local HF-cache probe
-  (`diarization_model.weights_cached`); failure is a fatal
+  (`diarization_model.weights_cached`). It never imports `mlx_audio`, loads a
+  model or uses the network. The Whisper import runs through
+  `run_in_own_thread`, so a Stop can abandon it, and any failure of it gets the
+  text of `_whisper_packages_missing`. A class that cannot be matched to its
+  spans is refused by name, which includes the CPU
+  `RecorderWhisperSTTService`. Failure is a fatal
   `DiarizationPreflightError` (rc=1) before any capture side effect. It runs once per
   Start: `run_onoats_dual` skips it when the supervisor passed its config. `bot-single` has no `them` arm, so it ignores the flag with one
   WARNING rather than failing.
@@ -1224,12 +1380,15 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
 `segmented_stt_orders_spans` fails closed on any shape it cannot read. The
 workflow runs Monday and Thursday, on manual dispatch, and on PRs touching the
 probe, `pyproject.toml`, `runtime.py`, `deepgram_service.py`,
-`websocket_stt_service.py`, `whisper_mlx.py`, `whisper_service.py` or their tests
-(`test_stt_config_wiring.py` and `test_stt_start_check.py` for `runtime.py`,
+`websocket_stt_service.py`, `whisper_mlx.py`, `whisper_service.py`,
+`segment_spans.py`, `decode_reports.py`, `deepgram_stamped.py`, `recorder_vad.py` or
+their tests (`test_stt_config_wiring.py` and `test_stt_start_check.py` for `runtime.py`,
 `test_deepgram_reconnect.py`,
-`test_bot_single_warnings.py` and `_deepgram.py` for `deepgram_service.py`), and
+`test_bot_single_warnings.py` and `_deepgram.py` for `deepgram_service.py`,
+`test_speech_open_at_stop.py` for `recorder_vad.py`), and
 on PRs touching the workflow itself:
-`uv sync --upgrade-package pipecat-ai`, a named probe step, then the full
+`uv sync --upgrade-package pipecat-ai`, a named probe step for pipecat's class
+and one for each stamped service class (no model is loaded), then the full
 suite. A red run means pipecat refactored
 something we depend on; extend the probe or adapter and keep it fail-closed.
 It reports by failing the run only (no issue is opened), so check the Actions tab.
@@ -1244,8 +1403,10 @@ when unset),
 `tests/test_stt_ws_integration.py` (local-only, `-m stt_ws_integration`; real
 `WebSocketSTTService` + Silero VAD against a live STT server on a WAV named by
 `ONOATS_STT_FIXTURE`, skips when unset or the handshake fails),
-`tests/test_websocket_stt_stamping.py`, `tests/test_speaker_labels.py`,
-`tests/test_runtime_preflight.py`, `tests/test_dual_socket_source.py`.
+`tests/test_segment_spans.py`, `tests/test_websocket_stt_stamping.py`,
+`tests/test_whisper_stamping.py`, `tests/test_deepgram_stamping.py`,
+`tests/test_speaker_labels.py`, `tests/test_runtime_preflight.py`,
+`tests/test_dual_socket_source.py`.
 
 ## `onoats status --json` (public status surface)
 
@@ -1319,12 +1480,22 @@ its scope; this list is a pointer, not the contract itself.
 - `src/onoats/stt/deepgram_models.py` — Deepgram's published model names and each
   one's languages, shared by `config` (whose model a name is) and `runtime`. Also
   `pipecat_connects_to_deepgram()`, the one test for pipecat 1.19, shared by `runtime`
-  and `deepgram_service`.
+  and `deepgram_service`, and `UnsupportedPipecatError`, which `deepgram_stamped` raises
+  and `runtime` shows.
 - `src/onoats/stt/connection_events.py` — `SttConnectionState`,
-  `SttConnectionReason` and `SttConnectionEvent`, the connection health that `websocket_stt_service` and
-  `deepgram_service` report and `runtime._connection_event_adapter` turns into the
+  `SttConnectionReason` and `SttConnectionEvent`, the connection health that
+  `websocket_stt_service`, `deepgram_service` and `decode_reports` (Whisper and
+  segmented Deepgram) report and `runtime._connection_event_adapter` turns into the
   panel's STT row. Separate so that the Deepgram path does not import
   `websocket_stt_service` and `stt_server`.
+- `src/onoats/stt/segment_spans.py` — `SegmentSpanMixin`, the one owner of the
+  segment-span queue and the frame attribute names, shared by the three stamped
+  STT services and read by `DiarizationLabeler`. Its one `onoats` import is the
+  leaf `diarization_timeline` (`SampleCounter`).
+- `src/onoats/stt/decode_reports.py` — `ReportsDecodes`, the mixin that reports
+  the outcome of each decode, shared by the Whisper services and the segmented
+  Deepgram service so that neither imports the other's packages. Its one `onoats`
+  import is the leaf `connection_events`.
 - `src/onoats/_redact.py` — `safe_exc_text()`/`redact_uri()`, stripping
   `user:pass@` userinfo out of a third-party exception's `str()` (or a raw
   connect URI) before it reaches a log line or user-visible error message,
@@ -1377,7 +1548,8 @@ its scope; this list is a pointer, not the contract itself.
   correlation clock (`SampleCounter`), the thread-safe coverage ring
   (`DiarizationTimeline`; the worker is its sole coverage writer) and the
   label policy (`label_for`), shared by the feeder/worker and the STT
-  service without either importing the other.
+  services without either importing the other. No `onoats` imports at import
+  time; `_class_keeps_stamping_order` imports `segment_spans` inside the function.
 - `src/onoats/_closing.py` — bounded, best-effort teardown of a
   `TranscriptionClient` (timeout + deadline cap + cancellation safety), so
   a hung server's closing handshake can never block a caller forever, plus
@@ -1556,10 +1728,11 @@ should NOT re-flag go here, one per line:
   pass the probe and strand a span. Speculative: 1.3.0, 1.12.0 and 1.17.0
   dispatch unconditionally, and the probe fails closed on the shapes it can see.
   (2026-10-11)
-- **[Architecture] won't-fix**: the `pipecat-ai>=1.3.0` floor applies to every
-  user, although only diarization needs it. Deliberate and stated in the
-  CHANGELOG; the preflight alone cannot protect a user who never enables the
-  flag but runs a pipecat that predates the stamping hooks. (2026-10-11)
+- **[Architecture] won't-fix**: the `pipecat-ai>=1.19.0` floor applies to every
+  user, although some of what needs it is Deepgram's or the managed runtime's
+  alone. Deliberate and stated in the CHANGELOG: the recorder's Deepgram reporting
+  and start check, the segmented Deepgram class and the managed runtime need it,
+  and one floor is simpler than a per-service refusal on older versions. (2026-12-23)
 - **[Security] won't-fix**: `jsonl.read_session_file` does not enforce the
   `^S[0-9]+$` grammar on `speakers`, so a hand-edited session file could inject
   markdown into a rendered label. onoats reads only files it wrote itself into
@@ -1616,7 +1789,15 @@ should NOT re-flag go here, one per line:
 - **[Documentation] analysis-error**: the leaf entry's "share one MLX model" is right, because `mlx_whisper.transcribe.ModelHolder` keeps the model at class level. (2026-12-21)
 - **[Logic] won't-fix**: an MLX Whisper decode waiting for the lock still runs after the recorder gave up (drain timeout, second Ctrl+C, cancellation or a fatal error), so such a stop can take longer. pipecat puts no time limit on it; one that outlasts the socket supervisor's 30 s drain grace or the event loop's executor deadline ends with rc=1. Dropping waiting decodes was built three ways and removed: each version missed a path or lost wanted speech, and the last one lost speech on an ordinary Stop whose backlog outlasted the 8 s drain, which pipecat otherwise transcribes and the final rotation saves. (2026-12-22)
 - **[Logic] won't-fix**: Deepgram accepting each connection and then closing it (for example with code 1008) is retried for as long as the recording runs, never treated as a refusal. pipecat cannot tell it from a flaky server, and the owner chose to keep retrying; the warning stays up because ready needs a connection that lasts `SETTLE_SEC`. Only an error with a permanent category stops the retries. (2026-12-22)
-- **[Logic] won't-fix**: a failed status write when Deepgram reconnects can leave the warning up for the rest of the recording. Status writes are best-effort on every path, the websocket service included, a failure is logged, and the panel's STT row comes from telemetry, not from this file. (2026-12-22)
+- **[Logic] won't-fix**: a status file that cannot be written for the rest of a recording keeps its old warning. An STT warning is tried again every `STATUS_RETRY_SEC` and only the first failure is logged; nothing else can be done from here, and the panel's STT row comes from telemetry, not from this file. The same goes for a warning whose clearing failed to be written in the last `STATUS_RETRY_SEC` before a Stop: it stays in the stopped record, because a retry never writes into one. That needs a failed write at that moment, and before the retry existed one failed write already left the warning. The capturer's own mic and system warnings (`cli.py`) are written once, best-effort. (2026-12-22, updated 2026-12-24)
 - **[Security] won't-fix**: `websockets` logs request headers, the Deepgram key included, when its stdlib logger is at DEBUG, outside the loguru mask. Nothing in onoats or pipecat's Deepgram path enables stdlib DEBUG logging. (2026-12-22)
-- **[Documentation] analysis-error**: the failed warning's "or could not be reached" is right, because pipecat 1.18 gives up after an outage and reports it with the same text. (2026-12-22)
 - **[Logic] won't-fix**: a `Retry-After` that Deepgram sends as an HTTP date is ignored and the ordinary backoff (at most 10 s) applies. pipecat's `_retry_after` reads only a number of seconds, and overriding its parser would add another private name to keep in step. (2026-12-22)
+- **[Logic] won't-fix**: a Start that fails after the segmented Deepgram service is built logs one "Unclosed client session" line, because nothing closes the session the class created. The process is exiting. (2026-12-23)
+- **[Performance] won't-fix**: finished segments that wait while Deepgram is slow or does not answer (diarized `them` side) have no limit, by owner decision. Non-stop speech is about 115 MB an hour, and while Deepgram does not answer at all the backlog grows by about half of that (with 6 s segments), because each request ends at its own time limit. Any limit would drop speech that can still be transcribed once Deepgram recovers. (2026-12-24)
+- **[Logic] won't-fix**: less than `OTHER_BEFORE_MIN_SEC` (0.1 s) of another speaker before a line leaves the line its label, so a very short word of theirs can stand under the wrong speaker. Owner decision: 0.1 s is the default and `[stt].diarization_other_speaker_sec` changes it. The default was measured (plan Findings, 2026-12-24) and is a trade-off: changing it needs new measurements, not a new review opinion. (2026-12-24)
+- **[Security] won't-fix**: with any proxy variable set in the environment, even only `no_proxy`, the proxy in the macOS settings is not read, so diarized Deepgram can go straight to Deepgram. This is Python's own rule (`urllib.request.getproxies`), the live stream follows it too, and `docs/configuration.md` says so. (2026-12-24)
+- **[Security] won't-fix**: an automatic proxy configuration in the macOS settings (a PAC file or auto-discovery) is not seen, by diarized Deepgram or by the live stream, so the audio goes straight to Deepgram. Owner decision: keep Python's rule (`urllib.request.getproxies`) so that both sides behave alike, and have the docs tell users to set `https_proxy`. (2026-12-24)
+- **[Security] won't-fix**: with only `http_proxy` set, or in macOS only "Web proxy (HTTP)" and not "Secure web proxy (HTTPS)", diarized Deepgram and the live stream both go straight to Deepgram. That proxy is for `http://` addresses and Deepgram's are `https://`. Owner decision: keep Python's rule, and have `docs/configuration.md` tell users to set `https_proxy`. (2026-12-24)
+- **[Documentation] won't-fix**: the "Deepgram stopped" warning keeps "or could not be reached". An HTTP proxy that answers 403 also ends the live stream's retries, because pipecat classes any 403 as permanent (checked with pipecat 1.19), and then Deepgram was never reached. (2026-12-24)
+- **[Security] won't-fix**: if Deepgram's own error text repeats the API key, the text stays in `ErrorFrame.error` and `ErrorFrame.exception` inside the process. Nothing stores or shows it unmasked. onoats's class reads only the exception's category, pipecat logs the text and the log mask covers it (as it is and as `repr()` writes it), and pipecat's RTVI processor copies it into a transport message that no onoats pipeline has an output for. Look again if an `on_error` or `on_pipeline_error` handler, an error observer, tracing or an output transport is added. (2026-12-24)
+- **[Logic] won't-fix**: after a `Finalize` that could not be sent, a Stop of the live Deepgram stream can wait although every request that was sent has its answer, because `request_finalize` counts the request before the send. The wait still ends at most 2 s after the last send that worked, and no words are lost. The first request on the next connection starts a new count. The owner accepted that a Stop soon after speech can wait up to 2 s when a request on that connection stays unanswered. Pinned by `tests/test_speech_open_at_stop.py`. (2026-12-24)

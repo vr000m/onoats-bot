@@ -12,6 +12,7 @@ Regression tests for the soak bugs found on the first live `onoats bot` run:
 
 from __future__ import annotations
 
+import asyncio
 import os
 
 import pytest
@@ -543,50 +544,31 @@ def test_validate_launchd_label_rejects_trailing_newline():
     assert validate_launchd_label("pipecat.stt-server\n\n") is None
 
 
-# --- D. diarization flag + non-websocket backend fails loud ------------------
+# --- D. diarization flag + a backend that cannot stamp fails loud ------------
 
 
-def test_diarization_with_non_websocket_backend_fails_loud(monkeypatch):
+def test_diarization_with_cpu_whisper_fails_loud(monkeypatch):
     from onoats.runtime import DiarizationPreflightError, SttPreflightError
 
-    # Even with the extra + weights "present", the backend check must refuse.
+    pytest.importorskip("faster_whisper")
+    # Even with the extra + weights "present", the class check must refuse.
+    monkeypatch.setattr(runtime, "_mlx_available", lambda: False)
     monkeypatch.setattr(runtime, "_diarization_extra_installed", lambda: True)
     monkeypatch.setattr(runtime, "_diarization_weights_cached", lambda repo: True)
-    for backend in ("whisper", "deepgram"):
-        cfg = OnoatsConfig(raw={"stt": {"service": backend, "diarization": True}})
-        with pytest.raises(DiarizationPreflightError) as ei:
-            runtime._preflight_diarization(cfg)
-        assert isinstance(ei.value, SttPreflightError)  # => rc=1 at every boundary
-        assert "websocket" in str(ei.value)
+    cfg = OnoatsConfig(raw={"stt": {"service": "whisper", "diarization": True}})
+    with pytest.raises(DiarizationPreflightError) as ei:
+        asyncio.run(runtime._preflight_diarization(cfg))
+    assert isinstance(ei.value, SttPreflightError)  # => rc=1 at every boundary
+    assert "STT_SERVICE=whisper" in str(ei.value)
+    assert "RecorderWhisperSTTService" in str(ei.value)
 
 
-def test_diarization_with_websocket_backend_passes(monkeypatch):
+@pytest.mark.parametrize("service", ["websocket", "deepgram"])
+def test_diarization_with_stamped_backend_passes(monkeypatch, service):
     monkeypatch.setattr(runtime, "_diarization_extra_installed", lambda: True)
     monkeypatch.setattr(runtime, "_diarization_weights_cached", lambda repo: True)
-    cfg = OnoatsConfig(raw={"stt": {"service": "websocket", "diarization": True}})
-    runtime._preflight_diarization(cfg)
-
-
-# --- Phase 1: diarization flag + non-websocket STT backend fails loud -------
-
-
-def test_diarization_flag_with_non_websocket_backend_fails_loud(monkeypatch):
-    """Flag on + a backend that cannot stamp segment samples must raise a
-    startup error (SttPreflightError, which every entrypoint maps to rc=1)
-    rather than silently doing nothing. find_spec / cache probe are patched to
-    "present" so ONLY the backend mismatch can be the cause."""
-    import importlib.util
-
-    import huggingface_hub
-
-    monkeypatch.setattr(importlib.util, "find_spec", lambda *a, **k: object())
-    monkeypatch.setattr(
-        huggingface_hub, "try_to_load_from_cache", lambda *a, **k: "/cached/path"
-    )
-    for service in ("whisper", "deepgram"):
-        cfg = OnoatsConfig(raw={"stt": {"service": service, "diarization": True}})
-        with pytest.raises(runtime.SttPreflightError, match="websocket"):
-            runtime._preflight_diarization(cfg)
+    cfg = OnoatsConfig(raw={"stt": {"service": service, "diarization": True}})
+    asyncio.run(runtime._preflight_diarization(cfg))
 
 
 def test_diarization_flag_with_websocket_backend_passes(monkeypatch):
@@ -599,7 +581,7 @@ def test_diarization_flag_with_websocket_backend_passes(monkeypatch):
         huggingface_hub, "try_to_load_from_cache", lambda *a, **k: "/cached/path"
     )
     cfg = OnoatsConfig(raw={"stt": {"service": "websocket", "diarization": True}})
-    runtime._preflight_diarization(cfg)  # must not raise
+    asyncio.run(runtime._preflight_diarization(cfg))  # must not raise
 
 
 # --- Phase 4: stamp_segment_samples kwarg wiring ----------------------------
@@ -761,6 +743,7 @@ def test_recorder_session_config_retains_all_stt_consumers_after_env_mutation(
                 "language": "sv",
                 "diarization": True,
                 "diarization_idle_remint_sec": 321,
+                "diarization_other_speaker_sec": 0.3,
             }
         }
     )
@@ -776,6 +759,7 @@ def test_recorder_session_config_retains_all_stt_consumers_after_env_mutation(
     assert snapshot.stt_language == "sv"
     assert snapshot.diarization is True
     assert snapshot.diarization_idle_remint_sec == 321
+    assert snapshot.diarization_other_speaker_sec == 0.3
     assert "captured.sock" in runtime.stt_banner(snapshot)
     with pytest.raises(TypeError):
         snapshot.stt_endpoint["socket_path"] = "/tmp/forbidden.sock"
@@ -803,7 +787,7 @@ def _run_dual_until_stt(monkeypatch, tmp_path, *, flag):
     import asyncio
 
     import pipecat.audio.vad.silero as silero
-    import pipecat.processors.audio.vad_processor as vadp
+    import onoats.processors.recorder_vad as vadp
 
     from onoats import dual as dual_mod
 
@@ -811,7 +795,11 @@ def _run_dual_until_stt(monkeypatch, tmp_path, *, flag):
     monkeypatch.setenv("ONOATS_DIARIZATION", flag)
     monkeypatch.setenv("AUDIO_SOURCE", "portaudio")
     monkeypatch.setattr(dual_mod, "_acquire_instance_lock", lambda d: None)
-    monkeypatch.setattr(runtime, "_preflight_diarization", lambda cfg: None)
+
+    async def _no_diar_preflight(cfg):
+        return None
+
+    monkeypatch.setattr(runtime, "_preflight_diarization", _no_diar_preflight)
     monkeypatch.setattr(
         dual_mod,
         "_build_portaudio_transports",
@@ -823,7 +811,7 @@ def _run_dual_until_stt(monkeypatch, tmp_path, *, flag):
 
     monkeypatch.setattr(dual_mod, "run_crash_recovery", _noop_recovery)
     monkeypatch.setattr(silero, "SileroVADAnalyzer", lambda *a, **k: object())
-    monkeypatch.setattr(vadp, "VADProcessor", lambda *a, **k: object())
+    monkeypatch.setattr(vadp, "RecorderVADProcessor", lambda *a, **k: object())
 
     class _Stop(Exception):
         pass
@@ -882,7 +870,9 @@ def _build_deepgram(monkeypatch, **kwargs):
     return sent
 
 
-def _build_deepgram_service(monkeypatch, *, vocabulary=(), api_key="k" * 40, **stt):
+def _build_deepgram_service(
+    monkeypatch, *, vocabulary=(), api_key="k" * 40, stamp=False, **stt
+):
     import asyncio
 
     for name in ("STT_SERVICE", "STT_MODEL", "STT_LANGUAGE", "STT_WS_LANGUAGE"):
@@ -890,7 +880,35 @@ def _build_deepgram_service(monkeypatch, *, vocabulary=(), api_key="k" * 40, **s
     monkeypatch.setenv("DEEPGRAM_API_KEY", api_key)
     monkeypatch.setattr(runtime, "_vocabulary_bias", lambda: list(vocabulary))
     cfg = OnoatsConfig(raw={"stt": {"service": "deepgram", **stt}})
-    return asyncio.run(runtime._create_stt_service(config=cfg)).service
+    return asyncio.run(
+        runtime._create_stt_service(config=cfg, stamp_segment_samples=stamp)
+    ).service
+
+
+@pytest.mark.parametrize(
+    ("model", "field"), [("nova-3", "keyterm"), ("nova-2", "keywords")]
+)
+@pytest.mark.parametrize("stamp", [False, True], ids=["streaming", "segmented"])
+def test_both_deepgram_classes_get_the_same_settings(monkeypatch, stamp, model, field):
+    service = _build_deepgram_service(
+        monkeypatch,
+        stamp=stamp,
+        vocabulary=["onoats", "pipecat"],
+        model=model,
+        language="de",
+    )
+    sent: dict = {}
+    for name, value in service._query_params():
+        sent.setdefault(name, []).append(value)
+
+    assert type(service).__name__ == (
+        "RecorderDeepgramSegmentedSTTService" if stamp else "RecorderDeepgramSTTService"
+    )
+    assert sent["model"] == [model]
+    assert sent["language"] == ["de"]
+    assert sent[field] == ["onoats", "pipecat"]
+    assert sent.get("diarize", ["false"]) in (["false"], [False])
+    assert "diarize_model" not in sent
 
 
 def test_deepgram_builds_with_model_language_and_vocabulary(monkeypatch):

@@ -20,7 +20,9 @@ through the production loader -> ``DiarizationTimeline`` -> ``DiarizationLabeler
 inside a real pipecat ``PipelineTask``. Faked piece: the STT. ``TranscriptionFrame``s
 are stamped with their sample span directly (what ``WebSocketSTTService`` does from
 VAD), so there is no decoder or socket; the span stamping is pinned by
-``tests/test_websocket_stt_stamping.py``.
+``tests/test_websocket_stt_stamping.py``. The Whisper case fakes neither: real
+Silero VAD and the stamped MLX Whisper class (it also skips unless that model is
+cached).
 
 The audio is fed faster than real time, so the labeler's hold is widened: a frame
 waits for coverage instead of expiring unlabelled while the worker catches up. Metal
@@ -30,6 +32,7 @@ inference is not bit-deterministic, so there is no exact-label-sequence assertio
 from __future__ import annotations
 
 import asyncio
+import io
 import os
 import re
 import sys
@@ -43,6 +46,7 @@ from pipecat.frames.frames import (
     Frame,
     InputAudioRawFrame,
     TranscriptionFrame,
+    VADUserStoppedSpeakingFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.runner import PipelineRunner
@@ -54,6 +58,7 @@ from onoats.processors.diarization_feeder import DiarizationFeeder
 from onoats.processors.diarization_labeler import DiarizationLabeler
 from onoats.stt import diarization_model
 from onoats.stt.diarization_timeline import DiarizationTimeline
+from onoats.stt.segment_spans import SegmentSpan
 
 pytestmark = pytest.mark.diarization_integration
 
@@ -88,6 +93,7 @@ class _Collector(FrameProcessor):
         super().__init__()
         self.transcripts: list[TranscriptionFrame] = []
         self.errors: list[ErrorFrame] = []
+        self.vad_stops = 0
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
@@ -95,6 +101,8 @@ class _Collector(FrameProcessor):
             self.transcripts.append(frame)
         elif isinstance(frame, ErrorFrame):
             self.errors.append(frame)
+        elif isinstance(frame, VADUserStoppedSpeakingFrame):
+            self.vad_stops += 1
         await self.push_frame(frame, direction)
 
 
@@ -207,3 +215,119 @@ def test_them_utterances_get_distinct_speaker_labels_on_a_real_clip():
             assert int(m.group(1)) >= 1, label
             seen.add(label)
     assert len(seen) >= 2, f"only {sorted(seen)} across {len(labelled)} utterances"
+
+
+# --- the recorder's Whisper path: VAD -> feeder -> stamped Whisper -> labeler ---
+
+
+def _run_whisper_pipeline(pcm: bytes, folder: str):
+    from pipecat.audio.vad.silero import SileroVADAnalyzer
+
+    from onoats.processors.recorder_vad import RecorderVADProcessor
+    from onoats.stt.whisper_mlx import serialize_mlx_whisper
+    from onoats.stt.whisper_service import RecorderWhisperSTTServiceMLX
+
+    chunk_bytes = CHUNK_SAMPLES * 2
+    frames: list[Frame] = [
+        InputAudioRawFrame(
+            audio=pcm[i : i + chunk_bytes],
+            sample_rate=PIPELINE_SAMPLE_RATE,
+            num_channels=1,
+        )
+        for i in range(0, len(pcm), chunk_bytes)
+    ]
+    frames.append(EndFrame())
+
+    serialize_mlx_whisper()
+    stt = RecorderWhisperSTTServiceMLX(
+        settings=RecorderWhisperSTTServiceMLX.Settings(model=folder, language=None),
+        stamp_segment_samples=True,
+    )
+    # (samples received, span about to be taken) for each run_stt call
+    calls: list[tuple[int, SegmentSpan | None]] = []
+    run_stt = stt.run_stt
+
+    async def recording_run_stt(audio: bytes):
+        if audio[:4] == b"RIFF":
+            with wave.open(io.BytesIO(audio), "rb") as wav:
+                samples = wav.getnframes()
+        else:
+            samples = len(audio) // 2
+        calls.append((samples, stt._span_queue[0] if stt._span_queue else None))
+        async for frame in run_stt(audio):
+            yield frame
+
+    stt.run_stt = recording_run_stt
+
+    timeline = DiarizationTimeline()
+    feeder = DiarizationFeeder(timeline, queue_max=len(frames))
+    labeler = DiarizationLabeler(timeline, hold_sec=HOLD_SEC)
+    sink = _Collector()
+
+    async def _go() -> None:
+        vad = RecorderVADProcessor(
+            vad_analyzer=SileroVADAnalyzer(sample_rate=PIPELINE_SAMPLE_RATE)
+        )
+        task = PipelineTask(
+            Pipeline([vad, feeder, stt, labeler, sink]),
+            params=PipelineParams(
+                audio_in_sample_rate=PIPELINE_SAMPLE_RATE, allow_interruptions=False
+            ),
+            cancel_on_idle_timeout=False,
+        )
+        await task.queue_frames(frames)
+        await asyncio.wait_for(
+            PipelineRunner(handle_sigint=False).run(task), RUN_TIMEOUT_SEC
+        )
+
+    asyncio.run(_go())
+    return timeline, stt, sink, calls
+
+
+def test_real_whisper_segments_carry_their_own_spans_and_labels():
+    pcm = _fixture_pcm()  # first: it skips without importing anything
+    _require_stack()
+    pytest.importorskip("mlx_whisper")
+    from onoats import runtime
+    from onoats.stt.whisper_download import model_folder
+
+    model = runtime._MLX_MODEL_MAP["large-v3-turbo"]
+    from pipecat.services.whisper.stt import MLXModel
+
+    folder = model_folder(getattr(MLXModel, model.upper()).value, mlx=True)
+    if folder is None:
+        pytest.skip("the MLX Whisper model is not in the local HF cache")
+
+    timeline, stt, sink, calls = _run_whisper_pipeline(pcm, folder)
+
+    assert not timeline.is_degraded, "diarizer degraded on a healthy clip"
+    assert not sink.errors, [e.error for e in sink.errors]
+    assert sink.transcripts, "no speech was transcribed"
+    assert not stt._span_queue
+
+    taken = [span for _n, span in calls]
+    assert None not in taken, taken
+    assert len(taken) == sink.vad_stops, (taken, sink.vad_stops)
+    assert all(span.start < span.end for span in taken), taken
+    assert all(a[1] <= b[0] for a, b in zip(taken, taken[1:])), taken
+    # A shift by one segment passes the checks above but not this one.
+    # pipecat also adds silence at the end of every segment.
+    silence = int(stt._trailing_silence_secs * PIPELINE_SAMPLE_RATE)
+    slack = 2 * CHUNK_SAMPLES
+    for samples, span in calls:
+        extra = samples - (span.end - span.audio_start) - silence
+        assert -slack <= extra <= slack, calls
+
+    spans = [
+        (
+            getattr(f, "onoats_segment_start_sample", None),
+            getattr(f, "onoats_segment_end_sample", None),
+            getattr(f, "onoats_segment_audio_start_sample", None),
+        )
+        for f in sink.transcripts
+    ]
+    remaining = iter(taken)
+    assert all(span in remaining for span in spans), (spans, taken)
+
+    seen = {s for f in sink.transcripts for s in getattr(f, "onoats_speakers", [])}
+    assert len(seen) >= 2, f"only {sorted(seen)}"
