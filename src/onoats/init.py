@@ -42,6 +42,7 @@ from pathlib import Path
 
 from onoats.config import (
     _DEFAULTS,
+    _read_secrets,
     DEEPGRAM_DEFAULT_MODEL,
     STT_MODEL_SERVICES,
     config_toml_path,
@@ -585,24 +586,7 @@ def _write_secrets_env(
     entry survives. A name in both ``secrets`` and ``remove`` is removed.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    merged: dict[str, str] = {}
-    if merge_existing and path.exists():
-        from dotenv import dotenv_values
-
-        # `interpolate=False`: see `_env_quote`. Double quotes are the one
-        # dotenv form that round-trips escapes, and they are also the one
-        # form `dotenv_values` expands `${VAR}` inside by default. A secret
-        # containing `${HOME}` would read back as the *environment's* value
-        # and then be rewritten with that substitution baked in by this very
-        # merge — silent, persistent corruption of the stored secret, and a
-        # channel for one env var's value to end up inside another's.
-        merged.update(
-            {
-                k: v
-                for k, v in dotenv_values(path, interpolate=False).items()
-                if v is not None
-            }
-        )
+    merged = _read_secrets(path) if merge_existing else {}
     merged.update({k: v for k, v in secrets.items() if v})
     for name in remove:
         merged.pop(name, None)
@@ -634,7 +618,10 @@ def _replace_secrets_file(path: Path, data: bytes) -> None:
     )
     try:
         try:
-            os.fchmod(fd, 0o600)
+            # mkstemp already requests owner-only permissions on POSIX.
+            # Restore owner access under a restrictive umask where supported.
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
             view = memoryview(data)
             while view:
                 view = view[os.write(fd, view) :]

@@ -1450,6 +1450,24 @@ def test_secrets_env_write_never_leaves_an_empty_file(tmp_path, monkeypatch):
     assert not [p for p in tmp_path.iterdir() if p.name != "secrets.env"]
 
 
+def test_secrets_env_write_without_descriptor_chmod(tmp_path, monkeypatch):
+    import os
+
+    from dotenv import dotenv_values
+
+    from onoats.init import _write_secrets_env
+
+    monkeypatch.delattr(os, "fchmod", raising=False)
+    path = tmp_path / "secrets.env"
+    _write_secrets_env(path, {"STT_WS_TOKEN": "retained"}, merge_existing=True)
+    _write_secrets_env(path, {"DEEPGRAM_API_KEY": "new"}, merge_existing=True)
+    assert dotenv_values(path) == {
+        "STT_WS_TOKEN": "retained",
+        "DEEPGRAM_API_KEY": "new",
+    }
+    assert list(tmp_path.iterdir()) == [path]
+
+
 def test_secrets_env_write_goes_through_a_symlink(tmp_path):
     from onoats import init as init_mod
 
