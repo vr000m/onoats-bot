@@ -1407,8 +1407,9 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   WARNING rather than failing.
 
 - **The app turns speaker labels on only after the model is on disk.** Settings runs
-  `onoats diarizer status --json` (one line, `{"schema":1,"repo_id":...,"cached":bool}`),
-  then `onoats diarizer download` if it is not cached (Cancel ends its process group),
+  `onoats diarizer status --json` (one line, `{"schema":1,"repo_id":...,"cached":bool,"extra_installed":bool}`),
+  and refuses, writing nothing, when `extra_installed` is false (an older CLI omits it,
+  which reads as unknown); then `onoats diarizer download` if it is not cached (Cancel ends its process group),
   then the status again, and writes `[stt].diarization = "true"` only when that reads
   cached. A failed or cancelled download writes nothing. The app reads `1,true,yes,on`
   as true, the words `config.parse_diarization_value` takes. The diarizer commands are

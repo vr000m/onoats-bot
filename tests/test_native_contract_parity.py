@@ -1646,6 +1646,23 @@ def test_swift_cli_commands_exist_in_the_python_parser():
         assert literal in swift, literal
 
 
+def test_swift_reads_every_key_of_the_diarizer_status_line(monkeypatch, capsys):
+    """The app parses `schema`, `cached` and `extra_installed` by name."""
+    import json
+
+    from onoats import diarizer_cmd
+
+    monkeypatch.setattr(
+        "huggingface_hub.try_to_load_from_cache", lambda repo_id, filename: None
+    )
+    diarizer_cmd.main(["status", "--json"])
+    line = json.loads(capsys.readouterr().out.strip())
+    swift = STT_CHOICES.read_text(encoding="utf-8")
+    for key in ("schema", "cached", "extra_installed"):
+        assert key in line, key
+        assert f'object["{key}"]' in swift, key
+
+
 def test_swift_key_exit_codes_match_the_cli():
     from onoats import deepgram_key
 

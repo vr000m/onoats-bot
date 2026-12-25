@@ -4,7 +4,9 @@ Shaped like ``onoats model``. ``status`` is a non-downloading probe of the model
 file set and imports neither ``mlx`` nor ``onoats.runtime``; ``download`` fetches it
 into the Hugging Face cache and fails with a redacted one-line error. A cancelled or
 failed download reads as not cached, so the app writes ``[stt].diarization = true``
-only after ``status`` says cached.
+only after ``status`` says cached. ``status --json`` also says whether the
+``diarization`` extra (``mlx_audio``) is installed, so the app does not download
+a model that this install cannot use.
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ def _status(args: argparse.Namespace) -> int:
                     "schema": SCHEMA,
                     "repo_id": diarization_model.REPO_ID,
                     "cached": cached,
+                    "extra_installed": diarization_model.extra_installed(),
                 },
                 separators=(",", ":"),
             )

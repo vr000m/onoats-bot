@@ -2897,10 +2897,7 @@ _DIARIZATION_DOWNLOAD_HINT = _diarization_model.DOWNLOAD_HINT
 
 def _diarization_extra_installed() -> bool:
     """``find_spec`` only: never imports ``mlx_audio`` (no MLX state)."""
-    try:
-        return importlib.util.find_spec("mlx_audio") is not None
-    except (ImportError, ValueError):
-        return False
+    return _diarization_model.extra_installed()
 
 
 # Module attribute (not a direct call into the leaf) so tests can patch it.

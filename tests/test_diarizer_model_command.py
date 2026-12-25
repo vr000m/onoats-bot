@@ -35,7 +35,26 @@ def test_status_json_is_one_line_with_the_documented_shape(monkeypatch, capsys):
     _cache(monkeypatch, ALL)
     rc, out = _status(capsys, "--json")
     assert rc == 0 and "\n" not in out
-    assert json.loads(out) == {"schema": 1, "repo_id": dm.REPO_ID, "cached": True}
+    assert json.loads(out) == {
+        "schema": 1,
+        "repo_id": dm.REPO_ID,
+        "cached": True,
+        "extra_installed": dm.extra_installed(),
+    }
+
+
+@pytest.mark.parametrize("present", [True, False])
+def test_status_json_says_whether_the_diarization_extra_is_installed(
+    monkeypatch, capsys, present
+):
+    import importlib.util
+
+    _cache(monkeypatch, ALL)
+    monkeypatch.setattr(
+        importlib.util, "find_spec", lambda name: object() if present else None
+    )
+    rc, out = _status(capsys, "--json")
+    assert rc == 0 and json.loads(out)["extra_installed"] is present
 
 
 @pytest.mark.parametrize(

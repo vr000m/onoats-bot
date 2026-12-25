@@ -17,6 +17,8 @@ raises ``IncompleteSnapshotError`` on a fully cached repo.
 
 from __future__ import annotations
 
+import importlib.util
+
 REPO_ID = "mlx-community/Nemotron-3-Diarization"
 #: The files ``mlx_audio``'s loader reads (Phase 0); all must be cached.
 WEIGHT_FILES = ("config.json", "model.safetensors")
@@ -71,6 +73,18 @@ def _cached_paths(repo_id: str) -> list[str] | None:
             return None
         paths.append(path)
     return paths
+
+
+def extra_installed() -> bool:
+    """Whether the ``diarization`` extra's ``mlx_audio`` is installed.
+
+    ``find_spec`` only: never imports it (no MLX state). The one rule for the
+    startup preflight and ``onoats diarizer status``.
+    """
+    try:
+        return importlib.util.find_spec("mlx_audio") is not None
+    except (ImportError, ValueError):
+        return False
 
 
 def weights_cached(repo_id: str = REPO_ID) -> bool:

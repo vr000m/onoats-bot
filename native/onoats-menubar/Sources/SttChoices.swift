@@ -359,25 +359,27 @@ final class SttCommands {
 
     // MARK: Diarizer
 
-    /// `onoats diarizer status --json`: the model is on disk, nil if unreadable.
-    func diarizerCached(
-        completion: @escaping @MainActor (Bool?, _ cliTooOld: Bool) -> Void
+    /// `onoats diarizer status --json`: the model is on disk and the package that
+    /// runs it is installed, nil if unreadable.
+    func diarizerStatus(
+        completion: @escaping @MainActor (DiarizerStatus?, _ cliTooOld: Bool) -> Void
     ) {
         run(["diarizer", "status", "--json"], timeout: Self.statusTimeout) { result in
             guard case .success(let r) = result else { return completion(nil, false) }
             if r.status == Self.exitUsage { return completion(nil, true) }
-            completion(r.status == 0 ? Self.parseCached(r.outputTail) : nil, false)
+            completion(r.status == 0 ? Self.parseDiarizerStatus(r.outputTail) : nil, false)
         }
     }
 
-    /// `{"schema":1,"repo_id":"…","cached":true}` on one line.
-    static func parseCached(_ data: Data) -> Bool? {
+    /// `{"schema":1,"repo_id":"…","cached":true,"extra_installed":true}` on one line.
+    /// `extra_installed` is additive: an older CLI omits it, which reads as unknown.
+    static func parseDiarizerStatus(_ data: Data) -> DiarizerStatus? {
         guard
             let object = try? JSONSerialization.jsonObject(with: Data(lastLine(data).utf8))
                 as? [String: Any],
             (object["schema"] as? Int) == 1, let cached = object["cached"] as? Bool
         else { return nil }
-        return cached
+        return DiarizerStatus(cached: cached, extraInstalled: object["extra_installed"] as? Bool)
     }
 
     /// The last non-empty line of a command's output. Standard output and error
@@ -445,12 +447,19 @@ final class CommandSink: SttCommitSink {
                 completion(.failed("The speaker-label model is not on this Mac, so labels stay off."))
             }
         }
-        commands.diarizerCached { cached, tooOld in
+        commands.diarizerStatus { status, tooOld in
             if tooOld { return completion(.cliTooOld) }
-            guard let cached else {
+            guard let status else {
                 return completion(.failed("Could not read whether the speaker-label model is downloaded."))
             }
-            if cached { return finish(true) }
+            // The model is useless to an install without the package that runs it,
+            // and the recorder would refuse every Start. Say so now, before a
+            // download and before anything is written.
+            if status.extraInstalled == false {
+                return completion(.failed(
+                    "This install of onoats lacks the speaker-label package, so labels stay off."))
+            }
+            if status.cached { return finish(true) }
             if flag.isCancelled { return completion(.failed("Download cancelled.")) }
             commands.run(
                 ["diarizer", "download"], timeout: nil,
@@ -465,13 +474,20 @@ final class CommandSink: SttCommitSink {
                         return completion(SttCommands.failure(r, secret: nil))
                     }
                 }
-                commands.diarizerCached { after, _ in
-                    finish(after == true)
+                commands.diarizerStatus { after, _ in
+                    finish(after?.cached == true)
                 }
             }
         }
         return SttCommitHandle { flag.cancel() }
     }
+}
+
+/// What `onoats diarizer status --json` says.
+struct DiarizerStatus: Equatable, Sendable {
+    let cached: Bool
+    /// nil when the CLI predates the field.
+    let extraInstalled: Bool?
 }
 
 /// Set by the time limit's timer, read once the command's result is in.

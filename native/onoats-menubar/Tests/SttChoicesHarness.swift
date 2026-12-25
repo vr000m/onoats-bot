@@ -561,6 +561,26 @@ private func testSpeakerLabelsSequence() throws {
     try check(writer.choices == [.speakerLabels(true)] && model.speakerLabels && model.labelsState == .saved,
               "true is written only after the status reads cached")
 
+    // The package that runs the model is missing: refuse before downloading, write nothing.
+    let noExtra = result(0, #"{"schema":1,"repo_id":"x/y","cached":false,"extra_installed":false}"#)
+    let writesBefore = writer.choices.count
+    let callsBefore = runner.calls.count
+    runner.script = { _ in noExtra }
+    model.setSpeakerLabels(true)
+    try stage.settle()
+    try check(runner.calls.suffix(from: callsBefore).map(\.arguments) == [["diarizer", "status", "--json"]],
+              "no package: no download")
+    try check(writer.choices.count == writesBefore, "no package: nothing written")
+    if case .failed(let why) = model.labelsState {
+        try check(why.contains("speaker-label package"), "no package: says so (\(why))")
+    } else { throw SttFailure(description: "no package: failed state expected, got \(model.labelsState)") }
+    // An older CLI omits the field: unknown, so the flow goes on.
+    try check(SttCommands.parseDiarizerStatus(Data(#"{"schema":1,"repo_id":"x","cached":true}"#.utf8))
+                == DiarizerStatus(cached: true, extraInstalled: nil), "missing field reads as unknown")
+    try check(SttCommands.parseDiarizerStatus(Data(#"{"schema":1,"repo_id":"x","cached":true,"extra_installed":true}"#.utf8))
+                == DiarizerStatus(cached: true, extraInstalled: true), "field is read")
+    runner.script = { _ in cachedTrue }
+
     // Already cached -> no download.
     let before = runner.calls.count
     runner.script = { _ in cachedTrue }
