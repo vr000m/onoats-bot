@@ -441,7 +441,7 @@ Not a `/conduct` phase. Runs after the Phase 3 PR is merged, on a new branch `do
 
 - [x] Phase 1: `native/release_upload.sh`, `native/release-requirement.txt`, fallback docs and tests, with the first-Mac rehearsal (merge to `main` before the 1.9.0 release commit)
 - [ ] Feasibility spike (by hand, throwaway branch, after Phase 1 merges): dependency set, relocation, nested helper, Gatekeeper, Whisper cache, numbers
-- [ ] The diarization plan merged (`feature/diarization-all-stt`; tick this and the next one on the branch that folds in the choices)
+- [x] The diarization plan merged (`feature/diarization-all-stt`; tick this and the next one on the branch that folds in the choices)
 - [ ] The choices of 2026-12-24 folded into the contract, then `/review-plan`
 - [ ] Settings step: WebSocket model, Deepgram key, language and speaker labels in Settings (by hand, `feat/stt-settings`)
 - [ ] Phase 2: optional PortAudio extra, `onoats --version` and `onoats model status|download`
