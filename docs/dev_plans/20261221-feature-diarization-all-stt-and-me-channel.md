@@ -320,6 +320,15 @@ Context lifecycle:
 - 2026-12-23 Whisper with the real models in a fresh venv (Python 3.13, `uv sync --locked --extra macos --extra diarization`, which also installs the test tools): both cases of `tests/test_diarization_integration.py` passed on the synthetic two-voice audio.
 - Open after Phase 4: record one `workflow_dispatch` run of `pipecat-drift.yml`, which needs the branch on GitHub and is the first run of the new check on Linux.
   - 2026-12-24 The new check has run on Linux: run 51687070642 on commit `ba7fc70`, with pipecat 1.19.0. The check of each stamped class passed, and so did the full suite (15,189 passed, 80 skipped). PR #73 started the run, not `workflow_dispatch`; both start the same job.
+- 2026-12-24 First real recordings, made by the owner in the installed app (1.8.0) with this branch's recorder (`69ef910`), 35 to 50 s each. Checked from the run logs and by counts, without reading the text.
+
+  | Service | `them` lines, all labelled | Speakers found | Stop |
+  |---|---|---|---|
+  | Whisper MLX | 4 of 4 | 2 | no speech open; done in 0.1 s |
+  | Deepgram | 6 of 6 | 1 | no speech open; done in 0.2 s |
+  | websocket (cohere-transcribe-2.0) | 12 of 12 | 1 | 0.2 s into new speech: that line and the one before it were transcribed and labelled; done in 0.2 s |
+
+  Every segment the VAD reported on the `them` side has its line. No error, no degrade, no warning in the status file, and no transcript text in the logs. These runs do not show that the speaker on each line is right, and they are too short to say anything about long calls.
 - Follow-up, not in this plan: branches for pipecat older than 1.19 (such as `pipecat_connects_to_deepgram`) can no longer be reached and could be removed.
 - 2026-12-23 Word-timestamp matrix. Read from the source, nothing was run. STT server at `d3e9ee5` (`stt_server/`), libraries as installed in its venv. **The protocol cannot carry word times for any backend:** a `TranscriptEvent` holds only `kind` and `text` (`backend.py:21-25`). So the answer today is no for all six; the table says what each backend has before it drops it.
 
