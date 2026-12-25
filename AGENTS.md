@@ -976,7 +976,9 @@ which would hand the abandoned task more turns — and the process hard-exits.
   is the one `posix_spawn` runner: its own session, only the descriptors named, a
   bounded 4 KB output tail, a registry (`SessionRegistry.shared`) so Quit ends each
   group (SIGTERM, then SIGKILL for the group) and waits until the registry is empty
-  before it exits. A leader that exits before `terminate()` is called is not
+  before it exits. Quit closes the `AdmissionGate` of `SttCommands` first: a Settings
+  command asked for afterwards is refused ("The app is quitting."), and one that
+  registered after Quit's snapshot ends itself. A leader that exits before `terminate()` is called is not
   group-killed; that residual is accepted.
 - **Native model helpers stay separated by responsibility.** `RecorderModel.swift`
   coordinates observable lifecycle/UI state; `RecorderSystemOps.swift` owns

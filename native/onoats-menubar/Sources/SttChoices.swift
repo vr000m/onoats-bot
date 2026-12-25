@@ -201,6 +201,7 @@ final class SttCommands {
     private let source: [String: String]
     private let background: BackgroundRunner
     private let hop: MainActorHop
+    private let admission: AdmissionGate
 
     init(
         runner: any SttCommandRunning = SessionCommandRunner(),
@@ -208,8 +209,10 @@ final class SttCommands {
         home: String = NSHomeDirectory(),
         environment: [String: String] = ProcessInfo.processInfo.environment,
         background: BackgroundRunner = .concurrent,
-        hop: MainActorHop = .mainQueue
+        hop: MainActorHop = .mainQueue,
+        admission: AdmissionGate = AdmissionGate()
     ) {
+        self.admission = admission
         self.runner = runner
         self.cliPath = cliPath
         self.home = home
@@ -250,12 +253,21 @@ final class SttCommands {
         let spec = spec(arguments, input: input)
         let runner = runner
         let hop = hop
+        let admission = admission
         background.submit {
+            // Quit closes the gate before it signals the registry. A command that
+            // would start after that is refused, and one that registered after the
+            // signal was sent is ended here, since Quit's snapshot missed it.
+            if admission.isClosed {
+                hop.submit { completion(.failure(SttAppQuitting())) }
+                return
+            }
             let command: any SttRunningCommand
             do { command = try runner.start(spec) } catch {
                 hop.submit { completion(.failure(error)) }
                 return
             }
+            if admission.isClosed { command.cancel() }
             onStart?(command)
             var timer: DispatchWorkItem?
             let limit = TimeoutFlag()
@@ -343,7 +355,10 @@ final class SttCommands {
         return .failed(oneLine(r, secret: secret) ?? "The command failed (exit \(r.status)).")
     }
 
-    static func spawnFailure(_ error: Error) -> String { "Could not run onoats: \(error)" }
+    static func spawnFailure(_ error: Error) -> String {
+        if error is SttAppQuitting { return "The app is quitting." }
+        return "Could not run onoats: \(error)"
+    }
 
     /// The first printable line of the command's output with `secret` removed and
     /// control characters dropped, or nil. Anything the CLI prints is data.
@@ -484,6 +499,29 @@ final class CommandSink: SttCommitSink {
             }
         }
         return SttCommitHandle { flag.cancel() }
+    }
+}
+
+/// Thrown instead of starting a command once Quit has begun.
+struct SttAppQuitting: Error, CustomStringConvertible {
+    var description: String { "the app is quitting" }
+}
+
+/// Closed by Quit. Read on a background queue, so it is its own lock.
+final class AdmissionGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var closed = false
+
+    var isClosed: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return closed
+    }
+
+    func close() {
+        lock.lock()
+        closed = true
+        lock.unlock()
     }
 }
 

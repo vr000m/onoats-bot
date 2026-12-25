@@ -573,6 +573,18 @@ private func testQuitWaitsForSettingsCommands(_ root: URL) throws {
     for action in ops.pollActions { action() }
     try require(ops.applicationTerminations >= 1, "Quit completed once the registry was empty")
 
+    // After Quit has begun a Settings command is refused, not started.
+    do {
+        var outcome: String?
+        let spawned = model.sttCommands.run(["diarizer", "status", "--json"], timeout: 5) { result in
+            if case .failure(let error) = result { outcome = SttCommands.spawnFailure(error) }
+        }
+        _ = spawned
+        for _ in 0..<50 where outcome == nil { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
+        try require(outcome == "The app is quitting.", "a command after Quit is refused (\(outcome ?? "nil"))")
+        try require(SessionRegistry.shared.isEmpty, "a refused command started nothing")
+    }
+
     // A runner that never runs the work: Quit must not exit while a command lives.
     let heldSuite = "onoats.harness.quit.settings-command-held"
     defer { cleanupSuite(heldSuite) }

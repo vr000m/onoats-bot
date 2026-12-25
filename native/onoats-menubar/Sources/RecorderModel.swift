@@ -943,7 +943,10 @@ final class RecorderModel: ObservableObject {
         quitRequestedAt = ops.now()
         retirePendingStart()
         // Helper commands (the Deepgram key, the diarizer download) are ended by
-        // group, off the main actor; Quit waits until the registry is empty.
+        // group, off the main actor; Quit waits until the registry is empty. The
+        // gate closes first, so a command asked for after this is refused and one
+        // that registers after the snapshot below is ended by its own runner.
+        sttAdmission.close()
         if !SessionRegistry.shared.isEmpty {
             ops.backgroundRunner.submit { SessionRegistry.shared.terminateAll(grace: 2) }
         }
@@ -1396,9 +1399,10 @@ final class RecorderModel: ObservableObject {
     /// Settings' speech-to-text choices: each pick is written through `ConfigStore`
     /// at once, and the Deepgram key and the diarizer download run `onoats`
     /// subcommands (the key on standard input only).
+    private let sttAdmission = AdmissionGate()
     private(set) lazy var sttCommands = SttCommands(
         runner: sttCommandRunner, cliPath: { [unowned self] in self.cliPath },
-        background: ops.backgroundRunner, hop: ops.mainActorHop)
+        background: ops.backgroundRunner, hop: ops.mainActorHop, admission: sttAdmission)
 
     private(set) lazy var sttChoices: SttChoicesModel = {
         let choices = SttChoicesModel(
