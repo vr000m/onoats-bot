@@ -26,7 +26,7 @@ cleanup_on_exit() {
 
 trap cleanup_on_exit EXIT
 cleanup_harness_defaults
-for source in AudioDevices.swift ConfigStore.swift LaunchState.swift LoginItemManager.swift MenuBarStatus.swift PanelChrome.swift RecorderModel.swift RecorderRecords.swift RecorderSystemOps.swift SettingsPanelView.swift UiTelemetry.swift; do
+for source in AudioDevices.swift ConfigStore.swift LaunchState.swift LoginItemManager.swift MenuBarStatus.swift PanelChrome.swift RecorderModel.swift RecorderRecords.swift RecorderSystemOps.swift SessionProcess.swift SettingsPanelView.swift SttChoices.swift SttChoicesModel.swift SttChoicesView.swift SttLanguages.swift ToolbarModels.swift UiTelemetry.swift; do
   cp "$ROOT/native/onoats-menubar/Sources/$source" "$BUILD_DIR/Sources/$source"
 done
 
@@ -40,11 +40,18 @@ swiftc -parse-as-library \
   "$BUILD_DIR/Sources/MenuBarStatus.swift" \
   "$BUILD_DIR/Sources/PanelChrome.swift" \
   "$BUILD_DIR/Sources/SettingsPanelView.swift" \
+  "$BUILD_DIR/Sources/SessionProcess.swift" \
+  "$BUILD_DIR/Sources/SttChoices.swift" \
+  "$BUILD_DIR/Sources/SttChoicesModel.swift" \
+  "$BUILD_DIR/Sources/SttChoicesView.swift" \
+  "$BUILD_DIR/Sources/SttLanguages.swift" \
+  "$BUILD_DIR/Sources/ToolbarModels.swift" \
   "$BUILD_DIR/Sources/UiTelemetry.swift" \
   "$BUILD_DIR/Sources/RecorderSystemOps.swift" \
   "$BUILD_DIR/Sources/RecorderRecords.swift" \
   "$BUILD_DIR/Sources/RecorderModel.swift" \
   "$ROOT/native/onoats-menubar/Tests/RecorderModelHarness.swift" \
+  "$ROOT/native/onoats-menubar/Tests/SttChoicesHarness.swift" \
   -o "$BUILD_DIR/recorder-model-harness"
 
 CFFIXED_USER_HOME="$BUILD_DIR/home" HOME="$BUILD_DIR/home" \

@@ -12,16 +12,12 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import re
-import urllib.request
-from urllib.parse import urlsplit
 
 import aiohttp
 from loguru import logger
 from pipecat.frames.frames import CancelFrame, EndFrame, ErrorFrame
 from pipecat.services.deepgram.stt import DeepgramSegmentedSTTService
 from pipecat.utils.errors import ErrorCategory, classify_http_exception
-from yarl import URL
 
 from onoats.stt.connection_events import (
     SttConnectionEvent,
@@ -30,6 +26,7 @@ from onoats.stt.connection_events import (
 )
 from onoats.stt.decode_reports import ReportsDecodes
 from onoats.stt.deepgram_models import UnsupportedPipecatError
+from onoats.stt.deepgram_proxy import API_URL, env_proxy
 from onoats.stt.segment_spans import SegmentSpanMixin
 
 # An override of this private method holds the time limits and keeps the proxy
@@ -44,73 +41,10 @@ if not (
         "DeepgramSegmentedSTTService._transcribe, so onoats cannot limit them"
     )
 
-API_URL = "https://api.deepgram.com"
-
 # The time limit for one segment's request, pipecat's one re-send included. A
 # 6-minute segment (11.5 MB) fits on an uplink of about 1 Mbit/s.
 REQUEST_TIMEOUT_BASE_SEC = 10.0
 REQUEST_TIMEOUT_PER_AUDIO_SEC = 0.25
-
-
-class _OnlySocksProxy(ConnectionError):
-    """No proxy but a SOCKS one is set, so the request must not be sent."""
-
-
-class _InvalidProxy(ConnectionError):
-    """The proxy that is set has no usable address, so the request must not be sent."""
-
-
-def _env_proxy(url: str) -> str | None:
-    """The proxy the environment, or macOS, sets for ``url``, or None.
-
-    The order is that of the live stream's lookup (``websockets``' ``get_proxy``),
-    with two differences. aiohttp cannot use a SOCKS proxy, so an HTTP one goes
-    before it. ``all_proxy`` comes last, because these requests must never bypass a
-    proxy that is set for them. ``http_proxy`` is not: it is for ``http://`` addresses.
-
-    The one rule for a usable proxy, for the check before recording and for every
-    request: ``http://`` or ``https://`` with a host name. aiohttp has no such rule.
-    It takes ``http://`` for no proxy, and sends the password unencrypted to a proxy
-    whose scheme it does not know. Raises :class:`_InvalidProxy` if the first proxy
-    that is not SOCKS breaks the rule, without a look at the next one, and
-    :class:`_OnlySocksProxy` if only SOCKS is set.
-    """
-    parts = urlsplit(url)
-    port = parts.port or (443 if parts.scheme == "https" else 80)
-    # Both forms: an entry in no_proxy can name a port, and the exceptions set in
-    # macOS are compared with the whole string.
-    hosts = (f"{parts.hostname}", f"{parts.hostname}:{port}")
-    if any(urllib.request.proxy_bypass(host) for host in hosts):
-        return None
-    proxies = urllib.request.getproxies()
-    socks = False
-    for key in ("wss", "socks", parts.scheme, "all"):
-        if key not in proxies:
-            continue
-        proxy = proxies[key]
-        # macOS gives its SOCKS proxy as an http:// address.
-        if key == "socks" or re.match(r"socks\w*://", proxy, re.I):
-            socks = True
-            continue
-        try:
-            # aiohttp's parser: urlsplit reads some addresses differently.
-            parsed = URL(proxy)
-            usable = parsed.scheme in ("http", "https") and bool(parsed.host)
-        except ValueError:
-            usable = False
-        if usable:
-            return proxy
-        # Not in the except: yarl's error can quote a part of the password.
-        raise _InvalidProxy(
-            "the audio was not sent, because the proxy that is set is not an http:// "
-            "or https:// address with a host name"
-        )
-    if socks:
-        raise _OnlySocksProxy(
-            "the audio was not sent, because the only proxy set is a SOCKS proxy, "
-            "which diarization with Deepgram does not support"
-        )
-    return None
 
 
 def _proxy_failure(exc: Exception) -> str | None:
@@ -182,7 +116,7 @@ class _EnvProxySession:
     def request(self, method: str, url: str, **kwargs):
         self.proxied = False
         # Looked up each time: the network can change during a recording.
-        proxy = _env_proxy(url)
+        proxy = env_proxy(url)
         self.proxied = proxy is not None
         # A 307 or 308 would send the audio on to whatever host it names.
         kwargs.update(proxy=proxy, allow_redirects=False)

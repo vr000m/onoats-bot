@@ -35,7 +35,9 @@ import io
 import os
 import re
 import sys
+import tempfile
 import tomllib
+from collections.abc import Iterable
 from pathlib import Path
 
 from onoats.config import (
@@ -569,8 +571,19 @@ def _env_quote(value: str) -> str:
     return f'"{escaped}"'
 
 
-def _write_secrets_env(path: Path, secrets: dict, *, merge_existing: bool) -> None:
-    """Write ``secrets.env`` with mode 0600. Merges with existing values."""
+def _write_secrets_env(
+    path: Path,
+    secrets: dict,
+    *,
+    merge_existing: bool,
+    remove: Iterable[str] = (),
+) -> None:
+    """Write ``secrets.env`` with mode 0600. Merges with existing values.
+
+    ``remove`` names entries to drop after the merge, so this stays the only
+    writer of the file (``onoats deepgram-key remove`` calls it). Every other
+    entry survives. A name in both ``secrets`` and ``remove`` is removed.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     merged: dict[str, str] = {}
     if merge_existing and path.exists():
@@ -591,6 +604,8 @@ def _write_secrets_env(path: Path, secrets: dict, *, merge_existing: bool) -> No
             }
         )
     merged.update({k: v for k, v in secrets.items() if v})
+    for name in remove:
+        merged.pop(name, None)
     # The file is always (re)created below with 0600 perms, even when empty,
     # so the path exists with correct perms for later edits.
     writable = {k: v for k, v in merged.items() if _ENV_KEY_RE.match(k)}
@@ -600,13 +615,39 @@ def _write_secrets_env(path: Path, secrets: dict, *, merge_existing: bool) -> No
     ]
     body = "\n".join(lines).rstrip() + "\n"
     _assert_secrets_round_trip(body, writable)
-    # Create with restrictive perms from the start (avoid a readable window).
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    _replace_secrets_file(path, body.encode("utf-8"))
+
+
+def _replace_secrets_file(path: Path, data: bytes) -> None:
+    """Replace ``path`` with ``data`` (mode 0600) so a kill never leaves it empty.
+
+    The bytes go to a ``0600`` temp file beside the file, are synced, and are moved
+    into place with ``os.replace``: a reader and a killed writer see the whole old
+    file or the whole new one. A symlinked ``secrets.env`` (a dotfile manager) is
+    written through to its target, as ``ConfigStore`` does for ``config.toml``;
+    replacing the link itself would detach it.
+    """
+    target = Path(os.path.realpath(path))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent)
+    )
     try:
-        os.write(fd, body.encode("utf-8"))
-    finally:
-        os.close(fd)
-    os.chmod(path, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view) :]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_name, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def _assert_secrets_round_trip(body: str, expected: dict[str, str]) -> None:

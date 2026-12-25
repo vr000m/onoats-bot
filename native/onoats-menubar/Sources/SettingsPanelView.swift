@@ -90,16 +90,7 @@ struct SettingsPanelView: View {
             }
 
             GroupBox("Speech to text") {
-                panelRow("Configured service") {
-                    Picker("Configured service", selection: sttSelection) {
-                        ForEach(RecorderModel.sttServices, id: \.self) { service in
-                            Text(service == "websocket" ? "WebSocket" : service.capitalized).tag(service)
-                        }
-                    }
-                    .pickerStyle(.menu)
-                    .labelsHidden()
-                    .focused($focus, equals: .stt)
-                }
+                SttChoicesView(choices: model.sttChoices, cliAvailable: model.cliAvailable)
                 appliesNextStart
                 Divider()
                 Button("Open config.toml", systemImage: "arrow.up.right") { model.openConfig() }
@@ -282,8 +273,12 @@ struct SettingsPanelView: View {
             .fixedSize(horizontal: false, vertical: true)
     }
 
-    private var appliesNextStart: some View {
-        caption("Changes apply on next Start")
+    /// Shown only while a recorder is up: with none, a change already holds for
+    /// the next Start and the line would read as a pending change.
+    @ViewBuilder private var appliesNextStart: some View {
+        if model.state.showsRecorder {
+            caption("Changes apply on next Start")
+        }
     }
 
     private func backAction() {
@@ -308,10 +303,6 @@ struct SettingsPanelView: View {
                     model.setMicDevice(device)
                 }
             })
-    }
-
-    private var sttSelection: Binding<String> {
-        Binding(get: { model.sttService }, set: { model.setSTTService($0) })
     }
 }
 

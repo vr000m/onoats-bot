@@ -947,6 +947,42 @@ which would hand the abandoned task more turns — and the process hard-exits.
   `testLifecycleTimerPollsOffTheMainActor` and
   `testBackgroundResultInvalidationStateSpace`. `refreshTelemetry()` (4 Hz)
   still reads on the main actor.
+- **Settings' speech-to-text choices go through one commit sink.** `SttChoicesModel`
+  sends each typed choice (service, WebSocket model, language, speaker labels, the
+  Deepgram key) to an `SttCommitSink`: `WriteNowSink` (writes `config.toml` through
+  `ConfigStore` at once), `CommandSink` (the Deepgram key and the diarizer download
+  run `onoats` subcommands; every other choice goes to the writer) or `HoldSink`
+  (first run keeps it in memory). Each view shows saving, saved, held, failed (reason),
+  or "saved but not checked". A toolbar pick writes `[stt].ws_host` and `[stt].ws_port`
+  only, in one `ConfigStore.writeValues` commit, so a failure leaves neither; the app shows a note for `ws_socket`, `ws_uri`, `STT_WS_*` and `launchd_label`
+  and edits none of them. `SttLanguages.swift` holds the Deepgram and Whisper language
+  tables, pinned to `deepgram_models.DEEPGRAM_LANGUAGES` and
+  `runtime._WHISPER_LANGUAGES` by `tests/test_native_contract_parity.py`, and the
+  model-ownership rule (`modelOwner`, `fileModel`: `stt_model_owner` and `file_stt_model`
+  in Swift, run over shared vectors by the same test), so a shared `[stt].model` that
+  names another service's model does not choose the language menu.
+  `SttChoicesModel.refresh()` never reads `config.toml` back over a kind of choice the
+  hold sink keeps (`heldKinds`), because first run has no file yet. A command that the
+  time limit stopped has `timedOut` set by `SttCommands.run`, and `onoats` output is read
+  by its last line, since standard output and error share one pipe.
+- **The Deepgram key crosses to `onoats deepgram-key` on standard input only.** Never
+  an argument, an environment value, a log, a status file, the app's defaults or the
+  run log. `SecretText` prints as `<secret>`, the field is cleared the moment the
+  key is handed over, anything the command prints is scrubbed of the key, and the
+  command's environment is `HOME`, `XDG_CONFIG_HOME` (so it finds the same
+  `secrets.env` the app edits), a fixed `PATH`, `LANG` and the proxy names the check
+  honours. `init._write_secrets_env` is the one writer of `secrets.env` (mode 0600),
+  for `onoats init` and for `deepgram-key set` and `remove`. Exit codes: 0 saved, 3
+  Deepgram refused the key, 4 it could not be checked (the app then offers `set
+  --skip-check`), 2 the installed CLI lacks the command.
+- **Every helper process of the app is a `SessionProcess` child.** `SessionProcess.swift`
+  is the one `posix_spawn` runner: its own session, only the descriptors named, a
+  bounded 4 KB output tail, a registry (`SessionRegistry.shared`) so Quit ends each
+  group (SIGTERM, then SIGKILL for the group) and waits until the registry is empty
+  before it exits. Quit closes the `AdmissionGate` of `SttCommands` first: a Settings
+  command asked for afterwards is refused ("The app is quitting."), and one that
+  registered after Quit's snapshot ends itself. A leader that exits before `terminate()` is called is not
+  group-killed; that residual is accepted.
 - **Native model helpers stay separated by responsibility.** `RecorderModel.swift`
   coordinates observable lifecycle/UI state; `RecorderSystemOps.swift` owns
   process, filesystem, clock, and polling effects; `RecorderRecords.swift` owns
@@ -1270,7 +1306,7 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   `getproxies` returns, so neither stream sees it and the audio goes direct. The same
   holds for a proxy that is set only for `http://` addresses (`http_proxy`, or "Web
   proxy (HTTP)" in macOS), because Deepgram's are `https://`.
-  `_env_proxy` is the one lookup, for the requests and for the refusal in `runtime._preflight_diarization`:
+  `deepgram_proxy.env_proxy` is the one lookup, for the requests and for the refusal in `runtime._preflight_diarization`:
   the order of `websockets`' `get_proxy` (wss, socks, https), then `all_proxy`, which
   the live stream does not read. An HTTP proxy goes before a SOCKS one, which aiohttp
   cannot use. With only SOCKS left, Start is refused, and during a recording the
@@ -1279,7 +1315,7 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   `http://` or `https://` with a host name, as yarl (aiohttp's own parser) reads it.
   Any other value is refused the same way, with fixed text that never holds the value,
   and the next proxy is not
-  tried; the live stream does not try it either. The rule is only in `_env_proxy`; do
+  tried; the live stream does not try it either. The rule is only in `deepgram_proxy.env_proxy`; do
   not add a second check beside it. aiohttp has none: it takes `http://` for no proxy
   and goes direct, and it sends the password unencrypted to a proxy with a scheme it
   does not know, such as `htttps://`. onoats allows `websockets` versions that keep `get_proxy` elsewhere or lack
@@ -1363,7 +1399,7 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   `_acquire_instance_lock` in `onoats bot` (supervisor and `run_onoats_dual`),
   only when the flag is on. It checks pipecat's segment order, imports the chosen
   service's class (`_stt_service_class`) and checks that class, for Deepgram also
-  that the proxy can be used (`_env_proxy`), then does
+  that the proxy can be used (`deepgram_proxy.env_proxy`), then does
   `find_spec` for the extra plus a local HF-cache probe
   (`diarization_model.weights_cached`). It never imports `mlx_audio`, loads a
   model or uses the network. The Whisper import runs through
@@ -1374,6 +1410,17 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   `DiarizationPreflightError` (rc=1) before any capture side effect. It runs once per
   Start: `run_onoats_dual` skips it when the supervisor passed its config. `bot-single` has no `them` arm, so it ignores the flag with one
   WARNING rather than failing.
+
+- **The app turns speaker labels on only after the model is on disk.** Settings runs
+  `onoats diarizer status --json` (one line, `{"schema":1,"repo_id":...,"cached":bool,"extra_installed":bool}`),
+  and refuses, writing nothing, when `extra_installed` is false (an older CLI omits it,
+  which reads as unknown); then `onoats diarizer download` if it is not cached (Cancel ends its process group),
+  then the status again, and writes `[stt].diarization = "true"` only when that reads
+  cached. A failed or cancelled download writes nothing. The app reads `1,true,yes,on`
+  as true, the words `config.parse_diarization_value` takes. The diarizer commands are
+  `onoats.diarizer_cmd`; `diarization_model.download()` is the one download, and
+  `DOWNLOAD_HINT` names the command. Pinned by `tests/test_diarizer_model_command.py`,
+  `tests/test_native_contract_parity.py` and the Swift `SttChoicesHarness`.
 
 **Pipecat drift is watched by `.github/workflows/pipecat-drift.yml`.** CI and
 `uv.lock` pin one pipecat, but users float to the newest release in range, and
@@ -1482,6 +1529,12 @@ its scope; this list is a pointer, not the contract itself.
   `pipecat_connects_to_deepgram()`, the one test for pipecat 1.19, shared by `runtime`
   and `deepgram_service`, and `UnsupportedPipecatError`, which `deepgram_stamped` raises
   and `runtime` shows.
+- `src/onoats/stt/deepgram_proxy.py` — `env_proxy`, `InvalidProxy`, `OnlySocksProxy` and
+  `API_URL`: the one rule for which proxy a request to Deepgram goes through, shared by
+  `deepgram_stamped` (every diarized request), `runtime._preflight_diarization` (the
+  refusal at Start) and `onoats deepgram-key` (the key check). Stdlib and `yarl` only, no
+  pipecat and no aiohttp, so the key command never imports either. Do not add a second
+  proxy check beside it. Pinned by `tests/test_deepgram_proxy.py`.
 - `src/onoats/stt/connection_events.py` — `SttConnectionState`,
   `SttConnectionReason` and `SttConnectionEvent`, the connection health that
   `websocket_stt_service`, `deepgram_service` and `decode_reports` (Whisper and
@@ -1683,12 +1736,6 @@ should NOT re-flag go here, one per line:
   its docstring states the runtime does the mapping, and `_create_stt_service`
   is the single consumer. Moving it would change the property's type contract
   (`str | None`) for no caller. (2026-06-12)
-- **[Architecture] won't-fix**: `[stt].language` has no Swift menu-bar picker
-  or parity-test entry — intentional: the key is CLI/file-managed (like
-  `ws_socket`); the menu bar exposes config.toml via its open-config dropdown,
-  which is the supported edit path, and `ConfigStore` round-trips arbitrary
-  keys without code changes. A GUI picker would be a separate feature.
-  (2026-06-12)
 - **[Logic] won't-fix**: a continuation flush (SIGUSR1 / Ctrl+T) does not drain
   `DiarizationLabeler`'s held frames (<= `HOLD_SEC`), so a parked `them` line can
   land in the next session file. In-flight STT transcripts already cross a

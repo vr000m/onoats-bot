@@ -90,7 +90,7 @@ def test_production_loader_fails_loud_when_weights_not_cached(monkeypatch):
     monkeypatch.setattr(
         "huggingface_hub.try_to_load_from_cache", lambda repo_id, filename: None
     )
-    with pytest.raises(RuntimeError, match="hf download"):
+    with pytest.raises(RuntimeError, match="onoats diarizer download"):
         diarization_feeder.load_mlx_diarizer()
 
 

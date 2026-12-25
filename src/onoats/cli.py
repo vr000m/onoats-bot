@@ -1826,6 +1826,20 @@ def _cmd_status(rest: list[str]) -> int:
     return 0
 
 
+def _cmd_deepgram_key(argv: list[str]) -> int:
+    # Lazy: imports neither pipecat nor onoats.runtime (tests/test_onoats_imports.py).
+    from onoats import deepgram_key
+
+    return deepgram_key.main(argv)
+
+
+def _cmd_diarizer(argv: list[str]) -> int:
+    # Lazy: the status path imports no mlx and no onoats.runtime.
+    from onoats import diarizer_cmd
+
+    return diarizer_cmd.main(argv)
+
+
 _HANDLERS = {
     "init": _cmd_init,
     "bot": _cmd_bot,
@@ -1835,6 +1849,8 @@ _HANDLERS = {
     "convert": _cmd_convert,
     "devices": _cmd_devices,
     "status": _cmd_status,
+    "deepgram-key": _cmd_deepgram_key,
+    "diarizer": _cmd_diarizer,
 }
 
 
@@ -1860,6 +1876,13 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("convert", help="Render pending/*.jsonl into markdown transcripts.")
     sub.add_parser("devices", help="List audio input/output devices.")
     sub.add_parser("status", help="Report recorder pid / running state + data dir.")
+    sub.add_parser(
+        "deepgram-key",
+        help="Save, check or remove the Deepgram API key (read from standard input).",
+    )
+    sub.add_parser(
+        "diarizer", help="Check or download the speaker-labels (diarization) model."
+    )
     return parser
 
 

@@ -1,0 +1,178 @@
+"""``onoats diarizer status [--json] | download``, against a stubbed hub.
+
+``status`` is a non-downloading probe; ``download`` fails with one redacted line; a
+cancelled or failed download reads as not cached, because the app writes
+``[stt].diarization = true`` only after ``status`` says cached.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+
+import pytest
+
+from onoats import cli, diarizer_cmd
+from onoats.stt import diarization_model as dm
+
+ALL = {name: f"/cache/snap/{name}" for name in dm.WEIGHT_FILES}
+
+
+def _cache(monkeypatch, cached: dict[str, str]) -> None:
+    monkeypatch.setattr(
+        "huggingface_hub.try_to_load_from_cache",
+        lambda repo_id, filename: cached.get(filename),
+    )
+
+
+def _status(capsys, *flags) -> tuple[int, str]:
+    rc = diarizer_cmd.main(["status", *flags])
+    return rc, capsys.readouterr().out.strip()
+
+
+def test_status_json_is_one_line_with_the_documented_shape(monkeypatch, capsys):
+    _cache(monkeypatch, ALL)
+    rc, out = _status(capsys, "--json")
+    assert rc == 0 and "\n" not in out
+    assert json.loads(out) == {
+        "schema": 1,
+        "repo_id": dm.REPO_ID,
+        "cached": True,
+        "extra_installed": dm.extra_installed(),
+    }
+
+
+@pytest.mark.parametrize("present", [True, False])
+def test_status_json_says_whether_the_diarization_extra_is_installed(
+    monkeypatch, capsys, present
+):
+    import importlib.util
+
+    _cache(monkeypatch, ALL)
+    monkeypatch.setattr(
+        importlib.util, "find_spec", lambda name: object() if present else None
+    )
+    rc, out = _status(capsys, "--json")
+    assert rc == 0 and json.loads(out)["extra_installed"] is present
+
+
+@pytest.mark.parametrize(
+    "cached",
+    [
+        {},
+        {"config.json": "/c/snap/config.json"},
+        {"model.safetensors": "/c/snap/model.safetensors"},
+    ],
+    ids=["missing", "config-only", "weights-only"],
+)
+def test_status_reads_a_missing_or_partial_cache_as_not_cached_with_exit_0(
+    monkeypatch, capsys, cached
+):
+    _cache(monkeypatch, cached)
+    rc, out = _status(capsys, "--json")
+    assert rc == 0 and json.loads(out)["cached"] is False
+    rc, out = _status(capsys)
+    assert rc == 0 and out == "not cached"
+
+
+def test_status_never_downloads(monkeypatch, capsys):
+    _cache(monkeypatch, {})
+    monkeypatch.setattr(
+        "huggingface_hub.snapshot_download",
+        lambda *a, **k: pytest.fail("status must not download"),
+    )
+    assert _status(capsys, "--json")[0] == 0
+
+
+def test_download_downloads_the_repo_and_reports_cached(monkeypatch, capsys):
+    state: dict[str, str] = {}
+    _cache_state = state
+    monkeypatch.setattr(
+        "huggingface_hub.try_to_load_from_cache",
+        lambda repo_id, filename: _cache_state.get(filename),
+    )
+    asked: list[str] = []
+
+    def fake_download(repo_id, *a, **k):
+        asked.append(repo_id)
+        state.update(ALL)
+
+    monkeypatch.setattr("huggingface_hub.snapshot_download", fake_download)
+    assert diarizer_cmd.main(["download"]) == 0
+    assert asked == [dm.REPO_ID]
+    assert capsys.readouterr().out.strip() == "cached"
+
+
+def test_a_failed_download_is_one_redacted_line_and_not_cached(monkeypatch, capsys):
+    _cache(monkeypatch, {})
+
+    def boom(*a, **k):
+        raise OSError(
+            "401 for https://user:hf-password-sentinel@hf.co/api/models/x?"
+            "token=hf-token-sentinel\nsecond line"
+        )
+
+    monkeypatch.setattr("huggingface_hub.snapshot_download", boom)
+    assert diarizer_cmd.main(["download"]) == 1
+    err = capsys.readouterr().err
+    assert len(err.strip().splitlines()) == 1
+    assert "hf-password-sentinel" not in err and "hf-token-sentinel" not in err
+    assert "OSError" in err
+    # The cache is still a miss, so the app writes nothing.
+    assert dm.weights_cached() is False
+
+
+def test_a_download_that_leaves_the_model_partial_fails(monkeypatch, capsys):
+    _cache(monkeypatch, {"config.json": "/c/snap/config.json"})
+    monkeypatch.setattr("huggingface_hub.snapshot_download", lambda *a, **k: None)
+    assert diarizer_cmd.main(["download"]) == 1
+    assert "not complete" in capsys.readouterr().err
+
+
+def test_a_cancelled_download_leaves_no_complete_file(monkeypatch):
+    """A KeyboardInterrupt (the app's Cancel) is not caught, and the cache stays a miss."""
+    _cache(monkeypatch, {})
+
+    def interrupted(*a, **k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("huggingface_hub.snapshot_download", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        diarizer_cmd.main(["download"])
+    assert dm.weights_cached() is False
+
+
+def test_the_download_hint_names_the_command_and_the_loader_uses_it(monkeypatch):
+    assert dm.DOWNLOAD_HINT == "onoats diarizer download"
+    _cache(monkeypatch, {})
+    with pytest.raises(RuntimeError, match="onoats diarizer download"):
+        dm.cached_snapshot_dir()
+
+
+def test_the_command_is_wired_into_the_cli(monkeypatch, capsys):
+    _cache(monkeypatch, ALL)
+    assert cli.main(["diarizer", "status", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["cached"] is True
+
+
+def test_an_unknown_action_is_a_usage_error_not_a_crash():
+    with pytest.raises(SystemExit) as exc:
+        diarizer_cmd.main(["frobnicate"])
+    assert exc.value.code == 2
+
+
+def test_the_status_path_imports_no_mlx_pipecat_or_runtime():
+    code = (
+        "import sys, onoats.cli;"
+        "from onoats import diarizer_cmd;"
+        "diarizer_cmd.main(['status', '--json']);"
+        "bad = [m for m in sys.modules if m.split('.')[0] in "
+        "('mlx', 'mlx_audio', 'mlx_whisper', 'pipecat', 'aiohttp')]; "
+        "assert not bad, bad; "
+        "assert 'onoats.runtime' not in sys.modules"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr

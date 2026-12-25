@@ -1054,7 +1054,6 @@ def test_settings_panel_preserves_every_existing_control_and_diagnostics():
     for label in (
         "Microphone",
         "System output",
-        "Configured service",
         "Open config.toml",
         "Data Directory",
         "transcript preview",
@@ -1075,10 +1074,18 @@ def test_settings_panel_preserves_every_existing_control_and_diagnostics():
     assert "model.openConfig" in settings
     assert "model.chooseDataDir" in settings
     assert "model.setTranscriptPreviewEnabled" in settings
-    assert "model.setSTTService" in settings
+    # The service picker lives in the shared choices view, which Settings hosts.
+    assert "SttChoicesView(choices: model.sttChoices" in settings
+    choices_view = (
+        REPO / "native" / "onoats-menubar" / "Sources" / "SttChoicesView.swift"
+    ).read_text(encoding="utf-8")
+    assert "Configured service" in choices_view
+    assert "pickService" in choices_view
 
-    # Configuration shows the selected service only. Endpoint composition and
-    # resolution stay in config.toml/Python; the panel must not grow an editor.
+    # The panel edits `[stt].ws_host` and `[stt].ws_port` (through the choices
+    # sink) and shows a note for `ws_socket`, `ws_uri`, `STT_WS_*` and
+    # `launchd_label`; it never edits those, and the panel file itself names
+    # no endpoint key.
     forbidden = ("ws_socket", "ws_uri", "ws_host", "ws_port", "endpoint editor")
     assert not any(value in settings for value in forbidden)
 
@@ -1484,3 +1491,298 @@ def test_config_store_matches_the_shared_vectors(tmp_path: Path):
         if got != want
     ]
     assert mismatches == []
+
+
+# --- Settings: speech-to-text choices (SttLanguages / SttChoices) ---------------
+
+STT_LANGUAGES = REPO / "native" / "onoats-menubar" / "Sources" / "SttLanguages.swift"
+STT_CHOICES = REPO / "native" / "onoats-menubar" / "Sources" / "SttChoices.swift"
+STT_CHOICES_MODEL = (
+    REPO / "native" / "onoats-menubar" / "Sources" / "SttChoicesModel.swift"
+)
+
+
+def _swift_codes(block: str) -> list[str]:
+    return re.findall(r'"([^"]+)"', block)
+
+
+def test_swift_deepgram_language_table_matches_python():
+    from onoats.stt.deepgram_models import DEEPGRAM_LANGUAGES
+
+    text = STT_LANGUAGES.read_text(encoding="utf-8")
+    body = re.search(
+        r"static let deepgram: \[String: \[String\]\] = \[(.*?)\n    \]\n", text, re.S
+    )
+    assert body, "the Deepgram table was not found in SttLanguages.swift"
+    swift: dict[str, list[str]] = {}
+    for name, codes in re.findall(r'"([^"]+)":\s*\[([^\]]*)\]', body.group(1)):
+        swift[name] = _swift_codes(codes)
+    assert set(swift) == set(DEEPGRAM_LANGUAGES), (
+        f"model families differ: {sorted(set(swift) ^ set(DEEPGRAM_LANGUAGES))}"
+    )
+    for name, codes in DEEPGRAM_LANGUAGES.items():
+        assert set(swift[name]) == set(codes), f"{name}: language codes differ"
+        assert len(swift[name]) == len(set(swift[name])), f"{name}: duplicate code"
+
+
+def test_swift_whisper_language_table_and_cantonese_rule_match_python():
+    from onoats.runtime import _WHISPER_LANGUAGES, _WHISPER_WITHOUT_CANTONESE
+
+    text = STT_LANGUAGES.read_text(encoding="utf-8")
+    codes = _swift_codes(
+        _extract(r"static let whisperCodes: \[String\] = \[([^\]]*)\]", STT_LANGUAGES)
+    )
+    assert set(codes) == set(_WHISPER_LANGUAGES.values())
+    assert len(codes) == len(set(codes))
+    words = _swift_codes(
+        _extract(r"static let whisperWithoutCantonese = \[([^\]]*)\]", STT_LANGUAGES)
+    )
+    for word in words:
+        assert _WHISPER_WITHOUT_CANTONESE.search(word), word
+    for name in (
+        "tiny",
+        "base",
+        "small",
+        "medium",
+        "large-v1",
+        "large-v2",
+        "whisper-small-mlx",
+    ):
+        in_python = bool(_WHISPER_WITHOUT_CANTONESE.search(name))
+        in_swift = any(re.search(rf"\b{re.escape(w)}\b", name) for w in words)
+        assert in_python == in_swift, name
+    for name in ("large-v3", "large-v3-turbo", "distil-large-v3"):
+        assert not _WHISPER_WITHOUT_CANTONESE.search(name), name
+        assert not any(re.search(rf"\b{re.escape(w)}\b", name) for w in words), name
+    assert "yue" in text
+
+
+def test_swift_defaults_and_locale_aliases_match_python():
+    from onoats.runtime import _WHISPER_LANGUAGES
+    from onoats.config import DEEPGRAM_DEFAULT_MODEL
+    from onoats.stt.deepgram_models import DEEPGRAM_ANY_LANGUAGE
+
+    assert (
+        _extract(r'static let deepgramDefaultModel = "([^"]+)"', STT_LANGUAGES)
+        == DEEPGRAM_DEFAULT_MODEL
+    )
+    raw = _extract(
+        r"static let localeAliases: \[String: String\] = \[([^\]]*)\]", STT_LANGUAGES
+    )
+    aliases = dict(re.findall(r'"([^"]+)":\s*"([^"]+)"', raw))
+    assert aliases
+    for source, target in aliases.items():
+        # Every alias lands on a code at least one service takes.
+        assert target in DEEPGRAM_ANY_LANGUAGE or target in _WHISPER_LANGUAGES.values()
+        # And the source is not itself a code of the service that would take it.
+        assert source not in _WHISPER_LANGUAGES.values() or source == "nn"
+
+
+def test_swift_model_names_match_python():
+    """The published Whisper names and Deepgram families are the Python tables."""
+    from onoats.config import _WHISPER_MODEL_NAMES
+    from onoats.stt import deepgram_models
+
+    block = _extract(
+        r"static let whisperModelNames: Set<String> = \[((?:.|\n)*?)\n    \]",
+        STT_LANGUAGES,
+    )
+    assert set(_swift_codes(block)) == set(_WHISPER_MODEL_NAMES)
+    families = _swift_codes(
+        _extract(r"static let deepgramFamilies = \[([^\]]*)\]", STT_LANGUAGES)
+    )
+    assert tuple(families) == deepgram_models._FAMILIES
+
+
+_OWNER_NAMES = (
+    "tiny large-v3 turbo distil-large-v3.5 base BASE nova-3 nova-3-general nova-2-meeting "
+    "nova-3-medical nova-3-medical-general enhanced-general flux-general-en "
+    "flux-general-multi-v1.2 flux-general flux-general-ct2 nova-3-ct2 large-v3-customer "
+    "openai/whisper-large-v3 /models/x my-model mlx-community/whisper-tiny Nova-3 LARGE-V3"
+).split()
+
+_FILE_MODEL_CASES = [
+    {"service": s, "stt": stt}
+    for s in ("deepgram", "whisper")
+    for stt in (
+        {},
+        {"model": "nova-3"},
+        {"model": "large-v3"},
+        {"model": "base"},
+        {"model": "my-model"},
+        {"model": "openai/whisper-large-v3"},
+        {"model": "  nova-2  "},
+        {"model": 7},
+        {"model": "large-v3", "deepgram": {"model": "nova-3"}},
+        {"model": "nova-3", "whisper": {"model": "turbo"}},
+        {"deepgram": {"model": "nova-2"}, "whisper": {"model": ""}},
+        {"model": "nova-3", "whisper": {"model": "   "}},
+    )
+]
+
+
+def test_python_owner_and_file_model_cover_the_shared_vectors():
+    """The vectors are meaningful: some names have an owner, some do not."""
+    from onoats.config import stt_model_owner
+
+    owners = {stt_model_owner(n) for n in _OWNER_NAMES}
+    assert owners == {None, "whisper", "deepgram"}
+
+
+def test_swift_model_ownership_matches_python(tmp_path: Path):
+    """Run the app's `modelOwner` and `fileModel` over the same vectors as Python."""
+    if sys.platform != "darwin" or not shutil.which("swiftc"):
+        pytest.skip("model ownership harness requires macOS swiftc")
+    from onoats.config import file_stt_model, stt_model_owner
+
+    binary = tmp_path / "stt-model-owner"
+    harness = (
+        REPO / "native" / "onoats-menubar" / "Tests" / "SttModelOwnerHarness.swift"
+    )
+    compiled = subprocess.run(
+        [
+            "swiftc",
+            "-parse-as-library",
+            "-module-cache-path",
+            str(tmp_path / "module-cache"),
+            str(STT_LANGUAGES),
+            str(harness),
+            "-o",
+            str(binary),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert compiled.returncode == 0, compiled.stderr
+    cases = [{"name": n} for n in _OWNER_NAMES] + _FILE_MODEL_CASES
+    path = tmp_path / "cases.json"
+    path.write_text(json.dumps(cases), encoding="utf-8")
+    result = subprocess.run(
+        [str(binary), str(path)], capture_output=True, text=True, timeout=60
+    )
+    assert result.returncode == 0, result.stderr
+    swift = json.loads(result.stdout)
+    want = [stt_model_owner(n) for n in _OWNER_NAMES] + [
+        file_stt_model(c["stt"], c["service"]) for c in _FILE_MODEL_CASES
+    ]
+    mismatches = [
+        (c, s, w) for c, s, w in zip(cases, swift, want, strict=True) if s != w
+    ]
+    assert mismatches == []
+
+
+def test_swift_config_keys_match_the_python_readers():
+    swift = STT_CHOICES.read_text(encoding="utf-8")
+    for section, key in (
+        ("stt", "service"),
+        ("stt", "ws_host"),
+        ("stt", "ws_port"),
+        ("stt", "language"),
+        ("stt", "diarization"),
+    ):
+        assert f'ConfigEdit(section: "{section}", key: "{key}"' in swift, (
+            f"{section}.{key} not written"
+        )
+    from onoats.config import OnoatsConfig
+
+    source = (REPO / "src" / "onoats" / "config" / "__init__.py").read_text(
+        encoding="utf-8"
+    )
+    for key in ("ws_host", "ws_port", "language", "diarization", "service"):
+        assert f'"{key}"' in source, f"[stt].{key} is no longer read"
+    assert OnoatsConfig
+
+
+def test_swift_true_words_match_python_diarization_values():
+    from onoats.config import parse_diarization_value
+
+    raw = _extract(r"static let trueWords = \[([^\]]*)\]", STT_CHOICES_MODEL)
+    words = _swift_codes(raw)
+    for word in words:
+        assert parse_diarization_value(word) is True
+        assert parse_diarization_value(word.upper()) is True
+    for word in ("0", "false", "no", "off"):
+        assert word not in words
+        assert parse_diarization_value(word) is False
+    assert set(words) == {"1", "true", "yes", "on"}
+
+
+def test_swift_cli_commands_exist_in_the_python_parser():
+    from onoats.cli import _build_parser
+
+    parser = _build_parser()
+    swift = STT_CHOICES.read_text(encoding="utf-8")
+    # The top-level parser only names the commands; each subcommand parses its
+    # own argv. The commands' own parsers are tested in their test files, so
+    # here the names are checked against the registry and their help.
+    assert {"deepgram-key", "diarizer"} <= set(
+        parser._subparsers._group_actions[0].choices
+    )
+    from onoats import deepgram_key, diarizer_cmd
+
+    for module, argv in (
+        (deepgram_key, ["set"]),
+        (deepgram_key, ["set", "--skip-check"]),
+        (deepgram_key, ["status"]),
+        (deepgram_key, ["remove"]),
+        (diarizer_cmd, ["status", "--json"]),
+        (diarizer_cmd, ["download"]),
+    ):
+        build = getattr(module, "build_parser", None) or getattr(module, "_parser")
+        build().parse_args(argv)
+    for literal in (
+        '"deepgram-key", "set"',
+        '"--skip-check"',
+        '"deepgram-key", "remove"',
+        '["deepgram-key", "status"]',
+        '["diarizer", "status", "--json"]',
+        '["diarizer", "download"]',
+    ):
+        assert literal in swift, literal
+
+
+def test_swift_reads_every_key_of_the_diarizer_status_line(monkeypatch, capsys):
+    """The app parses `schema`, `cached` and `extra_installed` by name."""
+    import json
+
+    from onoats import diarizer_cmd
+
+    monkeypatch.setattr(
+        "huggingface_hub.try_to_load_from_cache", lambda repo_id, filename: None
+    )
+    diarizer_cmd.main(["status", "--json"])
+    line = json.loads(capsys.readouterr().out.strip())
+    swift = STT_CHOICES.read_text(encoding="utf-8")
+    for key in ("schema", "cached", "extra_installed"):
+        assert key in line, key
+        assert f'object["{key}"]' in swift, key
+
+
+def test_swift_key_exit_codes_match_the_cli():
+    from onoats import deepgram_key
+
+    swift = STT_CHOICES.read_text(encoding="utf-8")
+    pairs = {
+        "exitRejected": getattr(deepgram_key, "EXIT_REJECTED", 3),
+        "exitNotChecked": getattr(deepgram_key, "EXIT_UNCHECKED", 4),
+        "exitUsage": getattr(deepgram_key, "EXIT_USAGE", 2),
+    }
+    for name, value in pairs.items():
+        assert (
+            int(_extract(rf"static let {name}: Int32 = (\d+)", STT_CHOICES)) == value
+        ), name
+    assert swift
+
+
+def test_the_key_is_never_an_argument_or_an_environment_value_in_swift():
+    swift = STT_CHOICES.read_text(encoding="utf-8")
+    # The name appears only in comments and the doc line, never in code that
+    # builds an environment or an argument.
+    code = "\n".join(
+        line for line in swift.splitlines() if not line.lstrip().startswith("//")
+    )
+    assert "DEEPGRAM_API_KEY" not in code.replace("`DEEPGRAM_API_KEY`", "")
+    # The key is built into standard input and nowhere else.
+    assert swift.count("secret + ") == 1
+    assert "input: input" in swift

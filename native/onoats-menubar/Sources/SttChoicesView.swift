@@ -1,0 +1,261 @@
+// The speech-to-text choices: service, WebSocket model, Deepgram key, language and
+// speaker labels. Settings shows them now; the first-run screens reuse the same
+// view with the hold sink. Every action goes through `SttChoicesModel`, and so
+// through its commit sink: the view writes nothing itself.
+import SwiftUI
+
+struct SttChoicesView: View {
+    @ObservedObject var choices: SttChoicesModel
+    /// True when the installed `onoats` can run the commands of this step.
+    var cliAvailable: Bool = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            servicePicker
+            switch choices.service {
+            case "websocket": webSocketModel
+            case "deepgram": deepgramKey
+            default: EmptyView()
+            }
+            Divider()
+            languageMenu
+            Divider()
+            speakerLabels
+        }
+        .onAppear { choices.refresh() }
+    }
+
+    // MARK: Service
+
+    private var servicePicker: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            row("Configured service") {
+                Picker("Configured service", selection: Binding(
+                    get: { choices.service }, set: { choices.pickService($0) })
+                ) {
+                    Text("Local Whisper").tag("whisper")
+                    Text("WebSocket server").tag("websocket")
+                    Text("Deepgram").tag("deepgram")
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+            }
+            stateLine(choices.serviceState)
+        }
+    }
+
+    // MARK: WebSocket model
+
+    @ViewBuilder
+    private var webSocketModel: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            row("Model") {
+                Button("Refresh") { choices.refreshToolbar() }
+                    .buttonStyle(.link)
+                    .disabled(choices.toolbar == .loading)
+            }
+            switch choices.toolbar {
+            case .idle, .loading:
+                caption("Asking the toolbar…")
+            case .models(let models) where models.isEmpty:
+                caption("The toolbar lists no speech-to-text models.")
+                manualAddress
+            case .models(let models):
+                ForEach(models) { model in
+                    modelRow(model)
+                }
+            case .unavailable:
+                caption("The Pipecat Service Toolbar is not running, so its models cannot be listed.")
+                manualAddress
+                if let url = URL(string: SttChoicesModel.toolbarURL) {
+                    Link("Get the toolbar", destination: url).font(.caption)
+                }
+            }
+            stateLine(choices.modelState)
+            ForEach(choices.webSocketNotes, id: \.self) { note in
+                Text(note).font(.caption).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func modelRow(_ model: ToolbarModel) -> some View {
+        HStack(spacing: 6) {
+            Button {
+                choices.pick(model)
+            } label: {
+                Image(systemName: choices.pickedModel == model.id
+                    ? "largecircle.fill.circle" : "circle")
+            }
+            .buttonStyle(.plain)
+            .disabled(!model.isPickable)
+            .accessibilityLabel("Use \(model.id)")
+            VStack(alignment: .leading, spacing: 0) {
+                Text(model.id)
+                if !model.isPickable {
+                    Text(model.state == "ready"
+                        ? "no address to connect to"
+                        : "\(model.state) — start it in the toolbar")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text(model.state).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .opacity(model.isPickable ? 1 : 0.55)
+    }
+
+    private var manualAddress: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                TextField("Host", text: $choices.manualHost)
+                    .textFieldStyle(.roundedBorder)
+                TextField("Port", text: $choices.manualPort)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 70)
+                Button("Save") { choices.saveManualAddress() }
+            }
+            if let error = choices.manualError {
+                Text(error).font(.caption).foregroundStyle(.red)
+            }
+        }
+    }
+
+    // MARK: Deepgram key
+
+    @ViewBuilder
+    private var deepgramKey: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if choices.commandsTooOld {
+                Text("The installed onoats is too old to save a key. Update it, then try again.")
+                    .font(.caption).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                if choices.keyFromEnvironment {
+                    caption("DEEPGRAM_API_KEY is set in the environment and is used instead of a saved key.")
+                }
+                if choices.keySaved == true {
+                    row("API key") {
+                        HStack(spacing: 8) {
+                            Text(choices.keyState == .savedNotChecked
+                                ? "Key saved but not checked" : "Key saved")
+                                .foregroundStyle(.secondary)
+                            Button("Remove") { choices.removeKey() }.buttonStyle(.link)
+                        }
+                    }
+                }
+                HStack(spacing: 6) {
+                    SecureField(choices.keySaved == true ? "Replace key" : "Deepgram API key",
+                        text: $choices.keyField)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit { choices.saveKey() }
+                    Button("Save") { choices.saveKey() }
+                        .disabled(choices.keyField.isEmpty || choices.keyState.isBusy)
+                }
+                stateLine(choices.keyState)
+                if case .notChecked = choices.keyState {
+                    HStack(spacing: 8) {
+                        Button("Save without checking") { choices.saveKeyWithoutCheck() }
+                        Button("Discard") { choices.discardPendingKey() }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: Language
+
+    private var languageMenu: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            row("Language") {
+                Picker("Language", selection: Binding(
+                    get: { choices.languageSelection }, set: { choices.pickLanguage($0) })
+                ) {
+                    ForEach(choices.languageChoices) { entry in
+                        Text(entry.note.map { "\(entry.label) — \($0)" } ?? entry.label)
+                            .tag(entry.code)
+                    }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+            }
+            if choices.service == "websocket" {
+                caption("The WebSocket server chooses its own languages; here it detects the language.")
+            }
+            if let note = choices.languageNote { caption(note) }
+            stateLine(choices.languageState)
+        }
+    }
+
+    // MARK: Speaker labels
+
+    private var speakerLabels: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            row("Speaker labels") {
+                Toggle("Speaker labels", isOn: Binding(
+                    get: { choices.speakerLabels },
+                    set: { choices.setSpeakerLabels($0) }
+                ))
+                .toggleStyle(.switch)
+                .labelsHidden()
+                .disabled(choices.labelsState.isBusy || !cliAvailable)
+            }
+            caption("Labels the other people in a call (Them: S1, S2). Turning this on downloads a 199 MB model once.")
+            if choices.service == "deepgram" {
+                caption("With Deepgram, speech from the other side is sent one sentence at a time while labels are on.")
+            }
+            if choices.labelsState == .saving, let started = choices.downloadStartedAt {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    TimelineView(.periodic(from: started, by: 1)) { context in
+                        Text("Preparing… \(Int(context.date.timeIntervalSince(started))) s")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if choices.canCancelDownload {
+                        Button("Cancel") { choices.cancelSpeakerLabelDownload() }
+                            .buttonStyle(.link)
+                    }
+                }
+            } else {
+                stateLine(choices.labelsState)
+            }
+        }
+    }
+
+    // MARK: Pieces
+
+    private func row<Content: View>(
+        _ title: String, @ViewBuilder content: () -> Content
+    ) -> some View {
+        HStack(spacing: 8) {
+            Text(title).layoutPriority(1)
+            Spacer(minLength: 0)
+            content()
+        }
+        .frame(minHeight: 21)
+    }
+
+    private func caption(_ text: String) -> some View {
+        Text(text).font(.caption).foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    @ViewBuilder
+    private func stateLine(_ state: CommitState) -> some View {
+        switch state {
+        case .idle, .saving: EmptyView()
+        case .saved: caption("Saved")
+        case .held: caption("Kept for the install")
+        case .savedNotChecked: caption("Saved but not checked")
+        case .rejected(let text), .notChecked(let text), .failed(let text):
+            Text(text).font(.caption).foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+        case .cliTooOld:
+            Text("The installed onoats is too old for this. Update it, then try again.")
+                .font(.caption).foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}

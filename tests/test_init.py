@@ -1388,3 +1388,78 @@ def test_init_stt_model_goes_to_the_service_that_will_run(
     # The environment's service is never written to the file.
     flag_service = {"hosted": "deepgram"}.get(flag, flag)
     assert stt["service"] == (flag_service or file or "whisper")
+
+
+def test_write_secrets_env_removes_only_the_named_entries(tmp_path):
+    """``remove`` keeps the file's one writer: every other entry survives, the file
+    stays 0600, and a name that is not there is a no-op."""
+    import stat
+
+    from onoats.init import _write_secrets_env
+
+    path = tmp_path / "secrets.env"
+    _write_secrets_env(
+        path,
+        {
+            "DEEPGRAM_API_KEY": "dg-key-sentinel-0123456789",
+            "STT_WS_TOKEN": "ws-token-sentinel-0123456789",
+        },
+        merge_existing=False,
+    )
+    _write_secrets_env(
+        path, {}, merge_existing=True, remove=["DEEPGRAM_API_KEY", "NOT_THERE"]
+    )
+    text = path.read_text()
+    assert "DEEPGRAM_API_KEY" not in text
+    assert "ws-token-sentinel-0123456789" in text
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_write_secrets_env_remove_wins_over_a_value_given_in_the_same_call(tmp_path):
+    from onoats.init import _write_secrets_env
+
+    path = tmp_path / "secrets.env"
+    _write_secrets_env(
+        path,
+        {"DEEPGRAM_API_KEY": "dg-key-sentinel-0123456789"},
+        merge_existing=False,
+        remove=["DEEPGRAM_API_KEY"],
+    )
+    assert "DEEPGRAM_API_KEY" not in path.read_text()
+
+
+def test_secrets_env_write_never_leaves_an_empty_file(tmp_path, monkeypatch):
+    """A kill between create and write must leave the old file whole."""
+    from onoats import init as init_mod
+
+    path = tmp_path / "secrets.env"
+    init_mod._write_secrets_env(
+        path, {"DEEPGRAM_API_KEY": "old-key"}, merge_existing=False
+    )
+    before = path.read_bytes()
+
+    def killed(src, dst):
+        raise KeyboardInterrupt  # the process dies before the file is moved in
+
+    monkeypatch.setattr(init_mod.os, "replace", killed)
+    with pytest.raises(KeyboardInterrupt):
+        init_mod._write_secrets_env(
+            path, {"DEEPGRAM_API_KEY": "new-key"}, merge_existing=False
+        )
+    assert path.read_bytes() == before
+    assert not [p for p in tmp_path.iterdir() if p.name != "secrets.env"]
+
+
+def test_secrets_env_write_goes_through_a_symlink(tmp_path):
+    from onoats import init as init_mod
+
+    real = tmp_path / "dotfiles" / "secrets.env"
+    real.parent.mkdir()
+    link = tmp_path / "secrets.env"
+    link.symlink_to(real)
+    init_mod._write_secrets_env(link, {"DEEPGRAM_API_KEY": "k"}, merge_existing=False)
+    assert link.is_symlink()
+    assert "DEEPGRAM_API_KEY" in real.read_text()
+    import stat
+
+    assert stat.S_IMODE(real.stat().st_mode) == 0o600
