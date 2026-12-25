@@ -1,13 +1,13 @@
 # Task: Diarization for every STT service (`them` channel)
 
-**Status**: In Progress
+**Status**: Complete (merged in PR #73; ships in 1.9.0)
 **Component**: recorder, stt
 **Plan format**: 2
 **Assigned to**: Claude (separate worktree session)
 **Priority**: Medium
 **Branch**: `feature/diarization-all-stt`
 **Created**: 2026-12-21
-**Completed**: YYYY-MM-DD (fill when done)
+**Completed**: 2026-12-24
 
 ## Objective
 
@@ -302,7 +302,7 @@ Context lifecycle:
 - `AGENTS.md`, `CHANGELOG.md`, `README.md`, `docs/configuration.md` and the decision record match the code.
 - Full local suite, `ruff format` and `ruff check` clean; code reviewed.
 
-<!-- reviewed: 2026-12-23 @ c717ffab8963d24031fb663c56fefeda83d7f746 -->
+<!-- reviewed: 2026-12-23 @ 5855610ac3aed5f7320ca4a964af74659b8d6a3b -->
 
 <!-- /review-plan writes the marker line above. Everything below is the workspace: edits here do NOT invalidate the marker. -->
 
@@ -316,6 +316,7 @@ Context lifecycle:
 
 ## Findings
 
+- 2026-12-24 Merged to `main` in PR #73 (merge `16bb41e`, head `5ae4c87`); all three GitHub checks passed on that head. Still open, and planned for the end of 1.9.0: a check on real audio that each label names the right speaker, with one fixed podcast for all three services.
 - 2026-12-23 Phase 4 done in `0d7420c`. The full suite passed on that commit's content (13,552 passed, 0 failed). The review gave five minor findings; four are fixed. The fifth asked to drop "or could not be reached" from the streaming "Deepgram stopped" warning. The text stays, because it is not checked whether a proxy that blocks the connection ends that way; only the review note that explained it with pipecat 1.18 is gone.
 - 2026-12-23 Whisper with the real models in a fresh venv (Python 3.13, `uv sync --locked --extra macos --extra diarization`, which also installs the test tools): both cases of `tests/test_diarization_integration.py` passed on the synthetic two-voice audio.
 - Open after Phase 4: record one `workflow_dispatch` run of `pipecat-drift.yml`, which needs the branch on GitHub and is the first run of the new check on Linux.
