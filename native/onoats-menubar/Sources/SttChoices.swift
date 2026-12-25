@@ -188,7 +188,7 @@ final class SttCommands {
     /// reads them the way the recorder does, and nothing else is forwarded.
     static let proxyNames = [
         "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY",
-        "wss_proxy", "WSS_PROXY",
+        "wss_proxy", "WSS_PROXY", "socks_proxy", "SOCKS_PROXY",
     ]
 
     private let runner: any SttCommandRunning
@@ -254,13 +254,22 @@ final class SttCommands {
             }
             onStart?(command)
             var timer: DispatchWorkItem?
+            let limit = TimeoutFlag()
             if let timeout {
-                let item = DispatchWorkItem { command.cancel() }
+                let item = DispatchWorkItem {
+                    limit.fire()
+                    command.cancel()
+                }
                 timer = item
                 DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: item)
             }
-            let result = command.wait()
+            var ended = command.wait()
             timer?.cancel()
+            // `cancel` only signals the group, so the result says "signaled"; the
+            // flag is what lets `failure` say the command took too long. A command
+            // that ended by itself, even a failing one, is not a timeout.
+            if limit.fired && ended.wasSignaled { ended.timedOut = true }
+            let result = ended
             hop.submit { completion(.success(result)) }
         }
         return true
@@ -297,8 +306,7 @@ final class SttCommands {
         run(["deepgram-key", "status"], timeout: Self.statusTimeout) { result in
             guard case .success(let r) = result else { return completion(nil, false) }
             if r.status == Self.exitUsage { return completion(nil, true) }
-            let text = String(decoding: r.outputTail, as: UTF8.self)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let text = Self.lastLine(r.outputTail)
             completion(r.status == 0 ? (text == "saved" ? true : text == "none" ? false : nil) : nil, false)
         }
     }
@@ -364,10 +372,21 @@ final class SttCommands {
 
     /// `{"schema":1,"repo_id":"…","cached":true}` on one line.
     static func parseCached(_ data: Data) -> Bool? {
-        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        guard
+            let object = try? JSONSerialization.jsonObject(with: Data(lastLine(data).utf8))
+                as? [String: Any],
             (object["schema"] as? Int) == 1, let cached = object["cached"] as? Bool
         else { return nil }
         return cached
+    }
+
+    /// The last non-empty line of a command's output. Standard output and error
+    /// share one pipe, so a warning printed ahead of the answer (a log line from an
+    /// import, say) must not hide it.
+    static func lastLine(_ data: Data) -> String {
+        String(decoding: data, as: UTF8.self)
+            .split(whereSeparator: \.isNewline)
+            .last.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
     }
 }
 
@@ -416,6 +435,10 @@ final class CommandSink: SttCommitSink {
         let writer = writer
         let commands = commands
         let finish: @MainActor (Bool) -> Void = { cached in
+            // Cancel is offered from the first status check on, so a Cancel that
+            // lands while a status is read (the model already cached, or just
+            // downloaded) must not write `true` either.
+            if flag.isCancelled { return completion(.failed("Download cancelled.")) }
             if cached {
                 writer.commit(.speakerLabels(true), completion: completion)
             } else {
@@ -448,6 +471,24 @@ final class CommandSink: SttCommitSink {
             }
         }
         return SttCommitHandle { flag.cancel() }
+    }
+}
+
+/// Set by the time limit's timer, read once the command's result is in.
+private final class TimeoutFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var didFire = false
+
+    var fired: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return didFire
+    }
+
+    func fire() {
+        lock.lock()
+        didFire = true
+        lock.unlock()
     }
 }
 

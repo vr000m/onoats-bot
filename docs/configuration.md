@@ -305,11 +305,15 @@ make -C native install EXTRAS=macos,diarization
 A later plain `make -C native install` resets the installed extras to
 `macos`.
 
-Download the weights explicitly; onoats never downloads them:
+Download the weights explicitly; a recording never downloads them. Settings in the
+menu-bar app does it when you switch speaker labels on, and this is the same download:
 
 ~~~bash
-uvx --from huggingface_hub hf download mlx-community/Nemotron-3-Diarization
+onoats diarizer download
 ~~~
+
+`onoats diarizer status` says whether the model is already in the local cache, with no
+network (`--json` for one line a program can read).
 
 If the extra, weights, service packages or required STT ordering contract is
 missing, startup fails before audio capture and prints the remediation.

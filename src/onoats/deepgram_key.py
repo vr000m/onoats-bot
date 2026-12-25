@@ -16,9 +16,10 @@ Exit codes (the app maps each to a screen state):
   cannot be used or that failed). Nothing is written; ``set --skip-check`` saves
   the key unchecked.
 
-The call that does the check is an assumption (a read-only ``GET /v1/projects`` that
-answers 401 for a bad key); the Settings step records real responses before exit 3
-may widen.
+The check is a read-only ``GET /v1/projects``. Seen against Deepgram on 2026-12-25: 401
+for a made-up key and 2xx for a valid one. A key with limited scope was not tried, so
+only 401 counts as a rejection and any other answer (403 included) is exit 4; exit 3
+may widen only after a real response says so.
 """
 
 from __future__ import annotations

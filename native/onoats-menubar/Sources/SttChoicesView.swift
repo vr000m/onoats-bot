@@ -171,7 +171,7 @@ struct SttChoicesView: View {
         VStack(alignment: .leading, spacing: 3) {
             row("Language") {
                 Picker("Language", selection: Binding(
-                    get: { choices.language }, set: { choices.pickLanguage($0) })
+                    get: { choices.languageSelection }, set: { choices.pickLanguage($0) })
                 ) {
                     ForEach(choices.languageChoices) { entry in
                         Text(entry.note.map { "\(entry.label) — \($0)" } ?? entry.label)

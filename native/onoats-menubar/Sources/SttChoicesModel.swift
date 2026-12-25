@@ -70,6 +70,10 @@ final class SttChoicesModel: ObservableObject {
     private var labelsHandle: SttCommitHandle?
     private var labelsToken = 0
 
+    /// Kinds of choice (`SttChoice.kind`) a hold sink keeps in memory. They are not
+    /// in `config.toml` yet, so `refresh()` must not read the file back over them.
+    private var heldKinds: Set<String> = []
+
     init(
         sink: any SttCommitSink, commands: SttCommands,
         background: BackgroundRunner = .concurrent, hop: MainActorHop = .mainQueue,
@@ -88,10 +92,17 @@ final class SttChoicesModel: ObservableObject {
         self.environment = environment
         self.preferredLanguages = preferredLanguages
         self.now = now
-        service = readConfig(["stt", "service"]) ?? "whisper"
+        service = Self.configuredService(readConfig)
         language = readConfig(["stt", "language"]) ?? "en"
         speakerLabels = Self.isTrue(readConfig(["stt", "diarization"]))
         keyFromEnvironment = !(environment["DEEPGRAM_API_KEY"] ?? "").isEmpty
+    }
+
+    /// `[stt].service` as the recorder reads it: trimmed and lower-case, `whisper` when
+    /// absent (`OnoatsConfig.stt_service`).
+    static func configuredService(_ read: ([String]) -> String?) -> String {
+        let value = (read(["stt", "service"]) ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+        return value.isEmpty ? "whisper" : value
     }
 
     static func isTrue(_ value: String?) -> Bool {
@@ -101,9 +112,13 @@ final class SttChoicesModel: ObservableObject {
 
     /// Re-read what is on disk, then ask the toolbar and the key command.
     func refresh() {
-        service = readConfig(["stt", "service"]) ?? "whisper"
-        language = readConfig(["stt", "language"]) ?? "en"
-        if labelsState != .saving {
+        if !heldKinds.contains(SttChoice.service("").kind) {
+            service = Self.configuredService(readConfig)
+        }
+        if !heldKinds.contains(SttChoice.language("").kind) {
+            language = readConfig(["stt", "language"]) ?? "en"
+        }
+        if labelsState != .saving, !heldKinds.contains(SttChoice.speakerLabels(false).kind) {
             speakerLabels = Self.isTrue(readConfig(["stt", "diarization"]))
         }
         webSocketNotes = computeWebSocketNotes()
@@ -118,6 +133,7 @@ final class SttChoicesModel: ObservableObject {
         sink.commit(.service(value)) { [weak self] state in
             guard let self else { return }
             self.serviceState = state
+            if state == .held { self.heldKinds.insert(SttChoice.service(value).kind) }
             if state == .saved || state == .held {
                 self.service = value
                 self.onServiceSaved?()
@@ -284,6 +300,16 @@ final class SttChoicesModel: ObservableObject {
         return SttLanguages.choices(service: service, model: model, current: language)
     }
 
+    /// The menu entry that stands for `language`: `multi` and any case of `auto` are
+    /// the detection entry (the recorder reads them alike), and a code in another
+    /// case is the entry that lists it. Without this the picker's selection would
+    /// match no tag.
+    var languageSelection: String {
+        if SttLanguages.isDetection(language) { return SttLanguages.auto }
+        let wanted = language.lowercased()
+        return languageChoices.first { $0.code.lowercased() == wanted }?.code ?? language
+    }
+
     /// The first of the user's languages the menu offers, for a first choice.
     var languagePreset: String? {
         SttLanguages.preset(preferred: preferredLanguages, offered: languageChoices)
@@ -294,6 +320,7 @@ final class SttChoicesModel: ObservableObject {
         sink.commit(.language(code)) { [weak self] state in
             guard let self else { return }
             self.languageState = state
+            if state == .held { self.heldKinds.insert(SttChoice.language(code).kind) }
             if state == .saved || state == .held { self.language = code }
         }
     }
@@ -310,6 +337,7 @@ final class SttChoicesModel: ObservableObject {
             self.labelsState = state
             switch state {
             case .saved, .held:
+                if state == .held { self.heldKinds.insert(SttChoice.speakerLabels(on).kind) }
                 self.speakerLabels = on
                 self.downloadStartedAt = nil
                 self.labelsHandle = nil

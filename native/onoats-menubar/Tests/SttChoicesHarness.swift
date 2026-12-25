@@ -789,6 +789,133 @@ private func readGrandchild(of parent: pid_t) -> pid_t? {
     return nil
 }
 
+/// A command stopped by its time limit says so (the result's `timedOut`), and one
+/// that ended by itself with a failing status does not.
+@MainActor
+private func testTimeLimitMarksTheResult() throws {
+    final class Box: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: SessionResult?
+        var value: SessionResult? { lock.lock(); defer { lock.unlock() }; return stored }
+        func set(_ r: SessionResult) { lock.lock(); stored = r; lock.unlock() }
+    }
+    let stage = Stage()
+    let runner = FakeCommandRunner()
+    let commands = SttCommands(
+        runner: runner, cliPath: { "/fake/onoats" }, home: "/fake/home",
+        background: stage.runner, hop: stage.hop)
+
+    // Never exits by itself: the timer cancels it, which the fake reports as signaled.
+    runner.script = { _ in nil }
+    let slow = Box()
+    commands.run(["deepgram-key", "status"], timeout: 0.2) { outcome in
+        if case .success(let r) = outcome { slow.set(r) }
+    }
+    try stage.settleWhile { slow.value == nil }
+    try check(slow.value?.timedOut == true && slow.value?.wasSignaled == true,
+              "a command stopped by the time limit is marked timed out: \(String(describing: slow.value))")
+    guard let stopped = slow.value, case .failed(let text) = SttCommands.failure(stopped, secret: nil) else {
+        throw SttFailure(description: "a timed-out command is a failure")
+    }
+    try check(text.contains("too long"), "the failure says the command took too long: \(text)")
+
+    // Fails by itself before the limit: not a timeout.
+    runner.script = { _ in result(1, "boom") }
+    let quick = Box()
+    commands.run(["deepgram-key", "status"], timeout: 30) { outcome in
+        if case .success(let r) = outcome { quick.set(r) }
+    }
+    try stage.settleWhile { quick.value == nil }
+    try check(quick.value?.timedOut == false, "a command that failed by itself did not time out")
+}
+
+/// A choice a hold sink keeps is not on disk, so `refresh()` must not read the
+/// file back over it (first run, which has no `config.toml` yet).
+@MainActor
+private func testRefreshKeepsHeldChoices() throws {
+    let stage = Stage()
+    let (model, _) = makeChoices(
+        sink: HoldSink(), runner: FakeCommandRunner(), stage: stage,
+        config: ["stt.service": "whisper", "stt.language": "en"])
+    model.pickService("deepgram")
+    try stage.settle()
+    try check(model.service == "deepgram", "a held service shows after the pick")
+    model.refresh()
+    try stage.settle()
+    try check(model.service == "deepgram", "refresh keeps the held service: \(model.service)")
+    model.pickLanguage("de")
+    model.setSpeakerLabels(true)
+    model.refresh()
+    try stage.settle()
+    try check(model.language == "de" && model.speakerLabels,
+              "refresh keeps the held language and speaker labels")
+}
+
+/// The language picker's selection always names one of its entries.
+@MainActor
+private func testLanguageSelectionMatchesAnEntry() throws {
+    let stage = Stage()
+    func selection(_ service: String, _ language: String) -> (String, [String]) {
+        let (model, _) = makeChoices(
+            sink: RecordingSink(), runner: FakeCommandRunner(), stage: stage,
+            config: ["stt.service": service, "stt.language": language])
+        return (model.languageSelection, model.languageChoices.map(\.code))
+    }
+    for (service, language, expected) in [
+        ("deepgram", "multi", "auto"), ("deepgram", "Auto", "auto"), ("whisper", "MULTI", "auto"),
+        ("whisper", "EN", "en"), ("whisper", "German", "German"), ("deepgram", "de", "de"),
+    ] {
+        let (chosen, codes) = selection(service, language)
+        try check(chosen == expected && codes.contains(chosen),
+                  "\(service) \(language): selection \(chosen) must be one of \(codes.prefix(5))")
+    }
+    // The recorder lower-cases and trims the service name.
+    let (model, _) = makeChoices(
+        sink: RecordingSink(), runner: FakeCommandRunner(), stage: stage,
+        config: ["stt.service": " Deepgram "])
+    try check(model.service == "deepgram", "the service is read as the recorder reads it")
+}
+
+/// Standard output and error share one pipe: a line ahead of the answer must not
+/// hide it, and Cancel stops a switch that is only being confirmed as cached.
+@MainActor
+private func testNoisyOutputAndCancelDuringStatus() throws {
+    let stage = Stage()
+    let runner = FakeCommandRunner()
+    let writer = RecordingSink()
+    let commands = SttCommands(
+        runner: runner, cliPath: { "/fake/onoats" }, home: "/fake/home",
+        background: stage.runner, hop: stage.hop)
+    let (model, _) = makeChoices(
+        sink: CommandSink(writer: writer, commands: commands), runner: runner, stage: stage,
+        config: ["stt.service": "deepgram"])
+    let noise = "WARNING config: something\n"
+    runner.script = { args in
+        args.contains("status") && args.contains("--json")
+            ? result(0, noise + #"{"schema":1,"repo_id":"x/y","cached":true}"# + "\n")
+            : result(0, noise + "saved\n")
+    }
+    model.refreshKeyStatus()
+    try stage.settle()
+    try check(model.keySaved == true, "a warning ahead of `saved` does not hide it")
+    model.setSpeakerLabels(true)
+    try stage.settle()
+    try check(writer.choices == [.speakerLabels(true)], "a warning ahead of the JSON does not hide it")
+
+    // Cancel pressed while the status is being read, the model already cached.
+    model.setSpeakerLabels(false)
+    try stage.settle()
+    let before = writer.choices.count
+    model.setSpeakerLabels(true)
+    try check(model.canCancelDownload, "Cancel is offered while the status is read")
+    model.cancelSpeakerLabelDownload()
+    try stage.settle()
+    try check(writer.choices.count == before && !model.speakerLabels, "a cancelled switch writes nothing")
+    guard case .failed(let reason) = model.labelsState, reason.contains("cancel") else {
+        throw SttFailure(description: "cancel during status: \(model.labelsState)")
+    }
+}
+
 @MainActor
 func runSttChoicesHarness() throws {
     try testToolbarClient()
@@ -798,5 +925,9 @@ func runSttChoicesHarness() throws {
     try testSpeakerLabelsSequence()
     try testEachChoiceWritesOnlyItsOwnKey()
     try testSessionProcessRealSpawns()
+    try testTimeLimitMarksTheResult()
+    try testRefreshKeepsHeldChoices()
+    try testLanguageSelectionMatchesAnEntry()
+    try testNoisyOutputAndCancelDuringStatus()
     print("SttChoicesHarness: ok")
 }

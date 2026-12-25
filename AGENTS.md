@@ -958,6 +958,10 @@ which would hand the abandoned task more turns — and the process hard-exits.
   and edits none of them. `SttLanguages.swift` holds the Deepgram and Whisper language
   tables, pinned to `deepgram_models.DEEPGRAM_LANGUAGES` and
   `runtime._WHISPER_LANGUAGES` by `tests/test_native_contract_parity.py`.
+  `SttChoicesModel.refresh()` never reads `config.toml` back over a kind of choice the
+  hold sink keeps (`heldKinds`), because first run has no file yet. A command that the
+  time limit stopped has `timedOut` set by `SttCommands.run`, and `onoats` output is read
+  by its last line, since standard output and error share one pipe.
 - **The Deepgram key crosses to `onoats deepgram-key` on standard input only.** Never
   an argument, an environment value, a log, a status file, the app's defaults or the
   run log. `SecretText` prints as `<secret>`, the field is cleared the moment the
