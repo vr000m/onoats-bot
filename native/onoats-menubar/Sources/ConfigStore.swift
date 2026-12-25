@@ -28,6 +28,12 @@
 // parity-checked by tests/test_native_contract_parity.py.
 import Foundation
 
+struct ConfigEdit: Equatable {
+    let section: String
+    let key: String
+    let value: String
+}
+
 struct ConfigWriteError: Error, CustomStringConvertible {
     let description: String
 }
@@ -225,20 +231,22 @@ enum ConfigStore {
     static func writeValue(
         section: String, key: String, value: String, at requestedURL: URL = ConfigStore.configURL
     ) throws {
+        try writeValues([ConfigEdit(section: section, key: key, value: value)], at: requestedURL)
+    }
+
+    /// Several keys in one commit: every edit is applied to the text in memory, in
+    /// order, and the file is written once. A refused edit (a control character, a
+    /// one-line section) or a failed write leaves the file as it was, so a pair of
+    /// keys that belong together (`ws_host` and `ws_port`) is never half-written.
+    static func writeValues(
+        _ edits: [ConfigEdit], at requestedURL: URL = ConfigStore.configURL
+    ) throws {
         // One symlink policy for reader and writer: follow a linked config.toml
         // (dotfile managers) and write through to its target. An atomic write
         // to the link's own path would replace the link with a regular file
         // and silently detach the managed dotfile.
         let configURL = requestedURL.resolvingSymlinksInPath()
-        // A control character (esp. newline) would let the value break out of
-        // its line and inject arbitrary TOML keys — refuse, never sanitize.
-        guard value.rangeOfCharacter(from: .newlines) == nil,
-            value.rangeOfCharacter(from: .controlCharacters) == nil
-        else {
-            throw ConfigWriteError(
-                description: "config value for \(section).\(key) contains a control character")
-        }
-        let text: String
+        var text: String
         switch readConfigText(at: configURL) {
         case .absent: text = ""
         case .text(let existing): text = existing
@@ -247,6 +255,33 @@ enum ConfigStore {
             // merely failed to read (oversized, non-regular, not UTF-8).
             throw ConfigWriteError(
                 description: "config.toml could not be read safely; refusing to overwrite it")
+        }
+        for edit in edits {
+            text = try edited(text, section: edit.section, key: edit.key, value: edit.value)
+        }
+        try FileManager.default.createDirectory(
+            at: configURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        // atomically:true is temp-file + rename, like the Python status file's
+        // mkstemp + os.replace — but WITHOUT the fsync before rename. That
+        // weaker guarantee (a crash right here can lose the new content, never
+        // yield half-a-file) is intentional: config.toml is user preferences,
+        // not crash-critical session state. Don't assume the status-file
+        // durability contract holds for every shared file.
+        try text
+            .write(to: configURL, atomically: true, encoding: .utf8)
+    }
+
+    /// `text` with `section.key` set to `value`. Pure: nothing is read or written.
+    private static func edited(
+        _ text: String, section: String, key: String, value: String
+    ) throws -> String {
+        // A control character (esp. newline) would let the value break out of
+        // its line and inject arbitrary TOML keys — refuse, never sanitize.
+        guard value.rangeOfCharacter(from: .newlines) == nil,
+            value.rangeOfCharacter(from: .controlCharacters) == nil
+        else {
+            throw ConfigWriteError(
+                description: "config value for \(section).\(key) contains a control character")
         }
         var lines = text.components(separatedBy: "\n")
         var newLine = "\(key) = \"\(escape(value))\""
@@ -294,15 +329,6 @@ enum ConfigStore {
             lines.append("")
         }
 
-        try FileManager.default.createDirectory(
-            at: configURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        // atomically:true is temp-file + rename, like the Python status file's
-        // mkstemp + os.replace — but WITHOUT the fsync before rename. That
-        // weaker guarantee (a crash right here can lose the new content, never
-        // yield half-a-file) is intentional: config.toml is user preferences,
-        // not crash-critical session state. Don't assume the status-file
-        // durability contract holds for every shared file.
-        try lines.joined(separator: "\n")
-            .write(to: configURL, atomically: true, encoding: .utf8)
+        return lines.joined(separator: "\n")
     }
 }

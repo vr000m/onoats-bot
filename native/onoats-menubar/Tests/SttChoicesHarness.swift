@@ -662,13 +662,13 @@ private func testEachChoiceWritesOnlyItsOwnKey() throws {
     for (choice, keys) in choices {
         // Write now.
         var writes: [String] = []
-        let now = WriteNowSink(write: { section, key, _ in writes.append("\(section).\(key)") })
+        let now = WriteNowSink(write: { edits in writes += edits.map { "\($0.section).\($0.key)" } })
         var state: CommitState = .idle
         now.commit(choice) { state = $0 }
         try check(writes == keys && state == .saved, "write now: \(choice) wrote \(writes)")
         // Command: the same writes for a config choice.
         var commandWrites: [String] = []
-        let writer = WriteNowSink(write: { section, key, _ in commandWrites.append("\(section).\(key)") })
+        let writer = WriteNowSink(write: { edits in commandWrites += edits.map { "\($0.section).\($0.key)" } })
         let runner = FakeCommandRunner()
         let command = CommandSink(
             writer: writer,
@@ -690,6 +690,34 @@ private func testEachChoiceWritesOnlyItsOwnKey() throws {
     try check(!"\(hold.held)".contains(sentinel), "a held key does not print")
     hold.discard()
     try check(hold.held.isEmpty, "discard forgets the choices")
+
+    // Two keys that belong together are committed together: a refused edit leaves
+    // the file as it was, and a good pair lands in one write.
+    do {
+        let url = ConfigStore.configURL
+        let base = "# mine\n[stt]\nws_host = \"127.0.0.1\"\nws_port = \"1\"\n"
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try base.write(to: url, atomically: true, encoding: .utf8)
+        var refused = false
+        do {
+            try ConfigStore.writeValues([
+                ConfigEdit(section: "stt", key: "ws_host", value: "10.0.0.2"),
+                ConfigEdit(section: "stt", key: "ws_port", value: "9\n[evil]"),
+            ])
+        } catch { refused = true }
+        try check(refused, "a control character in the second edit is refused")
+        try check((try String(contentsOf: url, encoding: .utf8)) == base,
+                  "the first edit is not left behind when the second is refused")
+        try ConfigStore.writeValues([
+            ConfigEdit(section: "stt", key: "ws_host", value: "10.0.0.2"),
+            ConfigEdit(section: "stt", key: "ws_port", value: "9"),
+        ])
+        try check(ConfigStore.readValue(section: "stt", key: "ws_host") == "10.0.0.2"
+                  && ConfigStore.readValue(section: "stt", key: "ws_port") == "9",
+                  "both keys land in one write")
+        try check((try String(contentsOf: url, encoding: .utf8)).hasPrefix("# mine\n"), "comments survive")
+    }
 
     // The real ConfigStore: each write touches its own lines and nothing else.
     let original = "# mine\n[stt]\nservice = \"whisper\"\nlanguage = \"en\"\n[storage]\ndata_dir = \"/d\"\n"

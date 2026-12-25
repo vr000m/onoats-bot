@@ -954,7 +954,7 @@ which would hand the abandoned task more turns — and the process hard-exits.
   run `onoats` subcommands; every other choice goes to the writer) or `HoldSink`
   (first run keeps it in memory). Each view shows saving, saved, held, failed (reason),
   or "saved but not checked". A toolbar pick writes `[stt].ws_host` and `[stt].ws_port`
-  only; the app shows a note for `ws_socket`, `ws_uri`, `STT_WS_*` and `launchd_label`
+  only, in one `ConfigStore.writeValues` commit, so a failure leaves neither; the app shows a note for `ws_socket`, `ws_uri`, `STT_WS_*` and `launchd_label`
   and edits none of them. `SttLanguages.swift` holds the Deepgram and Whisper language
   tables, pinned to `deepgram_models.DEEPGRAM_LANGUAGES` and
   `runtime._WHISPER_LANGUAGES` by `tests/test_native_contract_parity.py`.

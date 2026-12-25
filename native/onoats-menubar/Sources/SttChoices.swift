@@ -86,10 +86,11 @@ final class SttCommitHandle: @unchecked Sendable {
 /// Settings: the pick goes through `ConfigStore` at once.
 @MainActor
 final class WriteNowSink: SttCommitSink {
-    typealias Writer = (_ section: String, _ key: String, _ value: String) throws -> Void
+    /// Every edit of one choice, committed together.
+    typealias Writer = (_ edits: [ConfigEdit]) throws -> Void
     private let write: Writer
 
-    init(write: @escaping Writer = { try ConfigStore.writeValue(section: $0, key: $1, value: $2) }) {
+    init(write: @escaping Writer = { try ConfigStore.writeValues($0) }) {
         self.write = write
     }
 
@@ -101,14 +102,17 @@ final class WriteNowSink: SttCommitSink {
         do {
             switch choice {
             case .service(let value):
-                try write("stt", "service", value)
+                try write([ConfigEdit(section: "stt", key: "service", value: value)])
             case .webSocketModel(let host, let port):
-                try write("stt", "ws_host", host)
-                try write("stt", "ws_port", String(port))
+                // One commit: a host without its port would point at another model.
+                try write([
+                    ConfigEdit(section: "stt", key: "ws_host", value: host),
+                    ConfigEdit(section: "stt", key: "ws_port", value: String(port)),
+                ])
             case .language(let value):
-                try write("stt", "language", value)
+                try write([ConfigEdit(section: "stt", key: "language", value: value)])
             case .speakerLabels(let on):
-                try write("stt", "diarization", on ? "true" : "false")
+                try write([ConfigEdit(section: "stt", key: "diarization", value: on ? "true" : "false")])
             case .deepgramKey, .deepgramKeyRemoval:
                 completion(.failed("The key is saved by the command sink"))
                 return nil

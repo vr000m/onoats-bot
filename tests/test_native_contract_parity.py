@@ -1587,7 +1587,9 @@ def test_swift_config_keys_match_the_python_readers():
         ("stt", "language"),
         ("stt", "diarization"),
     ):
-        assert f'write("{section}", "{key}"' in swift, f"{section}.{key} not written"
+        assert f'ConfigEdit(section: "{section}", key: "{key}"' in swift, (
+            f"{section}.{key} not written"
+        )
     from onoats.config import OnoatsConfig
 
     source = (REPO / "src" / "onoats" / "config" / "__init__.py").read_text(
