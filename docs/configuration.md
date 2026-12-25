@@ -15,7 +15,8 @@ The main configuration contains:
 - `[devices]`: PortAudio device names;
 - `[audio]`: capture source and manual socket paths;
 - `[stt]`: service, language, websocket endpoint, launchd label, and
-  diarization;
+  diarization (Settings writes `diarization` only after
+  `onoats diarizer download` has put the model on disk);
 - `[stt.deepgram]` and `[stt.whisper]`: the model for each service;
 - `[speakers]`: render-time display labels;
 - `[categories]`: allowed and default categories;
@@ -32,6 +33,12 @@ STT_WS_TOKEN=...
 ~~~
 
 Onoats does not need or store LLM keys.
+
+`onoats init` and `onoats deepgram-key set|status|remove` are the only writers of this
+file; Settings in the menu-bar app uses the second. The key is read from standard input,
+never from an argument. `deepgram-key` exits 0 when it saved or removed the key, 3 when
+Deepgram refused the key (HTTP 401), 4 when the key could not be checked (use
+`set --skip-check` to save it anyway) and 2 on a command the installed CLI lacks.
 
 ### `dictionary.txt`
 

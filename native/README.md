@@ -196,7 +196,11 @@ internals behind that surface:
   cancellation. A second stall within the replacement's first 60 s stays
   failed to prevent a restart loop. The capturer never rebuilds in-process.
 - **Settings** writes go through a surgical single-key TOML editor — every
-  other line of `config.toml`, comments included, stays byte-identical.
+  other line of `config.toml`, comments included, stays byte-identical. The
+  speech-to-text choices (service, WebSocket model, language, speaker labels)
+  write only `[stt]` keys. The Deepgram key and the diarizer download run
+  `onoats deepgram-key` and `onoats diarizer` as `SessionProcess` children, not
+  through the TOML editor.
 - **Diagnostics and logs:** every app-owned Start reserves one
   `~/Library/Logs/Onoats/onoats-bot-<spawnEpoch>.log` with exclusive creation;
   the recorder and app-owned Flush helpers receive duplicates of that retained

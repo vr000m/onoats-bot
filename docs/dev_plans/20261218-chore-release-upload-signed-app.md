@@ -517,7 +517,7 @@ Not a `/conduct` phase. Runs after the Phase 3 PR is merged, on a new branch `do
 - [x] `/review-plan` run 20261224T203902 (58 findings), seven decisions grilled and every fix folded in (2026-12-24); merge `docs/release-1-9-0-first-run-choices` before cutting `feat/stt-settings`
 - [x] `/review-plan` run 20261224T223222 (58 findings), seven more decisions grilled and every fix folded in (2026-12-24); lenses got the plan by path, four wrote findings in one batch, the marker hash was recomputed by hand
 - [ ] By-hand gate before Phase 2: quarantined `uv` and the clean-account permissions session (Findings on the Phase 2 branch)
-- [ ] Settings step: WebSocket model, Deepgram key, language and speaker labels in Settings (by hand, `feat/stt-settings`)
+- [ ] Settings step: WebSocket model, Deepgram key, language and speaker labels in Settings (by hand, `feat/stt-settings`; code and harness done 2026-12-25, PR open; hand checks left: a real toolbar pick and a recording on it)
 - [ ] Phase 2: optional PortAudio extra, `onoats --version` and `onoats model status|download`
 - [ ] Native step: in-app runtime installer (by hand), then the pre-tag end-to-end run
 - [ ] Speaker-label comparison test (by hand, one fixed podcast, branch `docs/speaker-label-comparison`, before the release PR)
@@ -598,6 +598,16 @@ Not a `/conduct` phase. Runs after the Phase 3 PR is merged, on a new branch `do
    - Real diarizer download on this Mac, throwaway home, `onoats diarizer download` as its own process group, no proxy and no `HF_HUB_DISABLE_XET` set (checked 2026-12-25): status before `cached: false`. Group SIGTERM after 4 s ended it (rc -15, no process left in the group) and status stayed `cached: false`. A second run finished in 4.3 s, rc 0, and status read `cached: true`. Connections seen on port 443 only: one CloudFront address and a few `ec2-*` AWS addresses (reverse DNS; I did not map them to Hugging Face's own host names). The cancelled run left a 153 MB `.incomplete` file in the Hugging Face cache beside the finished 199 MB blob (336 MB in all), and `xet` logs were written, so the xet client was in use. Cancel does not clean the partial file. Whether to clean it is open; the recorder reads only a complete file set.
    - A limited-scope Deepgram key was not checked (the owner has none). By design only HTTP 401 is a rejection; any other answer, a 403 included, exits 4 ("not checked") and the app offers to save the key unchecked, so a scoped key can be saved but is never wrongly refused. Real answers seen: 401 for a made-up key, 2xx for a valid key.
    - Not yet checked by hand: picking a real toolbar model and recording on it; the macOS-language preset (first run only).
+
+ - 2026-12-25, follow-ups found while building and testing the Settings step (none blocks the PR):
+   - Cancel on the diarizer download leaves its partial `.incomplete` file in the Hugging Face cache (153 MB in the test). Decide whether `onoats diarizer download` or the app cleans it.
+   - Whisper "Model: downloaded / not downloaded" row and Download button: requirement 14, needs `onoats model` (Phase 2) and the Native step's views.
+   - The macOS-language preset exists in `SttLanguages.preset` but only the first-run step will use it; Settings shows the saved value.
+   - Data Directory default is `~/.local/share/onoats`, hidden in Finder. The owner suggested a visible `onoats-transcripts` folder; take it up as the first-run default in the Native step, so existing 1.8.0 installs do not move.
+   - A clean Mac without PortAudio cannot `uv tool install` the wheel because `pyaudio` will not build: Phase 2 and the managed runtime must not need it.
+   - `SessionProcess` builds with a deprecation warning for `posix_spawn_file_actions_addchdir_np` on the macOS 26 SDK; the 14.4 target needs it, so it stays until the floor moves.
+   - Six process-signal tests in `tests/test_release_upload_script.py` and `tests/test_release_install_script.py` fail when the suite is started from a `nohup` background job and pass from a foreground shell. A background job started that way ignores SIGINT and SIGHUP, which the tests send; rerunning one of them from `nohup` failed both its signal cases. It is not load. Run those two files in the foreground when the full suite is started in the background.
+   - Still open from the plan: the by-hand gate before Phase 2 needs a named macOS 14.4 machine; the speaker-label comparison test needs the podcast episode chosen and the 90% threshold confirmed; the 14 grilled decisions are not yet promoted to `docs/decisions/`; the "Feasibility spike" Progress line is unticked and its artifacts need clean-up (back up, `lsof +D`, approval).
 
 ## Issues & Solutions
 

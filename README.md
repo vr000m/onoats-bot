@@ -76,6 +76,8 @@ onoats flush        # rotate the current buffer without stopping
 onoats stop         # drain, rotate, and stop the recorder
 onoats convert      # render pending JSONL sessions as Markdown
 onoats devices      # list PortAudio devices
+onoats deepgram-key set|status|remove  # manage the Deepgram key in secrets.env (read from stdin)
+onoats diarizer status|download        # check or fetch the speaker-label model
 ~~~
 
 `onoats bot-single` remains available for legacy microphone-only recording.
