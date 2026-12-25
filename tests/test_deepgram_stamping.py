@@ -1344,7 +1344,7 @@ def test_an_https_proxy_is_used_and_not_passed_by(monkeypatch):
 def test_which_proxy_a_request_uses(monkeypatch, env, expected):
     import urllib.request
 
-    from onoats.stt.deepgram_stamped import _env_proxy
+    from onoats.stt.deepgram_proxy import env_proxy
 
     # Without the proxies set in macOS itself.
     monkeypatch.setattr(
@@ -1356,7 +1356,7 @@ def test_which_proxy_a_request_uses(monkeypatch, env, expected):
     for name, value in env.items():
         monkeypatch.setenv(name, value)
 
-    assert _env_proxy("https://api.deepgram.com/v1/listen") == expected
+    assert env_proxy("https://api.deepgram.com/v1/listen") == expected
 
 
 @pytest.mark.parametrize(
@@ -1368,7 +1368,7 @@ def test_an_exception_in_the_macos_proxy_settings_is_kept(
 ):
     import urllib.request
 
-    from onoats.stt.deepgram_stamped import _env_proxy
+    from onoats.stt.deepgram_proxy import env_proxy
 
     settings = {"exclude_simple": False, "exceptions": [exception]}
     matches = urllib.request._proxy_bypass_macosx_sysconf
@@ -1377,7 +1377,7 @@ def test_an_exception_in_the_macos_proxy_settings_is_kept(
     )
     monkeypatch.setattr(urllib.request, "getproxies", lambda: {"https": "http://p:1"})
 
-    assert _env_proxy("https://api.deepgram.com/v1/listen") == expected
+    assert env_proxy("https://api.deepgram.com/v1/listen") == expected
 
 
 # What each proxy setting can hold. macOS gives its SOCKS proxy as an http:// address.

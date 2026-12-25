@@ -1270,7 +1270,7 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   `getproxies` returns, so neither stream sees it and the audio goes direct. The same
   holds for a proxy that is set only for `http://` addresses (`http_proxy`, or "Web
   proxy (HTTP)" in macOS), because Deepgram's are `https://`.
-  `_env_proxy` is the one lookup, for the requests and for the refusal in `runtime._preflight_diarization`:
+  `deepgram_proxy.env_proxy` is the one lookup, for the requests and for the refusal in `runtime._preflight_diarization`:
   the order of `websockets`' `get_proxy` (wss, socks, https), then `all_proxy`, which
   the live stream does not read. An HTTP proxy goes before a SOCKS one, which aiohttp
   cannot use. With only SOCKS left, Start is refused, and during a recording the
@@ -1279,7 +1279,7 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   `http://` or `https://` with a host name, as yarl (aiohttp's own parser) reads it.
   Any other value is refused the same way, with fixed text that never holds the value,
   and the next proxy is not
-  tried; the live stream does not try it either. The rule is only in `_env_proxy`; do
+  tried; the live stream does not try it either. The rule is only in `deepgram_proxy.env_proxy`; do
   not add a second check beside it. aiohttp has none: it takes `http://` for no proxy
   and goes direct, and it sends the password unencrypted to a proxy with a scheme it
   does not know, such as `htttps://`. onoats allows `websockets` versions that keep `get_proxy` elsewhere or lack
@@ -1363,7 +1363,7 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   `_acquire_instance_lock` in `onoats bot` (supervisor and `run_onoats_dual`),
   only when the flag is on. It checks pipecat's segment order, imports the chosen
   service's class (`_stt_service_class`) and checks that class, for Deepgram also
-  that the proxy can be used (`_env_proxy`), then does
+  that the proxy can be used (`deepgram_proxy.env_proxy`), then does
   `find_spec` for the extra plus a local HF-cache probe
   (`diarization_model.weights_cached`). It never imports `mlx_audio`, loads a
   model or uses the network. The Whisper import runs through
@@ -1482,6 +1482,12 @@ its scope; this list is a pointer, not the contract itself.
   `pipecat_connects_to_deepgram()`, the one test for pipecat 1.19, shared by `runtime`
   and `deepgram_service`, and `UnsupportedPipecatError`, which `deepgram_stamped` raises
   and `runtime` shows.
+- `src/onoats/stt/deepgram_proxy.py` — `env_proxy`, `InvalidProxy`, `OnlySocksProxy` and
+  `API_URL`: the one rule for which proxy a request to Deepgram goes through, shared by
+  `deepgram_stamped` (every diarized request), `runtime._preflight_diarization` (the
+  refusal at Start) and `onoats deepgram-key` (the key check). Stdlib and `yarl` only, no
+  pipecat and no aiohttp, so the key command never imports either. Do not add a second
+  proxy check beside it. Pinned by `tests/test_deepgram_proxy.py`.
 - `src/onoats/stt/connection_events.py` — `SttConnectionState`,
   `SttConnectionReason` and `SttConnectionEvent`, the connection health that
   `websocket_stt_service`, `deepgram_service` and `decode_reports` (Whisper and
