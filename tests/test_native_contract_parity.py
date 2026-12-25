@@ -415,7 +415,8 @@ def test_configstore_writer_structure_matches_python_model():
     assert text.count('components(separatedBy: "\\n")') == 2, (
         "line split changed — model splits on bare \\n with \\r kept on lines"
     )
-    assert text.count("trimmingCharacters(in: .whitespacesAndNewlines)") == 2, (
+    scanner = text.split("static func readValuePresence", 1)[1]
+    assert scanner.count("trimmingCharacters(in: .whitespacesAndNewlines)") == 2, (
         "both scan loops must trim with .whitespacesAndNewlines — bare "
         ".whitespaces excludes \\r, so a CRLF file's `[section]\\r` header is "
         "never recognised and writeValue appends a duplicate section that "
@@ -1294,17 +1295,6 @@ def test_app_view_pinned_environment_matches_swift():
     assert "environment[Self.dataDirEnvironment] = pinned.path" in source
 
 
-def test_app_config_path_matches_swift_config_store():
-    from onoats import effective
-
-    suffix = _extract(
-        r"static var configURL: URL \{\s*URL\(fileURLWithPath: NSHomeDirectory\(\)"
-        r'\s*\+\s*"([^"]+)"\)',
-        CONFIG_STORE,
-    )
-    assert effective.app_config_path(home="/h").value == "/h" + suffix
-
-
 def test_app_data_root_default_and_key_match_swift(tmp_path: Path):
     from onoats import effective
 
@@ -1468,29 +1458,42 @@ def test_config_store_matches_the_shared_vectors(tmp_path: Path):
         ),
         encoding="utf-8",
     )
-    # CFFIXED_USER_HOME redirects NSHomeDirectory(); the harness refuses to write
-    # unless the home it sees is this temp dir.
-    env = {"PATH": "/usr/bin:/bin", "CFFIXED_USER_HOME": str(home)}
-    result = subprocess.run(
-        [str(binary), str(cases), str(home)],
-        capture_output=True,
-        text=True,
-        env=env,
-        timeout=60,
-    )
-    assert result.returncode == 0, result.stderr
-    swift = json.loads(result.stdout)
+    from onoats import effective
+    from onoats.config import config_toml_path
+
     expected = [e for _, _, _, e in _CONFIG_READ_VECTORS] + [
         _swift_write_value(t, "stt", "service", "deepgram")
         for t, _ in _SERVICE_WRITE_VECTORS
     ]
     texts = [v[0] for v in (*_CONFIG_READ_VECTORS, *_SERVICE_WRITE_VECTORS)]
-    mismatches = [
-        (text, got, want)
-        for text, got, want in zip(texts, swift, expected, strict=True)
-        if got != want
-    ]
-    assert mismatches == []
+    for raw in (None, " \t\n", str(home / "absolute"), "~/tilde", "relative"):
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "CFFIXED_USER_HOME": str(home),
+            "HOME": str(home),
+        }
+        if raw is not None:
+            env["XDG_CONFIG_HOME"] = raw
+        result = subprocess.run(
+            [str(binary), str(cases), str(home)],
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=home,
+            timeout=60,
+        )
+        assert result.returncode == 0, (raw, result.stderr)
+        swift = json.loads(result.stdout)
+        mismatches = [
+            (text, got, want)
+            for text, got, want in zip(texts, swift, expected, strict=True)
+            if got != want
+        ]
+        assert mismatches == []
+        with effective.swapped_environ(env):
+            python_config = home / config_toml_path()
+        assert python_config.is_file()
+        python_config.unlink()
 
 
 # --- Settings: speech-to-text choices (SttLanguages / SttChoices) ---------------

@@ -9,9 +9,8 @@ import Foundation
 // cases.json: [{"text": ..., "section": ..., "key": ..., "value"?: ...}, ...]
 // stdout: JSON array, one value (string or null) per case.
 //
-// Each case is written to ConfigStore.configURL, which is under
-// NSHomeDirectory(). The harness exits 3 before writing anything unless that
-// home is <dir>, so it can never overwrite the user's real config.toml.
+// The harness writes only when both the user home and the resolved config
+// path are inside the supplied test directory.
 @main
 struct ConfigStoreReadHarness {
     static func main() throws {
@@ -30,6 +29,13 @@ struct ConfigStoreReadHarness {
         guard let cases = try JSONSerialization.jsonObject(with: input) as? [[String: String]]
         else { exit(2) }
         let url = ConfigStore.configURL
+        let resolved = url.resolvingSymlinksInPath().path
+        // On macOS Foundation may keep /private in a path until the file exists.
+        let suppliedHome = URL(fileURLWithPath: arguments[2]).path
+        guard resolved.hasPrefix(expectedHome + "/") || resolved.hasPrefix(suppliedHome + "/") else {
+            FileHandle.standardError.write(Data("config \(resolved) is outside the test home \(expectedHome)\n".utf8))
+            exit(3)
+        }
         try FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         var values: [Any] = []
