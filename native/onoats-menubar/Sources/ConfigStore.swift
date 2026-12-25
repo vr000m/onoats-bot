@@ -20,7 +20,8 @@
 // stay plain basic strings. tomllib accepts a superset, so a hand-edited
 // fancy value for a GUI-managed key reads back wrong here (readValue returns
 // the raw right-hand side) while the Python side parses it fine — keep
-// GUI-managed keys ([stt].service, [storage].data_dir) plain. CRLF files are
+// GUI-managed keys ([stt].service, [stt].ws_host, [stt].ws_port, [stt].language,
+// [stt].diarization, [storage].data_dir) plain. CRLF files are
 // tolerated: line scanning strips a trailing \r, untouched lines keep their
 // original bytes (CRLF verbatim), and the one edited/inserted line is written
 // with LF — tomllib accepts the mixed-ending result. The round-trip subset is
@@ -138,6 +139,13 @@ enum ConfigStore {
     /// degrading a present-but-empty/unterminated-quote value to the same
     /// `nil` an absent key would produce.
     static func readValuePresence(section: String, key: String) -> ReadResult {
+        readValuePresence(path: [section, key])
+    }
+
+    /// The same read for a full key path, so `["stt", "deepgram", "model"]` finds
+    /// the key whether it sits in `[stt.deepgram]`, under `[stt]` as
+    /// `deepgram.model`, or as a bare dotted key at the top of the file.
+    static func readValuePresence(path wanted: [String]) -> ReadResult {
         guard case .text(let text) = readConfigText() else {
             return .absent
         }
@@ -154,7 +162,7 @@ enum ConfigStore {
                 continue
             }
             guard !line.hasPrefix("#"), let eq = line.firstIndex(of: "=") else { continue }
-            guard current + keyPath(String(line[..<eq])) == [section, key] else { continue }
+            guard current + keyPath(String(line[..<eq])) == wanted else { continue }
             var value = String(line[line.index(after: eq)...])
                 .trimmingCharacters(in: .whitespaces)
             if value.hasPrefix("\"") {
@@ -192,7 +200,11 @@ enum ConfigStore {
     /// same `nil` — fine for a key with a sensible default fallback; use
     /// `readValuePresence` instead when that distinction itself matters.
     static func readValue(section: String, key: String) -> String? {
-        switch readValuePresence(section: section, key: key) {
+        readValue(path: [section, key])
+    }
+
+    static func readValue(path: [String]) -> String? {
+        switch readValuePresence(path: path) {
         case .value(let v): return v
         case .absent, .malformed: return nil
         }
