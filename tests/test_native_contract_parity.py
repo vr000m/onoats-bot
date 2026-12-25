@@ -1578,6 +1578,100 @@ def test_swift_defaults_and_locale_aliases_match_python():
         assert source not in _WHISPER_LANGUAGES.values() or source == "nn"
 
 
+def test_swift_model_names_match_python():
+    """The published Whisper names and Deepgram families are the Python tables."""
+    from onoats.config import _WHISPER_MODEL_NAMES
+    from onoats.stt import deepgram_models
+
+    block = _extract(
+        r"static let whisperModelNames: Set<String> = \[((?:.|\n)*?)\n    \]",
+        STT_LANGUAGES,
+    )
+    assert set(_swift_codes(block)) == set(_WHISPER_MODEL_NAMES)
+    families = _swift_codes(
+        _extract(r"static let deepgramFamilies = \[([^\]]*)\]", STT_LANGUAGES)
+    )
+    assert tuple(families) == deepgram_models._FAMILIES
+
+
+_OWNER_NAMES = (
+    "tiny large-v3 turbo distil-large-v3.5 base BASE nova-3 nova-3-general nova-2-meeting "
+    "nova-3-medical nova-3-medical-general enhanced-general flux-general-en "
+    "flux-general-multi-v1.2 flux-general flux-general-ct2 nova-3-ct2 large-v3-customer "
+    "openai/whisper-large-v3 /models/x my-model mlx-community/whisper-tiny Nova-3 LARGE-V3"
+).split()
+
+_FILE_MODEL_CASES = [
+    {"service": s, "stt": stt}
+    for s in ("deepgram", "whisper")
+    for stt in (
+        {},
+        {"model": "nova-3"},
+        {"model": "large-v3"},
+        {"model": "base"},
+        {"model": "my-model"},
+        {"model": "openai/whisper-large-v3"},
+        {"model": "  nova-2  "},
+        {"model": 7},
+        {"model": "large-v3", "deepgram": {"model": "nova-3"}},
+        {"model": "nova-3", "whisper": {"model": "turbo"}},
+        {"deepgram": {"model": "nova-2"}, "whisper": {"model": ""}},
+        {"model": "nova-3", "whisper": {"model": "   "}},
+    )
+]
+
+
+def test_python_owner_and_file_model_cover_the_shared_vectors():
+    """The vectors are meaningful: some names have an owner, some do not."""
+    from onoats.config import stt_model_owner
+
+    owners = {stt_model_owner(n) for n in _OWNER_NAMES}
+    assert owners == {None, "whisper", "deepgram"}
+
+
+def test_swift_model_ownership_matches_python(tmp_path: Path):
+    """Run the app's `modelOwner` and `fileModel` over the same vectors as Python."""
+    if sys.platform != "darwin" or not shutil.which("swiftc"):
+        pytest.skip("model ownership harness requires macOS swiftc")
+    from onoats.config import file_stt_model, stt_model_owner
+
+    binary = tmp_path / "stt-model-owner"
+    harness = (
+        REPO / "native" / "onoats-menubar" / "Tests" / "SttModelOwnerHarness.swift"
+    )
+    compiled = subprocess.run(
+        [
+            "swiftc",
+            "-parse-as-library",
+            "-module-cache-path",
+            str(tmp_path / "module-cache"),
+            str(STT_LANGUAGES),
+            str(harness),
+            "-o",
+            str(binary),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert compiled.returncode == 0, compiled.stderr
+    cases = [{"name": n} for n in _OWNER_NAMES] + _FILE_MODEL_CASES
+    path = tmp_path / "cases.json"
+    path.write_text(json.dumps(cases), encoding="utf-8")
+    result = subprocess.run(
+        [str(binary), str(path)], capture_output=True, text=True, timeout=60
+    )
+    assert result.returncode == 0, result.stderr
+    swift = json.loads(result.stdout)
+    want = [stt_model_owner(n) for n in _OWNER_NAMES] + [
+        file_stt_model(c["stt"], c["service"]) for c in _FILE_MODEL_CASES
+    ]
+    mismatches = [
+        (c, s, w) for c, s, w in zip(cases, swift, want, strict=True) if s != w
+    ]
+    assert mismatches == []
+
+
 def test_swift_config_keys_match_the_python_readers():
     swift = STT_CHOICES.read_text(encoding="utf-8")
     for section, key in (

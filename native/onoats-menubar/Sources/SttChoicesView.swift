@@ -184,6 +184,7 @@ struct SttChoicesView: View {
             if choices.service == "websocket" {
                 caption("The WebSocket server chooses its own languages; here it detects the language.")
             }
+            if let note = choices.languageNote { caption(note) }
             stateLine(choices.languageState)
         }
     }

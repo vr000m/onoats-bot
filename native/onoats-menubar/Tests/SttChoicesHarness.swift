@@ -900,6 +900,48 @@ private func testRefreshKeepsHeldChoices() throws {
 }
 
 /// The language picker's selection always names one of its entries.
+/// A shared `[stt].model` that names another service's model is not this service's,
+/// as the recorder reads it (`file_stt_model`), so the language menu must not
+/// follow it.
+@MainActor
+private func testLanguageMenuFollowsTheModelThatIsTheServices() throws {
+    let stage = Stage()
+    func codes(_ config: [String: String], env: [String: String] = [:]) -> [String] {
+        let (model, _) = makeChoices(
+            sink: RecordingSink(), runner: FakeCommandRunner(), stage: stage,
+            config: config, environment: env)
+        return model.languageChoices.map(\.code)
+    }
+    let base = ["stt.language": "en"]
+    // Whisper's name left in the shared key while Deepgram is the service.
+    try check(
+        codes(base.merging(["stt.service": "deepgram", "stt.model": "large-v3"]) { $1 })
+            == codes(base.merging(["stt.service": "deepgram"]) { $1 }),
+        "Deepgram ignores a shared Whisper model name")
+    // Deepgram's name left in the shared key while Whisper is the service.
+    try check(
+        codes(base.merging(["stt.service": "whisper", "stt.model": "nova-3"]) { $1 })
+            == codes(base.merging(["stt.service": "whisper"]) { $1 }),
+        "Whisper ignores a shared Deepgram model name")
+    // A shared name that is the service's own still applies.
+    try check(
+        codes(base.merging(["stt.service": "deepgram", "stt.model": "nova"]) { $1 })
+            != codes(base.merging(["stt.service": "deepgram"]) { $1 }),
+        "a shared name that is Deepgram's still selects its languages")
+    // A custom name has no owner, so each service reads it; its own table wins.
+    try check(
+        codes(base.merging(["stt.service": "deepgram", "stt.model": "my-model",
+                            "stt.deepgram.model": "nova"]) { $1 })
+            == codes(base.merging(["stt.service": "deepgram", "stt.model": "nova"]) { $1 }),
+        "the service's own table beats the shared key")
+    // STT_MODEL outranks the file, as for the recorder.
+    try check(
+        codes(base.merging(["stt.service": "deepgram", "stt.model": "nova-3"]) { $1 },
+              env: ["STT_MODEL": "nova"])
+            == codes(base.merging(["stt.service": "deepgram", "stt.model": "nova"]) { $1 }),
+        "STT_MODEL outranks the file")
+}
+
 /// The radio follows the configured address, not the last click.
 @MainActor
 private func testPickedModelFollowsTheConfig() throws {
@@ -1025,6 +1067,7 @@ func runSttChoicesHarness() throws {
     try testRefreshKeepsHeldChoices()
     try testLanguageSelectionMatchesAnEntry()
     try testPickedModelFollowsTheConfig()
+    try testLanguageMenuFollowsTheModelThatIsTheServices()
     try testNoisyOutputAndCancelDuringStatus()
     print("SttChoicesHarness: ok")
 }

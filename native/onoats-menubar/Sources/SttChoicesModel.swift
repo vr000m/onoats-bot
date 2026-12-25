@@ -322,13 +322,25 @@ final class SttChoicesModel: ObservableObject {
     // MARK: Language
 
     var languageChoices: [LanguageChoice] {
-        let model: String?
-        switch service {
-        case "deepgram": model = readConfig(["stt", "deepgram", "model"]) ?? readConfig(["stt", "model"])
-        case "whisper": model = readConfig(["stt", "whisper", "model"]) ?? readConfig(["stt", "model"])
-        default: model = nil
+        // The recorder's own rule (`file_stt_model`): a shared `[stt].model` that
+        // names another service's model is not this service's. `STT_MODEL` in the
+        // environment outranks the file, and an app started from the Dock does not
+        // see a shell's, so `languageNote` says so.
+        var model: String?
+        if service == "deepgram" || service == "whisper" {
+            let fromEnvironment = (environment["STT_MODEL"] ?? "").trimmingCharacters(in: .whitespaces)
+            let named = fromEnvironment.isEmpty
+                ? SttLanguages.fileModel(service: service, read: readConfig) : fromEnvironment
+            model = named.isEmpty ? nil : named
         }
         return SttLanguages.choices(service: service, model: model, current: language)
+    }
+
+    /// Shown under the language menu: the menu follows the model in `config.toml`.
+    var languageNote: String? {
+        service == "deepgram" || service == "whisper"
+            ? "The list follows the model in config.toml. A STT_MODEL set in a shell is not visible to this app and replaces it for the recorder."
+            : nil
     }
 
     /// The menu entry that stands for `language`: `multi` and any case of `auto` are

@@ -957,7 +957,10 @@ which would hand the abandoned task more turns — and the process hard-exits.
   only, in one `ConfigStore.writeValues` commit, so a failure leaves neither; the app shows a note for `ws_socket`, `ws_uri`, `STT_WS_*` and `launchd_label`
   and edits none of them. `SttLanguages.swift` holds the Deepgram and Whisper language
   tables, pinned to `deepgram_models.DEEPGRAM_LANGUAGES` and
-  `runtime._WHISPER_LANGUAGES` by `tests/test_native_contract_parity.py`.
+  `runtime._WHISPER_LANGUAGES` by `tests/test_native_contract_parity.py`, and the
+  model-ownership rule (`modelOwner`, `fileModel`: `stt_model_owner` and `file_stt_model`
+  in Swift, run over shared vectors by the same test), so a shared `[stt].model` that
+  names another service's model does not choose the language menu.
   `SttChoicesModel.refresh()` never reads `config.toml` back over a kind of choice the
   hold sink keeps (`heldKinds`), because first run has no file yet. A command that the
   time limit stopped has `timedOut` set by `SttCommands.run`, and `onoats` output is read

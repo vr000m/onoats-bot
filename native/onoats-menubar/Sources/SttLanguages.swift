@@ -102,6 +102,53 @@ enum SttLanguages {
     /// (`runtime._WHISPER_WITHOUT_CANTONESE`).
     static let whisperWithoutCantonese = ["tiny", "base", "small", "medium", "large-v1", "large-v2"]
 
+    /// Whisper's published model names, exactly (`config._WHISPER_MODEL_NAMES`): a
+    /// local directory or a custom Deepgram model can have any other name.
+    static let whisperModelNames: Set<String> = [
+        "tiny", "tiny.en", "base.en", "small", "small.en", "medium", "medium.en",
+        "large", "large-v1", "large-v2", "large-v3", "large-v3-turbo", "large-v3-turbo-q4",
+        "turbo", "distil-small.en", "distil-medium.en", "distil-large-v2",
+        "distil-large-v3", "distil-large-v3.5",
+    ]
+
+    /// Deepgram families whose `<family>-general` spelling is the family itself
+    /// (`deepgram_models._FAMILIES`).
+    static let deepgramFamilies = ["nova-3", "nova-2", "nova", "enhanced", "base"]
+
+    /// Whether Deepgram publishes `name` (`deepgram_models.is_published_deepgram_model`).
+    static func isPublishedDeepgramModel(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        if deepgram[lower] != nil { return true }
+        if deepgramFamilies.contains(where: { lower == $0 + "-general" }) { return true }
+        return lower.range(
+            of: #"^flux-general-(en|multi)(-v[0-9]+\.[0-9]+)?\z"#, options: .regularExpression) != nil
+    }
+
+    /// The service a model name clearly belongs to, or nil if unclear
+    /// (`config.stt_model_owner`): a path or Hugging Face id is Whisper's, a custom
+    /// name or a bare directory name has no owner, and `base` belongs to both.
+    static func modelOwner(_ name: String) -> String? {
+        let lower = name.lowercased()
+        if lower == "base" { return nil }
+        if name.contains("/") || whisperModelNames.contains(lower) { return "whisper" }
+        return isPublishedDeepgramModel(name) ? "deepgram" : nil
+    }
+
+    /// `service`'s model in `config.toml` (`config.file_stt_model`): its own
+    /// `[stt.<service>].model`, else the older shared `[stt].model` unless that name
+    /// belongs to another service. Empty when there is none. `read` returns the
+    /// string at a config path, or nil.
+    static func fileModel(service: String, read: ([String]) -> String?) -> String {
+        func name(_ path: [String]) -> String {
+            (read(path) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let own = name(["stt", service, "model"])
+        if !own.isEmpty { return own }
+        let shared = name(["stt", "model"])
+        let owner = modelOwner(shared)
+        return owner == nil || owner == service ? shared : ""
+    }
+
     /// Deepgram's default model (`deepgram_models.DEEPGRAM_DEFAULT_MODEL`).
     static let deepgramDefaultModel = "nova-3-general"
 
