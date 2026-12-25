@@ -35,6 +35,7 @@ import io
 import os
 import re
 import sys
+import tempfile
 import tomllib
 from collections.abc import Iterable
 from pathlib import Path
@@ -614,13 +615,39 @@ def _write_secrets_env(
     ]
     body = "\n".join(lines).rstrip() + "\n"
     _assert_secrets_round_trip(body, writable)
-    # Create with restrictive perms from the start (avoid a readable window).
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    _replace_secrets_file(path, body.encode("utf-8"))
+
+
+def _replace_secrets_file(path: Path, data: bytes) -> None:
+    """Replace ``path`` with ``data`` (mode 0600) so a kill never leaves it empty.
+
+    The bytes go to a ``0600`` temp file beside the file, are synced, and are moved
+    into place with ``os.replace``: a reader and a killed writer see the whole old
+    file or the whole new one. A symlinked ``secrets.env`` (a dotfile manager) is
+    written through to its target, as ``ConfigStore`` does for ``config.toml``;
+    replacing the link itself would detach it.
+    """
+    target = Path(os.path.realpath(path))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent)
+    )
     try:
-        os.write(fd, body.encode("utf-8"))
-    finally:
-        os.close(fd)
-    os.chmod(path, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view) :]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_name, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def _assert_secrets_round_trip(body: str, expected: dict[str, str]) -> None:

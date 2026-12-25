@@ -1426,3 +1426,40 @@ def test_write_secrets_env_remove_wins_over_a_value_given_in_the_same_call(tmp_p
         remove=["DEEPGRAM_API_KEY"],
     )
     assert "DEEPGRAM_API_KEY" not in path.read_text()
+
+
+def test_secrets_env_write_never_leaves_an_empty_file(tmp_path, monkeypatch):
+    """A kill between create and write must leave the old file whole."""
+    from onoats import init as init_mod
+
+    path = tmp_path / "secrets.env"
+    init_mod._write_secrets_env(
+        path, {"DEEPGRAM_API_KEY": "old-key"}, merge_existing=False
+    )
+    before = path.read_bytes()
+
+    def killed(src, dst):
+        raise KeyboardInterrupt  # the process dies before the file is moved in
+
+    monkeypatch.setattr(init_mod.os, "replace", killed)
+    with pytest.raises(KeyboardInterrupt):
+        init_mod._write_secrets_env(
+            path, {"DEEPGRAM_API_KEY": "new-key"}, merge_existing=False
+        )
+    assert path.read_bytes() == before
+    assert not [p for p in tmp_path.iterdir() if p.name != "secrets.env"]
+
+
+def test_secrets_env_write_goes_through_a_symlink(tmp_path):
+    from onoats import init as init_mod
+
+    real = tmp_path / "dotfiles" / "secrets.env"
+    real.parent.mkdir()
+    link = tmp_path / "secrets.env"
+    link.symlink_to(real)
+    init_mod._write_secrets_env(link, {"DEEPGRAM_API_KEY": "k"}, merge_existing=False)
+    assert link.is_symlink()
+    assert "DEEPGRAM_API_KEY" in real.read_text()
+    import stat
+
+    assert stat.S_IMODE(real.stat().st_mode) == 0o600
