@@ -947,6 +947,33 @@ which would hand the abandoned task more turns — and the process hard-exits.
   `testLifecycleTimerPollsOffTheMainActor` and
   `testBackgroundResultInvalidationStateSpace`. `refreshTelemetry()` (4 Hz)
   still reads on the main actor.
+- **Settings' speech-to-text choices go through one commit sink.** `SttChoicesModel`
+  sends each typed choice (service, WebSocket model, language, speaker labels, the
+  Deepgram key) to an `SttCommitSink`: `WriteNowSink` (writes `config.toml` through
+  `ConfigStore` at once), `CommandSink` (the Deepgram key and the diarizer download
+  run `onoats` subcommands; every other choice goes to the writer) or `HoldSink`
+  (first run keeps it in memory). Each view shows saving, saved, held, failed (reason),
+  or "saved but not checked". A toolbar pick writes `[stt].ws_host` and `[stt].ws_port`
+  only; the app shows a note for `ws_socket`, `ws_uri`, `STT_WS_*` and `launchd_label`
+  and edits none of them. `SttLanguages.swift` holds the Deepgram and Whisper language
+  tables, pinned to `deepgram_models.DEEPGRAM_LANGUAGES` and
+  `runtime._WHISPER_LANGUAGES` by `tests/test_native_contract_parity.py`.
+- **The Deepgram key crosses to `onoats deepgram-key` on standard input only.** Never
+  an argument, an environment value, a log, a status file, the app's defaults or the
+  run log. `SecretText` prints as `<secret>`, the field is cleared the moment the
+  key is handed over, anything the command prints is scrubbed of the key, and the
+  command's environment is `HOME`, `XDG_CONFIG_HOME` (so it finds the same
+  `secrets.env` the app edits), a fixed `PATH`, `LANG` and the proxy names the check
+  honours. `init._write_secrets_env` is the one writer of `secrets.env` (mode 0600),
+  for `onoats init` and for `deepgram-key set` and `remove`. Exit codes: 0 saved, 3
+  Deepgram refused the key, 4 it could not be checked (the app then offers `set
+  --skip-check`), 2 the installed CLI lacks the command.
+- **Every helper process of the app is a `SessionProcess` child.** `SessionProcess.swift`
+  is the one `posix_spawn` runner: its own session, only the descriptors named, a
+  bounded 4 KB output tail, a registry (`SessionRegistry.shared`) so Quit ends each
+  group (SIGTERM, then SIGKILL for the group) and waits until the registry is empty
+  before it exits. A leader that exits before `terminate()` is called is not
+  group-killed; that residual is accepted.
 - **Native model helpers stay separated by responsibility.** `RecorderModel.swift`
   coordinates observable lifecycle/UI state; `RecorderSystemOps.swift` owns
   process, filesystem, clock, and polling effects; `RecorderRecords.swift` owns
@@ -1375,6 +1402,16 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
   Start: `run_onoats_dual` skips it when the supervisor passed its config. `bot-single` has no `them` arm, so it ignores the flag with one
   WARNING rather than failing.
 
+- **The app turns speaker labels on only after the model is on disk.** Settings runs
+  `onoats diarizer status --json` (one line, `{"schema":1,"repo_id":...,"cached":bool}`),
+  then `onoats diarizer download` if it is not cached (Cancel ends its process group),
+  then the status again, and writes `[stt].diarization = "true"` only when that reads
+  cached. A failed or cancelled download writes nothing. The app reads `1,true,yes,on`
+  as true, the words `config.parse_diarization_value` takes. The diarizer commands are
+  `onoats.diarizer_cmd`; `diarization_model.download()` is the one download, and
+  `DOWNLOAD_HINT` names the command. Pinned by `tests/test_diarizer_model_command.py`,
+  `tests/test_native_contract_parity.py` and the Swift `SttChoicesHarness`.
+
 **Pipecat drift is watched by `.github/workflows/pipecat-drift.yml`.** CI and
 `uv.lock` pin one pipecat, but users float to the newest release in range, and
 `segmented_stt_orders_spans` fails closed on any shape it cannot read. The
@@ -1689,12 +1726,6 @@ should NOT re-flag go here, one per line:
   its docstring states the runtime does the mapping, and `_create_stt_service`
   is the single consumer. Moving it would change the property's type contract
   (`str | None`) for no caller. (2026-06-12)
-- **[Architecture] won't-fix**: `[stt].language` has no Swift menu-bar picker
-  or parity-test entry — intentional: the key is CLI/file-managed (like
-  `ws_socket`); the menu bar exposes config.toml via its open-config dropdown,
-  which is the supported edit path, and `ConfigStore` round-trips arbitrary
-  keys without code changes. A GUI picker would be a separate feature.
-  (2026-06-12)
 - **[Logic] won't-fix**: a continuation flush (SIGUSR1 / Ctrl+T) does not drain
   `DiarizationLabeler`'s held frames (<= `HOLD_SEC`), so a parked `them` line can
   land in the next session file. In-flight STT transcripts already cross a

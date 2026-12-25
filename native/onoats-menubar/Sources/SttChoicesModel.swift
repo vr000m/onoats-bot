@@ -1,0 +1,332 @@
+// The state behind the speech-to-text choice views (service, WebSocket model,
+// Deepgram key, language, speaker labels). Settings builds it with the command
+// sink (write now plus commands); first run builds it with the hold sink. Every
+// choice goes through the sink; nothing here writes a file or runs a process.
+import Combine
+import Foundation
+
+enum ToolbarListState: Equatable {
+    case idle
+    case loading
+    case models([ToolbarModel])
+    case unavailable(ToolbarFailure)
+}
+
+/// Lets a background closure hold the model without keeping it alive.
+private final class WeakModel: @unchecked Sendable {
+    weak var value: SttChoicesModel?
+    init(_ value: SttChoicesModel) { self.value = value }
+}
+
+@MainActor
+final class SttChoicesModel: ObservableObject {
+    static let services = ["whisper", "websocket", "deepgram"]
+    /// The words `onoats.config` reads as true for `[stt].diarization`.
+    static let trueWords = ["1", "true", "yes", "on"]
+    static let toolbarURL = "https://github.com/pipecat-ai/pipecat-service-toolbar"
+
+    private let sink: any SttCommitSink
+    private let commands: SttCommands
+    private let background: BackgroundRunner
+    private let hop: MainActorHop
+    private let fetchToolbar: @Sendable () -> ToolbarListResult
+    private let readConfig: ([String]) -> String?
+    private let environment: [String: String]
+    private let preferredLanguages: [String]
+    private let now: () -> Date
+
+    // Service
+    @Published private(set) var service: String
+    @Published private(set) var serviceState: CommitState = .idle
+    /// Called after a service pick is saved, so the app's own state follows.
+    var onServiceSaved: (@MainActor () -> Void)?
+
+    // WebSocket model
+    @Published private(set) var toolbar: ToolbarListState = .idle
+    @Published private(set) var modelState: CommitState = .idle
+    @Published private(set) var webSocketNotes: [String] = []
+    @Published private(set) var pickedModel: String?
+    @Published var manualHost = ""
+    @Published var manualPort = ""
+    @Published private(set) var manualError: String?
+
+    // Deepgram key
+    /// Bound to a hidden field; cleared the moment the key is handed to the sink.
+    @Published var keyField = ""
+    @Published private(set) var keySaved: Bool?
+    @Published private(set) var keyState: CommitState = .idle
+    @Published private(set) var keyFromEnvironment: Bool
+    @Published private(set) var commandsTooOld = false
+    private var pendingKey: SecretText?
+
+    // Language
+    @Published private(set) var language: String
+    @Published private(set) var languageState: CommitState = .idle
+
+    // Speaker labels
+    @Published private(set) var speakerLabels: Bool
+    @Published private(set) var labelsState: CommitState = .idle
+    @Published private(set) var downloadStartedAt: Date?
+    private var labelsHandle: SttCommitHandle?
+    private var labelsToken = 0
+
+    init(
+        sink: any SttCommitSink, commands: SttCommands,
+        background: BackgroundRunner = .concurrent, hop: MainActorHop = .mainQueue,
+        fetchToolbar: @escaping @Sendable () -> ToolbarListResult = { ToolbarModels.fetch() },
+        readConfig: @escaping ([String]) -> String? = { ConfigStore.readValue(path: $0) },
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        preferredLanguages: [String] = Locale.preferredLanguages,
+        now: @escaping () -> Date = Date.init
+    ) {
+        self.sink = sink
+        self.commands = commands
+        self.background = background
+        self.hop = hop
+        self.fetchToolbar = fetchToolbar
+        self.readConfig = readConfig
+        self.environment = environment
+        self.preferredLanguages = preferredLanguages
+        self.now = now
+        service = readConfig(["stt", "service"]) ?? "whisper"
+        language = readConfig(["stt", "language"]) ?? "en"
+        speakerLabels = Self.isTrue(readConfig(["stt", "diarization"]))
+        keyFromEnvironment = !(environment["DEEPGRAM_API_KEY"] ?? "").isEmpty
+    }
+
+    static func isTrue(_ value: String?) -> Bool {
+        guard let value else { return false }
+        return trueWords.contains(value.trimmingCharacters(in: .whitespaces).lowercased())
+    }
+
+    /// Re-read what is on disk, then ask the toolbar and the key command.
+    func refresh() {
+        service = readConfig(["stt", "service"]) ?? "whisper"
+        language = readConfig(["stt", "language"]) ?? "en"
+        if labelsState != .saving {
+            speakerLabels = Self.isTrue(readConfig(["stt", "diarization"]))
+        }
+        webSocketNotes = computeWebSocketNotes()
+        if service == "websocket" { refreshToolbar() }
+        if service == "deepgram" { refreshKeyStatus() }
+    }
+
+    // MARK: Service
+
+    func pickService(_ value: String) {
+        guard Self.services.contains(value), value != service else { return }
+        sink.commit(.service(value)) { [weak self] state in
+            guard let self else { return }
+            self.serviceState = state
+            if state == .saved || state == .held {
+                self.service = value
+                self.onServiceSaved?()
+                self.refresh()
+            }
+        }
+    }
+
+    // MARK: WebSocket model
+
+    func refreshToolbar() {
+        guard toolbar != .loading else { return }
+        toolbar = .loading
+        let fetch = fetchToolbar
+        let hop = hop
+        let weakSelf = WeakModel(self)
+        background.submit {
+            let result = fetch()
+            hop.submit {
+                guard let self = weakSelf.value else { return }
+                switch result {
+                case .models(let models): self.toolbar = .models(models)
+                case .unavailable(let failure): self.toolbar = .unavailable(failure)
+                }
+            }
+        }
+    }
+
+    /// Pick a model the toolbar lists as ready. A model that is not pickable
+    /// (stopped, no loopback address) writes nothing.
+    func pick(_ model: ToolbarModel) {
+        guard model.isPickable, let host = model.host, let port = model.port else { return }
+        pickedModel = model.id
+        sink.commit(.webSocketModel(host: host, port: port)) { [weak self] state in
+            self?.modelState = state
+        }
+    }
+
+    /// The address field shown when no toolbar answers.
+    func saveManualAddress() {
+        let host = manualHost.trimmingCharacters(in: .whitespaces)
+        guard Self.validHost(host) else {
+            manualError = "Enter a host name or address, such as 127.0.0.1."
+            return
+        }
+        guard let port = Int(manualPort.trimmingCharacters(in: .whitespaces)),
+            (1...65535).contains(port)
+        else {
+            manualError = "Enter a port from 1 to 65535."
+            return
+        }
+        manualError = nil
+        sink.commit(.webSocketModel(host: host, port: port)) { [weak self] state in
+            self?.modelState = state
+        }
+    }
+
+    /// A host the recorder can connect to: letters, digits, dots, hyphens, colons
+    /// (IPv6) and brackets. Nothing that could break out of a quoted TOML string.
+    static func validHost(_ host: String) -> Bool {
+        guard !host.isEmpty, host.count <= 253 else { return false }
+        let allowed = CharacterSet(
+            charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-:[]_")
+        return host.unicodeScalars.allSatisfy(allowed.contains)
+    }
+
+    /// Settings that outrank host and port: the app shows a note for each and
+    /// edits none of them.
+    private func computeWebSocketNotes() -> [String] {
+        var notes: [String] = []
+        let set: ([String]) -> Bool = { path in
+            !(self.readConfig(path) ?? "").isEmpty
+        }
+        let envSet: (String) -> Bool = { !(self.environment[$0] ?? "").isEmpty }
+        if envSet("STT_WS_URI") || set(["stt", "ws_uri"]) {
+            notes.append("A WebSocket address (ws_uri) is set and is used instead of the host and port here.")
+        }
+        if envSet("STT_WS_SOCKET") || set(["stt", "ws_socket"]) {
+            notes.append("A socket path (ws_socket) is set and is used instead of the host and port here.")
+        }
+        if envSet("STT_WS_HOST") || envSet("STT_WS_PORT") {
+            notes.append("STT_WS_HOST or STT_WS_PORT is set in the environment and outranks this choice.")
+        }
+        if set(["stt", "launchd_label"]) {
+            notes.append("A launchd job (launchd_label) restarts the speech-to-text server when it stops.")
+        }
+        return notes
+    }
+
+    // MARK: Deepgram key
+
+    func refreshKeyStatus() {
+        keyFromEnvironment = !(environment["DEEPGRAM_API_KEY"] ?? "").isEmpty
+        commands.deepgramKeyIsSaved { [weak self] saved, tooOld in
+            guard let self else { return }
+            self.keySaved = saved
+            if tooOld { self.commandsTooOld = true }
+        }
+    }
+
+    /// Hand the typed key to the sink and clear the field at once. The key is
+    /// held (for `set --skip-check`) only until the next result.
+    func saveKey() {
+        let typed = keyField.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !typed.isEmpty else { return }
+        let key = SecretText(typed)
+        keyField = ""
+        pendingKey = key
+        commitKey(key, skipCheck: false)
+    }
+
+    /// After "could not be checked": keep the key without a check.
+    func saveKeyWithoutCheck() {
+        guard let key = pendingKey else { return }
+        commitKey(key, skipCheck: true)
+    }
+
+    func removeKey() {
+        pendingKey = nil
+        sink.commit(.deepgramKeyRemoval) { [weak self] state in
+            guard let self else { return }
+            self.keyState = state
+            if state == .saved { self.keySaved = false }
+            if state == .cliTooOld { self.commandsTooOld = true }
+        }
+    }
+
+    func discardPendingKey() {
+        pendingKey = nil
+        keyField = ""
+        keyState = .idle
+    }
+
+    private func commitKey(_ key: SecretText, skipCheck: Bool) {
+        sink.commit(.deepgramKey(key, skipCheck: skipCheck)) { [weak self] state in
+            guard let self else { return }
+            self.keyState = state
+            switch state {
+            case .saved, .savedNotChecked:
+                self.keySaved = true
+                self.pendingKey = nil
+            case .held:
+                self.keySaved = true
+            case .cliTooOld:
+                self.commandsTooOld = true
+                self.pendingKey = nil
+            case .rejected, .failed:
+                self.pendingKey = nil
+            case .notChecked, .saving, .idle:
+                break
+            }
+        }
+    }
+
+    // MARK: Language
+
+    var languageChoices: [LanguageChoice] {
+        let model: String?
+        switch service {
+        case "deepgram": model = readConfig(["stt", "deepgram", "model"]) ?? readConfig(["stt", "model"])
+        case "whisper": model = readConfig(["stt", "whisper", "model"]) ?? readConfig(["stt", "model"])
+        default: model = nil
+        }
+        return SttLanguages.choices(service: service, model: model, current: language)
+    }
+
+    /// The first of the user's languages the menu offers, for a first choice.
+    var languagePreset: String? {
+        SttLanguages.preset(preferred: preferredLanguages, offered: languageChoices)
+    }
+
+    func pickLanguage(_ code: String) {
+        guard languageChoices.contains(where: { $0.code == code }) else { return }
+        sink.commit(.language(code)) { [weak self] state in
+            guard let self else { return }
+            self.languageState = state
+            if state == .saved || state == .held { self.language = code }
+        }
+    }
+
+    // MARK: Speaker labels
+
+    func setSpeakerLabels(_ on: Bool) {
+        guard !labelsState.isBusy else { return }
+        labelsToken += 1
+        let token = labelsToken
+        downloadStartedAt = on ? now() : nil
+        labelsHandle = sink.commit(.speakerLabels(on)) { [weak self] state in
+            guard let self, token == self.labelsToken else { return }
+            self.labelsState = state
+            switch state {
+            case .saved, .held:
+                self.speakerLabels = on
+                self.downloadStartedAt = nil
+                self.labelsHandle = nil
+            case .failed, .cliTooOld:
+                if state == .cliTooOld { self.commandsTooOld = true }
+                self.downloadStartedAt = nil
+                self.labelsHandle = nil
+            default:
+                break
+            }
+        }
+    }
+
+    /// Stop the diarizer download. Nothing is written, and the switch stays off.
+    func cancelSpeakerLabelDownload() {
+        labelsHandle?.cancel()
+    }
+
+    var canCancelDownload: Bool { labelsState == .saving && labelsHandle != nil }
+}

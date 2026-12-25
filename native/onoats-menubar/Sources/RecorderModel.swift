@@ -942,6 +942,11 @@ final class RecorderModel: ObservableObject {
         guard quitRequestedAt == nil else { return }
         quitRequestedAt = ops.now()
         retirePendingStart()
+        // Helper commands (the Deepgram key, the diarizer download) are ended by
+        // group, off the main actor; Quit waits until the registry is empty.
+        if !SessionRegistry.shared.isEmpty {
+            ops.backgroundRunner.submit { SessionRegistry.shared.terminateAll(grace: 2) }
+        }
         if automaticRecoveryActive, proc?.isRunning != true {
             cancelAutomaticRecovery()
         } else if let handle = proc, handle.isRunning, !userRequestedStop {
@@ -955,7 +960,8 @@ final class RecorderModel: ObservableObject {
     private func finishQuitIfReady() {
         guard let requested = quitRequestedAt else { return }
         // Only retained children are ours. An external recorder keeps running.
-        if proc?.isRunning != true && !auxiliary.values.contains(where: { $0.isRunning }) {
+        if proc?.isRunning != true && !auxiliary.values.contains(where: { $0.isRunning })
+            && SessionRegistry.shared.isEmpty {
             quitPoll?.cancel()
             quitPoll = nil
             quitRequestedAt = nil
@@ -1383,15 +1389,25 @@ final class RecorderModel: ObservableObject {
         startClassifiedHeartbeatRecoveryIfReady()
     }
 
-    func setSTTService(_ service: String) {
-        do {
-            try ConfigStore.writeValue(section: "stt", key: "service", value: service)
-            configWriteFailure = nil
-        } catch {
-            configWriteFailure = "Could not save the speech-to-text service: \(error)"
-        }
-        refresh()
-    }
+    /// The runner of `onoats` subcommands for Settings; tests replace it before the
+    /// first read of `sttChoices`.
+    var sttCommandRunner: any SttCommandRunning = SessionCommandRunner()
+
+    /// Settings' speech-to-text choices: each pick is written through `ConfigStore`
+    /// at once, and the Deepgram key and the diarizer download run `onoats`
+    /// subcommands (the key on standard input only).
+    private(set) lazy var sttCommands = SttCommands(
+        runner: sttCommandRunner, cliPath: { [unowned self] in self.cliPath },
+        background: ops.backgroundRunner, hop: ops.mainActorHop)
+
+    private(set) lazy var sttChoices: SttChoicesModel = {
+        let choices = SttChoicesModel(
+            sink: CommandSink(writer: WriteNowSink(), commands: sttCommands),
+            commands: sttCommands, background: ops.backgroundRunner, hop: ops.mainActorHop)
+        // A saved service shows in the panel's STT row at once.
+        choices.onServiceSaved = { [weak self] in self?.refresh() }
+        return choices
+    }()
 
     func chooseDataDir() {
         let panel = NSOpenPanel()

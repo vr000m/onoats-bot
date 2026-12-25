@@ -552,6 +552,48 @@ private func testQuitOwnershipMatrix(_ root: URL) throws {
     try require(ops.processes[0].terminateCount == 1, "timeout sent unsafe extra signal")
 }
 
+/// A Settings command (the Deepgram key, the diarizer download) is a child of the
+/// app. Quit ends its group and waits until it is gone, and does not exit while
+/// one is still running.
+@MainActor
+private func testQuitWaitsForSettingsCommands(_ root: URL) throws {
+    let suite = "onoats.harness.quit.settings-command"
+    defer { cleanupSuite(suite) }
+    let ops = FakeSystemOps()
+    let model = makeModel(ops, suite: suite, directory: DirectoryChoice(root.appendingPathComponent(suite)))
+    let child = try SessionProcess.start(SessionSpec(
+        executable: URL(fileURLWithPath: "/bin/sh"), arguments: ["-c", "sleep 60 & wait"],
+        environment: ["PATH": "/usr/bin:/bin"], workingDirectory: URL(fileURLWithPath: NSTemporaryDirectory()),
+        standardInput: nil, inheritedDescriptors: [], maxOutputBytes: 4096))
+    defer { _ = child.terminate(grace: 1) }
+    try require(!SessionRegistry.shared.isEmpty, "the command is registered")
+    // Quit with the inline runner ends the group, reaps it, and then completes.
+    model.quitApp()
+    try require(SessionRegistry.shared.isEmpty, "Quit ended and reaped the command's group")
+    for action in ops.pollActions { action() }
+    try require(ops.applicationTerminations >= 1, "Quit completed once the registry was empty")
+
+    // A runner that never runs the work: Quit must not exit while a command lives.
+    let heldSuite = "onoats.harness.quit.settings-command-held"
+    defer { cleanupSuite(heldSuite) }
+    let held = FakeSystemOps()
+    held.readOffMain(held.backgroundReader, on: BackgroundRunner { _ in })
+    let heldModel = makeModel(held, suite: heldSuite, directory: DirectoryChoice(root.appendingPathComponent(heldSuite)))
+    let second = try SessionProcess.start(SessionSpec(
+        executable: URL(fileURLWithPath: "/bin/sleep"), arguments: ["60"],
+        environment: [:], workingDirectory: URL(fileURLWithPath: NSTemporaryDirectory()),
+        standardInput: nil, inheritedDescriptors: [], maxOutputBytes: 4096))
+    heldModel.quitApp()
+    for action in held.pollActions { action() }
+    try require(held.applicationTerminations == 0, "Quit waits for a running Settings command")
+    held.nowValue = held.nowValue.addingTimeInterval(15)
+    for action in held.pollActions { action() }
+    try require(held.applicationTerminations == 0 && heldModel.flushNote?.contains("Quit timed out") == true,
+                "a command that never ends times Quit out instead of exiting")
+    _ = second.terminate(grace: 1)
+    try require(SessionRegistry.shared.isEmpty, "cleanup reaped the command")
+}
+
 @MainActor
 private func testDirectoryAuthority(_ root: URL) throws {
     let old = root.appendingPathComponent("old")
@@ -4409,6 +4451,8 @@ struct RecorderModelHarness {
         try testUnknownIdentityProbeKeepsTheLastProvenVerdict(root)
         try testConfigStoreReadIsBoundedAndNeverOverwritesUnreadable(root)
         try testModelDeallocation(root)
+        try testQuitWaitsForSettingsCommands(root)
+        try runSttChoicesHarness()
         for suite in [
             "onoats.harness.directory", "onoats.harness.publication-association",
             "onoats.harness.external", "onoats.harness.prestart",
