@@ -46,6 +46,7 @@ from dotenv import dotenv_values, load_dotenv
 from loguru import logger
 
 from onoats.stt.deepgram_models import is_published_deepgram_model
+from onoats.stt.whisper_model import CPU_REPO_IDS, MLX_REPO_IDS
 
 # ---------------------------------------------------------------------------
 # Secret validators / helpers (vendored from koda shared/config.py)
@@ -273,13 +274,7 @@ DEEPGRAM_DEFAULT_MODEL = "nova-3-general"
 # Whisper's published names, exactly: a local directory or a custom Deepgram model
 # can have any other name, ``nova-3-ct2`` and ``large-v3-support`` included. ``base``
 # is left out because both services have it.
-_WHISPER_MODEL_NAMES = frozenset(
-    (
-        "tiny tiny.en base.en small small.en medium medium.en large large-v1 large-v2 "
-        "large-v3 large-v3-turbo large-v3-turbo-q4 turbo distil-small.en "
-        "distil-medium.en distil-large-v2 distil-large-v3 distil-large-v3.5"
-    ).split()
-)
+_WHISPER_MODEL_NAMES = frozenset({*CPU_REPO_IDS, *MLX_REPO_IDS}) - {"base"}
 
 
 def stt_model_owner(name: str) -> str | None:
@@ -351,25 +346,28 @@ class OnoatsConfig:
     secrets: dict[str, str] = field(default_factory=dict)
 
     # ---- devices ----
+    def file_device(self, key: str) -> Any:
+        """``[devices].<key>`` as written, of any type; None if there is no such table."""
+        devices = self.raw.get("devices")
+        return devices.get(key) if isinstance(devices, dict) else None
+
     @property
     def mic_device(self) -> str | None:
-        return _env_or("MIC_INPUT_DEVICE", self.raw.get("devices", {}).get("mic"))
+        return _env_or("MIC_INPUT_DEVICE", self.file_device("mic"))
 
     @property
     def system_device(self) -> str | None:
-        return _env_or("SYSTEM_INPUT_DEVICE", self.raw.get("devices", {}).get("system"))
+        return _env_or("SYSTEM_INPUT_DEVICE", self.file_device("system"))
 
     @property
     def mic_device_source(self) -> str:
         """Where ``mic_device`` resolved from: "from env" / "from config" / "default"."""
-        return _source_of("MIC_INPUT_DEVICE", self.raw.get("devices", {}).get("mic"))
+        return _source_of("MIC_INPUT_DEVICE", self.file_device("mic"))
 
     @property
     def system_device_source(self) -> str:
         """Where ``system_device`` resolved from: "from env" / "from config" / "default"."""
-        return _source_of(
-            "SYSTEM_INPUT_DEVICE", self.raw.get("devices", {}).get("system")
-        )
+        return _source_of("SYSTEM_INPUT_DEVICE", self.file_device("system"))
 
     # ---- audio source ----
     @property

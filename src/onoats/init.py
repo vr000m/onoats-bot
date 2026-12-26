@@ -415,10 +415,36 @@ def _extract_raw_section(text: str, section: str) -> str | None:
     return None
 
 
+def _saved_device(existing, key: str) -> str | int | None:
+    """The device in the config FILE, to write back where nothing can check it.
+
+    A name or an index is kept as written, an index as a number: the recorder reads
+    both, and only a device list could say what an index means. A value of any other
+    type names no device and is dropped with a note.
+    """
+    value = existing.file_device(key)
+    if value is None or isinstance(value, str) or type(value) is int:
+        return value
+    print(
+        f"  note: [devices].{key} is neither a device name nor an index, so it is "
+        "not carried into the regenerated config.toml."
+    )
+    return None
+
+
+def _device_line(key: str, value: object) -> str:
+    """The ``[devices]`` line for a name or an index; anything else is left unset."""
+    if type(value) is int:  # not a bool, which TOML would spell differently
+        return f"{key} = {value}"
+    if value and isinstance(value, str):
+        return f'{key} = "{_toml_escape(value)}"'
+    return f'# {key} = "..."'
+
+
 def _render_config_toml(
     *,
-    mic: str | None,
-    system: str | None,
+    mic: str | int | None,
+    system: str | int | None,
     stt: dict,
     speakers: dict,
     categories: list[str],
@@ -436,8 +462,8 @@ def _render_config_toml(
         lines.append(f'data_dir = "{_toml_escape(data_dir)}"')
         lines.append("")
     lines.append("[devices]")
-    lines.append(f'mic = "{_toml_escape(mic)}"' if mic else '# mic = "..."')
-    lines.append(f'system = "{_toml_escape(system)}"' if system else '# system = "..."')
+    lines.append(_device_line("mic", mic))
+    lines.append(_device_line("system", system))
     lines.append("")
     lines.append("[stt]")
     lines.append(f'service = "{_toml_escape(stt.get("service", "whisper"))}"')
@@ -808,8 +834,8 @@ def main(argv: list[str] | None = None) -> int:
         print("onoats init — guided setup\n")
 
     # ---- 1. devices ----
-    default_mic = args.mic or existing.mic_device
-    default_system = args.system or existing.system_device
+    default_mic = args.mic or existing.mic_device or None
+    default_system = args.system or existing.system_device or None
     from onoats.config.audio_devices import portaudio_available
 
     has_portaudio = portaudio_available()
@@ -825,10 +851,10 @@ def main(argv: list[str] | None = None) -> int:
         # The names to write, unchecked: a flag's, else the file's. Never one that
         # only MIC_INPUT_DEVICE or SYSTEM_INPUT_DEVICE gives: it goes before the file
         # at every Start anyway, and written here it would replace the saved name.
-        saved = existing.raw.get("devices", {})
-        mic = args.mic or saved.get("mic")
-        system = args.system or saved.get("system")
-        if mic and system and mic == system:
+        mic = args.mic or _saved_device(existing, "mic")
+        system = args.system or _saved_device(existing, "system")
+        # Two equal indexes are left to the recorder, like every index.
+        if isinstance(mic, str) and mic.strip() and mic == system:
             if args.mic or args.system:
                 print(
                     f"Error: --mic and --system are the same device ({mic!r}).",
