@@ -68,6 +68,7 @@ from onoats._vendor.pid import (
 )
 from onoats.stt import diarization_model as _diarization_model
 from onoats.stt import endpoint as _endpoint
+from onoats.stt import whisper_model
 from onoats.stt.connection_events import (
     SttConnectionEvent,
     SttConnectionReason,
@@ -530,16 +531,6 @@ async def stop_pipeline_for_shutdown(
         on_force()
 
 
-# Map simple model name strings to MLXModel enum member names
-_MLX_MODEL_MAP: dict[str, str] = {
-    "tiny": "TINY",
-    "medium": "MEDIUM",
-    "large-v3": "LARGE_V3",
-    "large-v3-turbo": "LARGE_V3_TURBO",
-    "large-v3-turbo-q4": "LARGE_V3_TURBO_Q4",
-    "distil-large-v3": "DISTIL_LARGE_V3",
-}
-
 # Shared across entrypoints: topic-pipeline tasks spawned during
 # post-processing. Drained on shutdown. Assumes ``bot/__main__.py`` and
 # ``bot/dual.py`` are mutually exclusive within a single process — both
@@ -555,14 +546,7 @@ _topic_pipeline_tasks: set[asyncio.Task] = set()
 
 def _mlx_available() -> bool:
     """Return True if MLX Whisper can run on this machine (Apple Silicon)."""
-    if platform.machine() != "arm64":
-        return False
-    try:
-        import mlx_whisper  # noqa: F401
-
-        return True
-    except ImportError:
-        return False
+    return whisper_model.mlx_available()
 
 
 # Built-in endpoint when nothing is configured: the whisper LaunchAgent that
@@ -1988,16 +1972,13 @@ def _whisper_model(cfg) -> tuple[str, bool]:
     name = cfg.stt_model
     if not _mlx_available():
         return name or "base", False
-    from pipecat.services.whisper.stt import MLXModel
-
-    key = _MLX_MODEL_MAP.get(name or "large-v3-turbo", "LARGE_V3_TURBO").upper()
-    model = getattr(MLXModel, key, None)
-    if model is None:
+    repo, known = whisper_model.resolve_mlx_repo(name)
+    if not known:
         logger.warning(
-            f"Unknown MLX model name '{name}', falling back to large-v3-turbo"
+            f"Unknown MLX model name '{name}', falling back to "
+            f"{whisper_model.DEFAULT_MODEL}"
         )
-        model = MLXModel.LARGE_V3_TURBO
-    return model.value, True
+    return repo, True
 
 
 async def check_stt_at_start(

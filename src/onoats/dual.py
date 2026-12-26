@@ -334,6 +334,10 @@ def _build_portaudio_transports(cfg):
     ``mic_dev`` / ``system_dev`` are the resolved device indices (logged in the
     startup banner).
     """
+    from onoats.config.audio_devices import require_portaudio
+
+    require_portaudio()
+
     from pipecat.transports.local.audio import (
         LocalAudioTransport,
         LocalAudioTransportParams,

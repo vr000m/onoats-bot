@@ -196,6 +196,10 @@ async def _record_single(
     """Record the session, with the lock held and its STT service checked."""
     cfg = session_config
 
+    from onoats.config.audio_devices import require_portaudio
+
+    require_portaudio()
+
     from pipecat.audio.vad.silero import SileroVADAnalyzer
     from pipecat.pipeline.runner import PipelineRunner
     from pipecat.pipeline.task import PipelineParams, PipelineTask

@@ -36,6 +36,26 @@ def _device_state_dir() -> Path:
     return base / "onoats"
 
 
+PORTAUDIO_MISSING_MESSAGE = (
+    "PyAudio is not installed, so the PortAudio capture path cannot run. Install it "
+    "with `uv tool install --reinstall 'onoats[portaudio]'` (add any extras you "
+    "already use, such as macos), or `uv sync --extra portaudio` in a checkout. The "
+    "native capturer (AUDIO_SOURCE=socket) needs no PortAudio."
+)
+
+
+def require_portaudio() -> None:
+    """Raise a loud, actionable error if PyAudio (the ``portaudio`` extra) is absent.
+
+    Called before anything imports pipecat's local audio transport, whose own error
+    ("Missing module") does not say which extra to install.
+    """
+    try:
+        import pyaudio  # noqa: F401
+    except ImportError:
+        raise RuntimeError(PORTAUDIO_MISSING_MESSAGE) from None
+
+
 LAST_DEVICE_FILE = _device_state_dir() / ".last_audio_devices"
 LAST_DUAL_DEVICE_FILE = _device_state_dir() / ".last_dual_audio_devices"
 

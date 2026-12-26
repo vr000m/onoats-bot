@@ -217,6 +217,43 @@ def test_version_surfaces_agree():
     )
 
 
+def test_cli_version_is_the_pyproject_version(monkeypatch, capsys):
+    """The app compares ``onoats --version`` with its own version, so the two must be one."""
+    from onoats import cli
+
+    version = _load_pyproject()["project"]["version"]
+    assert cli.main(["--version"]) == 0
+    assert capsys.readouterr().out == f"onoats {version}\n"
+
+
+PORTAUDIO_WORKFLOWS = (
+    "ci.yml",
+    "pipecat-drift.yml",
+    "python-313-contracts.yml",
+    "release.yml",
+)
+
+
+@pytest.mark.parametrize("name", PORTAUDIO_WORKFLOWS)
+def test_workflow_syncs_the_portaudio_extra_and_requires_it(name):
+    """These install PortAudio on ubuntu; the extra keeps its path tested, and the
+    variable makes a missing PyAudio fail the suite instead of skipping its cases."""
+    text = (REPO_ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8")
+    syncs = [
+        line.strip()
+        for line in text.splitlines()
+        if re.search(r"\buv sync\b", line) and not line.lstrip().startswith("#")
+    ]
+    assert syncs, f"{name} has no `uv sync`"
+    for line in syncs:
+        if "--dev" in line:
+            assert "--extra portaudio" in line, f"{name}: {line}"
+    assert any("--extra portaudio" in line for line in syncs), name
+    assert re.search(r'^\s+ONOATS_REQUIRE_PORTAUDIO: "1"\s*$', text, re.M), (
+        f'{name} does not set ONOATS_REQUIRE_PORTAUDIO: "1"'
+    )
+
+
 # --- native bundle resources and staged installation (menu-bar Phase 5) ---
 
 

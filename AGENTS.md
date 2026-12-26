@@ -6,9 +6,14 @@ non-obvious parts; the code and `docs/` cover the rest.
 ## Tooling
 
 - Package manager is **`uv`**. Install: `uv sync`. Run: `uv run <cmd>`.
-- Tests: `uv run pytest`. Lint/format before every push: `uv run ruff format`
+- Tests: `uv run --extra portaudio pytest`, with `ONOATS_REQUIRE_PORTAUDIO=1` set
+  (PyAudio is the `portaudio` extra, not a base dependency; the variable turns
+  the PortAudio cases' skip into a failure, as the four CI workflows do). Needs
+  the system PortAudio headers (`portaudio19-dev`, or Homebrew `portaudio`).
+  Lint/format before every push: `uv run ruff format`
   **and** `uv run ruff check` (a PostToolUse hook formats on edit, but verify).
-  On Apple Silicon, run `uv run --locked --extra macos --extra diarization pytest`
+  On Apple Silicon, run
+  `uv run --locked --extra portaudio --extra macos --extra diarization pytest`
   to include the Whisper and diarization checks.
 - Prefer the **pipecat-context-hub MCP** tools for Pipecat framework questions
   over reading `.venv` source.
@@ -54,7 +59,14 @@ non-obvious parts; the code and `docs/` cover the rest.
 `onoats bot` has two capture backends, selected by `AUDIO_SOURCE` (env /
 `config.toml [audio].source`), branched in exactly one place each:
 
-- **`portaudio`** (default) — today's `LocalAudioTransport` path, unchanged.
+- **`portaudio`** (default) — today's `LocalAudioTransport` path, unchanged. It
+  needs PyAudio, which only the **`portaudio` extra** installs
+  (`uv tool install 'onoats[portaudio]'`); a plain or `[macos]` install has none.
+  `dual._build_portaudio_transports` and `__main__._record_single` call
+  `audio_devices.require_portaudio()` first, which fails loudly with a message
+  naming `onoats[portaudio]`, and `onoats devices` reports it the same way.
+  `import onoats.cli` and `import onoats.dual` must keep working with PyAudio
+  absent (`tests/test_portaudio_extra.py`).
 - **`socket`** — reads framed PCM16 from two per-branch unix sockets via
   `onoats.transports.socket_audio.UnixSocketAudioTransport`.
 
@@ -87,6 +99,22 @@ Python contract constants):
   worst case). Don't reintroduce an unconditional `push_audio_frame` drain in the
   pump; that's the bug Codex caught (re-verified via the integrated reader+pump
   regression tests in `tests/test_socket_audio_transport.py`).
+
+`onoats --version` prints exactly `onoats X.Y.Z` and a newline (from
+`importlib.metadata`, before any config or heavy import): the menu-bar app's
+installer parses that one line (`^onoats [0-9]+\.[0-9]+\.[0-9]+$`).
+`onoats model status [--json]` and `onoats model download` are for the Whisper
+service only (`STT_SERVICE` over `[stt].service`, unset counts as Whisper; any other
+service exits 2, empty stdout). `status --json` is one line with exactly the keys
+`schema`, `service`, `repo_id` and `cached`; the app parses it. They call
+`whisper_download.model_folder` and `ensure_whisper_model`, so the recorder's start
+check, the status and the download share one file-set check and one download
+environment, and they run with `HF_HUB_DISABLE_XET=1` unless the caller set it.
+Neither imports pipecat, `onoats.runtime`, `mlx` or `mlx_whisper` (MLX is
+detected with `find_spec`). The model name table lives in the leaf
+`stt/whisper_model.py` (see "Leaf modules"); the dependency groups `runtime-base`,
+`runtime-diarization` and `runtime-whisper` in `pyproject.toml` are the package
+sets of the app's managed runtime and are not part of the wheel.
 
 Release metadata (canonical BSD-2-Clause LICENSE body, pyproject SPDX
 `license` field, `hatchling>=1.27` pin for PEP 639) is pinned by
@@ -1578,6 +1606,13 @@ its scope; this list is a pointer, not the contract itself.
   `processor_config.hop_length` exactly `int` 160 = `ROW_HOP_SAMPLES`, pinned
   equal to the timeline's `FRAME_SAMPLES`) shared by the worker's load-time
   guard and the release-time contract test.
+- `src/onoats/stt/whisper_model.py` — which Whisper model the recorder loads:
+  `MLX_REPO_IDS` (name to Hugging Face repo id, equal to pipecat's `MLXModel` values;
+  a test pins each), `DEFAULT_MODEL`, `resolve_mlx_repo(name)` (an unknown name falls
+  back to the default with `known=False`) and `mlx_available()` / `mlx_installed()`.
+  Shared by `runtime._whisper_model` and `onoats model`, so the command and the
+  recorder cannot disagree on a name. Stdlib only; the cache probe and the download
+  stay in `whisper_download`.
 - `src/onoats/stt/whisper_download.py` — `model_folder()`: where the complete Whisper
   model is on this computer. `ensure_whisper_model()`: its download in a child process with a deny-by-default
   environment and its own process group, which ends itself if its parent dies without

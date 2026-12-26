@@ -10,6 +10,8 @@ Subcommands::
     onoats convert       # render pending/*.jsonl -> markdown transcripts
     onoats devices       # list audio input/output devices
     onoats status        # report recorder pid / running state + data dir
+    onoats model         # check or download the local Whisper model
+    onoats --version     # print "onoats X.Y.Z" and exit
 
 Heavy modules (the recorder runtime, pyaudio, the STT stack) are imported
 **lazily inside each handler** — never at module top — so ``onoats --help`` and
@@ -1648,6 +1650,14 @@ def _cmd_devices(rest: list[str]) -> int:
             "see `onoats status` for the devices bound by a running session.\n"
         )
 
+    from onoats.config.audio_devices import require_portaudio
+
+    try:
+        require_portaudio()
+    except RuntimeError as exc:
+        print(f"onoats devices: {exc}", file=sys.stderr)
+        return 1
+
     import pyaudio
 
     pa = pyaudio.PyAudio()
@@ -1833,6 +1843,135 @@ def _cmd_deepgram_key(argv: list[str]) -> int:
     return deepgram_key.main(argv)
 
 
+_MAX_ERROR_CHARS = 300
+
+
+def _print_version() -> int:
+    """``onoats X.Y.Z`` and nothing else: the app parses this line."""
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        installed = version("onoats")
+    except PackageNotFoundError:
+        print("onoats: the installed version cannot be read", file=sys.stderr)
+        return 1
+    print(f"onoats {installed}")
+    return 0
+
+
+def _one_line_error(exc: BaseException) -> str:
+    import re
+
+    from onoats._redact import safe_exc_text
+
+    text = re.sub(r"\s+", " ", safe_exc_text(exc)).strip()
+    if len(text) > _MAX_ERROR_CHARS:
+        text = text[: _MAX_ERROR_CHARS - 1] + "…"
+    return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
+
+
+def _model_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="onoats model",
+        description="Check or download the local Whisper model.",
+    )
+    sub = parser.add_subparsers(dest="action", required=True, metavar="<action>")
+    status = sub.add_parser(
+        "status", help="Say whether the model is in the local cache (no network)."
+    )
+    status.add_argument("--json", action="store_true", help="One JSON line.")
+    sub.add_parser("download", help="Download the model.")
+    return parser
+
+
+def _cmd_model(rest: list[str]) -> int:
+    """``onoats model status [--json] | download``, for the Whisper service only.
+
+    Lazy: imports neither pipecat, ``onoats.runtime``, ``mlx`` nor ``mlx_whisper``
+    (tests/test_onoats_imports.py). The model is the one the recorder would load,
+    except that an install where ``mlx_whisper`` is present but broken counts as MLX.
+    """
+    args = _model_parser().parse_args(rest)
+
+    from onoats.config import load_config
+    from onoats.stt import whisper_download, whisper_model
+
+    cfg = load_config()
+    if cfg.stt_service != "whisper":
+        print(
+            f"onoats model: the {cfg.stt_service} STT service has no local model to "
+            "check or download; only whisper does.",
+            file=sys.stderr,
+        )
+        return 2
+
+    # The download child keeps to huggingface_hub's own hosts and TLS stack.
+    os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+
+    name = cfg.stt_model
+    mlx = whisper_model.mlx_installed()
+    if mlx:
+        model, known = whisper_model.resolve_mlx_repo(name)
+        if not known:
+            # Not the name: it can be a secret pasted into the wrong setting.
+            print(
+                "onoats model: the configured Whisper model name is unknown; using "
+                f"{whisper_model.DEFAULT_MODEL}.",
+                file=sys.stderr,
+            )
+    else:
+        model = name or "base"
+
+    if args.action == "download":
+        return _model_download(whisper_download, model, mlx)
+
+    try:
+        cached = whisper_download.model_folder(model, mlx=mlx) is not None
+    except whisper_download.WhisperModelError:
+        cached = False
+    except Exception as exc:  # noqa: BLE001 - one redacted line, whatever it was
+        print(f"onoats model: status failed ({_one_line_error(exc)})", file=sys.stderr)
+        return 1
+    if args.json:
+        import json
+
+        print(
+            json.dumps(
+                {
+                    "schema": 1,
+                    "service": "whisper",
+                    "repo_id": model,
+                    "cached": cached,
+                },
+                separators=(",", ":"),
+            )
+        )
+    else:
+        print("cached" if cached else "not cached")
+    return 0
+
+
+def _model_download(whisper_download, model: str, mlx: bool) -> int:
+    import asyncio
+
+    def _downloading() -> None:
+        print(f"Downloading the Whisper model {model}...", file=sys.stderr)
+
+    try:
+        asyncio.run(
+            whisper_download.ensure_whisper_model(
+                model, mlx=mlx, on_download=_downloading
+            )
+        )
+    except Exception as exc:  # noqa: BLE001 - every failure is one redacted line
+        print(
+            f"onoats model: download failed ({_one_line_error(exc)})", file=sys.stderr
+        )
+        return 1
+    print("cached")
+    return 0
+
+
 def _cmd_diarizer(argv: list[str]) -> int:
     # Lazy: the status path imports no mlx and no onoats.runtime.
     from onoats import diarizer_cmd
@@ -1851,6 +1990,7 @@ _HANDLERS = {
     "status": _cmd_status,
     "deepgram-key": _cmd_deepgram_key,
     "diarizer": _cmd_diarizer,
+    "model": _cmd_model,
 }
 
 
@@ -1861,6 +2001,9 @@ def _build_parser() -> argparse.ArgumentParser:
             "onoats — Always-on Organized Audio Transcript System. "
             "A standalone voice recorder + self-contained markdown converter."
         ),
+    )
+    parser.add_argument(
+        "--version", action="store_true", help="Print the installed version and exit."
     )
     sub = parser.add_subparsers(dest="command", metavar="<command>")
     sub.add_parser("init", help="Guided first-run setup (config.toml + secrets.env).")
@@ -1883,6 +2026,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser(
         "diarizer", help="Check or download the speaker-labels (diarization) model."
     )
+    sub.add_parser("model", help="Check or download the local Whisper model.")
     return parser
 
 
@@ -1895,6 +2039,9 @@ def main(argv: list[str] | None = None) -> int:
     """
     raw = list(sys.argv[1:] if argv is None else argv)
     parser = _build_parser()
+
+    if raw == ["--version"]:
+        return _print_version()
 
     # No command (or a bare -h/--help) → top-level help. Print + return 0
     # rather than letting argparse raise SystemExit, so callers get a clean rc.

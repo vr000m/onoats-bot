@@ -17,6 +17,11 @@ Annotated tags exist from `v0.9.0` forward.
 
 ### Added
 
+- **`onoats --version` prints the installed version.** The output is one line, `onoats X.Y.Z`, so a script or the menu-bar app can read it.
+  - It reads `importlib.metadata` before any config or heavy import, and `tests/test_release_meta.py` pins it to the `pyproject.toml` version.
+- **`onoats model status` and `onoats model download` check and fetch the Whisper model.** `status` says whether the model is already downloaded (`--json` gives one line the app can read), and `download` fetches it before you record.
+  - Whisper only: another STT service exits 2 with no output on stdout. `status --json` is `{"schema":1,"service":"whisper","repo_id":...,"cached":...}`. Both run with `HF_HUB_DISABLE_XET=1` unless set, and import neither pipecat, `onoats.runtime` nor `mlx_whisper`.
+  - They call `whisper_download.model_folder` and `ensure_whisper_model`, so the recorder's start check and the commands share one file-set check and one download environment. The name-to-repo table moved from `runtime._MLX_MODEL_MAP` into the leaf `stt/whisper_model.py`, and an unknown model name now logs its fallback warning (before, it fell back silently).
 - **Pick your speech-to-text service, model, language and speaker labels in Settings.** The menu-bar app's Settings now lists the toolbar's ready WebSocket models, takes a Deepgram key, offers a language menu that matches the service and model, and switches speaker labels on once the model is downloaded.
   - A toolbar pick writes `[stt].ws_host` and `[stt].ws_port` only. Stopped models are greyed ("start it in the toolbar"); with no toolbar there is an address field. Notes appear when `ws_socket`, `ws_uri`, `STT_WS_*` or `launchd_label` outrank the pick, and the app edits none of them.
   - The Deepgram key goes to `onoats deepgram-key` on standard input only, is cleared from the field at once and is never logged. A key Deepgram refuses is not saved; one that cannot be checked can be saved without a check. Replace and Remove appear once a key is saved.
@@ -36,6 +41,10 @@ Annotated tags exist from `v0.9.0` forward.
 
 ### Changed
 
+- **A plain `uv tool install onoats` no longer installs PyAudio, so it needs no PortAudio.** If you record through PortAudio, install `onoats[portaudio]` (add any extras you already use). A bare install that still records through PortAudio now stops with an error that names the extra.
+  - `pipecat-ai[local]` moved out of the base dependencies into a new `portaudio` extra; the socket (native capturer) path never needed it. `dual._build_portaudio_transports` and `__main__._record_single` check for PyAudio first (`audio_devices.require_portaudio`), and so does `onoats devices`.
+  - The four workflows that install PortAudio on ubuntu sync `--extra portaudio` and set `ONOATS_REQUIRE_PORTAUDIO=1`, so the PortAudio tests fail instead of skipping when PyAudio is missing. The local full-suite command gains `--extra portaudio` (`AGENTS.md`).
+  - Three dependency groups (`runtime-base`, `runtime-diarization`, `runtime-whisper`) hold the package sets of the app's managed runtime. They are not in the wheel, so the published package and its extras do not change.
 - **onoats now needs pipecat 1.19 or newer.** An install or upgrade brings it in by itself; only a setup that holds pipecat at an older release has to move.
   - The range is `pipecat-ai>=1.19.0,<2.0.0`, up from `>=1.3.0`. The recorder's Deepgram reporting and start check, and the managed runtime, need 1.19.
 - **Speaker labels now work with Whisper and Deepgram, not only the websocket server.** Whisper needs Apple Silicon, and Deepgram then gets the other side's audio one spoken segment at a time while your side still streams. If the diarizer hears somebody else just before a line, that line now has no label instead of a wrong one.

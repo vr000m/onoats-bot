@@ -55,7 +55,7 @@ prints the exact environment needed to start a socket-capture session.
 ### Other platforms (and macOS below 14.4) — CLI + PortAudio
 
 ~~~bash
-uv tool install onoats
+uv tool install 'onoats[portaudio]'
 onoats init
 onoats bot
 ~~~
@@ -78,6 +78,8 @@ onoats convert      # render pending JSONL sessions as Markdown
 onoats devices      # list PortAudio devices
 onoats deepgram-key set|status|remove  # manage the Deepgram key in secrets.env (read from stdin)
 onoats diarizer status|download        # check or fetch the speaker-label model
+onoats model status|download           # check or fetch the local Whisper model
+onoats --version    # print the installed version
 ~~~
 
 `onoats bot-single` remains available for legacy microphone-only recording.

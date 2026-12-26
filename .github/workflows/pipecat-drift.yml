@@ -50,6 +50,9 @@ jobs:
   newest-pipecat:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    # A missing PyAudio must fail the suite, not skip the PortAudio cases.
+    env:
+      ONOATS_REQUIRE_PORTAUDIO: "1"
     steps:
       - uses: actions/checkout@v5
         with:
@@ -68,7 +71,7 @@ jobs:
       # Upgrades only pipecat-ai, within the bounds in pyproject.toml. The lock
       # edit stays in this ephemeral checkout.
       - name: Sync with the newest allowed pipecat-ai
-        run: uv sync --dev --upgrade-package pipecat-ai
+        run: uv sync --dev --extra portaudio --upgrade-package pipecat-ai
 
       - name: Show resolved pipecat
         run: uv pip list | grep -i "^pipecat"

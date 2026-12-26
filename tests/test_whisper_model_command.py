@@ -1,0 +1,480 @@
+"""``onoats model status|download`` and the table that names the Whisper repo.
+
+The commands run in a subprocess, because what they promise is a process boundary:
+what is on stdout and stderr, the exit code, and what was never imported (pipecat,
+``onoats.runtime``, ``mlx``, ``mlx_whisper``), since the app calls them at launch.
+The hub and the download child are stubbed inside that process; only the
+``HF_HOME`` cases use the real cache probe, on a temp cache.
+"""
+
+from __future__ import annotations
+
+import ast
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from onoats.stt import whisper_model
+
+TURBO = whisper_model.MLX_REPO_IDS["large-v3-turbo"]
+
+# pipecat's MLXModel member for each name the recorder accepts.
+_ENUM_MEMBERS = {
+    "tiny": "TINY",
+    "medium": "MEDIUM",
+    "large-v3": "LARGE_V3",
+    "large-v3-turbo": "LARGE_V3_TURBO",
+    "large-v3-turbo-q4": "LARGE_V3_TURBO_Q4",
+    "distil-large-v3": "DISTIL_LARGE_V3",
+}
+
+
+# ---------------------------------------------------------------------------
+# whisper_model: the table, the default and the fallback
+# ---------------------------------------------------------------------------
+
+
+def test_the_table_names_exactly_the_models_the_recorder_accepts():
+    assert set(whisper_model.MLX_REPO_IDS) == set(_ENUM_MEMBERS)
+    assert whisper_model.DEFAULT_MODEL == "large-v3-turbo"
+    assert whisper_model.DEFAULT_MODEL in whisper_model.MLX_REPO_IDS
+
+
+def _pipecat_mlx_model_values() -> dict[str, str]:
+    """``MLXModel``'s members, read from source: importing pipecat's Whisper module
+    needs ``mlx-whisper`` on Apple Silicon, which a plain checkout lacks."""
+    spec = importlib.util.find_spec("pipecat.services.whisper.stt")
+    assert spec is not None and spec.origin
+    tree = ast.parse(Path(spec.origin).read_text(encoding="utf-8"))
+    (enum,) = (
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "MLXModel"
+    )
+    return {
+        node.targets[0].id: node.value.value
+        for node in enum.body
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant)
+    }
+
+
+@pytest.mark.parametrize("name", sorted(_ENUM_MEMBERS))
+def test_every_repo_id_is_the_value_of_pipecats_enum(name):
+    """The leaf repeats the values so it never imports pipecat; this keeps them true."""
+    values = _pipecat_mlx_model_values()
+    assert whisper_model.MLX_REPO_IDS[name] == values[_ENUM_MEMBERS[name]]
+
+
+def test_pipecats_enum_has_no_model_the_table_lacks():
+    assert set(_pipecat_mlx_model_values()) == set(_ENUM_MEMBERS.values())
+
+
+@pytest.mark.parametrize("name", [None, ""])
+def test_no_name_is_the_default_model(name):
+    assert whisper_model.resolve_mlx_repo(name) == (TURBO, True)
+
+
+@pytest.mark.parametrize("name", sorted(_ENUM_MEMBERS))
+def test_a_known_name_resolves_to_its_own_repo(name):
+    assert whisper_model.resolve_mlx_repo(name) == (
+        whisper_model.MLX_REPO_IDS[name],
+        True,
+    )
+
+
+@pytest.mark.parametrize("name", ["no-such-model", "large-v2", "LARGE-V3", "x/y"])
+def test_an_unknown_name_falls_back_to_the_default_and_says_so(name):
+    assert whisper_model.resolve_mlx_repo(name) == (TURBO, False)
+
+
+def test_mlx_is_never_available_off_apple_silicon(monkeypatch):
+    monkeypatch.setattr("platform.machine", lambda: "x86_64")
+    assert whisper_model.mlx_available() is False
+
+
+# ---------------------------------------------------------------------------
+# The command, in a subprocess with the hub stubbed
+# ---------------------------------------------------------------------------
+
+_HEAVY = ("pipecat", "onoats.runtime", "mlx", "mlx_whisper", "mlx_audio")
+
+# Argument 1 is a JSON spec; the result goes to a file so stdout stays the command's.
+_DRIVER = """
+import json, sys
+
+spec = json.loads(sys.argv[1])
+import onoats.stt.whisper_download as wd
+import onoats.stt.whisper_model as wm
+
+for name in ("mlx_installed", "mlx_available"):
+    if spec["mlx"] is not None and hasattr(wm, name):
+        setattr(wm, name, lambda mlx=spec["mlx"]: mlx)
+
+calls = []
+if spec["folder"] != "real":
+    def model_folder(model, *, mlx):
+        calls.append(["model_folder", model, mlx])
+        if spec["folder"] == "raise":
+            raise wd.WhisperModelError("the folder is not a model")
+        return "/cache/model" if spec["folder"] == "cached" else None
+
+    wd.model_folder = model_folder
+
+if spec["download"] != "real":
+    async def ensure(model, *, mlx, on_download):
+        calls.append(["ensure", model, mlx])
+        if spec["download"] == "fail":
+            raise wd.WhisperModelError(spec["message"])
+        if spec["download"] == "boom":
+            raise RuntimeError(spec["message"])
+        on_download()
+
+    wd.ensure_whisper_model = ensure
+
+from onoats import cli
+
+try:
+    rc = cli.main(spec["argv"])
+except SystemExit as exc:
+    rc = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+
+def loaded(name):
+    return any(m == name or m.startswith(name + ".") for m in sys.modules)
+
+with open(spec["out"], "w") as fh:
+    json.dump(
+        {"calls": calls, "heavy": [n for n in spec["heavy"] if loaded(n)]}, fh
+    )
+sys.exit(rc)
+"""
+
+
+class Run:
+    def __init__(self, proc: subprocess.CompletedProcess, side: dict):
+        self.rc = proc.returncode
+        self.out = proc.stdout
+        self.err = proc.stderr
+        self.calls = side["calls"]
+        self.heavy = side["heavy"]
+
+    def json(self) -> dict:
+        lines = self.out.splitlines()
+        assert len(lines) == 1, f"expected one line of JSON, got {self.out!r}"
+        assert self.out.endswith("\n")
+        return json.loads(lines[0])
+
+
+@pytest.fixture
+def home(tmp_path):
+    return tmp_path
+
+
+def _write_config(tmp_path: Path, text: str) -> None:
+    path = tmp_path / "config" / "onoats" / "config.toml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def _env(tmp_path: Path, **extra: str) -> dict[str, str]:
+    dropped = {"STT_SERVICE", "STT_MODEL", "HF_TOKEN", "HF_ENDPOINT"}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in dropped and not k.startswith(("HF_", "HUGGING", "XDG_"))
+    }
+    env.update(
+        HOME=str(tmp_path),
+        XDG_CONFIG_HOME=str(tmp_path / "config"),
+        ONOATS_DATA_DIR=str(tmp_path / "data"),
+    )
+    env.update(extra)
+    return env
+
+
+def _run(
+    tmp_path: Path,
+    *argv: str,
+    mlx: bool | None = True,
+    folder: str = "none",
+    download: str = "ok",
+    message: str = "",
+    env: dict[str, str] | None = None,
+) -> Run:
+    out = tmp_path / "side.json"
+    spec = {
+        "argv": ["model", *argv],
+        "mlx": mlx,
+        "folder": folder,
+        "download": download,
+        "message": message,
+        "out": str(out),
+        "heavy": list(_HEAVY),
+    }
+    proc = subprocess.run(
+        [sys.executable, "-c", _DRIVER, json.dumps(spec)],
+        capture_output=True,
+        text=True,
+        env=env if env is not None else _env(tmp_path),
+        timeout=120,
+    )
+    assert out.exists(), f"the driver did not finish:\n{proc.stderr}"
+    return Run(proc, json.loads(out.read_text()))
+
+
+# --- status --json: the contract the app parses ---------------------------------
+
+
+@pytest.mark.parametrize("folder, cached", [("cached", True), ("none", False)])
+def test_status_json_is_one_line_with_exactly_the_four_keys(home, folder, cached):
+    run = _run(home, "status", "--json", folder=folder)
+    assert run.rc == 0, run.err
+    assert run.json() == {
+        "schema": 1,
+        "service": "whisper",
+        "repo_id": TURBO,
+        "cached": cached,
+    }
+    assert list(run.json()) == ["schema", "service", "repo_id", "cached"]
+    assert type(run.json()["schema"]) is int
+    assert type(run.json()["cached"]) is bool
+    assert run.calls == [["model_folder", TURBO, True]]
+
+
+def test_a_partial_snapshot_reads_as_not_cached(home):
+    """A cancelled download leaves some files; model_folder answers None for it."""
+    run = _run(home, "status", "--json", folder="none")
+    assert run.json()["cached"] is False
+
+
+def test_a_model_folder_that_is_not_a_model_reads_as_not_cached(home):
+    run = _run(home, "status", "--json", folder="raise")
+    assert run.rc == 0, run.err
+    assert run.json()["cached"] is False
+
+
+def test_an_unset_service_counts_as_whisper(home):
+    run = _run(home, "status", "--json")
+    assert run.rc == 0, run.err
+    assert run.json()["service"] == "whisper"
+
+
+def test_the_config_file_names_the_model(home):
+    _write_config(home, '[stt.whisper]\nmodel = "medium"\n')
+    run = _run(home, "status", "--json")
+    assert run.json()["repo_id"] == whisper_model.MLX_REPO_IDS["medium"]
+    assert run.calls == [["model_folder", whisper_model.MLX_REPO_IDS["medium"], True]]
+
+
+def test_an_unknown_name_reports_the_default_and_keeps_stdout_clean(home):
+    _write_config(home, '[stt.whisper]\nmodel = "no-such-model"\n')
+    run = _run(home, "status", "--json")
+    assert run.rc == 0, run.err
+    assert run.json()["repo_id"] == TURBO
+    assert "no-such-model" not in run.out
+
+
+def test_without_json_it_still_answers_and_exits_zero(home):
+    run = _run(home, "status", folder="cached")
+    assert run.rc == 0, run.err
+    assert run.out.strip()
+    assert not run.out.lstrip().startswith("{")
+
+
+# --- the service decides ------------------------------------------------------
+
+
+@pytest.mark.parametrize("action", [["status", "--json"], ["status"], ["download"]])
+def test_a_service_that_is_not_whisper_exits_two_with_empty_stdout(home, action):
+    _write_config(home, '[stt]\nservice = "websocket"\n')
+    run = _run(home, *action)
+    assert run.rc == 2
+    assert run.out == ""
+    assert "websocket" in run.err and "whisper" in run.err.lower()
+    assert run.calls == [], "a non-Whisper service must not touch the model"
+
+
+@pytest.mark.parametrize("service", ["deepgram", "websocket"])
+def test_the_environment_service_beats_the_file_in_both_directions(home, service):
+    _write_config(home, '[stt]\nservice = "whisper"\n')
+    refused = _run(home, "status", "--json", env=_env(home, STT_SERVICE=service))
+    assert refused.rc == 2 and refused.out == ""
+
+    _write_config(home, f'[stt]\nservice = "{service}"\n')
+    allowed = _run(home, "status", "--json", env=_env(home, STT_SERVICE="whisper"))
+    assert allowed.rc == 0, allowed.err
+    assert allowed.json()["service"] == "whisper"
+
+
+# --- download ------------------------------------------------------------------
+
+
+def test_download_fetches_the_model_the_recorder_would_load(home):
+    _write_config(home, '[stt.whisper]\nmodel = "large-v3"\n')
+    run = _run(home, "download")
+    assert run.rc == 0, run.err
+    assert run.calls == [["ensure", whisper_model.MLX_REPO_IDS["large-v3"], True]]
+
+
+def test_download_of_the_default_names_the_default_repo(home):
+    run = _run(home, "download")
+    assert run.rc == 0, run.err
+    assert run.calls == [["ensure", TURBO, True]]
+
+
+_SECRETS = ("s3cret", "abc123", "hf_SECRETTOKEN")
+
+
+@pytest.mark.parametrize("download", ["fail", "boom"])
+def test_a_failed_download_exits_non_zero_with_one_redacted_line(home, download):
+    message = (
+        "could not reach https://user:s3cret@hub.example.com/models?token=abc123 "
+        "(connection reset)"
+    )
+    run = _run(
+        home,
+        "download",
+        download=download,
+        message=message,
+        env=_env(home, HF_TOKEN="hf_SECRETTOKEN"),
+    )
+    assert run.rc != 0
+    lines = [line for line in run.err.splitlines() if line.strip()]
+    assert len(lines) == 1, run.err
+    for secret in _SECRETS:
+        assert secret not in run.err + run.out
+
+
+# --- nothing heavy is imported ---------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["status", "--json"],
+        ["status"],
+        ["download"],
+        ["status", "--help"],
+    ],
+)
+@pytest.mark.parametrize("mlx", [True, False, None])
+def test_the_commands_import_no_recorder_pipecat_or_mlx(home, argv, mlx):
+    """With ``mlx`` None the real probe runs: it may look for ``mlx_whisper``, never
+    import it."""
+    run = _run(home, *argv, mlx=mlx)
+    assert run.heavy == [], run.heavy
+
+
+# --- every input that picks the model ------------------------------------------
+
+_INPUTS = [
+    # (id, STT_MODEL, [stt.whisper].model, [stt].model)
+    ("nothing set", None, None, None),
+    ("env only", "medium", None, None),
+    ("own table only", None, "large-v3", None),
+    ("shared key only", None, None, "tiny"),
+    ("shared key beats the default", None, None, "distil-large-v3"),
+    ("own table beats shared", None, "large-v3-turbo-q4", "tiny"),
+    ("env beats both files", "medium", "large-v3", "tiny"),
+    ("unknown in env", "no-such-model", None, None),
+    ("unknown in own table", None, "no-such-model", "tiny"),
+    ("another service's name in the shared key", None, None, "nova-3"),
+]
+
+
+def _toml(own: str | None, shared: str | None) -> str:
+    stt = '[stt]\nservice = "whisper"\n'
+    if shared:
+        stt += f'model = "{shared}"\n'
+    if own:
+        stt += f'\n[stt.whisper]\nmodel = "{own}"\n'
+    return stt
+
+
+@pytest.mark.parametrize(
+    ("env_model", "own", "shared"),
+    [row[1:] for row in _INPUTS],
+    ids=[row[0] for row in _INPUTS],
+)
+def test_status_names_the_repo_the_recorder_loads(
+    home, monkeypatch, env_model, own, shared
+):
+    """One answer to "which model", whichever setting named it."""
+    from onoats import runtime
+    from onoats.config import load_config
+
+    _write_config(home, _toml(own, shared))
+    env = _env(home, **({"STT_MODEL": env_model} if env_model else {}))
+
+    for key in ("STT_SERVICE", "STT_MODEL"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", env["XDG_CONFIG_HOME"])
+    if env_model:
+        monkeypatch.setenv("STT_MODEL", env_model)
+    monkeypatch.setattr(runtime, "_mlx_available", lambda: True)
+    repo, is_mlx = runtime._whisper_model(load_config())
+    assert is_mlx
+
+    run = _run(home, "status", "--json", env=env)
+    assert run.rc == 0, run.err
+    assert run.json()["repo_id"] == repo
+    assert run.calls == [["model_folder", repo, True]]
+
+
+# --- the real cache probe, on a temp HF_HOME -----------------------------------
+
+
+def _fill_cache(hf_home: Path, repo: str, *, weights: bool) -> None:
+    """A snapshot the way huggingface_hub lays it out: refs/main and snapshots/<sha>."""
+    folder = hf_home / "hub" / ("models--" + repo.replace("/", "--"))
+    snapshot = folder / "snapshots" / "0123456789abcdef"
+    snapshot.mkdir(parents=True)
+    (folder / "refs").mkdir()
+    (folder / "refs" / "main").write_text("0123456789abcdef")
+    (snapshot / "config.json").write_text("{}")
+    if weights:
+        (snapshot / "weights.safetensors").write_bytes(b"\0")
+
+
+def _status_in(home: Path, hf_home: Path) -> Run:
+    return _run(
+        home,
+        "status",
+        "--json",
+        folder="real",
+        env=_env(home, HF_HOME=str(hf_home)),
+    )
+
+
+def test_hf_home_with_the_whole_file_set_reads_as_cached(home):
+    hf_home = home / "hf"
+    _fill_cache(hf_home, TURBO, weights=True)
+    run = _status_in(home, hf_home)
+    assert run.rc == 0, run.err
+    assert run.json()["cached"] is True
+    assert run.heavy == []
+
+
+def test_an_empty_hf_home_reads_as_not_cached(home):
+    hf_home = home / "hf"
+    hf_home.mkdir()
+    run = _status_in(home, hf_home)
+    assert run.rc == 0, run.err
+    assert run.json()["cached"] is False
+
+
+def test_a_cache_without_the_weights_reads_as_not_cached(home):
+    hf_home = home / "hf"
+    _fill_cache(hf_home, TURBO, weights=False)
+    run = _status_in(home, hf_home)
+    assert run.json()["cached"] is False
+
+
+def test_the_cache_of_another_model_does_not_count(home):
+    hf_home = home / "hf"
+    _fill_cache(hf_home, whisper_model.MLX_REPO_IDS["tiny"], weights=True)
+    assert _status_in(home, hf_home).json()["cached"] is False
