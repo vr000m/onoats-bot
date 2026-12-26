@@ -5,7 +5,8 @@ non-obvious parts; the code and `docs/` cover the rest.
 
 ## Tooling
 
-- Package manager is **`uv`**. Install: `uv sync`. Run: `uv run <cmd>`.
+- Package manager is **`uv`**. Install: `uv sync --extra portaudio`
+  (a plain `uv sync` has no PyAudio). Run: `uv run <cmd>`.
 - Tests: `uv run --extra portaudio pytest`, with `ONOATS_REQUIRE_PORTAUDIO=1` set
   (PyAudio is the `portaudio` extra, not a base dependency; the variable turns
   the PortAudio cases' skip into a failure, as the four CI workflows do). Needs
@@ -1470,7 +1471,7 @@ their tests (`test_stt_config_wiring.py` and `test_stt_start_check.py` for `runt
 `test_bot_single_warnings.py` and `_deepgram.py` for `deepgram_service.py`,
 `test_speech_open_at_stop.py` for `recorder_vad.py`), and
 on PRs touching the workflow itself:
-`uv sync --upgrade-package pipecat-ai`, a named probe step for pipecat's class
+`uv sync --dev --extra portaudio --upgrade-package pipecat-ai`, a named probe step for pipecat's class
 and one for each stamped service class (no model is loaded), then the full
 suite. A red run means pipecat refactored
 something we depend on; extend the probe or adapter and keep it fail-closed.

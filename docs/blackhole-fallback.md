@@ -15,6 +15,8 @@ target** for it — this path must not require the native toolchain (`make`,
 `swiftc`, `codesign`). The whole install is:
 
 ```bash
+brew install portaudio         # macOS; on Debian or Ubuntu:
+                               # sudo apt-get install -y portaudio19-dev
 uv tool install 'onoats[portaudio]'   # from PyPI; 'portaudio,macos' on Apple
                                # Silicon adds Whisper-MLX. From a checkout:
                                # uv tool install --editable '.[portaudio]'

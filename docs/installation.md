@@ -97,10 +97,16 @@ permission to that terminal app.
 This is the cross-platform path and needs no Swift compiler, signing
 certificate, or native app.
 
-Linux needs the PortAudio development headers:
+PyAudio has no prebuilt wheels for Linux or macOS, so install PortAudio first:
 
 ~~~bash
-sudo apt-get install -y portaudio19-dev
+sudo apt-get install -y portaudio19-dev   # Debian or Ubuntu
+brew install portaudio                    # macOS
+~~~
+
+Then install the CLI:
+
+~~~bash
 uv tool install 'onoats[portaudio]'
 onoats init
 ~~~
@@ -170,7 +176,10 @@ is a Hugging Face download. `onoats model status` says whether it is in the loca
 cache (add `--json` for one line, `{"schema":1,"service":"whisper","repo_id":...,
 "cached":...}`) and `onoats model download` fetches it. The recorder downloads a
 missing model at Start anyway; these commands let you do it first. Any other
-service exits 2: only Whisper has a local model.
+service exits 2: only Whisper has a local model. Without the MLX packages
+(the `macos` extra), both commands accept only faster-whisper's size names, such
+as `base` or `large-v3`; any other model setting, a local model folder included,
+also exits 2.
 
 ## Platform support
 
