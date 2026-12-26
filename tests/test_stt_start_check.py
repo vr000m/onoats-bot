@@ -376,9 +376,7 @@ def test_a_whisper_package_that_cannot_be_imported_stops_the_start(
     name = "pipecat.services.whisper.stt"
     states = {"faster_whisper": cpu, "mlx_whisper": mlx}
     monkeypatch.setattr(sys, "platform", "darwin" if apple else "linux")
-    monkeypatch.setattr(
-        runtime.platform, "machine", lambda: "arm64" if apple else "x86_64"
-    )
+    monkeypatch.setattr("platform.machine", lambda: "arm64" if apple else "x86_64")
     for package, state in states.items():
         monkeypatch.delitem(sys.modules, package, raising=False)
         if state != "broken":
@@ -429,6 +427,9 @@ def test_a_whisper_package_that_cannot_be_imported_stops_the_start(
         cpu != "missing" and not no_mlx
     )
     assert "uv tool install" in said and "internet" not in said
+    # Both commands remove the extras they do not name, PyAudio's among them.
+    if "uv sync" in said:
+        assert "every extra you already use" in said and "portaudio" in said
 
 
 def test_a_broken_whisper_package_stops_the_start(monkeypatch, needs_whisper):

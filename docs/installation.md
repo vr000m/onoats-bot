@@ -64,7 +64,10 @@ make -C native install EXTRAS=macos,diarization
 ~~~
 
 `install-cli` replaces the managed tool environment, so omitting a previously
-selected extra removes it.
+selected extra removes it. The native installation has no PyAudio; add `portaudio`
+to `EXTRAS` if you also use `onoats devices` or record through PortAudio. Do not use
+`uv tool install 'onoats[portaudio]'` for that: it replaces the CLI of your checkout
+with the PyPI release.
 
 The setup and install targets reuse the signing identity and preserve an
 existing configuration. See the [native build and release guide](../native/README.md)
@@ -123,9 +126,9 @@ onoats init
 A plain `uv tool install onoats` installs no PyAudio, so it needs no PortAudio.
 It runs the native capture path (`AUDIO_SOURCE=socket`) and hosted or TCP
 speech-to-text. With `AUDIO_SOURCE=portaudio` (the default) and no PyAudio, the
-recorder stops with an error that names `onoats[portaudio]`. Extras are not
-merged on a reinstall, so repeat any you already use, for example
-`uv tool install --reinstall 'onoats[portaudio,macos]'`.
+recorder stops with an error that names `onoats[portaudio]`. Neither a reinstall
+nor `uv sync` keeps an extra you leave out, so repeat any you already use, for
+example `uv tool install --reinstall 'onoats[portaudio,macos]'`.
 
 PortAudio can capture a microphone directly. Capturing system audio needs a
 loopback device and routing; follow the [BlackHole fallback guide](blackhole-fallback.md)
@@ -176,10 +179,11 @@ is a Hugging Face download. `onoats model status` says whether it is in the loca
 cache (add `--json` for one line, `{"schema":1,"service":"whisper","repo_id":...,
 "cached":...}`) and `onoats model download` fetches it. The recorder downloads a
 missing model at Start anyway; these commands let you do it first. Any other
-service exits 2: only Whisper has a local model. Without the MLX packages
-(the `macos` extra), both commands accept only faster-whisper's size names, such
-as `base` or `large-v3`; any other model setting, a local model folder included,
-also exits 2.
+service exits 2: only Whisper has a local model. On Apple Silicon, Whisper needs
+the `macos` extra; without it both commands exit 1 and say so, because the recorder
+would not start either. On other platforms both commands accept only
+faster-whisper's size names, such as `base` or `large-v3`; any other model setting,
+a local model folder included, also exits 2.
 
 ## Platform support
 

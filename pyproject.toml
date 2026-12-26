@@ -80,8 +80,9 @@ macos = [
 # Optional them-channel speaker diarization (mlx-audio). macOS / Apple-Silicon
 # by convention only: there is no platform marker. NOT in the baseline.
 # Install with `uv sync --extra diarization` (checkout) or
-# `uv tool install 'onoats[macos,diarization]'` (tool install; extras are not
-# merged, so repeat any you already have). Keep in sync with
+# `uv tool install 'onoats[macos,diarization]'` (tool install) or
+# `make -C native install-cli EXTRAS=macos,diarization` (installed with make). None
+# of them merges extras, so repeat any you already have. Keep in sync with
 # `runtime._DIARIZATION_INSTALL_HINT`.
 diarization = [
     "mlx-audio>=0.5.8,<0.6",
@@ -91,8 +92,8 @@ diarization = [
 # PortAudio capture path (`AUDIO_SOURCE=portaudio`, the default) through PyAudio.
 # NOT in the baseline: PyAudio builds against the system PortAudio, and the native
 # capturer's socket path (`AUDIO_SOURCE=socket`) needs neither. Install with
-# `uv tool install 'onoats[portaudio]'` (repeat any extras you already have) or
-# `uv sync --extra portaudio` (checkout). The bound repeats the base pipecat-ai one.
+# `uv tool install 'onoats[portaudio]'` or `uv sync --extra portaudio` (checkout);
+# repeat any extras you already have. The bound repeats the base pipecat-ai one.
 portaudio = [
     "pipecat-ai[local]>=1.19.0,<2.0.0",
 ]

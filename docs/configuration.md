@@ -296,6 +296,9 @@ For a tool install:
 uv tool install 'onoats[macos,diarization]'
 ~~~
 
+Both commands remove the extras they do not name, so add any other you use, such as
+`portaudio`.
+
 For the native app:
 
 ~~~bash

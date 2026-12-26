@@ -141,9 +141,9 @@ spec = json.loads(sys.argv[1])
 import onoats.stt.whisper_download as wd
 import onoats.stt.whisper_model as wm
 
-for name in ("mlx_installed", "mlx_available"):
-    if spec["mlx"] is not None and hasattr(wm, name):
-        setattr(wm, name, lambda mlx=spec["mlx"]: mlx)
+if spec["mlx"] is not None:
+    wm.mlx_installed = wm.mlx_available = lambda: spec["mlx"]
+    wm.mlx_required = lambda: spec["apple"]
 
 calls = []
 if spec["folder"] != "real":
@@ -230,6 +230,7 @@ def _run(
     tmp_path: Path,
     *argv: str,
     mlx: bool | None = True,
+    apple: bool = False,
     folder: str = "none",
     download: str = "ok",
     message: str = "",
@@ -239,6 +240,7 @@ def _run(
     spec = {
         "argv": ["model", *argv],
         "mlx": mlx,
+        "apple": apple,
         "folder": folder,
         "download": download,
         "message": message,
@@ -396,6 +398,45 @@ def test_the_cpu_path_without_a_name_is_the_base_model(home):
     run = _run(home, "status", "--json", mlx=False)
     assert run.json()["repo_id"] == whisper_model.CPU_REPO_IDS["base"]
     assert run.calls == [["model_folder", "base", False]]
+
+
+@pytest.mark.parametrize("action", [["status", "--json"], ["status"], ["download"]])
+def test_apple_silicon_without_mlx_whisper_has_no_model_to_fetch(home, action):
+    """The recorder refuses that Start, so faster-whisper's `base` is a wrong answer."""
+    run = _run(home, *action, mlx=False, apple=True)
+    assert run.rc == 1
+    assert run.out == ""
+    assert len(run.err.strip().splitlines()) == 1 and "onoats[macos]" in run.err
+    assert run.calls == [], "no model may be looked for or downloaded"
+
+
+@pytest.mark.parametrize(
+    ("system", "machine", "required"),
+    [
+        ("darwin", "arm64", True),
+        ("darwin", "x86_64", False),
+        ("linux", "aarch64", False),
+        ("linux", "x86_64", False),
+        ("win32", "ARM64", False),
+    ],
+)
+def test_the_command_needs_mlx_exactly_where_the_recorder_does(
+    monkeypatch, system, machine, required
+):
+    from onoats import runtime
+
+    monkeypatch.setattr(sys, "platform", system)
+    monkeypatch.setattr("platform.machine", lambda: machine)
+    assert whisper_model.mlx_required() is required
+
+    def fails(name, *args):
+        raise ImportError(name)
+
+    # None: not installed. faster-whisper is, so only mlx-whisper can be named.
+    monkeypatch.setitem(sys.modules, "mlx_whisper", None)
+    monkeypatch.setitem(sys.modules, "faster_whisper", object())
+    monkeypatch.setattr(runtime.importlib, "import_module", fails)
+    assert ("mlx-whisper" in runtime._whisper_packages_missing()) is required
 
 
 @pytest.mark.parametrize("action", [["status", "--json"], ["status"], ["download"]])

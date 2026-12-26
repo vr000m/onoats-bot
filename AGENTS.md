@@ -70,7 +70,12 @@ non-obvious parts; the code and `docs/` cover the rest.
   file stores its fixed `STATUS_TEXT`, never the import error's text), and each
   entrypoint's `start()` calls it BEFORE `check_stt`, which can download a model.
   `onoats init` skips its device step with one line when `portaudio_available()` is
-  false, keeping device names unvalidated and still writing the config.
+  false, keeping device names unvalidated and still writing the config (guided, two
+  equal saved names leave Them unset; equal `--mic`/`--system` flags are still an
+  error). `uv sync` and `uv tool install` remove the extras they do not name, so every
+  message that advises one says to name the others too. A plain `uv tool install
+  'onoats[...]'` also replaces a tool installed from a checkout (`make -C native`) with
+  the PyPI release, so the PyAudio and diarization hints name a checkout form as well.
   `import onoats.cli` and `import onoats.dual` must keep working with PyAudio
   absent (`tests/test_portaudio_extra.py`).
 - **`socket`** — reads framed PCM16 from two per-branch unix sockets via
@@ -117,7 +122,10 @@ service exits 2, empty stdout). `status --json` is one line with exactly the key
 check, the status and the download share one file-set check and one download
 environment, and they run with `HF_HUB_DISABLE_XET=1` unless the caller set it.
 Neither imports pipecat, `onoats.runtime`, `mlx` or `mlx_whisper` (MLX is
-detected with `find_spec`). They never print a configured value that is not a known
+detected with `find_spec`). On Apple Silicon without `mlx_whisper` both exit 1 with one
+line and touch no model, because the recorder refuses that Start
+(`whisper_model.mlx_required`, shared with `runtime._whisper_packages_missing`). They
+never print a configured value that is not a known
 name: off MLX, `repo_id` comes from `CPU_REPO_IDS` and any other model name exits 2
 with a fixed line; a service name outside `KNOWN_STT_SERVICES` is not echoed; a failed
 download writes one stderr line and no progress line. The model name table lives in the leaf
@@ -1619,7 +1627,8 @@ its scope; this list is a pointer, not the contract itself.
   `MLX_REPO_IDS` (name to Hugging Face repo id, equal to pipecat's `MLXModel` values;
   a test pins each), `CPU_REPO_IDS` (faster-whisper's size names, pinned to its
   `_MODELS`) with `resolve_cpu_repo(name)`, `DEFAULT_MODEL`, `resolve_mlx_repo(name)` (an unknown name falls
-  back to the default with `known=False`) and `mlx_available()` / `mlx_installed()`.
+  back to the default with `known=False`), `mlx_available()` / `mlx_installed()` and
+  `mlx_required()` (Apple Silicon, where the recorder runs Whisper on MLX only).
   Shared by `runtime._whisper_model` and `onoats model`, so the command and the
   recorder cannot disagree on a name. Stdlib only; the cache probe and the download
   stay in `whisper_download`.

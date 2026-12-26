@@ -826,11 +826,18 @@ def main(argv: list[str] | None = None) -> int:
         # Saved or given names stay as they are, unchecked.
         mic, system = default_mic, default_system
         if mic and system and mic == system:
+            if not interactive:
+                print(
+                    f"Error: --mic and --system are the same device ({mic!r}).",
+                    file=sys.stderr,
+                )
+                return 1
+            # No flag gave these, and there is no picker to change them in.
             print(
-                f"Error: --mic and --system are the same device ({mic!r}).",
-                file=sys.stderr,
+                f"  note: Me and Them name the same device ({mic!r}), so Them is "
+                "left unset."
             )
-            return 1
+            system = None
     elif interactive:
         inputs = _enumerate_inputs()
         mic, system = _pick_devices_interactive(inputs, default_mic, default_system)

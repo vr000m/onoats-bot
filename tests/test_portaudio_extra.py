@@ -285,7 +285,59 @@ def test_interactive_init_without_pyaudio_skips_devices_and_writes_the_config(tm
     assert 'system = "Saved Loopback"' in text
 
 
+def test_guided_init_without_pyaudio_survives_two_equal_saved_names(tmp_path):
+    """The picker can save the same name twice; without it nothing asks again, and
+    neither name came from a flag."""
+    config = tmp_path / "config" / "onoats" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text('[devices]\nmic = "Same"\nsystem = "Same"\n')
+    result = _run_without_pyaudio(_init_code([], tmp_path, tty=True), _env(tmp_path))
+    assert "RC 0" in result.stdout, result.stdout + result.stderr
+    assert "--mic" not in result.stdout + result.stderr
+    text = config.read_text()
+    assert 'mic = "Same"' in text
+    assert 'system = "Same"' not in text
+
+
+def test_scripted_init_without_pyaudio_still_refuses_two_equal_names(tmp_path):
+    argv = ["--mic", "Same", "--system", "Same"]
+    result = _run_without_pyaudio(_init_code(argv, tmp_path, tty=False), _env(tmp_path))
+    assert "RC 1" in result.stdout, result.stdout + result.stderr
+    assert "same device" in result.stderr
+    assert not (tmp_path / "config" / "onoats" / "config.toml").exists()
+
+
 # --- the refusal: dedicated type, honest cause ---------------------------------
+
+
+def test_every_install_hint_says_to_name_the_other_extras():
+    """`uv sync` and `uv tool install` remove the extras they do not name. Followed as
+    written, the PyAudio hint and the Whisper hint would undo each other for ever."""
+    from onoats import runtime
+    from onoats.config import audio_devices
+
+    for hint, other in (
+        (audio_devices.PORTAUDIO_MISSING_MESSAGE, "macos"),
+        (audio_devices.PORTAUDIO_UNLOADABLE_MESSAGE, "macos"),
+        (runtime._DIARIZATION_INSTALL_HINT, "portaudio"),
+    ):
+        assert "extra you already use" in " ".join(hint.split()), hint
+        assert other in hint, hint
+
+
+def test_every_install_hint_has_a_command_for_an_install_from_a_checkout():
+    """`make -C native` installs the checkout. The plain `uv tool install onoats[...]`
+    replaces that with the PyPI release, so the CLI no longer matches the app."""
+    from onoats import runtime
+    from onoats.config import audio_devices
+
+    for hint in (
+        audio_devices.PORTAUDIO_MISSING_MESSAGE,
+        audio_devices.PORTAUDIO_UNLOADABLE_MESSAGE,
+    ):
+        assert "make -C native" in hint, hint
+        assert "--editable '.[portaudio]'" in " ".join(hint.split()), hint
+    assert "make -C native install-cli EXTRAS=" in runtime._DIARIZATION_INSTALL_HINT
 
 
 def test_the_refusal_is_a_dedicated_type_that_names_the_extra():

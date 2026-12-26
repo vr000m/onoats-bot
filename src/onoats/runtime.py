@@ -24,7 +24,6 @@ import importlib
 import importlib.util
 import math
 import os
-import platform
 import re
 import signal
 import stat
@@ -2055,8 +2054,7 @@ def _whisper_packages_missing() -> str | None:
         return importlib.util.find_spec(module) is not None
 
     absent = [] if installed("faster_whisper") else ["faster-whisper"]
-    apple = sys.platform == "darwin" and platform.machine() == "arm64"
-    if apple and not installed("mlx_whisper"):
+    if whisper_model.mlx_required() and not installed("mlx_whisper"):
         absent.append("mlx-whisper")
     kind = None
     try:
@@ -2079,8 +2077,9 @@ def _whisper_packages_missing() -> str | None:
     checkout = "uv sync --extra macos" if "mlx-whisper" in absent else "uv sync"
     return (
         f"Whisper needs {packages}, which is not installed. Install it with "
-        f"`uv tool install --reinstall {extra}` (add any extras you already have), or "
-        f"`{checkout}` in a checkout."
+        f"`uv tool install --reinstall {extra}`, or `{checkout}` in a checkout. Name "
+        "every extra you already use too, such as portaudio: both commands remove "
+        "the others."
     )
 
 
@@ -2265,8 +2264,9 @@ async def _create_stt_service(
         except ImportError as exc:
             raise RuntimeError(
                 "STT_SERVICE=websocket requires the 'websockets' package, "
-                "a root dependency installed by `uv sync`. Re-run `uv sync` "
-                f"to repair the environment. Original error: {exc}"
+                "a root dependency installed by `uv sync`. Re-run `uv sync`, "
+                "with every extra you already use, to repair the environment. "
+                f"Original error: {exc}"
             ) from exc
 
         launchd_label = cfg.stt_launchd_label
@@ -2870,8 +2870,10 @@ def _refuse_if_live_recorder(pid_path: Path) -> None:
 DIARIZATION_REPO_ID = _diarization_model.REPO_ID
 _DIARIZATION_INSTALL_HINT = (
     "`uv sync --extra diarization` (checkout) or "
-    "`uv tool install 'onoats[macos,diarization]'` (tool install; "
-    "repeat any extras you already have)"
+    "`uv tool install 'onoats[macos,diarization]'` (tool install) or "
+    "`make -C native install-cli EXTRAS=macos,diarization` (installed with make). "
+    "Name every extra you already use too, such as portaudio: these commands remove "
+    "the others"
 )
 _DIARIZATION_DOWNLOAD_HINT = _diarization_model.DOWNLOAD_HINT
 

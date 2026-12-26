@@ -36,20 +36,29 @@ def _device_state_dir() -> Path:
     return base / "onoats"
 
 
+# A tool installed from a checkout has its own command: the plain one replaces it with
+# the PyPI release, and the CLI then no longer matches the checkout or its app.
+_INSTALL_PORTAUDIO = (
+    "`uv tool install --reinstall 'onoats[portaudio]'`. If you installed onoats from a "
+    "checkout, as `make -C native` does, run `uv tool install --reinstall --editable "
+    "'.[portaudio]'` there instead; `uv sync --extra portaudio` is for the checkout's "
+    "own environment. Name every extra you already use too, such as macos: these "
+    "commands remove the others."
+)
+
+
 PORTAUDIO_MISSING_MESSAGE = (
     "PyAudio is not installed, so the PortAudio capture path cannot run. Install it "
-    "with `uv tool install --reinstall 'onoats[portaudio]'` (add any extras you "
-    "already use, such as macos), or `uv sync --extra portaudio` in a checkout. The "
-    "native capturer (AUDIO_SOURCE=socket) needs no PortAudio."
+    f"with {_INSTALL_PORTAUDIO} The native capturer (AUDIO_SOURCE=socket) needs no "
+    "PortAudio."
 )
 
 
 PORTAUDIO_UNLOADABLE_MESSAGE = (
     "PyAudio is installed but cannot be loaded ({kind}), so the PortAudio capture "
     "path cannot run. The system PortAudio library is usually missing or broken: "
-    "run `brew install portaudio`, then reinstall with "
-    "`uv tool install --reinstall 'onoats[portaudio]'`. The native capturer "
-    "(AUDIO_SOURCE=socket) needs no PortAudio."
+    f"run `brew install portaudio`, then reinstall with {_INSTALL_PORTAUDIO} The "
+    "native capturer (AUDIO_SOURCE=socket) needs no PortAudio."
 )
 
 

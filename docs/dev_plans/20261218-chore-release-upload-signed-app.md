@@ -627,6 +627,7 @@ Not a `/conduct` phase. Runs after the Phase 3 PR is merged, on a new branch `do
   - `onoats model` prints only known names. Off MLX, `repo_id` comes from `CPU_REPO_IDS` in `whisper_model.py`, and any other model name, a local model directory included, exits 2 with a fixed line. A failed download writes one stderr line.
   - `site/public/index.html` and `site/public/llms.txt` name `onoats[portaudio]`.
   - Files the Phase 2 contract does not list (above-marker edit, left for the next `/review-plan`): `src/onoats/init.py`, `src/onoats/start_record.py`, `src/onoats/config/__init__.py`, `src/onoats/config/audio_devices.py`, `tests/_uvlock.py` and the two site files.
+- 2026-12-26, `/code-review xhigh --fix` on Phase 2: four findings, all fixed (install hints that removed other extras or replaced a checkout's CLI, `onoats model` offering a model the recorder never loads, guided `onoats init` stopping on equal saved names). Open for the next `/review-plan`: requirement 14 says the recorder loads a faster-whisper model when `mlx_whisper` does not import; on Apple Silicon with pipecat 1.19 it refuses the Start instead, and `onoats model` now exits 1 there.
 
 ## Issues & Solutions
 

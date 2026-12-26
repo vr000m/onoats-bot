@@ -1910,11 +1910,22 @@ def _cmd_model(rest: list[str]) -> int:
         )
         return 2
 
+    mlx = whisper_model.mlx_installed()
+    if not mlx and whisper_model.mlx_required():
+        # The recorder refuses this Start, so faster-whisper's model would be a
+        # download that nothing loads.
+        print(
+            "onoats model: Whisper needs mlx-whisper on Apple Silicon, and it is not "
+            "installed, so there is no model to check or download. Install "
+            "onoats[macos], and name every extra you already use too.",
+            file=sys.stderr,
+        )
+        return 1
+
     # The download child keeps to huggingface_hub's own hosts and TLS stack.
     os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 
     name = cfg.stt_model
-    mlx = whisper_model.mlx_installed()
     if mlx:
         model, known = whisper_model.resolve_mlx_repo(name)
         repo_id = model

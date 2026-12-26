@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import importlib.util
 import platform
+import sys
 
 DEFAULT_MODEL = "large-v3-turbo"
 
@@ -90,6 +91,15 @@ def mlx_installed() -> bool:
     if platform.machine() != "arm64":
         return False
     return importlib.util.find_spec("mlx_whisper") is not None
+
+
+def mlx_required() -> bool:
+    """Whether the recorder can run Whisper here only on MLX.
+
+    On an Apple Silicon Mac pipecat's Whisper module needs ``mlx_whisper`` to import,
+    so without it a Start is refused and no faster-whisper model is ever loaded.
+    """
+    return sys.platform == "darwin" and platform.machine() == "arm64"
 
 
 def mlx_available() -> bool:
