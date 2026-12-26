@@ -80,6 +80,33 @@ def test_version_needs_no_config_or_data_dir(capsys, tmp_path, monkeypatch):
     assert not (tmp_path / "data").exists()
 
 
+@pytest.mark.parametrize(
+    ("argv", "says"),
+    [
+        (["--version", "status"], "--version on its own"),
+        (["--version", "model", "status"], "unrecognized arguments"),
+        (["--version", "--version"], "--version on its own"),
+        (["--vers"], "--version on its own"),
+        (["--v"], "--version on its own"),
+        (["--", "status"], "expected a command first"),
+        (["--version", "nonsense"], "invalid choice"),
+        (["--version", "--nonsense"], "unrecognized arguments"),
+        (["--version=1"], "ignored explicit argument"),
+        (["--versions"], "unrecognized arguments"),
+        (["status", "--version"], "unrecognized arguments"),
+        (["stop", "--vers"], "unrecognized arguments"),
+        (["model", "status", "--version"], "unrecognized arguments"),
+    ],
+    ids=lambda value: " ".join(value) if isinstance(value, list) else "",
+)
+def test_only_version_on_its_own_prints_the_version(capsys, argv, says):
+    """Every other line with it is an error that says something, never a silent one."""
+    rc, captured = _version_output(capsys, argv)
+    assert rc == 2
+    assert captured.out == ""
+    assert "usage: onoats" in captured.err and says in captured.err
+
+
 def test_model_is_a_routed_command_with_two_actions(capsys):
     assert "model" in cli._HANDLERS
     rc, captured = _version_output(capsys, ["model", "--help"])

@@ -13,13 +13,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import sys
 
+from onoats._redact import one_line_error
 from onoats.stt import diarization_model
 
 SCHEMA = 1
-_MAX_ERROR_CHARS = 300
 
 
 def _status(args: argparse.Namespace) -> int:
@@ -41,20 +40,11 @@ def _status(args: argparse.Namespace) -> int:
     return 0
 
 
-def _one_line_error(exc: BaseException) -> str:
-    from onoats._redact import safe_exc_text
-
-    text = re.sub(r"\s+", " ", safe_exc_text(exc)).strip()
-    if len(text) > _MAX_ERROR_CHARS:
-        text = text[: _MAX_ERROR_CHARS - 1] + "…"
-    return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
-
-
 def _download(_args: argparse.Namespace) -> int:
     try:
         diarization_model.download()
     except Exception as exc:  # noqa: BLE001 - every failure is one redacted line
-        print(f"diarizer: download failed ({_one_line_error(exc)})", file=sys.stderr)
+        print(f"diarizer: download failed ({one_line_error(exc)})", file=sys.stderr)
         return 1
     if not diarization_model.weights_cached():
         print(

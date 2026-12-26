@@ -62,6 +62,7 @@ def test_cli_env_wins_over_config(monkeypatch):
 def test_init_writes_storage_section(tmp_path, monkeypatch):
     """Non-interactive `onoats init --data-dir ...` writes [storage] data_dir."""
     monkeypatch.delenv("ONOATS_DATA_DIR", raising=False)
+    monkeypatch.setattr("onoats.config.audio_devices.portaudio_available", lambda: True)
     from onoats.init import main as init_main
 
     cfg_path = tmp_path / "config.toml"

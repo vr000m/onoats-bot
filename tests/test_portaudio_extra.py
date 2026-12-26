@@ -299,6 +299,21 @@ def test_guided_init_without_pyaudio_survives_two_equal_saved_names(tmp_path):
     assert 'system = "Same"' not in text
 
 
+def test_scripted_init_without_pyaudio_survives_two_equal_saved_names(tmp_path):
+    """`--stt` must reach the config: no flag named a device."""
+    config = tmp_path / "config" / "onoats" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text('[devices]\nmic = "Same"\nsystem = "Same"\n')
+    result = _run_without_pyaudio(
+        _init_code(["--stt", "websocket"], tmp_path, tty=False), _env(tmp_path)
+    )
+    assert "RC 0" in result.stdout, result.stdout + result.stderr
+    assert "--mic" not in result.stdout + result.stderr
+    text = config.read_text()
+    assert 'service = "websocket"' in text and 'mic = "Same"' in text
+    assert 'system = "Same"' not in text
+
+
 def test_scripted_init_without_pyaudio_still_refuses_two_equal_names(tmp_path):
     argv = ["--mic", "Same", "--system", "Same"]
     result = _run_without_pyaudio(_init_code(argv, tmp_path, tty=False), _env(tmp_path))
@@ -310,7 +325,29 @@ def test_scripted_init_without_pyaudio_still_refuses_two_equal_names(tmp_path):
 # --- the refusal: dedicated type, honest cause ---------------------------------
 
 
-def test_every_install_hint_says_to_name_the_other_extras():
+def _whisper_hints(monkeypatch) -> list[tuple[str, str]]:
+    """Each Whisper hint, with what it must install from a checkout."""
+    from onoats import runtime
+
+    hints = []
+    # (installed, mlx-whisper is needed, extras in the advice)
+    for installed, apple, checkout in (
+        ((), True, "'.[macos]'"),
+        (("faster_whisper",), True, "'.[macos]'"),
+        ((), False, "."),
+        (("faster_whisper", "mlx_whisper"), True, "."),  # there, but broken
+    ):
+        with monkeypatch.context() as patch:
+            for package in ("faster_whisper", "mlx_whisper"):
+                module = object() if package in installed else None
+                patch.setitem(sys.modules, package, module)
+            patch.setitem(sys.modules, "pipecat.services.whisper.stt", None)
+            patch.setattr(runtime.whisper_model, "mlx_required", lambda a=apple: a)
+            hints.append((runtime._whisper_packages_missing(), checkout))
+    return hints
+
+
+def test_every_install_hint_says_to_name_the_other_extras(monkeypatch):
     """`uv sync` and `uv tool install` remove the extras they do not name. Followed as
     written, the PyAudio hint and the Whisper hint would undo each other for ever."""
     from onoats import runtime
@@ -320,24 +357,51 @@ def test_every_install_hint_says_to_name_the_other_extras():
         (audio_devices.PORTAUDIO_MISSING_MESSAGE, "macos"),
         (audio_devices.PORTAUDIO_UNLOADABLE_MESSAGE, "macos"),
         (runtime._DIARIZATION_INSTALL_HINT, "portaudio"),
+        *((hint, "portaudio") for hint, _checkout in _whisper_hints(monkeypatch)),
     ):
         assert "extra you already use" in " ".join(hint.split()), hint
         assert other in hint, hint
 
 
-def test_every_install_hint_has_a_command_for_an_install_from_a_checkout():
+def test_every_install_hint_has_a_command_for_an_install_from_a_checkout(monkeypatch):
     """`make -C native` installs the checkout. The plain `uv tool install onoats[...]`
     replaces that with the PyPI release, so the CLI no longer matches the app."""
     from onoats import runtime
     from onoats.config import audio_devices
 
-    for hint in (
-        audio_devices.PORTAUDIO_MISSING_MESSAGE,
-        audio_devices.PORTAUDIO_UNLOADABLE_MESSAGE,
+    for hint, checkout in (
+        (audio_devices.PORTAUDIO_MISSING_MESSAGE, "'.[portaudio]'"),
+        (audio_devices.PORTAUDIO_UNLOADABLE_MESSAGE, "'.[portaudio]'"),
+        (runtime._DIARIZATION_INSTALL_HINT, "'.[macos,diarization]'"),
+        *_whisper_hints(monkeypatch),
     ):
         assert "make -C native" in hint, hint
-        assert "--editable '.[portaudio]'" in " ".join(hint.split()), hint
+        assert f"--reinstall --editable {checkout}` there" in hint, hint
     assert "make -C native install-cli EXTRAS=" in runtime._DIARIZATION_INSTALL_HINT
+
+
+@pytest.mark.parametrize(
+    ("extras", "tool", "checkout", "sync"),
+    [
+        ((), "onoats", ".", "uv sync"),
+        (("macos",), "'onoats[macos]'", "'.[macos]'", "uv sync --extra macos"),
+        (
+            ("macos", "diarization"),
+            "'onoats[macos,diarization]'",
+            "'.[macos,diarization]'",
+            "uv sync --extra macos --extra diarization",
+        ),
+    ],
+)
+def test_the_install_advice_names_the_extras_in_all_three_commands(
+    extras, tool, checkout, sync
+):
+    from onoats._install_advice import install_advice
+
+    advice = install_advice(*extras)
+    assert f"`uv tool install --reinstall {tool}`" in advice
+    assert f"`uv tool install --reinstall --editable {checkout}`" in advice
+    assert f"`{sync}`" in advice
 
 
 def test_the_refusal_is_a_dedicated_type_that_names_the_extra():
@@ -390,6 +454,35 @@ else:
         timeout=120,
     )
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    "ends_with",
+    ["pass", "raise ImportError('dlopen')", "raise ModuleNotFoundError('x', name='x')"],
+    ids=["loads", "cannot load", "lacks a module"],
+)
+@pytest.mark.parametrize("call", ["require_portaudio", "portaudio_available"])
+def test_pyaudios_own_line_never_reaches_stdout(
+    monkeypatch, tmp_path, capsys, call, ends_with
+):
+    """PyAudio 0.2.14 prints a line before it raises; stdout is onoats's own."""
+    from onoats.config import audio_devices
+
+    (tmp_path / "pyaudio.py").write_text(
+        f"print('Could not import the PyAudio C module')\n{ends_with}\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "pyaudio", raising=False)
+    before = sys.stdout
+    try:
+        getattr(audio_devices, call)()
+    except audio_devices.PortAudioMissingError:
+        assert call == "require_portaudio" and ends_with != "pass"
+    finally:
+        sys.modules.pop("pyaudio", None)
+    assert sys.stdout is before
+    print("ours")
+    assert capsys.readouterr() == ("ours\n", "")
 
 
 # ---------------------------------------------------------------------------

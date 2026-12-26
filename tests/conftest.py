@@ -11,7 +11,23 @@ next test's acquire. Release it after every test so each starts from a clean slo
 
 from __future__ import annotations
 
+import sys
+
 import pytest
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_teardown():
+    """No test may leave PyAudio imported: later ones assert that it never was.
+
+    One that stubs the PortAudio transport must stub ``require_portaudio`` too, which
+    also lets it run where PyAudio is not installed. Checked after every fixture's own
+    teardown, so a fake one that ``monkeypatch`` installed is gone by then.
+    """
+    result = yield
+    if sys.modules.pop("pyaudio", None) is not None:
+        pytest.fail("the test imported PyAudio and left it in sys.modules")
+    return result
 
 
 @pytest.fixture(autouse=True)

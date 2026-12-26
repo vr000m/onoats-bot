@@ -70,12 +70,15 @@ non-obvious parts; the code and `docs/` cover the rest.
   file stores its fixed `STATUS_TEXT`, never the import error's text), and each
   entrypoint's `start()` calls it BEFORE `check_stt`, which can download a model.
   `onoats init` skips its device step with one line when `portaudio_available()` is
-  false, keeping device names unvalidated and still writing the config (guided, two
-  equal saved names leave Them unset; equal `--mic`/`--system` flags are still an
-  error). `uv sync` and `uv tool install` remove the extras they do not name, so every
+  false, keeping device names unvalidated and still writing the config (two equal saved
+  names leave Them unset; equal names are an error only if `--mic` or `--system` gave
+  one). `uv sync` and `uv tool install` remove the extras they do not name, so every
   message that advises one says to name the others too. A plain `uv tool install
   'onoats[...]'` also replaces a tool installed from a checkout (`make -C native`) with
-  the PyPI release, so the PyAudio and diarization hints name a checkout form as well.
+  the PyPI release, so the hints name a checkout form as well. Both rules are in
+  `_install_advice.install_advice`, which builds the PyAudio, Whisper and diarization
+  hints. A test that stubs the PortAudio transport must stub `require_portaudio` too:
+  `tests/conftest.py` fails any test that leaves `pyaudio` imported.
   `import onoats.cli` and `import onoats.dual` must keep working with PyAudio
   absent (`tests/test_portaudio_extra.py`).
 - **`socket`** — reads framed PCM16 from two per-branch unix sockets via
@@ -113,14 +116,19 @@ Python contract constants):
 
 `onoats --version` prints exactly `onoats X.Y.Z` and a newline (from
 `importlib.metadata`, before any config or heavy import): the menu-bar app's
-installer parses that one line (`^onoats [0-9]+\.[0-9]+\.[0-9]+$`).
+installer parses that one line (`^onoats [0-9]+\.[0-9]+\.[0-9]+$`). Any other line
+that holds it is a usage error (exit 2), never a silent exit.
 `onoats model status [--json]` and `onoats model download` are for the Whisper
 service only (`STT_SERVICE` over `[stt].service`, unset counts as Whisper; any other
 service exits 2, empty stdout). `status --json` is one line with exactly the keys
 `schema`, `service`, `repo_id` and `cached`; the app parses it. They call
 `whisper_download.model_folder` and `ensure_whisper_model`, so the recorder's start
 check, the status and the download share one file-set check and one download
-environment, and they run with `HF_HUB_DISABLE_XET=1` unless the caller set it.
+environment (`whisper_download._download_env`, with `HF_HUB_DISABLE_XET=1` unless the
+caller set it). They load a checkout's `src/.env` first, as `dual` and `__main__` do at
+import (`config.load_dev_env`, its one owner). Unlike the recorder, which warns and uses
+the defaults, they exit 1 with one line on a `config.toml` that cannot be read or whose
+`stt` is not a table (`cli._model_config`).
 Neither imports pipecat, `onoats.runtime`, `mlx` or `mlx_whisper` (MLX is
 detected with `find_spec`). On Apple Silicon without `mlx_whisper` both exit 1 with one
 line and touch no model, because the recorder refuses that Start
@@ -1598,6 +1606,9 @@ its scope; this list is a pointer, not the contract itself.
   the outcome of each decode, shared by the Whisper services and the segmented
   Deepgram service so that neither imports the other's packages. Its one `onoats`
   import is the leaf `connection_events`.
+- `src/onoats/_install_advice.py` — `install_advice(*extras)`, the commands that install
+  onoats with an extra, from PyPI and from a checkout, and the rule to name every other
+  extra too. Shared by `config.audio_devices`, `runtime` and `cli`.
 - `src/onoats/_redact.py` — `safe_exc_text()`/`redact_uri()`, stripping
   `user:pass@` userinfo out of a third-party exception's `str()` (or a raw
   connect URI) before it reaches a log line or user-visible error message,
@@ -1606,6 +1617,7 @@ its scope; this list is a pointer, not the contract itself.
   display site needs (`runtime._display_target`,
   `websocket_stt_service._endpoint_label`); do not open-code the two steps
   again, and note `safe_exc_text` composes the query strip itself.
+  `one_line_error()` is the one failure line of `onoats model` and `onoats diarizer`.
   **Read its docstring before touching it**: the scanner has been rewritten
   or restructured in most review-gauntlet rounds to date, every tiered
   version leaked, and the generated

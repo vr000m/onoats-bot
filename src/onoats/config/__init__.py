@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from dotenv import dotenv_values
+from dotenv import dotenv_values, load_dotenv
 from loguru import logger
 
 from onoats.stt.deepgram_models import is_published_deepgram_model
@@ -200,6 +200,24 @@ def secrets_env_path() -> Path:
     return _config_home() / "secrets.env"
 
 
+#: ``src/.env`` of a development checkout. An installed package has none.
+_DEV_ENV_PATH = Path(__file__).parents[2] / ".env"
+
+
+def load_dev_env() -> None:
+    """Put the values of a checkout's ``src/.env`` in the environment, if it has one.
+
+    The recorder does this when ``onoats.dual`` or ``onoats.__main__`` is imported. A
+    command that answers for the recorder does it too, before it reads the config. A
+    variable that is already set wins.
+    """
+    # Match the `dotenv_values` readers below: a `$VAR` or `${VAR}` inside a value is
+    # a literal, not an interpolation. `.env` is dev-only (`secrets.env` is the real
+    # boundary), but one reader silently rewriting values another reader passes
+    # through is a divergence worth not having.
+    load_dotenv(_DEV_ENV_PATH, override=False, interpolate=False)
+
+
 # ---------------------------------------------------------------------------
 # Built-in defaults
 # ---------------------------------------------------------------------------
@@ -246,7 +264,7 @@ def _source_of(env_name: str, file_value: Any) -> str:
 
 #: The services that pick their own model. The websocket server pins its own.
 STT_MODEL_SERVICES = ("deepgram", "whisper")
-# Every value of `[stt].service` the recorder accepts (`runtime.VALID_STT_SERVICES`).
+#: Every value of `[stt].service` the recorder accepts.
 KNOWN_STT_SERVICES = ("whisper", "websocket", "deepgram")
 
 #: Sent explicitly so a pipecat update cannot change the model.

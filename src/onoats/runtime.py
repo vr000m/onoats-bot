@@ -57,6 +57,7 @@ from onoats import _closing
 # does not exist — the same finding that hoisted `launchd.py`'s.
 from onoats import status as _status_mod
 from onoats._event_loop import run_in_own_thread
+from onoats._install_advice import install_advice
 from onoats._redact import display_uri, safe_exc_text
 from onoats._vendor.pid import (  # noqa: F401
     PID_FILENAME,
@@ -65,6 +66,7 @@ from onoats._vendor.pid import (  # noqa: F401
 from onoats._vendor.pid import (
     read_pid_file as _read_pid_file,
 )
+from onoats.config import KNOWN_STT_SERVICES
 from onoats.stt import diarization_model as _diarization_model
 from onoats.stt import endpoint as _endpoint
 from onoats.stt import whisper_model
@@ -1818,7 +1820,7 @@ def _keep_proxy_passwords_out_of_logs() -> None:
 # ("whisper" is the fall-through default branch). The menu bar's STT picker
 # (native/onoats-menubar/Sources/RecorderModel.swift `sttServices`) mirrors
 # this tuple; tests/test_native_contract_parity.py keeps the two in sync.
-VALID_STT_SERVICES = ("whisper", "websocket", "deepgram")
+VALID_STT_SERVICES = KNOWN_STT_SERVICES
 
 
 @dataclass(frozen=True)
@@ -1970,12 +1972,13 @@ def _whisper_model(cfg) -> tuple[str, bool]:
     """The model to load, and whether it runs on MLX (Apple Silicon) or the CPU."""
     name = cfg.stt_model
     if not _mlx_available():
-        return name or "base", False
+        return name or whisper_model.CPU_DEFAULT_MODEL, False
     repo, known = whisper_model.resolve_mlx_repo(name)
     if not known:
+        # Not the name: it can be a secret pasted into the wrong setting.
         logger.warning(
-            f"Unknown MLX model name '{name}', falling back to "
-            f"{whisper_model.DEFAULT_MODEL}"
+            "The configured Whisper model name is unknown; using "
+            f"{whisper_model.DEFAULT_MODEL}."
         )
     return repo, True
 
@@ -2070,17 +2073,11 @@ def _whisper_packages_missing() -> str | None:
     if not absent:
         return (
             f"Whisper is installed but cannot be loaded ({kind}). Install onoats "
-            "again: `uv tool install --reinstall onoats`, with the extras you use."
+            f"again with {install_advice()}"
         )
     packages = " and ".join(absent)
-    extra = "'onoats[macos]'" if "mlx-whisper" in absent else "onoats"
-    checkout = "uv sync --extra macos" if "mlx-whisper" in absent else "uv sync"
-    return (
-        f"Whisper needs {packages}, which is not installed. Install it with "
-        f"`uv tool install --reinstall {extra}`, or `{checkout}` in a checkout. Name "
-        "every extra you already use too, such as portaudio: both commands remove "
-        "the others."
-    )
+    advice = install_advice("macos") if "mlx-whisper" in absent else install_advice()
+    return f"Whisper needs {packages}, which is not installed. Install it with {advice}"
 
 
 async def _whisper_model_missing(
@@ -2869,11 +2866,8 @@ def _refuse_if_live_recorder(pid_path: Path) -> None:
 # the worker's loader so the preflight probes exactly what the loader needs.
 DIARIZATION_REPO_ID = _diarization_model.REPO_ID
 _DIARIZATION_INSTALL_HINT = (
-    "`uv sync --extra diarization` (checkout) or "
-    "`uv tool install 'onoats[macos,diarization]'` (tool install) or "
-    "`make -C native install-cli EXTRAS=macos,diarization` (installed with make). "
-    "Name every extra you already use too, such as portaudio: these commands remove "
-    "the others"
+    f"{install_advice('macos', 'diarization')} An install made with make can also use "
+    "`make -C native install-cli EXTRAS=macos,diarization`."
 )
 _DIARIZATION_DOWNLOAD_HINT = _diarization_model.DOWNLOAD_HINT
 
@@ -2946,8 +2940,7 @@ async def _preflight_diarization(cfg) -> None:
         except Exception as exc:  # a missing package, or one that is broken
             _fail(
                 f"STT_SERVICE={service} cannot be loaded ({type(exc).__name__}). "
-                "Install onoats again: `uv tool install --reinstall onoats`, with "
-                "the extras you use."
+                f"Install onoats again with {install_advice()}"
             )
     if not segmented_stt_orders_spans(service_class):
         _fail(
@@ -2985,7 +2978,7 @@ async def _preflight_diarization(cfg) -> None:
     if not _diarization_extra_installed():
         _fail(
             "diarization is enabled but the 'mlx_audio' package is not "
-            f"installed. Install the extra: {_DIARIZATION_INSTALL_HINT}"
+            f"installed. Install the extra with {_DIARIZATION_INSTALL_HINT}"
         )
     if not _diarization_weights_cached(DIARIZATION_REPO_ID):
         _fail(

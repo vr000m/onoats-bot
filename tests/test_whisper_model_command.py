@@ -16,6 +16,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -112,9 +113,16 @@ def test_the_cpu_table_is_faster_whispers_own():
     assert whisper_model.CPU_DEFAULT_MODEL in whisper_model.CPU_REPO_IDS
 
 
-def test_the_cpu_default_is_what_the_recorder_loads():
+def test_the_cpu_default_is_what_the_recorder_loads(monkeypatch):
     assert whisper_model.resolve_cpu_repo(None) == whisper_model.resolve_cpu_repo("")
     assert whisper_model.resolve_cpu_repo("") == "Systran/faster-whisper-base"
+
+    from onoats import runtime
+
+    monkeypatch.setattr(runtime, "_mlx_available", lambda: False)
+    monkeypatch.setattr(whisper_model, "CPU_DEFAULT_MODEL", "small")
+    model, mlx = runtime._whisper_model(SimpleNamespace(stt_model=""))
+    assert (model, mlx) == ("small", False), "the recorder has a default of its own"
 
 
 @pytest.mark.parametrize("name", ["hf_SECRET", "x/y", "/some/dir", "BASE", "nova-3"])
@@ -136,10 +144,15 @@ _HEAVY = ("pipecat", "onoats.runtime", "mlx", "mlx_whisper", "mlx_audio")
 # Argument 1 is a JSON spec; the result goes to a file so stdout stays the command's.
 _DRIVER = """
 import json, sys
+from pathlib import Path
 
 spec = json.loads(sys.argv[1])
+import onoats.config
 import onoats.stt.whisper_download as wd
 import onoats.stt.whisper_model as wm
+
+# Never the real src/.env of this checkout.
+onoats.config._DEV_ENV_PATH = Path(spec["dev_env"])
 
 if spec["mlx"] is not None:
     wm.mlx_installed = wm.mlx_available = lambda: spec["mlx"]
@@ -245,6 +258,7 @@ def _run(
         "download": download,
         "message": message,
         "out": str(out),
+        "dev_env": str(tmp_path / "dev.env"),
         "heavy": list(_HEAVY),
     }
     proc = subprocess.run(
@@ -407,6 +421,7 @@ def test_apple_silicon_without_mlx_whisper_has_no_model_to_fetch(home, action):
     assert run.rc == 1
     assert run.out == ""
     assert len(run.err.strip().splitlines()) == 1 and "onoats[macos]" in run.err
+    assert "--editable '.[macos]'" in run.err  # for an install from a checkout
     assert run.calls == [], "no model may be looked for or downloaded"
 
 
@@ -449,10 +464,22 @@ def test_a_key_pasted_as_the_model_never_reaches_output_on_the_cpu_path(home, ac
     assert run.calls == [], "an unknown name must not touch the cache or the hub"
 
 
-@pytest.mark.parametrize("action", [["status", "--json"], ["download"]])
-def test_a_failing_download_of_a_cpu_size_name_names_only_the_size_name(home, action):
-    run = _run(home, *action, mlx=False, download="fail", message="no route")
-    assert _KEY not in run.out + run.err
+def test_a_failing_download_of_a_cpu_size_name_says_why_and_exits_one(home):
+    _write_config(home, '[stt.whisper]\nmodel = "medium"\n')
+    run = _run(home, "download", mlx=False, download="fail", message="no route")
+    assert run.rc == 1
+    assert run.out == ""
+    assert run.err == ("onoats model: download failed (WhisperModelError: no route)\n")
+    assert run.calls == [["ensure", "medium", False]]
+
+
+def test_status_of_a_cpu_size_name_never_starts_that_download(home):
+    _write_config(home, '[stt.whisper]\nmodel = "medium"\n')
+    run = _run(home, "status", "--json", mlx=False, download="fail")
+    assert run.rc == 0 and run.err == ""
+    assert run.json()["repo_id"] == whisper_model.CPU_REPO_IDS["medium"]
+    assert run.json()["cached"] is False
+    assert run.calls == [["model_folder", "medium", False]]
 
 
 @pytest.mark.parametrize("action", [["status", "--json"], ["status"], ["download"]])
@@ -468,7 +495,78 @@ def test_the_known_service_names_are_the_recorders():
     from onoats import runtime
     from onoats.config import KNOWN_STT_SERVICES
 
-    assert set(KNOWN_STT_SERVICES) == set(runtime.VALID_STT_SERVICES)
+    assert runtime.VALID_STT_SERVICES is KNOWN_STT_SERVICES
+
+
+# --- a config.toml that cannot be used -------------------------------------------
+
+_BAD_CONFIGS = {
+    "stt is text": b'stt = "whisper"\n',
+    "stt is empty text": b'stt = ""\n',
+    "stt is a number": b"stt = 5\n",
+    "stt is a boolean": b"stt = false\n",
+    "stt is a list": b'stt = ["whisper"]\n',
+    "stt is a list of tables": b'[[stt]]\nservice = "whisper"\n',
+    "not TOML": b'[stt\nservice = "s3cret"\n',
+    "not UTF-8": b'[stt]\nservice = "\xff"\n',
+    "a folder": None,
+    "no permission": b"[stt]\n",
+}
+
+
+@pytest.mark.parametrize("action", [["status", "--json"], ["status"], ["download"]])
+@pytest.mark.parametrize("bad", _BAD_CONFIGS)
+def test_a_config_that_cannot_be_used_is_one_line_and_no_answer(home, action, bad):
+    """Not the default model's answer, or its download: nobody chose that one."""
+    path = home / "config" / "onoats" / "config.toml"
+    path.parent.mkdir(parents=True)
+    if _BAD_CONFIGS[bad] is None:
+        path.mkdir()
+    else:
+        path.write_bytes(_BAD_CONFIGS[bad])
+    if bad == "no permission":
+        path.chmod(0)
+        if os.access(path, os.R_OK):
+            pytest.skip("this user can read every file")
+    # Without ONOATS_DATA_DIR every other command reads the config for it first.
+    env = _env(home)
+    del env["ONOATS_DATA_DIR"]
+    run = _run(home, *action, env=env)
+    assert run.rc == 1
+    assert run.out == ""
+    assert len(run.err.splitlines()) == 1 and "config.toml" in run.err, run.err
+    assert "s3cret" not in run.err and str(home) not in run.err
+    assert run.calls == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'storage = "/data"\n',  # not a table, but no business of this command
+        "[stt]\nservice = 5\n",
+        '[stt]\nwhisper = "medium"\n',
+        "[stt.whisper]\nmodel = 5\n",
+        "",
+    ],
+)
+def test_other_wrong_types_give_no_traceback(home, text):
+    _write_config(home, text)
+    env = _env(home)
+    del env["ONOATS_DATA_DIR"]
+    run = _run(home, "status", "--json", env=env)
+    refused = "service = 5" in text
+    assert run.rc == (2 if refused else 0), run.err
+    assert "Traceback" not in run.err
+    if not refused:
+        assert run.json()["repo_id"] == TURBO
+
+
+def test_unreadable_secrets_do_not_matter(home):
+    path = home / "config" / "onoats" / "secrets.env"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"DEEPGRAM_API_KEY=\xff\n")
+    run = _run(home, "status", "--json")
+    assert run.rc == 0 and run.err == ""
 
 
 # --- nothing heavy is imported ---------------------------------------------------
@@ -545,6 +643,84 @@ def test_status_names_the_repo_the_recorder_loads(
     assert run.rc == 0, run.err
     assert run.json()["repo_id"] == repo
     assert run.calls == [["model_folder", repo, True]]
+
+
+# --- src/.env of a checkout: the recorder loads it, so the command must ----------
+
+_RECORDER = """
+import sys
+from pathlib import Path
+import onoats.config
+
+onoats.config._DEV_ENV_PATH = Path(sys.argv[1])
+if sys.argv[2] == "dual":
+    import onoats.dual
+else:
+    import onoats.__main__
+from onoats import runtime
+
+runtime._mlx_available = lambda: True
+cfg = onoats.config.load_config()
+print(cfg.stt_service, runtime._whisper_model(cfg)[0])
+"""
+
+
+def _recorder_model(home: Path, entry: str, env: dict[str, str]) -> list[str]:
+    done = subprocess.run(
+        [sys.executable, "-c", _RECORDER, str(home / "dev.env"), entry],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=120,
+    )
+    assert done.returncode == 0, done.stderr
+    return done.stdout.split()
+
+
+@pytest.mark.parametrize("in_file", [None, "tiny"])
+@pytest.mark.parametrize("in_dev_env", [None, "medium", "${X:-tiny}"])
+@pytest.mark.parametrize("in_shell", [None, "large-v3"])
+def test_a_checkouts_dev_env_picks_the_same_model_for_command_and_recorder(
+    home, in_shell, in_dev_env, in_file
+):
+    if in_file:
+        _write_config(home, f'[stt.whisper]\nmodel = "{in_file}"\n')
+    if in_dev_env:
+        (home / "dev.env").write_text(f"STT_MODEL={in_dev_env}\n")
+    env = _env(home, **({"STT_MODEL": in_shell} if in_shell else {}))
+    # The shell wins, then src/.env, whose `${}` is no reference, then config.toml.
+    name = in_shell or in_dev_env or in_file
+    repo = whisper_model.resolve_mlx_repo(name)[0]
+    assert _recorder_model(home, "dual", env) == ["whisper", repo]
+    assert _recorder_model(home, "single", env) == ["whisper", repo]
+
+    status = _run(home, "status", "--json", env=env)
+    assert status.rc == 0, status.err
+    assert status.json()["repo_id"] == repo
+    download = _run(home, "download", env=env)
+    assert download.calls == [["ensure", repo, True]]
+
+
+def test_the_service_and_the_config_folder_can_come_from_the_dev_env(home):
+    (home / "dev.env").write_text("STT_SERVICE=deepgram\n")
+    assert _recorder_model(home, "dual", _env(home))[0] == "deepgram"
+    assert _run(home, "status", "--json").rc == 2
+
+    other = home / "other"
+    _write_config(other, '[stt.whisper]\nmodel = "medium"\n')
+    (home / "dev.env").write_text(f"XDG_CONFIG_HOME={other / 'config'}\n")
+    env = _env(home)
+    del env["XDG_CONFIG_HOME"]
+    medium = whisper_model.MLX_REPO_IDS["medium"]
+    assert _recorder_model(home, "dual", env) == ["whisper", medium]
+    assert _run(home, "status", "--json", env=env).json()["repo_id"] == medium
+
+
+def test_a_dev_env_that_cannot_be_read_is_one_line(home):
+    (home / "dev.env").write_bytes(b"STT_MODEL=\xff\n")
+    run = _run(home, "download")
+    assert run.rc == 1 and run.out == "" and run.calls == []
+    assert run.err == "onoats model: src/.env cannot be read (UnicodeDecodeError)\n"
 
 
 # --- the real cache probe, on a temp HF_HOME -----------------------------------

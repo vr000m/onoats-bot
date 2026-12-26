@@ -22,11 +22,15 @@ Usage — interactive mode (input + output)::
     )
 """
 
+import contextlib
+import io
 import os
 import sys
 from pathlib import Path
 
 from loguru import logger
+
+from onoats._install_advice import install_advice
 
 
 def _device_state_dir() -> Path:
@@ -36,16 +40,7 @@ def _device_state_dir() -> Path:
     return base / "onoats"
 
 
-# A tool installed from a checkout has its own command: the plain one replaces it with
-# the PyPI release, and the CLI then no longer matches the checkout or its app.
-_INSTALL_PORTAUDIO = (
-    "`uv tool install --reinstall 'onoats[portaudio]'`. If you installed onoats from a "
-    "checkout, as `make -C native` does, run `uv tool install --reinstall --editable "
-    "'.[portaudio]'` there instead; `uv sync --extra portaudio` is for the checkout's "
-    "own environment. Name every extra you already use too, such as macos: these "
-    "commands remove the others."
-)
-
+_INSTALL_PORTAUDIO = install_advice("portaudio")
 
 PORTAUDIO_MISSING_MESSAGE = (
     "PyAudio is not installed, so the PortAudio capture path cannot run. Install it "
@@ -85,7 +80,9 @@ def require_portaudio() -> None:
     PortAudio library) says so, with the exception's type and not its text.
     """
     try:
-        import pyaudio  # noqa: F401
+        # A PyAudio that cannot load its C module prints a line of its own first.
+        with contextlib.redirect_stdout(io.StringIO()):
+            import pyaudio  # noqa: F401
     except ModuleNotFoundError as exc:
         if exc.name == "pyaudio":
             raise PortAudioMissingError(PORTAUDIO_MISSING_MESSAGE) from None

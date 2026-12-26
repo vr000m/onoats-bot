@@ -349,6 +349,9 @@ _HOST_CONTINUATION = frozenset(".:/[")
 # fabricated fake hosts.
 _MAX_USERINFO_SPACES = 2
 
+#: Length limit of :func:`one_line_error`'s text.
+_MAX_ONE_LINE_CHARS = 300
+
 
 def _authority_is_complete(text: str, lo: int, hi: int) -> bool:
     """Is ``text[lo:hi]`` a syntactically complete RFC 3986 authority?
@@ -1118,6 +1121,17 @@ def safe_exc_text(exc: BaseException) -> str:
     docstring for the algorithm, the invariant, and the accepted limits.
     """
     return _strip_query_spans(_redact_text(str(exc)))
+
+
+def one_line_error(exc: BaseException) -> str:
+    """An exception's type and redacted text as one line of bounded length.
+
+    For a command whose failure is exactly one line on stderr.
+    """
+    text = re.sub(r"\s+", " ", safe_exc_text(exc)).strip()
+    if len(text) > _MAX_ONE_LINE_CHARS:
+        text = text[: _MAX_ONE_LINE_CHARS - 1] + "…"
+    return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
 
 
 def redact_uri(uri: str) -> str:

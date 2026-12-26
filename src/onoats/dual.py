@@ -31,22 +31,14 @@ import sys
 from collections.abc import Awaitable
 from pathlib import Path
 
-from dotenv import load_dotenv
 from loguru import logger
+
+from onoats.config import load_dev_env
 
 # Load project-local development values before capturing RecorderSessionConfig.
 # onoats's consolidated config (config.toml + secrets.env) remains the source of
 # truth and environment values still override it.
-load_dotenv(
-    os.path.join(os.path.dirname(__file__), "..", ".env"),
-    override=False,
-    # Match the `dotenv_values` readers in `onoats.config`: a `$VAR`
-    # or `${VAR}` inside a value is a literal, not an interpolation.
-    # `.env` is dev-only (`secrets.env` is the real boundary), but one
-    # reader silently rewriting values another reader passes through is
-    # a divergence worth not having.
-    interpolate=False,
-)
+load_dev_env()
 
 from onoats._event_loop import run_in_own_thread  # noqa: E402
 from onoats.config.audio_devices import PortAudioMissingError  # noqa: E402

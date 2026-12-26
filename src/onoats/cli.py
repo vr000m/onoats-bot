@@ -1843,9 +1843,6 @@ def _cmd_deepgram_key(argv: list[str]) -> int:
     return deepgram_key.main(argv)
 
 
-_MAX_ERROR_CHARS = 300
-
-
 def _print_version() -> int:
     """``onoats X.Y.Z`` and nothing else: the app parses this line."""
     from importlib.metadata import PackageNotFoundError, version
@@ -1857,17 +1854,6 @@ def _print_version() -> int:
         return 1
     print(f"onoats {installed}")
     return 0
-
-
-def _one_line_error(exc: BaseException) -> str:
-    import re
-
-    from onoats._redact import safe_exc_text
-
-    text = re.sub(r"\s+", " ", safe_exc_text(exc)).strip()
-    if len(text) > _MAX_ERROR_CHARS:
-        text = text[: _MAX_ERROR_CHARS - 1] + "…"
-    return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
 
 
 def _model_parser() -> argparse.ArgumentParser:
@@ -1884,6 +1870,34 @@ def _model_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _model_config():
+    """The recorder's settings that choose the model; raises ``ValueError`` with a reason.
+
+    Stricter than ``load_config``, which warns about a file it cannot read and goes on
+    with the defaults: the answer, and the download, would be for a model that the user
+    did not choose.
+    """
+    import tomllib
+
+    from onoats.config import OnoatsConfig, config_toml_path, load_dev_env
+
+    # The type of an error only: its text can quote the file.
+    try:
+        load_dev_env()
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"src/.env cannot be read ({type(exc).__name__})") from None
+    try:
+        with config_toml_path().open("rb") as file:
+            raw = tomllib.load(file)
+    except (FileNotFoundError, NotADirectoryError):
+        raw = {}
+    except Exception as exc:  # noqa: BLE001 - bad TOML, no permission, an unknown ~user
+        raise ValueError(f"config.toml cannot be read ({type(exc).__name__})") from None
+    if not isinstance(raw.get("stt", {}), dict):
+        raise ValueError("stt in config.toml is not a [stt] table")
+    return OnoatsConfig(raw=raw)
+
+
 def _cmd_model(rest: list[str]) -> int:
     """``onoats model status [--json] | download``, for the Whisper service only.
 
@@ -1893,10 +1907,16 @@ def _cmd_model(rest: list[str]) -> int:
     """
     args = _model_parser().parse_args(rest)
 
-    from onoats.config import KNOWN_STT_SERVICES, load_config
+    from onoats._install_advice import install_advice
+    from onoats._redact import one_line_error
+    from onoats.config import KNOWN_STT_SERVICES
     from onoats.stt import whisper_download, whisper_model
 
-    cfg = load_config()
+    try:
+        cfg = _model_config()
+    except ValueError as exc:
+        print(f"onoats model: {exc}", file=sys.stderr)
+        return 1
     if cfg.stt_service != "whisper":
         # The name only if it is one of ours: it can be a secret pasted into the
         # wrong setting.
@@ -1916,14 +1936,11 @@ def _cmd_model(rest: list[str]) -> int:
         # download that nothing loads.
         print(
             "onoats model: Whisper needs mlx-whisper on Apple Silicon, and it is not "
-            "installed, so there is no model to check or download. Install "
-            "onoats[macos], and name every extra you already use too.",
+            "installed, so there is no model to check or download. Install it with "
+            f"{install_advice('macos')}",
             file=sys.stderr,
         )
         return 1
-
-    # The download child keeps to huggingface_hub's own hosts and TLS stack.
-    os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 
     name = cfg.stt_model
     if mlx:
@@ -1958,7 +1975,7 @@ def _cmd_model(rest: list[str]) -> int:
     except whisper_download.WhisperModelError:
         cached = False
     except Exception as exc:  # noqa: BLE001 - one redacted line, whatever it was
-        print(f"onoats model: status failed ({_one_line_error(exc)})", file=sys.stderr)
+        print(f"onoats model: status failed ({one_line_error(exc)})", file=sys.stderr)
         return 1
     if args.json:
         import json
@@ -1982,6 +1999,8 @@ def _cmd_model(rest: list[str]) -> int:
 def _model_download(whisper_download, model: str, mlx: bool) -> int:
     import asyncio
 
+    from onoats._redact import one_line_error
+
     # No progress line: a failed download writes one line, the error, and nothing
     # else (a progress line is not a failure's one line).
     try:
@@ -1991,9 +2010,7 @@ def _model_download(whisper_download, model: str, mlx: bool) -> int:
             )
         )
     except Exception as exc:  # noqa: BLE001 - every failure is one redacted line
-        print(
-            f"onoats model: download failed ({_one_line_error(exc)})", file=sys.stderr
-        )
+        print(f"onoats model: download failed ({one_line_error(exc)})", file=sys.stderr)
         return 1
     print("cached")
     return 0
@@ -2080,17 +2097,19 @@ def main(argv: list[str] | None = None) -> int:
     rest = raw[1:]
     handler = _HANDLERS.get(command)
     if handler is None:
-        # Let argparse render the standard "invalid choice" error + usage.
+        # Let argparse render the standard "invalid choice" error + usage. It accepts
+        # some lines that do nothing here, such as `--version bot` and `--vers`.
         parser.parse_args(raw)
-        return 2
+        parser.error("expected a command first, or --version on its own")
     # Honor config.toml [storage].data_dir for every command (env still wins).
     # `init` writes config to XDG_CONFIG_HOME, unaffected by the data dir.
+    # `model` uses no data dir and reads the config itself (`_model_config`).
     # `status --json` resolves the data root itself from _PRE_APPLY_ENV and must
     # print one JSON object whatever the config holds; the apply would raise on
     # invalid UTF-8 or an unknown ~user, and block on a FIFO.
     global _PRE_APPLY_ENV
     _PRE_APPLY_ENV = dict(os.environ)
-    if command != "init" and not _is_status_json(command, rest):
+    if command not in ("init", "model") and not _is_status_json(command, rest):
         _apply_config_data_dir()
     if command in ("bot", "bot-single"):
         from onoats._event_loop import exit_code_of
