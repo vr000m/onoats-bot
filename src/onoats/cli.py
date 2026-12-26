@@ -1877,16 +1877,23 @@ def _model_config():
     with the defaults: the answer, and the download, would be for a model that the user
     did not choose.
     """
+    import logging
     import tomllib
 
     from onoats.config import OnoatsConfig, config_toml_path, load_dev_env
     from onoats.effective import read_bounded_text
 
+    # python-dotenv skips a line it cannot parse, for the recorder too, and logs that.
+    # Here it would be a second line beside the command's own.
+    dotenv_log = logging.getLogger("dotenv.main")
+    was_disabled, dotenv_log.disabled = dotenv_log.disabled, True
     # The type of an error only: its text can quote the file.
     try:
         load_dev_env()
     except (OSError, ValueError) as exc:
         raise ValueError(f"src/.env cannot be read ({type(exc).__name__})") from None
+    finally:
+        dotenv_log.disabled = was_disabled
     try:
         text, reason = read_bounded_text(str(config_toml_path()))
         raw = tomllib.loads(text or "")
@@ -1907,7 +1914,14 @@ def _cmd_model(rest: list[str]) -> int:
     except that an install where ``mlx_whisper`` is present but broken counts as MLX.
     """
     args = _model_parser().parse_args(rest)
+    try:
+        return _run_model(args)
+    except KeyboardInterrupt:
+        print(f"onoats model: {args.action} stopped", file=sys.stderr)
+        return 130
 
+
+def _run_model(args: argparse.Namespace) -> int:
     from onoats._install_advice import install_advice
     from onoats.config import KNOWN_STT_SERVICES
     from onoats.stt import whisper_download, whisper_model
@@ -2028,9 +2042,6 @@ def _model_download(whisper_download, model: str, mlx: bool, note: str) -> int:
                     model, mlx=mlx, on_download=lambda: None
                 )
             )
-    except KeyboardInterrupt:
-        print("onoats model: download stopped", file=sys.stderr)
-        return 130
     except Exception as exc:  # noqa: BLE001 - every failure is one line
         why = failure_text(exc, whisper_download.WhisperModelError)
         _model_failed("download", why, note)

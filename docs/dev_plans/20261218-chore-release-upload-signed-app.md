@@ -638,6 +638,8 @@ Not a `/conduct` phase. Runs after the Phase 3 PR is merged, on a new branch `do
   - The recorder's start banner shows the configured model name as typed.
   - `onoats diarizer` does not read a checkout's `src/.env`.
   - With diarization on, an `HF_` number setting that holds text (a token pasted into the wrong one) makes the recorder's model check at Start print and raise that text, so it can reach the run log. `onoats model` and `onoats diarizer` no longer do this.
+  - Running `onoats init` again drops a saved `[audio].source`, so a `socket` setup goes back to PortAudio.
+- 2026-12-26, `review-gauntlet` on Phase 2 ended after round 4, as the owner decided: 22, 13, 10 and 3 findings, the last three Minor and fixed.
 
 ## Issues & Solutions
 

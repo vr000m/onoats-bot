@@ -42,6 +42,7 @@ from pathlib import Path
 
 from onoats._install_advice import install_advice
 from onoats.config import (
+    OnoatsConfig,
     _DEFAULTS,
     _read_secrets,
     DEEPGRAM_DEFAULT_MODEL,
@@ -1139,7 +1140,12 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Speakers: me={me!r} them={them!r}")
     if data_dir:
         print(f"Data dir: {data_dir}  (recordings + queue; a worker here drains it)")
-    print("\nNext: `onoats bot` to record, `onoats convert` to render transcripts.")
+    # The file just written names no audio source, so only AUDIO_SOURCE can change it.
+    if has_portaudio or OnoatsConfig(raw={}).audio_source == "socket":
+        record = "`onoats bot` to record"
+    else:
+        record = "record with the Onoats app (`onoats bot` needs PyAudio here)"
+    print(f"\nNext: {record}, `onoats convert` to render transcripts.")
     return 0
 
 

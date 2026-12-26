@@ -993,6 +993,57 @@ def test_a_dev_env_is_used_ignored_or_refused_in_one_line(home, action, what):
     assert run.calls[0][1] == whisper_model.MLX_REPO_IDS[model]
 
 
+@pytest.mark.parametrize("action", _ACTIONS)
+@pytest.mark.parametrize("name, rc, errors", [("medium", 0, 0), ("no-such-size", 2, 1)])
+def test_a_dev_env_line_that_does_not_parse_adds_no_line(
+    home, action, name, rc, errors
+):
+    """The recorder skips that line and uses the others, so the command does too."""
+    (home / "dev.env").write_text(f"bad dotenv line\nSTT_MODEL={name}\n")
+    run = _run(home, *action, mlx=False)
+    assert (run.rc, len(run.err.splitlines())) == (rc, errors), run.err
+    assert run.out == "" if rc else run.calls[0][1] == name
+
+
+@pytest.mark.parametrize("action", ["status", "download"])
+def test_ctrl_c_while_the_settings_are_read_is_one_line(home, action):
+    """A program that serves src/.env can keep the command waiting."""
+    fifo = home / "dev.env"
+    os.mkfifo(fifo)
+    code = (
+        "import sys; from pathlib import Path; import onoats.config\n"
+        "onoats.config._DEV_ENV_PATH = Path(sys.argv[1])\n"
+        "from onoats import cli; sys.exit(cli.main(['model', sys.argv[2]]))"
+    )
+    command = subprocess.Popen(
+        [sys.executable, "-c", code, str(fifo), action],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=_env(home),
+    )
+    writer = None
+    try:
+        deadline = time.monotonic() + 30
+        while writer is None and time.monotonic() < deadline:
+            try:  # opens only once the command has the other end open
+                writer = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+            except OSError:
+                time.sleep(0.02)
+        assert writer is not None, "the command did not open src/.env"
+        command.send_signal(signal.SIGINT)
+        out, err = command.communicate(timeout=30)
+    finally:
+        command.kill()
+        if writer is not None:
+            os.close(writer)
+    assert (command.returncode, out, err) == (
+        130,
+        "",
+        f"onoats model: {action} stopped\n",
+    )
+
+
 def test_a_dev_env_that_a_program_serves_through_a_fifo_is_read(home):
     """Password managers do that, and python-dotenv supports it. So it is not refused
     as a FIFO at config.toml is: the recorder reads it too."""

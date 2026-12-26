@@ -375,7 +375,7 @@ def _init_note(monkeypatch, tmp_path) -> str:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     monkeypatch.setenv("ONOATS_DATA_DIR", str(tmp_path / "data"))
     assert init.main(["--mic", "A", "--no-preflight"]) == 0
-    (note,) = (line for line in said if "PyAudio" in line)
+    (note,) = (line for line in said if line.startswith("  note: PyAudio"))
     return note
 
 

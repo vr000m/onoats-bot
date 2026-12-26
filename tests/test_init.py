@@ -1680,3 +1680,21 @@ def test_with_pyaudio_a_saved_index_that_exists_is_written_as_an_index(
     config.write_text(f"[devices]\nmic = {saved}\n")
     assert init_mod.main(["--non-interactive", "--no-preflight"]) == 0
     assert _load_toml(config)["devices"] == written
+
+
+@pytest.mark.parametrize("source", [None, "portaudio", "socket"])
+@pytest.mark.parametrize("has_pyaudio", [True, False])
+def test_the_next_step_names_a_recorder_that_can_start(
+    monkeypatch, capsys, has_pyaudio, source
+):
+    monkeypatch.setattr(
+        "onoats.config.audio_devices.portaudio_available", lambda: has_pyaudio
+    )
+    monkeypatch.delenv("AUDIO_SOURCE", raising=False)
+    if source:
+        monkeypatch.setenv("AUDIO_SOURCE", source)
+    assert init_mod.main(["--non-interactive", "--no-preflight"]) == 0
+    line = capsys.readouterr().out.strip().splitlines()[-1]
+    can_start = has_pyaudio or source == "socket"
+    assert ("`onoats bot` to record" in line) is can_start
+    assert ("Onoats app" in line) is not can_start

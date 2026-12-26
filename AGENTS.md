@@ -145,7 +145,7 @@ writes one stderr line and no progress line. Nothing that `huggingface_hub` prin
 raises is shown, only the type of its error, and `onoats diarizer` follows the same rule
 (`stt/hf_hub.py`). A folder in the working directory with the
 model's name (on MLX the repo id) is what the recorder loads, so that exits 2 too.
-Ctrl+C during a download is one line and exit 130. The model name table lives in the leaf
+Ctrl+C is one line and exit 130, also while the settings are read. The model name table lives in the leaf
 `stt/whisper_model.py` (see "Leaf modules"); the dependency groups `runtime-base`,
 `runtime-diarization` and `runtime-whisper` in `pyproject.toml` are the package
 sets of the app's managed runtime and are not part of the wheel.
