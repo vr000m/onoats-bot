@@ -1626,7 +1626,7 @@ def test_fuzz_a_query_borne_secret_never_survives():
 
 
 # ---------------------------------------------------------------------------
-# `one_line_error`: the one failure line of `onoats model` and `onoats diarizer`
+# `one_line_error`: the text of onoats's own errors in a command's one failure line
 # ---------------------------------------------------------------------------
 
 

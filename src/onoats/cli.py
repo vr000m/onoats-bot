@@ -1909,9 +1909,9 @@ def _cmd_model(rest: list[str]) -> int:
     args = _model_parser().parse_args(rest)
 
     from onoats._install_advice import install_advice
-    from onoats._redact import one_line_error
     from onoats.config import KNOWN_STT_SERVICES
     from onoats.stt import whisper_download, whisper_model
+    from onoats.stt.hf_hub import failure_text, quiet_hub
 
     try:
         cfg = _model_config()
@@ -1981,11 +1981,12 @@ def _cmd_model(rest: list[str]) -> int:
         return _model_download(whisper_download, model, mlx, note)
 
     try:
-        cached = whisper_download.model_folder(model, mlx=mlx) is not None
+        with quiet_hub():
+            cached = whisper_download.model_folder(model, mlx=mlx) is not None
     except whisper_download.WhisperModelError:
         cached = False
-    except Exception as exc:  # noqa: BLE001 - one redacted line, whatever it was
-        _model_failed("status", one_line_error(exc), note)
+    except Exception as exc:  # noqa: BLE001 - one line, whatever it was
+        _model_failed("status", failure_text(exc), note)
         return 1
     if args.json:
         import json
@@ -2016,21 +2017,23 @@ def _model_failed(what: str, why: str, note: str) -> None:
 def _model_download(whisper_download, model: str, mlx: bool, note: str) -> int:
     import asyncio
 
-    from onoats._redact import one_line_error
+    from onoats.stt.hf_hub import failure_text, quiet_hub
 
     # No progress line: a failed download writes one line, the error, and nothing
     # else (a progress line is not a failure's one line).
     try:
-        asyncio.run(
-            whisper_download.ensure_whisper_model(
-                model, mlx=mlx, on_download=lambda: None
+        with quiet_hub():
+            asyncio.run(
+                whisper_download.ensure_whisper_model(
+                    model, mlx=mlx, on_download=lambda: None
+                )
             )
-        )
     except KeyboardInterrupt:
         print("onoats model: download stopped", file=sys.stderr)
         return 130
-    except Exception as exc:  # noqa: BLE001 - every failure is one redacted line
-        _model_failed("download", one_line_error(exc), note)
+    except Exception as exc:  # noqa: BLE001 - every failure is one line
+        why = failure_text(exc, whisper_download.WhisperModelError)
+        _model_failed("download", why, note)
         return 1
     print("cached")
     if note:

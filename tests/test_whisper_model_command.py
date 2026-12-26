@@ -151,6 +151,22 @@ import json, sys
 from pathlib import Path
 
 spec = json.loads(sys.argv[1])
+if spec["windows"]:
+    # The libraries first: this is about the names that onoats itself uses.
+    import asyncio, signal, subprocess, tempfile
+    from huggingface_hub import snapshot_download, try_to_load_from_cache
+    import os
+
+    for name in (
+        "O_CLOEXEC O_DIRECTORY O_NOCTTY O_NOFOLLOW O_NONBLOCK chown fchmod fchown fork "
+        "getegid geteuid getgid getpgid getpgrp getsid getuid killpg mkfifo "
+        "register_at_fork setsid"
+    ).split():
+        delattr(os, name)
+    # Popen.kill needs no SIGKILL on Windows.
+    subprocess.Popen.kill = lambda child, nine=signal.SIGKILL: child.send_signal(nine)
+    for name in "SIGALRM SIGHUP SIGKILL SIGPIPE SIGQUIT SIGUSR1 SIGUSR2".split():
+        delattr(signal, name)
 import onoats.config
 import onoats.stt.whisper_download as wd
 import onoats.stt.whisper_model as wm
@@ -184,6 +200,8 @@ if spec["download"] != "real":
             raise RuntimeError(spec["message"])
 
     wd.ensure_whisper_model = ensure
+elif spec["child"] is not None:
+    wd._DOWNLOAD_MLX = spec["child"]
 
 from onoats import cli
 
@@ -256,6 +274,8 @@ def _run(
     env: dict[str, str] | None = None,
     cwd: Path | None = None,
     timeout: float = 120,
+    windows: bool = False,
+    child: str | None = None,
 ) -> Run:
     out = tmp_path / "side.json"
     spec = {
@@ -268,6 +288,8 @@ def _run(
         "out": str(out),
         "dev_env": str(tmp_path / "dev.env"),
         "heavy": list(_HEAVY),
+        "windows": windows,
+        "child": child,
     }
     proc = subprocess.run(
         [sys.executable, "-c", _DRIVER, json.dumps(spec)],
@@ -707,9 +729,19 @@ _CONFIGS = {
 }
 
 
+# Windows has no FIFO and no such file mode.
+_POSIX_ONLY = {"a FIFO", "no permission"}
+
+
 @pytest.mark.parametrize("action", _ACTIONS)
-@pytest.mark.parametrize("what", _CONFIGS)
-def test_only_a_config_that_does_not_exist_means_the_defaults(home, action, what):
+@pytest.mark.parametrize(
+    ("what", "windows"),
+    [(what, False) for what in _CONFIGS]
+    + [(what, True) for what in _CONFIGS if what not in _POSIX_ONLY],
+)
+def test_only_a_config_that_does_not_exist_means_the_defaults(
+    home, action, what, windows
+):
     """Any other that cannot be used is one line and no answer: the default model's
     answer, or its download, is for a model that nobody chose."""
     make, model = _CONFIGS[what]
@@ -719,11 +751,11 @@ def test_only_a_config_that_does_not_exist_means_the_defaults(home, action, what
     # Without ONOATS_DATA_DIR every other command reads the config for it first.
     env = _env(home)
     del env["ONOATS_DATA_DIR"]
-    run = _run(home, *action, env=env, timeout=30)
+    run = _run(home, *action, env=env, timeout=30, windows=windows)
     if model is None:
         _refused_config(home, run)
         return
-    assert run.rc == 0 and run.err == ""
+    assert run.rc == 0 and run.err == "", run.err
     call = "ensure" if action == ["download"] else "model_folder"
     assert run.calls == [[call, whisper_model.MLX_REPO_IDS[model], True]]
 
@@ -771,6 +803,16 @@ def test_unreadable_secrets_do_not_matter(home):
     path.write_bytes(b"DEEPGRAM_API_KEY=\xff\n")
     run = _run(home, "status", "--json")
     assert run.rc == 0 and run.err == ""
+
+
+@pytest.mark.parametrize("ends", ["ok", "fails"])
+def test_a_download_child_needs_no_name_that_windows_lacks(home, ends):
+    """The real child process and its cleanup; only the script it runs is replaced."""
+    child = "" if ends == "ok" else "raise OSError('no')"
+    run = _run(home, "download", download="real", child=child, windows=True)
+    assert run.rc == 1 and run.out == ""
+    said = "still missing after the download" if ends == "ok" else "(OSError)"
+    assert said in run.err and len(run.err.splitlines()) == 1, run.err
 
 
 # --- nothing heavy is imported ---------------------------------------------------
