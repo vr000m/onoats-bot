@@ -90,8 +90,15 @@ def portaudio_available() -> bool:
     return True
 
 
-LAST_DEVICE_FILE = _device_state_dir() / ".last_audio_devices"
-LAST_DUAL_DEVICE_FILE = _device_state_dir() / ".last_dual_audio_devices"
+# Resolved when used, not at import: the recorder imports this module for the error
+# type alone, and an unknown ``~user`` in ``XDG_CONFIG_HOME`` cannot be expanded.
+def _last_device_file() -> Path:
+    return _device_state_dir() / ".last_audio_devices"
+
+
+def _last_dual_device_file() -> Path:
+    return _device_state_dir() / ".last_dual_audio_devices"
+
 
 # Pipeline sample rate — 16kHz for Silero VAD compatibility.
 # Silero VAD requires 8kHz or 16kHz. All tested devices support 16kHz.
@@ -569,10 +576,11 @@ def get_device_tag(input_dev, output_dev=None):
 
 def _load_last_input():
     """Read the last-used input device index from disk (input-only format)."""
-    if not LAST_DEVICE_FILE.exists():
+    path = _last_device_file()
+    if not path.exists():
         return None
     try:
-        parts = LAST_DEVICE_FILE.read_text().strip().split("\n")
+        parts = path.read_text().strip().split("\n")
         # Support both single-line (input-only) and two-line (input+output) formats
         if len(parts) >= 1 and parts[0].strip():
             return int(parts[0])
@@ -583,31 +591,33 @@ def _load_last_input():
 
 def _save_last_input(input_dev):
     """Write the last-used input device index to disk."""
+    path = _last_device_file()
     try:
-        LAST_DEVICE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
         # Preserve existing output device line if present
         existing_out = None
-        if LAST_DEVICE_FILE.exists():
+        if path.exists():
             try:
-                parts = LAST_DEVICE_FILE.read_text().strip().split("\n")
+                parts = path.read_text().strip().split("\n")
                 if len(parts) == 2 and parts[1].strip():
                     existing_out = parts[1].strip()
             except (ValueError, IndexError):
                 pass
         if existing_out is not None:
-            LAST_DEVICE_FILE.write_text(f"{input_dev}\n{existing_out}\n")
+            path.write_text(f"{input_dev}\n{existing_out}\n")
         else:
-            LAST_DEVICE_FILE.write_text(f"{input_dev}\n")
+            path.write_text(f"{input_dev}\n")
     except OSError:
         pass
 
 
 def _load_last_devices():
     """Read the last-used input and output device indices from disk."""
-    if not LAST_DEVICE_FILE.exists():
+    path = _last_device_file()
+    if not path.exists():
         return None, None
     try:
-        parts = LAST_DEVICE_FILE.read_text().strip().split("\n")
+        parts = path.read_text().strip().split("\n")
         if len(parts) == 2:
             return int(parts[0]), int(parts[1])
         if len(parts) == 1 and parts[0].strip():
@@ -619,19 +629,21 @@ def _load_last_devices():
 
 def _save_last_devices(input_dev, output_dev):
     """Write the last-used input and output device indices to disk."""
+    path = _last_device_file()
     try:
-        LAST_DEVICE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        LAST_DEVICE_FILE.write_text(f"{input_dev}\n{output_dev}\n")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"{input_dev}\n{output_dev}\n")
     except OSError:
         pass
 
 
 def _load_last_dual_inputs():
     """Read last-used dual-input device names from disk."""
-    if not LAST_DUAL_DEVICE_FILE.exists():
+    path = _last_dual_device_file()
+    if not path.exists():
         return None, None
     try:
-        parts = LAST_DUAL_DEVICE_FILE.read_text().strip().split("\n")
+        parts = path.read_text().strip().split("\n")
         if len(parts) >= 2:
             mic = parts[0].strip() or None
             system = parts[1].strip() or None
@@ -643,11 +655,12 @@ def _load_last_dual_inputs():
 
 def _save_last_dual_inputs(pa, mic_dev, system_dev):
     """Persist dual-input device names so selection survives index drift."""
+    path = _last_dual_device_file()
     try:
-        LAST_DUAL_DEVICE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
         mic_name = str(pa.get_device_info_by_index(mic_dev)["name"]).strip()
         system_name = str(pa.get_device_info_by_index(system_dev)["name"]).strip()
-        LAST_DUAL_DEVICE_FILE.write_text(f"{mic_name}\n{system_name}\n")
+        path.write_text(f"{mic_name}\n{system_name}\n")
     except OSError:
         pass
 

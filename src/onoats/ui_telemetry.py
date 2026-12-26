@@ -621,7 +621,7 @@ def _cleanup_owned_snapshot(
     into quarantine; it can never be overwritten.  A foreign moved entry is
     restored without overwriting a newer public-path replacement.
     """
-    flags = os.O_RDONLY | os.O_NONBLOCK
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
     flags |= getattr(os, "O_CLOEXEC", 0)
     flags |= getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(path, flags)

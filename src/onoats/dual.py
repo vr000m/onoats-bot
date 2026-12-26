@@ -1112,11 +1112,10 @@ def main(argv: list[str] | None = None, *, session_config=None, config=None) -> 
                 config=config,
             )
         )
-    except (
-        SttPreflightError,
-        RecorderAlreadyRunningError,
-        PortAudioMissingError,
-    ) as exc:
+    except PortAudioMissingError as exc:
+        print(_mask_log_text(str(exc)), file=sys.stderr)
+        return 1
+    except (SttPreflightError, RecorderAlreadyRunningError) as exc:
         print(_mask_log_text(f"\n{exc}\n"), file=sys.stderr)
         return 1
     return rc

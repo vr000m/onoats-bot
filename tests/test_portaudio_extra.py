@@ -113,6 +113,21 @@ assert "pyaudio" not in sys.modules, "help imported pyaudio"
     assert "usage" in result.stdout.lower()
 
 
+@pytest.mark.parametrize("command", ["bot", "bot-single", "devices", "init"])
+def test_help_resolves_no_folder_of_the_user(tmp_path, command):
+    """An unknown ``~user`` cannot be expanded, and help needs no folder at all."""
+    code = f"import sys; from onoats import cli; sys.exit(cli.main([{command!r}, '--help']))"
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        env=_env(tmp_path, XDG_CONFIG_HOME="~no-such-user-here/x"),
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "usage" in result.stdout.lower()
+
+
 # An entrypoint that reaches the PortAudio transport with no PyAudio: the error has
 # to name the extra, whichever place in the entrypoint raises it.
 _DUAL = """
@@ -214,7 +229,8 @@ print("STATUS", record.last_error if record else None)
     result = _run_without_pyaudio(code, _env(tmp_path, AUDIO_SOURCE="portaudio"))
     assert "Traceback" not in result.stderr, result.stderr
     assert "RC 1" in result.stdout, result.stdout + result.stderr
-    assert "onoats[portaudio]" in result.stderr
+    (line,) = result.stderr.splitlines()
+    assert "onoats[portaudio]" in line
     assert "STATUS PyAudio is not available; install onoats[portaudio]" in result.stdout
     assert "RuntimeError" not in result.stdout
 

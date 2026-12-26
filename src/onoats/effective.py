@@ -238,8 +238,10 @@ def read_bounded_text(path: str) -> tuple[str | None, str | None]:
 
     Returns ``(text, None)``, ``(None, None)`` when absent, or ``(None, reason)``.
     """
+    # Windows has neither flag.
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        fd = os.open(path, flags)
     except FileNotFoundError:
         return None, None
     except OSError as exc:

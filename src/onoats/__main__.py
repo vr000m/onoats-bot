@@ -596,11 +596,10 @@ def main(argv: list[str] | None = None) -> int:
         return run_recorder_event_loop(
             run_onoats(interactive=args.interactive, locked_category=args.category)
         )
-    except (
-        SttPreflightError,
-        RecorderAlreadyRunningError,
-        PortAudioMissingError,
-    ) as exc:
+    except PortAudioMissingError as exc:
+        print(_mask_log_text(str(exc)), file=sys.stderr)
+        return 1
+    except (SttPreflightError, RecorderAlreadyRunningError) as exc:
         print(_mask_log_text(f"\n{exc}\n"), file=sys.stderr)
         return 1
 
