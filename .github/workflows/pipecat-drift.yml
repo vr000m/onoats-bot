@@ -29,6 +29,7 @@ on:
       - "src/onoats/stt/segment_spans.py"
       - "src/onoats/stt/websocket_stt_service.py"
       - "src/onoats/stt/whisper_mlx.py"
+      - "src/onoats/stt/whisper_model.py"
       - "src/onoats/stt/whisper_service.py"
       - "tests/_deepgram.py"
       - "tests/test_bot_single_warnings.py"
@@ -40,6 +41,7 @@ on:
       - "tests/test_stt_config_wiring.py"
       - "tests/test_websocket_stt_stamping.py"
       - "tests/test_whisper_mlx_serialized.py"
+      - "tests/test_whisper_model_command.py"
       - "tests/test_whisper_stamping.py"
       - "tests/test_stt_start_check.py"
 

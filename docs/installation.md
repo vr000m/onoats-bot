@@ -150,6 +150,9 @@ uv tool install 'onoats[macos]'
 uv tool install 'onoats[macos,diarization]'
 ~~~
 
+Each command removes the extras it does not name, so add any other you use, such as
+`portaudio`.
+
 Or synchronise them in a checkout:
 
 ~~~bash

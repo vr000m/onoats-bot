@@ -73,7 +73,8 @@ non-obvious parts; the code and `docs/` cover the rest.
   false and still writes the config, with device names unvalidated: a flag's name, else
   the file's, never one that only `MIC_INPUT_DEVICE` or `SYSTEM_INPUT_DEVICE` gives. Two
   equal saved names leave Them unset; equal names are an error only if `--mic` or
-  `--system` gave one. `uv sync`, `uv tool install` and `make install-cli` remove the
+  `--system` gave one. A saved index is written back as a number, unchecked and never
+  compared; a saved value of any other type is dropped with a note. `uv sync`, `uv tool install` and `make install-cli` remove the
   extras they do not name, a plain `uv tool install 'onoats[...]'` replaces a tool
   installed from a checkout with the PyPI release, and PyAudio is built from source
   except on Windows. `_install_advice.install_advice` owns all of this. A message uses
@@ -81,7 +82,8 @@ non-obvious parts; the code and `docs/` cover the rest.
   A test that stubs the PortAudio transport must stub `require_portaudio` too:
   `tests/conftest.py` fails any test that leaves `pyaudio` imported.
   `import onoats.cli` and `import onoats.dual` must keep working with PyAudio
-  absent (`tests/test_portaudio_extra.py`).
+  absent, and importing `audio_devices` must resolve no folder of the user
+  (`tests/test_portaudio_extra.py`).
 - **`socket`** — reads framed PCM16 from two per-branch unix sockets via
   `onoats.transports.socket_audio.UnixSocketAudioTransport`.
 
@@ -139,7 +141,9 @@ line and touch no model, because the recorder refuses that Start
 never print a configured value that is not a known
 name: off MLX, `repo_id` comes from `CPU_REPO_IDS` and any other model name exits 2
 with a fixed line; a service name outside `KNOWN_STT_SERVICES` is not echoed; a failure
-writes one stderr line and no progress line. A folder in the working directory with the
+writes one stderr line and no progress line. Nothing that `huggingface_hub` prints or
+raises is shown, only the type of its error, and `onoats diarizer` follows the same rule
+(`stt/hf_hub.py`). A folder in the working directory with the
 model's name (on MLX the repo id) is what the recorder loads, so that exits 2 too.
 Ctrl+C during a download is one line and exit 130. The model name table lives in the leaf
 `stt/whisper_model.py` (see "Leaf modules"); the dependency groups `runtime-base`,
@@ -1485,12 +1489,13 @@ utterances `S1..` live. Pipeline: `DiarizationFeeder` immediately before
 `segmented_stt_orders_spans` fails closed on any shape it cannot read. The
 workflow runs Monday and Thursday, on manual dispatch, and on PRs touching the
 probe, `pyproject.toml`, `runtime.py`, `deepgram_service.py`,
-`websocket_stt_service.py`, `whisper_mlx.py`, `whisper_service.py`,
+`websocket_stt_service.py`, `whisper_mlx.py`, `whisper_model.py`, `whisper_service.py`,
 `segment_spans.py`, `decode_reports.py`, `deepgram_stamped.py`, `recorder_vad.py` or
 their tests (`test_stt_config_wiring.py` and `test_stt_start_check.py` for `runtime.py`,
 `test_deepgram_reconnect.py`,
 `test_bot_single_warnings.py` and `_deepgram.py` for `deepgram_service.py`,
-`test_speech_open_at_stop.py` for `recorder_vad.py`), and
+`test_speech_open_at_stop.py` for `recorder_vad.py`, `test_whisper_model_command.py` for
+`whisper_model.py`), and
 on PRs touching the workflow itself:
 `uv sync --dev --extra portaudio --upgrade-package pipecat-ai`, a named probe step for pipecat's class
 and one for each stamped service class (no model is loaded), then the full
@@ -1624,7 +1629,7 @@ its scope; this list is a pointer, not the contract itself.
   display site needs (`runtime._display_target`,
   `websocket_stt_service._endpoint_label`); do not open-code the two steps
   again, and note `safe_exc_text` composes the query strip itself.
-  `one_line_error()` is the one failure line of `onoats model` and `onoats diarizer`.
+  `one_line_error()` is the text of onoats's own errors in `stt/hf_hub.py`'s failure line.
   **Read its docstring before touching it**: the scanner has been rewritten
   or restructured in most review-gauntlet rounds to date, every tiered
   version leaked, and the generated
@@ -1649,8 +1654,15 @@ its scope; this list is a pointer, not the contract itself.
   back to the default with `known=False`), `mlx_available()` / `mlx_installed()` and
   `mlx_required()` (Apple Silicon, where the recorder runs Whisper on MLX only).
   Shared by `runtime._whisper_model` and `onoats model`, so the command and the
-  recorder cannot disagree on a name. Stdlib only; the cache probe and the download
+  recorder cannot disagree on a name, and by `config`, whose `stt_model_owner` takes
+  Whisper's names from the two tables. Stdlib only; the cache probe and the download
   stay in `whisper_download`.
+- `src/onoats/stt/hf_hub.py` — `quiet_hub()` and `failure_text()`: what `onoats model`
+  and `onoats diarizer` show of `huggingface_hub`, which is at most the type of its
+  error. Its text can hold the value of any `HF_` setting, and it prints and logs such
+  text itself, so both streams are held back around its import and the call. Not for the
+  recorder, whose own output that would hide. Its one `onoats` import is the leaf
+  `_redact`. Pinned by `tests/test_hf_hub_output.py`.
 - `src/onoats/stt/whisper_download.py` — `model_folder()`: where the complete Whisper
   model is on this computer. `ensure_whisper_model()`: its download in a child process with a deny-by-default
   environment and its own process group, which ends itself if its parent dies without
@@ -1926,3 +1938,5 @@ should NOT re-flag go here, one per line:
 - **[Security] won't-fix**: if Deepgram's own error text repeats the API key, the text stays in `ErrorFrame.error` and `ErrorFrame.exception` inside the process. Nothing stores or shows it unmasked. onoats's class reads only the exception's category, pipecat logs the text and the log mask covers it (as it is and as `repr()` writes it), and pipecat's RTVI processor copies it into a transport message that no onoats pipeline has an output for. Look again if an `on_error` or `on_pipeline_error` handler, an error observer, tracing or an output transport is added. (2026-12-24)
 - **[Logic] won't-fix**: after a `Finalize` that could not be sent, a Stop of the live Deepgram stream can wait although every request that was sent has its answer, because `request_finalize` counts the request before the send. The wait still ends at most 2 s after the last send that worked, and no words are lost. The first request on the next connection starts a new count. The owner accepted that a Stop soon after speech can wait up to 2 s when a request on that connection stays unanswered. Pinned by `tests/test_speech_open_at_stop.py`. (2026-12-24)
 - **[Documentation] analysis-error**: "PyAudio has no prebuilt wheel for macOS or Linux" (`docs/installation.md`, the PortAudio decision record) is right: for 0.2.14, the locked version, PyPI lists Windows wheels and a source archive only. (2026-12-26)
+- **[Logic] won't-fix**: `onoats model status --json` exits 1 with one line and no JSON when mlx-whisper is missing on Apple Silicon. The plan fixes the four keys, and the app reads output it cannot parse as unknown. (2026-12-26)
+- **[Logic] won't-fix**: `onoats model` exits 1 on a `config.toml` it cannot read, although the recorder warns and uses the defaults. With a broken file it cannot know the chosen model, and would report or download the wrong one. (2026-12-26)

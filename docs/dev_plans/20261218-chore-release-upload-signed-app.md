@@ -628,6 +628,16 @@ Not a `/conduct` phase. Runs after the Phase 3 PR is merged, on a new branch `do
   - `site/public/index.html` and `site/public/llms.txt` name `onoats[portaudio]`.
   - Files the Phase 2 contract does not list (above-marker edit, left for the next `/review-plan`): `src/onoats/init.py`, `src/onoats/start_record.py`, `src/onoats/config/__init__.py`, `src/onoats/config/audio_devices.py`, `tests/_uvlock.py` and the two site files.
 - 2026-12-26, `/code-review xhigh --fix` on Phase 2: four findings, all fixed (install hints that removed other extras or replaced a checkout's CLI, `onoats model` offering a model the recorder never loads, guided `onoats init` stopping on equal saved names). Open for the next `/review-plan`: requirement 14 says the recorder loads a faster-whisper model when `mlx_whisper` does not import; on Apple Silicon with pipecat 1.19 it refuses the Start instead, and `onoats model` now exits 1 there.
+- 2026-12-26, `review-gauntlet` on Phase 2, for the next `/review-plan`, before the Native step:
+  - Phase 2's file list is incomplete.
+  - Phase 2's test command lacks `--extra macos --extra diarization`.
+  - Requirement 14 says the recorder falls back to faster-whisper without `mlx_whisper`; on Apple Silicon it refuses the Start.
+- 2026-12-26, `review-gauntlet` on Phase 2, for a small follow-up branch after it merges:
+  - Ctrl+C during `onoats diarizer download` prints a traceback (a test expects it).
+  - A `stt` that is not a table in `config.toml` gives the recorder and `onoats init` a traceback.
+  - The recorder's start banner shows the configured model name as typed.
+  - `onoats diarizer` does not read a checkout's `src/.env`.
+  - With diarization on, an `HF_` number setting that holds text (a token pasted into the wrong one) makes the recorder's model check at Start print and raise that text, so it can reach the run log. `onoats model` and `onoats diarizer` no longer do this.
 
 ## Issues & Solutions
 

@@ -2113,6 +2113,7 @@ def test_drift_workflow_runs_on_every_stamped_stt_module_and_its_tests():
         "diarization_timeline",
         "websocket_stt_service",
         "whisper_service",
+        "whisper_model",
         "deepgram_stamped",
     )
     tests = (
@@ -2120,6 +2121,7 @@ def test_drift_workflow_runs_on_every_stamped_stt_module_and_its_tests():
         "test_diarization_timeline",
         "test_websocket_stt_stamping",
         "test_whisper_stamping",
+        "test_whisper_model_command",
         "test_deepgram_stamping",
     )
     required = {f"src/onoats/stt/{name}.py" for name in modules}

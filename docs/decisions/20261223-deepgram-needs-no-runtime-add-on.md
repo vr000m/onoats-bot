@@ -27,7 +27,7 @@ The rest is unchanged. Measured with pipecat 1.18.0, base plus diarizer is 571 M
 ## Consequences
 
 - The layers are three `pyproject.toml` dependency groups (`runtime-base`, `runtime-diarization`, `runtime-whisper`). They are not published in the wheel, and the app's hashed requirements files will be exported from them. The published package, its extras and a plain `uv tool install onoats` do not change.
-- The 1.9.0 plan still describes `runtime-deepgram`, `native/requirements-deepgram.txt` and a test that its closure holds `deepgram-sdk`. That text is under the plan's review marker, so it has to be changed and reviewed again before the installer is built.
+- The 1.9.0 plan no longer describes `runtime-deepgram`, `native/requirements-deepgram.txt` or a test that its closure holds `deepgram-sdk`: they were folded out on 2026-12-24 (the plan's Findings).
 - The managed runtime needs pipecat 1.19.0 or newer. With an older one, Deepgram would need `deepgram-sdk` again.
 - Not verified: the diarizer's full `feed()` run in a base-plus-diarizer venv (only its contract tests pass), and the Whisper add-on's behaviour when installed after the version directory is published.
 - Diarization for Deepgram uses segments, not word timings: with diarization on, the `them` side sends one pre-recorded request per VAD segment, so it is matched to the diarizer timeline the same way as the other services. The owner approved this on 2026-12-23.

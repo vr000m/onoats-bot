@@ -9,7 +9,7 @@
 
 ## Decision
 
-`src/onoats/stt/whisper_download.py` is the only owner of the Whisper cache check (`model_folder`) and download (`ensure_whisper_model`). The recorder and `onoats model status|download` both call it, and the app goes through the command. `whisper_model.py` holds the model names, their fallback and the checks for MLX, and no cache check or download. `onoats model` is for Whisper only; the diarizer has its own `onoats diarizer` commands.
+`src/onoats/stt/whisper_download.py` is the only owner of the Whisper cache check (`model_folder`) and download (`ensure_whisper_model`). The recorder and `onoats model status|download` both call it, and the app must go through the command (built in the Native step). `whisper_model.py` holds the model names, their fallback and the checks for MLX, and no cache check or download. `onoats model` is for Whisper only; the diarizer has its own `onoats diarizer` commands.
 
 ## Why
 
