@@ -124,9 +124,10 @@ onoats init
 ~~~
 
 A plain `uv tool install onoats` installs no PyAudio, so it needs no PortAudio.
-It runs the native capture path (`AUDIO_SOURCE=socket`) and hosted or TCP
-speech-to-text. With `AUDIO_SOURCE=portaudio` (the default) and no PyAudio, the
-recorder stops with an error that names `onoats[portaudio]`. Neither a reinstall
+The default audio source is `portaudio`, and without PyAudio the recorder then
+stops with an error that names `onoats[portaudio]`. To record with a plain
+install, use the native capture path: the menu-bar app, or
+`AUDIO_SOURCE=socket` with the native capturer. Neither a reinstall
 nor `uv sync` keeps an extra you leave out, so repeat any you already use, for
 example `uv tool install --reinstall 'onoats[portaudio,macos]'`.
 
@@ -158,10 +159,16 @@ uv sync --extra portaudio --extra macos --extra diarization
 ~~~
 
 A development checkout needs `--extra portaudio` to run the whole test suite,
-because some tests import the real PortAudio transport:
+because some tests import the real PortAudio transport. On Apple Silicon it needs
+`macos` and `diarization` too:
 
 ~~~bash
+# Linux, Windows or an Intel Mac
 ONOATS_REQUIRE_PORTAUDIO=1 uv run --extra portaudio pytest
+
+# Apple Silicon
+ONOATS_REQUIRE_PORTAUDIO=1 \
+uv run --locked --extra portaudio --extra macos --extra diarization pytest
 ~~~
 
 With `ONOATS_REQUIRE_PORTAUDIO=1` a missing PyAudio fails those tests instead of
@@ -183,7 +190,8 @@ service exits 2: only Whisper has a local model. On Apple Silicon, Whisper needs
 the `macos` extra; without it both commands exit 1 and say so, because the recorder
 would not start either. On other platforms both commands accept only
 faster-whisper's size names, such as `base` or `large-v3`; any other model setting,
-a local model folder included, also exits 2.
+a local model folder included, also exits 2. If `config.toml` cannot be read, or its
+`stt` is not a table, both exit 1 instead of answering for the default model.
 
 ## Platform support
 

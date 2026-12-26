@@ -88,7 +88,7 @@ extra by default. `uv tool install` replaces the environment's extras, so a
 plain `make install` removes any other extra you added, such as
 `diarization` or `portaudio` (PyAudio, for `onoats devices` and PortAudio
 capture). Pass the full set to keep it:
-`make -C native install EXTRAS=macos,diarization`.
+`make -C native install EXTRAS=macos,portaudio,diarization`.
 
 What each kind of change needs:
 

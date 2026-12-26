@@ -55,6 +55,10 @@ prints the exact environment needed to start a socket-capture session.
 ### Other platforms (and macOS below 14.4) — CLI + PortAudio
 
 ~~~bash
+# First PortAudio, with the line for your system:
+sudo apt-get install -y portaudio19-dev   # Debian or Ubuntu
+brew install portaudio                    # macOS
+
 uv tool install 'onoats[portaudio]'
 onoats init
 onoats bot
