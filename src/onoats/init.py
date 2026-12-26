@@ -91,6 +91,12 @@ def _confirm(text: str, default: bool = True) -> bool:
     return raw.lower().startswith("y")
 
 
+_NO_PORTAUDIO_NOTE = (
+    "  note: PyAudio is not available, so the device step is skipped and device names "
+    "are not checked; install onoats[portaudio] to pick a device. The native "
+    "capturer needs none."
+)
+
 # ---------------------------------------------------------------------------
 # Device enumeration (reuses onoats.config.audio_devices)
 # ---------------------------------------------------------------------------
@@ -809,7 +815,23 @@ def main(argv: list[str] | None = None) -> int:
     # ---- 1. devices ----
     default_mic = args.mic or existing.mic_device
     default_system = args.system or existing.system_device
-    if interactive:
+    from onoats.config.audio_devices import portaudio_available
+
+    has_portaudio = portaudio_available()
+    if not has_portaudio and (interactive or default_mic or default_system):
+        # One line, then on: devices matter only to the PortAudio path, and a
+        # missing extra must not stop the config from being written.
+        print(_NO_PORTAUDIO_NOTE)
+    if not has_portaudio:
+        # Saved or given names stay as they are, unchecked.
+        mic, system = default_mic, default_system
+        if mic and system and mic == system:
+            print(
+                f"Error: --mic and --system are the same device ({mic!r}).",
+                file=sys.stderr,
+            )
+            return 1
+    elif interactive:
         inputs = _enumerate_inputs()
         mic, system = _pick_devices_interactive(inputs, default_mic, default_system)
     else:

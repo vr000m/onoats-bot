@@ -246,6 +246,8 @@ def _source_of(env_name: str, file_value: Any) -> str:
 
 #: The services that pick their own model. The websocket server pins its own.
 STT_MODEL_SERVICES = ("deepgram", "whisper")
+# Every value of `[stt].service` the recorder accepts (`runtime.VALID_STT_SERVICES`).
+KNOWN_STT_SERVICES = ("whisper", "websocket", "deepgram")
 
 #: Sent explicitly so a pipecat update cannot change the model.
 DEEPGRAM_DEFAULT_MODEL = "nova-3-general"

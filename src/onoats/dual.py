@@ -49,6 +49,7 @@ load_dotenv(
 )
 
 from onoats._event_loop import run_in_own_thread  # noqa: E402
+from onoats.config.audio_devices import PortAudioMissingError  # noqa: E402
 from onoats.runtime import (  # noqa: E402
     BOT_NAME,
     PIPELINE_SAMPLE_RATE,
@@ -501,6 +502,12 @@ async def run_onoats_dual(
             config if config is not None else load_config()
         )
         start_record.audio_source = session_config.audio_source
+        if session_config.audio_source == "portaudio":
+            # Before the STT check, which can download a model: a bare install
+            # that cannot capture must be refused first.
+            from onoats.config.audio_devices import require_portaudio
+
+            require_portaudio()
         if session_config.diarization:
             await runtime._preflight_diarization(session_config)
         await start_record.check_stt(session_config)
@@ -1113,7 +1120,11 @@ def main(argv: list[str] | None = None, *, session_config=None, config=None) -> 
                 config=config,
             )
         )
-    except (SttPreflightError, RecorderAlreadyRunningError) as exc:
+    except (
+        SttPreflightError,
+        RecorderAlreadyRunningError,
+        PortAudioMissingError,
+    ) as exc:
         print(_mask_log_text(f"\n{exc}\n"), file=sys.stderr)
         return 1
     return rc

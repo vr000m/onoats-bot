@@ -92,6 +92,36 @@ def test_an_unknown_name_falls_back_to_the_default_and_says_so(name):
     assert whisper_model.resolve_mlx_repo(name) == (TURBO, False)
 
 
+def _faster_whisper_models() -> dict[str, str]:
+    """``faster_whisper.utils._MODELS``, read from source (importing it loads ctranslate2)."""
+    spec = importlib.util.find_spec("faster_whisper.utils")
+    assert spec is not None and spec.origin
+    tree = ast.parse(Path(spec.origin).read_text(encoding="utf-8"))
+    (table,) = (
+        node.value
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(getattr(t, "id", None) == "_MODELS" for t in node.targets)
+    )
+    return ast.literal_eval(table)
+
+
+def test_the_cpu_table_is_faster_whispers_own():
+    """The leaf repeats the table so it never imports faster-whisper; this keeps it true."""
+    assert whisper_model.CPU_REPO_IDS == _faster_whisper_models()
+    assert whisper_model.CPU_DEFAULT_MODEL in whisper_model.CPU_REPO_IDS
+
+
+def test_the_cpu_default_is_what_the_recorder_loads():
+    assert whisper_model.resolve_cpu_repo(None) == whisper_model.resolve_cpu_repo("")
+    assert whisper_model.resolve_cpu_repo("") == "Systran/faster-whisper-base"
+
+
+@pytest.mark.parametrize("name", ["hf_SECRET", "x/y", "/some/dir", "BASE", "nova-3"])
+def test_only_a_size_name_has_a_cpu_repo(name):
+    assert whisper_model.resolve_cpu_repo(name) is None
+
+
 def test_mlx_is_never_available_off_apple_silicon(monkeypatch):
     monkeypatch.setattr("platform.machine", lambda: "x86_64")
     assert whisper_model.mlx_available() is False
@@ -128,11 +158,11 @@ if spec["folder"] != "real":
 if spec["download"] != "real":
     async def ensure(model, *, mlx, on_download):
         calls.append(["ensure", model, mlx])
+        on_download()  # a real download says so before it fails
         if spec["download"] == "fail":
             raise wd.WhisperModelError(spec["message"])
         if spec["download"] == "boom":
             raise RuntimeError(spec["message"])
-        on_download()
 
     wd.ensure_whisper_model = ensure
 
@@ -347,6 +377,57 @@ def test_a_failed_download_exits_non_zero_with_one_redacted_line(home, download)
     assert len(lines) == 1, run.err
     for secret in _SECRETS:
         assert secret not in run.err + run.out
+
+
+# --- the CPU path: faster-whisper's repo, and never a configured value -----------
+
+_KEY = "DGKEY0123456789abcdef0123456789abcdef01"
+
+
+def test_the_cpu_path_reports_faster_whispers_repo_for_a_size_name(home):
+    _write_config(home, '[stt.whisper]\nmodel = "medium"\n')
+    run = _run(home, "status", "--json", mlx=False)
+    assert run.rc == 0, run.err
+    assert run.json()["repo_id"] == whisper_model.CPU_REPO_IDS["medium"]
+    assert run.calls == [["model_folder", "medium", False]]
+
+
+def test_the_cpu_path_without_a_name_is_the_base_model(home):
+    run = _run(home, "status", "--json", mlx=False)
+    assert run.json()["repo_id"] == whisper_model.CPU_REPO_IDS["base"]
+    assert run.calls == [["model_folder", "base", False]]
+
+
+@pytest.mark.parametrize("action", [["status", "--json"], ["status"], ["download"]])
+def test_a_key_pasted_as_the_model_never_reaches_output_on_the_cpu_path(home, action):
+    run = _run(home, *action, mlx=False, env=_env(home, STT_MODEL=_KEY))
+    assert run.rc != 0
+    assert run.out == ""
+    assert run.err.strip() and "\n" not in run.err.strip()
+    assert _KEY not in run.out + run.err and "DGKEY" not in run.out + run.err
+    assert run.calls == [], "an unknown name must not touch the cache or the hub"
+
+
+@pytest.mark.parametrize("action", [["status", "--json"], ["download"]])
+def test_a_failing_download_of_a_cpu_size_name_names_only_the_size_name(home, action):
+    run = _run(home, *action, mlx=False, download="fail", message="no route")
+    assert _KEY not in run.out + run.err
+
+
+@pytest.mark.parametrize("action", [["status", "--json"], ["status"], ["download"]])
+def test_a_key_pasted_as_the_service_never_reaches_output(home, action):
+    run = _run(home, *action, env=_env(home, STT_SERVICE=_KEY))
+    assert run.rc == 2
+    assert run.out == ""
+    assert _KEY not in run.err and _KEY.lower() not in run.err
+    assert run.calls == []
+
+
+def test_the_known_service_names_are_the_recorders():
+    from onoats import runtime
+    from onoats.config import KNOWN_STT_SERVICES
+
+    assert set(KNOWN_STT_SERVICES) == set(runtime.VALID_STT_SERVICES)
 
 
 # --- nothing heavy is imported ---------------------------------------------------

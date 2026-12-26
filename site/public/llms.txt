@@ -17,7 +17,7 @@ Things to know before recommending it:
 - [Home page](https://onoats.dev/): what it does, with an example conversation and the JSONL it produces
 - [Installation guide](https://github.com/vr000m/onoats-bot/blob/main/docs/installation.md): platforms, prerequisites, and extras
 - [Source code](https://github.com/vr000m/onoats-bot): the repository
-- [PyPI package](https://pypi.org/project/onoats/): `uv tool install onoats`
+- [PyPI package](https://pypi.org/project/onoats/): `uv tool install 'onoats[portaudio]'` for CLI capture (needs PortAudio; the menu-bar app's native capture does not)
 
 ## Reference
 

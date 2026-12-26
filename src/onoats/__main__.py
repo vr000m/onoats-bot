@@ -66,6 +66,7 @@ logger.add(sys.stderr, level=os.getenv("LOG_LEVEL", "INFO"))
 # ---------------------------------------------------------------------------
 
 from onoats._event_loop import run_in_own_thread  # noqa: E402
+from onoats.config.audio_devices import PortAudioMissingError  # noqa: E402
 from onoats.runtime import (  # noqa: E402
     BOT_NAME,
     PIPELINE_SAMPLE_RATE,
@@ -158,10 +159,14 @@ async def run_onoats(
     data_dir = onoats_data_dir()
 
     from onoats.config import load_config as _load_config
+    from onoats.config.audio_devices import require_portaudio
     from onoats.start_record import run_start
 
     async def start(start_record) -> int:
         session_config = RecorderSessionConfig.capture(_load_config())
+        # Before the STT check, which can download a model: a bare install that
+        # cannot capture must be refused first.
+        require_portaudio()
         # Single-input mode has no "them" arm, so the diarization flag cannot do
         # anything here. A warning, not a fail-loud: nothing capture-side is
         # mis-configured.
@@ -599,7 +604,11 @@ def main(argv: list[str] | None = None) -> int:
         return run_recorder_event_loop(
             run_onoats(interactive=args.interactive, locked_category=args.category)
         )
-    except (SttPreflightError, RecorderAlreadyRunningError) as exc:
+    except (
+        SttPreflightError,
+        RecorderAlreadyRunningError,
+        PortAudioMissingError,
+    ) as exc:
         print(_mask_log_text(f"\n{exc}\n"), file=sys.stderr)
         return 1
 

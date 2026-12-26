@@ -1893,13 +1893,18 @@ def _cmd_model(rest: list[str]) -> int:
     """
     args = _model_parser().parse_args(rest)
 
-    from onoats.config import load_config
+    from onoats.config import KNOWN_STT_SERVICES, load_config
     from onoats.stt import whisper_download, whisper_model
 
     cfg = load_config()
     if cfg.stt_service != "whisper":
+        # The name only if it is one of ours: it can be a secret pasted into the
+        # wrong setting.
+        which = (
+            cfg.stt_service if cfg.stt_service in KNOWN_STT_SERVICES else "configured"
+        )
         print(
-            f"onoats model: the {cfg.stt_service} STT service has no local model to "
+            f"onoats model: the {which} STT service has no local model to "
             "check or download; only whisper does.",
             file=sys.stderr,
         )
@@ -1912,6 +1917,7 @@ def _cmd_model(rest: list[str]) -> int:
     mlx = whisper_model.mlx_installed()
     if mlx:
         model, known = whisper_model.resolve_mlx_repo(name)
+        repo_id = model
         if not known:
             # Not the name: it can be a secret pasted into the wrong setting.
             print(
@@ -1920,7 +1926,18 @@ def _cmd_model(rest: list[str]) -> int:
                 file=sys.stderr,
             )
     else:
-        model = name or "base"
+        repo_id = whisper_model.resolve_cpu_repo(name)
+        if repo_id is None:
+            # Never the name (a secret can be pasted here), and no cached:false,
+            # which would say the model can be downloaded.
+            print(
+                "onoats model: the configured Whisper model name is not one of "
+                "faster-whisper's size names, so it can be neither checked nor "
+                "downloaded here.",
+                file=sys.stderr,
+            )
+            return 2
+        model = name or whisper_model.CPU_DEFAULT_MODEL
 
     if args.action == "download":
         return _model_download(whisper_download, model, mlx)
@@ -1940,7 +1957,7 @@ def _cmd_model(rest: list[str]) -> int:
                 {
                     "schema": 1,
                     "service": "whisper",
-                    "repo_id": model,
+                    "repo_id": repo_id,
                     "cached": cached,
                 },
                 separators=(",", ":"),
@@ -1954,13 +1971,12 @@ def _cmd_model(rest: list[str]) -> int:
 def _model_download(whisper_download, model: str, mlx: bool) -> int:
     import asyncio
 
-    def _downloading() -> None:
-        print(f"Downloading the Whisper model {model}...", file=sys.stderr)
-
+    # No progress line: a failed download writes one line, the error, and nothing
+    # else (a progress line is not a failure's one line).
     try:
         asyncio.run(
             whisper_download.ensure_whisper_model(
-                model, mlx=mlx, on_download=_downloading
+                model, mlx=mlx, on_download=lambda: None
             )
         )
     except Exception as exc:  # noqa: BLE001 - every failure is one redacted line

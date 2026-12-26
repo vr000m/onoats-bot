@@ -64,7 +64,12 @@ non-obvious parts; the code and `docs/` cover the rest.
   (`uv tool install 'onoats[portaudio]'`); a plain or `[macos]` install has none.
   `dual._build_portaudio_transports` and `__main__._record_single` call
   `audio_devices.require_portaudio()` first, which fails loudly with a message
-  naming `onoats[portaudio]`, and `onoats devices` reports it the same way.
+  naming `onoats[portaudio]`, and `onoats devices` reports it the same way. It
+  raises `PortAudioMissingError` (printed as one line at each entrypoint; the status
+  file stores its fixed `STATUS_TEXT`, never the import error's text), and each
+  entrypoint's `start()` calls it BEFORE `check_stt`, which can download a model.
+  `onoats init` skips its device step with one line when `portaudio_available()` is
+  false, keeping device names unvalidated and still writing the config.
   `import onoats.cli` and `import onoats.dual` must keep working with PyAudio
   absent (`tests/test_portaudio_extra.py`).
 - **`socket`** — reads framed PCM16 from two per-branch unix sockets via
@@ -111,7 +116,10 @@ service exits 2, empty stdout). `status --json` is one line with exactly the key
 check, the status and the download share one file-set check and one download
 environment, and they run with `HF_HUB_DISABLE_XET=1` unless the caller set it.
 Neither imports pipecat, `onoats.runtime`, `mlx` or `mlx_whisper` (MLX is
-detected with `find_spec`). The model name table lives in the leaf
+detected with `find_spec`). They never print a configured value that is not a known
+name: off MLX, `repo_id` comes from `CPU_REPO_IDS` and any other model name exits 2
+with a fixed line; a service name outside `KNOWN_STT_SERVICES` is not echoed; a failed
+download writes one stderr line and no progress line. The model name table lives in the leaf
 `stt/whisper_model.py` (see "Leaf modules"); the dependency groups `runtime-base`,
 `runtime-diarization` and `runtime-whisper` in `pyproject.toml` are the package
 sets of the app's managed runtime and are not part of the wheel.
@@ -1608,7 +1616,8 @@ its scope; this list is a pointer, not the contract itself.
   guard and the release-time contract test.
 - `src/onoats/stt/whisper_model.py` — which Whisper model the recorder loads:
   `MLX_REPO_IDS` (name to Hugging Face repo id, equal to pipecat's `MLXModel` values;
-  a test pins each), `DEFAULT_MODEL`, `resolve_mlx_repo(name)` (an unknown name falls
+  a test pins each), `CPU_REPO_IDS` (faster-whisper's size names, pinned to its
+  `_MODELS`) with `resolve_cpu_repo(name)`, `DEFAULT_MODEL`, `resolve_mlx_repo(name)` (an unknown name falls
   back to the default with `known=False`) and `mlx_available()` / `mlx_installed()`.
   Shared by `runtime._whisper_model` and `onoats model`, so the command and the
   recorder cannot disagree on a name. Stdlib only; the cache probe and the download

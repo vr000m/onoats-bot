@@ -149,6 +149,197 @@ def test_the_portaudio_path_without_pyaudio_fails_loudly_and_names_the_extra(
     assert "onoats[portaudio]" in result.stdout + result.stderr, result.stderr
 
 
+# --- the order: PyAudio is checked before the STT check, which can download ----
+
+_NEVER = """
+from onoats import runtime
+
+
+async def never(cfg, *, on_wait=None):
+    raise SystemExit("check_stt_at_start ran before the PortAudio check")
+
+
+runtime.check_stt_at_start = never
+"""
+_DUAL_NEVER = (
+    _NEVER
+    + """
+import asyncio
+from onoats import dual
+
+raise SystemExit(asyncio.run(dual.run_onoats_dual()) or 0)
+"""
+)
+_SINGLE_NEVER = (
+    _NEVER
+    + """
+import asyncio
+import onoats.__main__ as single
+
+raise SystemExit(asyncio.run(single.run_onoats()) or 0)
+"""
+)
+
+
+@pytest.mark.parametrize(
+    "script", [_DUAL_NEVER, _SINGLE_NEVER], ids=["onoats bot", "onoats bot-single"]
+)
+def test_pyaudio_is_checked_before_the_stt_check(tmp_path, script):
+    """A bare install with the default Whisper must not download a model, then refuse."""
+    result = _run_without_pyaudio(script, _env(tmp_path, AUDIO_SOURCE="portaudio"))
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "ran before the PortAudio check" not in result.stdout + result.stderr
+    assert "onoats[portaudio]" in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("entry", ["onoats.dual", "onoats.__main__"])
+def test_a_missing_pyaudio_is_one_line_not_a_traceback_and_a_fixed_status_text(
+    tmp_path, entry
+):
+    code = f"""
+import sys
+import {entry} as entry
+from onoats import status
+from pathlib import Path
+
+rc = entry.main([])
+record = status.read_status(Path({str(tmp_path / "data")!r}))
+print("RC", rc)
+print("STATUS", record.last_error if record else None)
+"""
+    result = _run_without_pyaudio(code, _env(tmp_path, AUDIO_SOURCE="portaudio"))
+    assert "Traceback" not in result.stderr, result.stderr
+    assert "RC 1" in result.stdout, result.stdout + result.stderr
+    assert "onoats[portaudio]" in result.stderr
+    assert "STATUS PyAudio is not available; install onoats[portaudio]" in result.stdout
+    assert "RuntimeError" not in result.stdout
+
+
+# --- init: no PyAudio is not a reason to write no config ----------------------
+
+_FAKE_TTY = """
+import sys
+
+
+class _Tty:
+    def isatty(self):
+        return True
+
+    def readline(self):
+        return "\\n"  # every prompt takes its default
+
+    def read(self, *a):
+        return ""
+
+
+sys.stdin = _Tty()
+"""
+
+
+def _init_code(argv: list[str], tmp_path: Path, *, tty: bool) -> str:
+    return (
+        (_FAKE_TTY if tty else "")
+        + f"""
+from onoats import init
+
+rc = init.main({argv!r} + ["--no-preflight"])
+print("RC", rc)
+"""
+    )
+
+
+def test_scripted_init_without_pyaudio_keeps_the_names_and_writes_the_config(tmp_path):
+    result = _run_without_pyaudio(
+        _init_code(
+            ["--mic", "Studio Mic", "--system", "Loopback"], tmp_path, tty=False
+        ),
+        _env(tmp_path),
+    )
+    assert result.returncode == 0, result.stderr
+    assert "RC 0" in result.stdout
+    assert (
+        "Traceback" not in result.stderr and "ModuleNotFoundError" not in result.stderr
+    )
+    lines = [ln for ln in result.stdout.splitlines() if "onoats[portaudio]" in ln]
+    assert len(lines) == 1, result.stdout
+    config = (tmp_path / "config" / "onoats" / "config.toml").read_text()
+    assert 'mic = "Studio Mic"' in config
+    assert 'system = "Loopback"' in config
+
+
+def test_interactive_init_without_pyaudio_skips_devices_and_writes_the_config(tmp_path):
+    config = tmp_path / "config" / "onoats" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text('[devices]\nmic = "Saved Mic"\nsystem = "Saved Loopback"\n')
+    result = _run_without_pyaudio(_init_code([], tmp_path, tty=True), _env(tmp_path))
+    assert result.returncode == 0, result.stderr
+    assert "RC 0" in result.stdout, result.stdout + result.stderr
+    assert "guided setup" in result.stdout, "the interactive path did not run"
+    assert (
+        "Traceback" not in result.stderr and "ModuleNotFoundError" not in result.stderr
+    )
+    lines = [ln for ln in result.stdout.splitlines() if "onoats[portaudio]" in ln]
+    assert len(lines) == 1, result.stdout
+    text = config.read_text()
+    assert 'mic = "Saved Mic"' in text
+    assert 'system = "Saved Loopback"' in text
+
+
+# --- the refusal: dedicated type, honest cause ---------------------------------
+
+
+def test_the_refusal_is_a_dedicated_type_that_names_the_extra():
+    code = """
+from onoats.config.audio_devices import PortAudioMissingError, require_portaudio
+
+try:
+    require_portaudio()
+except PortAudioMissingError as exc:
+    assert "onoats[portaudio]" in str(exc)
+    assert "not installed" in str(exc)
+    assert "onoats[portaudio]" in PortAudioMissingError.STATUS_TEXT
+else:
+    raise SystemExit("no error")
+"""
+    result = _run_without_pyaudio(code, _env(Path("/nonexistent-onoats-test")))
+    assert result.returncode == 0, result.stderr
+
+
+def test_a_pyaudio_that_cannot_load_is_not_reported_as_missing(tmp_path):
+    """An ImportError that is not "no module pyaudio" is the system library's."""
+    stub = tmp_path / "stub"
+    stub.mkdir()
+    (stub / "pyaudio.py").write_text(
+        'raise ImportError("dlopen(libportaudio.dylib): image not found s3cret")\n'
+    )
+    code = f"""
+import sys
+sys.path.insert(0, {str(stub)!r})
+from onoats.config.audio_devices import PortAudioMissingError, require_portaudio
+
+try:
+    require_portaudio()
+except PortAudioMissingError as exc:
+    text = str(exc)
+    assert "not installed" not in text, text
+    assert "cannot be loaded" in text, text
+    assert "ImportError" in text, text
+    assert "brew install portaudio" in text, text
+    assert "s3cret" not in text, text
+else:
+    raise SystemExit("no error")
+"""
+    env = _env(tmp_path)
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 # ---------------------------------------------------------------------------
 # The install set: uv.lock
 # ---------------------------------------------------------------------------

@@ -44,16 +44,58 @@ PORTAUDIO_MISSING_MESSAGE = (
 )
 
 
+PORTAUDIO_UNLOADABLE_MESSAGE = (
+    "PyAudio is installed but cannot be loaded ({kind}), so the PortAudio capture "
+    "path cannot run. The system PortAudio library is usually missing or broken: "
+    "run `brew install portaudio`, then reinstall with "
+    "`uv tool install --reinstall 'onoats[portaudio]'`. The native capturer "
+    "(AUDIO_SOURCE=socket) needs no PortAudio."
+)
+
+
+class PortAudioMissingError(RuntimeError):
+    """PyAudio (the ``portaudio`` extra) is absent or cannot be loaded.
+
+    A dedicated type so the entrypoints print one line, not a traceback, and so
+    ``StartRecord.settle_exception`` can store ``STATUS_TEXT`` (fixed text, never
+    the text of the import error, which a library controls).
+    """
+
+    STATUS_TEXT = (
+        "PyAudio is not available; install onoats[portaudio] "
+        "(the run log has the details)"
+    )
+
+
 def require_portaudio() -> None:
     """Raise a loud, actionable error if PyAudio (the ``portaudio`` extra) is absent.
 
     Called before anything imports pipecat's local audio transport, whose own error
-    ("Missing module") does not say which extra to install.
+    ("Missing module") does not say which extra to install. Only a missing ``pyaudio``
+    module reads as "not installed"; any other import failure (typically the system
+    PortAudio library) says so, with the exception's type and not its text.
     """
     try:
         import pyaudio  # noqa: F401
-    except ImportError:
-        raise RuntimeError(PORTAUDIO_MISSING_MESSAGE) from None
+    except ModuleNotFoundError as exc:
+        if exc.name == "pyaudio":
+            raise PortAudioMissingError(PORTAUDIO_MISSING_MESSAGE) from None
+        raise PortAudioMissingError(
+            PORTAUDIO_UNLOADABLE_MESSAGE.format(kind=type(exc).__name__)
+        ) from None
+    except ImportError as exc:
+        raise PortAudioMissingError(
+            PORTAUDIO_UNLOADABLE_MESSAGE.format(kind=type(exc).__name__)
+        ) from None
+
+
+def portaudio_available() -> bool:
+    """Whether PyAudio imports, for callers that can carry on without it."""
+    try:
+        require_portaudio()
+    except PortAudioMissingError:
+        return False
+    return True
 
 
 LAST_DEVICE_FILE = _device_state_dir() / ".last_audio_devices"
@@ -151,6 +193,7 @@ def validate_audio_device(device_query, label, need_input=False):
     query = _coerce_device_query(device_query)
     if query is None:
         return None
+    require_portaudio()
     import pyaudio
 
     pa = pyaudio.PyAudio()

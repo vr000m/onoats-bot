@@ -27,6 +27,46 @@ MLX_REPO_IDS: dict[str, str] = {
 }
 
 
+# faster-whisper's size names and the repo each downloads, for the CPU path. Repeated
+# from ``faster_whisper.utils._MODELS`` because reading it imports faster-whisper
+# (and ctranslate2); ``tests/test_whisper_model_command.py`` pins each literal to it.
+CPU_DEFAULT_MODEL = "base"
+
+CPU_REPO_IDS: dict[str, str] = {
+    "tiny.en": "Systran/faster-whisper-tiny.en",
+    "tiny": "Systran/faster-whisper-tiny",
+    "base.en": "Systran/faster-whisper-base.en",
+    "base": "Systran/faster-whisper-base",
+    "small.en": "Systran/faster-whisper-small.en",
+    "small": "Systran/faster-whisper-small",
+    "medium.en": "Systran/faster-whisper-medium.en",
+    "medium": "Systran/faster-whisper-medium",
+    "large-v1": "Systran/faster-whisper-large-v1",
+    "large-v2": "Systran/faster-whisper-large-v2",
+    "large-v3": "Systran/faster-whisper-large-v3",
+    "large": "Systran/faster-whisper-large-v3",
+    "distil-large-v2": "Systran/faster-distil-whisper-large-v2",
+    "distil-medium.en": "Systran/faster-distil-whisper-medium.en",
+    "distil-small.en": "Systran/faster-distil-whisper-small.en",
+    "distil-large-v3": "Systran/faster-distil-whisper-large-v3",
+    "distil-large-v3.5": "distil-whisper/distil-large-v3.5-ct2",
+    "large-v3-turbo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+    "turbo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+}
+
+
+def resolve_cpu_repo(name: str | None) -> str | None:
+    """The repo id faster-whisper downloads for ``name``, or None if it is not a size name.
+
+    Nothing (or an empty name) is :data:`CPU_DEFAULT_MODEL`. A path, a repo id of
+    someone else's or any other text is not a size name, and the caller must not echo
+    it: it can be a secret pasted into the wrong setting.
+    """
+    if not name:
+        return CPU_REPO_IDS[CPU_DEFAULT_MODEL]
+    return CPU_REPO_IDS.get(name)
+
+
 def resolve_mlx_repo(name: str | None) -> tuple[str, bool]:
     """The repo id the MLX service loads for ``name``, and whether the name is known.
 
