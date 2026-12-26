@@ -639,3 +639,6 @@ Not a `/conduct` phase. Runs after the Phase 3 PR is merged, on a new branch `do
 
 - `docs/decisions/20261221-managed-runtime-base-plus-diarizer.md`: The managed runtime ships base plus diarizer; Whisper and Deepgram are on-demand add-ons (superseded by the next one)
 - `docs/decisions/20261223-deepgram-needs-no-runtime-add-on.md`: The managed runtime ships base plus diarizer; only Whisper is an on-demand add-on
+- `docs/decisions/20261226-portaudio-is-an-optional-extra.md`: PortAudio is an optional extra
+- `docs/decisions/20261226-one-owner-for-the-whisper-check-and-download.md`: One module owns the Whisper cache check and download
+- `docs/decisions/20261221-one-model-setting-per-stt-service.md`: Each speech-to-text service has its own model setting
