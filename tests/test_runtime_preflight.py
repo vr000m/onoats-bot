@@ -2775,10 +2775,22 @@ for other in ("whisper", "deepgram"):
 @pytest.fixture
 def _no_pyaudio_leak():
     """`run_onoats` imports the PortAudio transport; don't leak pyaudio into
-    later tests that assert it was never imported (socket-mode guard)."""
+    later tests that assert it was never imported (socket-mode guard).
+
+    PyAudio is the `portaudio` extra. CI sets ONOATS_REQUIRE_PORTAUDIO=1, which
+    turns a missing PyAudio from a skip into a failure, so these cases cannot
+    vanish from the suite unnoticed.
+    """
     import sys
 
     had = "pyaudio" in sys.modules
+    if os.environ.get("ONOATS_REQUIRE_PORTAUDIO") == "1":
+        try:
+            import pyaudio  # noqa: F401
+        except ImportError:
+            pytest.fail("ONOATS_REQUIRE_PORTAUDIO=1, but PyAudio is not installed")
+    else:
+        pytest.importorskip("pyaudio")
     yield
     if not had:
         sys.modules.pop("pyaudio", None)

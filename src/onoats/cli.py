@@ -10,6 +10,8 @@ Subcommands::
     onoats convert       # render pending/*.jsonl -> markdown transcripts
     onoats devices       # list audio input/output devices
     onoats status        # report recorder pid / running state + data dir
+    onoats model         # check or download the local Whisper model
+    onoats --version     # print "onoats X.Y.Z" and exit
 
 Heavy modules (the recorder runtime, pyaudio, the STT stack) are imported
 **lazily inside each handler** — never at module top — so ``onoats --help`` and
@@ -1648,6 +1650,14 @@ def _cmd_devices(rest: list[str]) -> int:
             "see `onoats status` for the devices bound by a running session.\n"
         )
 
+    from onoats.config.audio_devices import require_portaudio
+
+    try:
+        require_portaudio()
+    except RuntimeError as exc:
+        print(f"onoats devices: {exc}", file=sys.stderr)
+        return 1
+
     import pyaudio
 
     pa = pyaudio.PyAudio()
@@ -1833,6 +1843,215 @@ def _cmd_deepgram_key(argv: list[str]) -> int:
     return deepgram_key.main(argv)
 
 
+def _print_version() -> int:
+    """``onoats X.Y.Z`` and nothing else: the app parses this line."""
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        installed = version("onoats")
+    except PackageNotFoundError:
+        print("onoats: the installed version cannot be read", file=sys.stderr)
+        return 1
+    print(f"onoats {installed}")
+    return 0
+
+
+def _model_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="onoats model",
+        description="Check or download the local Whisper model.",
+    )
+    sub = parser.add_subparsers(dest="action", required=True, metavar="<action>")
+    status = sub.add_parser(
+        "status", help="Say whether the model is in the local cache (no network)."
+    )
+    status.add_argument("--json", action="store_true", help="One JSON line.")
+    sub.add_parser("download", help="Download the model.")
+    return parser
+
+
+def _model_config():
+    """The recorder's settings that choose the model; raises ``ValueError`` with a reason.
+
+    Stricter than ``load_config``, which warns about a file it cannot read and goes on
+    with the defaults: the answer, and the download, would be for a model that the user
+    did not choose.
+    """
+    import logging
+    import tomllib
+
+    from onoats.config import OnoatsConfig, config_toml_path, load_dev_env
+    from onoats.effective import read_bounded_text
+
+    # python-dotenv skips a line it cannot parse, for the recorder too, and logs that.
+    # Here it would be a second line beside the command's own.
+    dotenv_log = logging.getLogger("dotenv.main")
+    was_disabled, dotenv_log.disabled = dotenv_log.disabled, True
+    # The type of an error only: its text can quote the file.
+    try:
+        load_dev_env()
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"src/.env cannot be read ({type(exc).__name__})") from None
+    finally:
+        dotenv_log.disabled = was_disabled
+    try:
+        text, reason = read_bounded_text(str(config_toml_path()))
+        raw = tomllib.loads(text or "")
+    except Exception as exc:  # noqa: BLE001 - bad TOML, an unknown ~user
+        raise ValueError(f"config.toml cannot be read ({type(exc).__name__})") from None
+    if reason is not None:
+        raise ValueError(f"config.toml is {reason}")
+    if not isinstance(raw.get("stt", {}), dict):
+        raise ValueError("stt in config.toml is not a [stt] table")
+    return OnoatsConfig(raw=raw)
+
+
+def _cmd_model(rest: list[str]) -> int:
+    """``onoats model status [--json] | download``, for the Whisper service only.
+
+    Lazy: imports neither pipecat, ``onoats.runtime``, ``mlx`` nor ``mlx_whisper``
+    (tests/test_onoats_imports.py). The model is the one the recorder would load,
+    except that an install where ``mlx_whisper`` is present but broken counts as MLX.
+    """
+    args = _model_parser().parse_args(rest)
+    try:
+        return _run_model(args)
+    except KeyboardInterrupt:
+        print(f"onoats model: {args.action} stopped", file=sys.stderr)
+        return 130
+
+
+def _run_model(args: argparse.Namespace) -> int:
+    from onoats._install_advice import install_advice
+    from onoats.config import KNOWN_STT_SERVICES
+    from onoats.stt import whisper_download, whisper_model
+    from onoats.stt.hf_hub import failure_text, quiet_hub
+
+    try:
+        cfg = _model_config()
+    except ValueError as exc:
+        print(f"onoats model: {exc}", file=sys.stderr)
+        return 1
+    if cfg.stt_service != "whisper":
+        # The name only if it is one of ours: it can be a secret pasted into the
+        # wrong setting.
+        which = (
+            cfg.stt_service if cfg.stt_service in KNOWN_STT_SERVICES else "configured"
+        )
+        print(
+            f"onoats model: the {which} STT service has no local model to "
+            "check or download; only whisper does.",
+            file=sys.stderr,
+        )
+        return 2
+
+    mlx = whisper_model.mlx_installed()
+    if not mlx and whisper_model.mlx_required():
+        # The recorder refuses this Start, so faster-whisper's model would be a
+        # download that nothing loads.
+        print(
+            "onoats model: Whisper needs mlx-whisper on Apple Silicon, and it is not "
+            f"installed, so there is no model to check or download. {install_advice('macos')}",
+            file=sys.stderr,
+        )
+        return 1
+
+    name = cfg.stt_model
+    # Printed with the answer, or as part of a failure's one line.
+    note = ""
+    if mlx:
+        model, known = whisper_model.resolve_mlx_repo(name)
+        repo_id = model
+        if not known:
+            # Not the name: it can be a secret pasted into the wrong setting.
+            note = (
+                "the configured Whisper model name is unknown; using "
+                f"{whisper_model.DEFAULT_MODEL}"
+            )
+    else:
+        repo_id = whisper_model.resolve_cpu_repo(name)
+        if repo_id is None:
+            # Never the name (a secret can be pasted here), and no cached:false,
+            # which would say the model can be downloaded.
+            print(
+                "onoats model: the configured Whisper model name is not one of "
+                "faster-whisper's size names, so it can be neither checked nor "
+                "downloaded here.",
+                file=sys.stderr,
+            )
+            return 2
+        model = name or whisper_model.CPU_DEFAULT_MODEL
+    if os.path.isdir(model):
+        # The recorder loads that folder, so nothing here is about ``repo_id``.
+        print(
+            "onoats model: a folder in the working directory has the name of the "
+            "Whisper model, and the recorder loads that folder, so the model can be "
+            "neither checked nor downloaded here.",
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.action == "download":
+        return _model_download(whisper_download, model, mlx, note)
+
+    try:
+        with quiet_hub():
+            cached = whisper_download.model_folder(model, mlx=mlx) is not None
+    except whisper_download.WhisperModelError:
+        cached = False
+    except Exception as exc:  # noqa: BLE001 - one line, whatever it was
+        _model_failed("status", failure_text(exc), note)
+        return 1
+    if args.json:
+        import json
+
+        print(
+            json.dumps(
+                {
+                    "schema": 1,
+                    "service": "whisper",
+                    "repo_id": repo_id,
+                    "cached": cached,
+                },
+                separators=(",", ":"),
+            )
+        )
+    else:
+        print("cached" if cached else "not cached")
+    if note:
+        print(f"onoats model: {note}.", file=sys.stderr)
+    return 0
+
+
+def _model_failed(what: str, why: str, note: str) -> None:
+    line = f"onoats model: {what} failed ({why})"
+    print(f"{line}; {note}" if note else line, file=sys.stderr)
+
+
+def _model_download(whisper_download, model: str, mlx: bool, note: str) -> int:
+    import asyncio
+
+    from onoats.stt.hf_hub import failure_text, quiet_hub
+
+    # No progress line: a failed download writes one line, the error, and nothing
+    # else (a progress line is not a failure's one line).
+    try:
+        with quiet_hub():
+            asyncio.run(
+                whisper_download.ensure_whisper_model(
+                    model, mlx=mlx, on_download=lambda: None
+                )
+            )
+    except Exception as exc:  # noqa: BLE001 - every failure is one line
+        why = failure_text(exc, whisper_download.WhisperModelError)
+        _model_failed("download", why, note)
+        return 1
+    print("cached")
+    if note:
+        print(f"onoats model: {note}.", file=sys.stderr)
+    return 0
+
+
 def _cmd_diarizer(argv: list[str]) -> int:
     # Lazy: the status path imports no mlx and no onoats.runtime.
     from onoats import diarizer_cmd
@@ -1851,6 +2070,7 @@ _HANDLERS = {
     "status": _cmd_status,
     "deepgram-key": _cmd_deepgram_key,
     "diarizer": _cmd_diarizer,
+    "model": _cmd_model,
 }
 
 
@@ -1861,6 +2081,9 @@ def _build_parser() -> argparse.ArgumentParser:
             "onoats — Always-on Organized Audio Transcript System. "
             "A standalone voice recorder + self-contained markdown converter."
         ),
+    )
+    parser.add_argument(
+        "--version", action="store_true", help="Print the installed version and exit."
     )
     sub = parser.add_subparsers(dest="command", metavar="<command>")
     sub.add_parser("init", help="Guided first-run setup (config.toml + secrets.env).")
@@ -1883,6 +2106,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser(
         "diarizer", help="Check or download the speaker-labels (diarization) model."
     )
+    sub.add_parser("model", help="Check or download the local Whisper model.")
     return parser
 
 
@@ -1896,6 +2120,9 @@ def main(argv: list[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
     parser = _build_parser()
 
+    if raw == ["--version"]:
+        return _print_version()
+
     # No command (or a bare -h/--help) → top-level help. Print + return 0
     # rather than letting argparse raise SystemExit, so callers get a clean rc.
     if not raw or raw[0] in ("-h", "--help"):
@@ -1906,17 +2133,19 @@ def main(argv: list[str] | None = None) -> int:
     rest = raw[1:]
     handler = _HANDLERS.get(command)
     if handler is None:
-        # Let argparse render the standard "invalid choice" error + usage.
+        # Let argparse render the standard "invalid choice" error + usage. It accepts
+        # some lines that do nothing here, such as `--version bot` and `--vers`.
         parser.parse_args(raw)
-        return 2
+        parser.error("expected a command first, or --version on its own")
     # Honor config.toml [storage].data_dir for every command (env still wins).
     # `init` writes config to XDG_CONFIG_HOME, unaffected by the data dir.
+    # `model` uses no data dir and reads the config itself (`_model_config`).
     # `status --json` resolves the data root itself from _PRE_APPLY_ENV and must
     # print one JSON object whatever the config holds; the apply would raise on
     # invalid UTF-8 or an unknown ~user, and block on a FIFO.
     global _PRE_APPLY_ENV
     _PRE_APPLY_ENV = dict(os.environ)
-    if command != "init" and not _is_status_json(command, rest):
+    if command not in ("init", "model") and not _is_status_json(command, rest):
         _apply_config_data_dir()
     if command in ("bot", "bot-single"):
         from onoats._event_loop import exit_code_of

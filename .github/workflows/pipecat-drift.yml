@@ -29,6 +29,7 @@ on:
       - "src/onoats/stt/segment_spans.py"
       - "src/onoats/stt/websocket_stt_service.py"
       - "src/onoats/stt/whisper_mlx.py"
+      - "src/onoats/stt/whisper_model.py"
       - "src/onoats/stt/whisper_service.py"
       - "tests/_deepgram.py"
       - "tests/test_bot_single_warnings.py"
@@ -40,6 +41,7 @@ on:
       - "tests/test_stt_config_wiring.py"
       - "tests/test_websocket_stt_stamping.py"
       - "tests/test_whisper_mlx_serialized.py"
+      - "tests/test_whisper_model_command.py"
       - "tests/test_whisper_stamping.py"
       - "tests/test_stt_start_check.py"
 
@@ -50,6 +52,9 @@ jobs:
   newest-pipecat:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    # A missing PyAudio must fail the suite, not skip the PortAudio cases.
+    env:
+      ONOATS_REQUIRE_PORTAUDIO: "1"
     steps:
       - uses: actions/checkout@v5
         with:
@@ -68,7 +73,7 @@ jobs:
       # Upgrades only pipecat-ai, within the bounds in pyproject.toml. The lock
       # edit stays in this ephemeral checkout.
       - name: Sync with the newest allowed pipecat-ai
-        run: uv sync --dev --upgrade-package pipecat-ai
+        run: uv sync --dev --extra portaudio --upgrade-package pipecat-ai
 
       - name: Show resolved pipecat
         run: uv pip list | grep -i "^pipecat"

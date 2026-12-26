@@ -234,3 +234,42 @@ def test_segment_spans_import_loads_no_stt_backend():
             "mlx_audio",
         ],
     )
+
+
+def test_entrypoint_imports_never_load_pyaudio():
+    """PortAudio is an extra: nothing that runs on the socket path may import it."""
+    for module in ("onoats.cli", "onoats.dual", "onoats.runtime", "onoats.__main__"):
+        _import_in_subprocess(module, ["pyaudio"])
+
+
+def test_version_command_runs_without_heavy_deps(tmp_path):
+    """``onoats --version`` is what the app runs to check an install: keep it cheap."""
+    code = f"""
+import io, contextlib, re, sys
+from onoats import cli
+
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    rc = cli.main(["--version"])
+assert rc == 0, rc
+assert re.fullmatch(r"onoats [0-9]+[.][0-9]+[.][0-9]+\\n", buf.getvalue()), buf.getvalue()
+heavy = {_HEAVY + ["pyaudio", "onoats.runtime", "mlx_whisper"]!r}
+bad = [m for m in sys.modules if any(m == h or m.startswith(h + ".") for h in heavy)]
+assert not bad, f"heavy modules loaded by --version: {{bad}}"
+"""
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "XDG_CONFIG_HOME": str(tmp_path / "cfg"),
+    }
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, env=env
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_whisper_model_leaf_and_download_module_import_no_backend():
+    """The model commands import these two before anything runs."""
+    leaf_forbidden = [*_HEAVY, "huggingface_hub", "faster_whisper", "mlx_whisper"]
+    _import_in_subprocess("onoats.stt.whisper_model", leaf_forbidden)
+    _import_in_subprocess("onoats.stt.whisper_download", leaf_forbidden)

@@ -34,7 +34,7 @@ dependencies = [
     # tests/test_websocket_stt_stamping.py; the preflight probe
     # `diarization_timeline.segmented_stt_orders_spans` refuses any pipecat that
     # does not).
-    "pipecat-ai[deepgram,google,local,runner,silero,soundfile,webrtc,whisper]>=1.19.0,<2.0.0",
+    "pipecat-ai[deepgram,google,runner,silero,soundfile,webrtc,whisper]>=1.19.0,<2.0.0",
     # Kept in lockstep with the running server generation. 0.3.3 added UDS
     # trust-boundary hardening (0700 socket-dir enforcement + peer-cred 403);
     # 0.4.0 added `serve --supervised`, a single-server flock on `<socket>.lock`
@@ -80,12 +80,22 @@ macos = [
 # Optional them-channel speaker diarization (mlx-audio). macOS / Apple-Silicon
 # by convention only: there is no platform marker. NOT in the baseline.
 # Install with `uv sync --extra diarization` (checkout) or
-# `uv tool install 'onoats[macos,diarization]'` (tool install; extras are not
-# merged, so repeat any you already have). Keep in sync with
-# `runtime._DIARIZATION_INSTALL_HINT`.
+# `uv tool install 'onoats[macos,diarization]'` (tool install) or
+# `make -C native install-cli EXTRAS=macos,diarization` (installed with make). None
+# of them merges extras, so repeat any you already have. Keep in sync with
+# `_install_advice.install_advice`.
 diarization = [
     "mlx-audio>=0.5.8,<0.6",
     "mlx>=0.32.1",  # same reason as in `macos`
+]
+
+# PortAudio capture path (`AUDIO_SOURCE=portaudio`, the default) through PyAudio.
+# NOT in the baseline: PyAudio builds against the system PortAudio, and the native
+# capturer's socket path (`AUDIO_SOURCE=socket`) needs neither. Install with
+# `uv tool install 'onoats[portaudio]'` or `uv sync --extra portaudio` (checkout);
+# repeat any extras you already have. The bound repeats the base pipecat-ai one.
+portaudio = [
+    "pipecat-ai[local]>=1.19.0,<2.0.0",
 ]
 
 [project.scripts]
@@ -106,6 +116,28 @@ exclude = ["/experiments", "/site"]
 # formatter version contributors run locally (formatter output can shift
 # across ruff minors).
 dev = ["pytest>=8", "ruff>=0.15,<0.16"]
+# The managed runtime's package sets (docs/dev_plans/20261218-chore-release-upload-signed-app.md).
+# Not part of the wheel, so the published package and its extras do not change; the
+# app's hashed requirements files are exported from them. Every name shared with
+# [project] keeps its specifier there (pinned by tests/test_runtime_groups.py).
+runtime-base = [
+    "pipecat-ai[silero]>=1.19.0,<2.0.0",
+    "pipecat-local-stt-server>=0.7.0,<0.8",
+    "websockets>=13.0",
+    "numpy>=1.26.4,<3",
+    "python-dotenv>=1.2.1",
+    "loguru>=0.7.0",
+    "aiohttp>=3.14.4,<4",
+]
+runtime-diarization = [
+    "mlx-audio>=0.5.8,<0.6",
+    "mlx>=0.32.1",  # the mlx floor (see the `macos` extra)
+]
+runtime-whisper = [
+    "pipecat-ai[whisper]>=1.19.0,<2.0.0",
+    "mlx-whisper>=0.4.0",
+    "mlx>=0.32.1",  # the mlx floor (see the `macos` extra)
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -259,6 +259,7 @@ def start(monkeypatch, tmp_path):
     monkeypatch.setenv("ONOATS_DIARIZATION", "1")
     monkeypatch.setenv("ONOATS_CAPTURER_BIN", str(capturer))
     monkeypatch.setattr(cli, "_RECORDER_DRAIN_GRACE_SEC", 0.2)
+    monkeypatch.setattr("onoats.config.audio_devices.require_portaudio", lambda: None)
     real_spawn = asyncio.create_subprocess_exec
     real_running = status.write_running
     status.write_running(
@@ -811,7 +812,7 @@ def test_a_stop_during_a_stuck_native_call_ends_the_process(tmp_path, entry, cal
         require_own_websocket()
     process = _python(
         """
-import ctypes, runpy, socket, sys
+import ctypes, runpy, socket, sys, types
 from onoats import cli, dual, runtime
 from onoats.config import audio_devices
 from onoats.stt import whisper_download
@@ -830,6 +831,11 @@ whisper_download.model_folder = model_folder
 runtime._whisper_packages_missing = stuck if call == "packages" else lambda: None
 runtime._whisper_model = lambda cfg: ("org/model", False)
 runtime._mlx_available = lambda: False
+# No audio is opened, so this needs no PyAudio.
+audio_devices.require_portaudio = lambda: None
+local_audio = types.ModuleType("pipecat.transports.local.audio")
+local_audio.LocalAudioTransport = local_audio.LocalAudioTransportParams = None
+sys.modules[local_audio.__name__] = local_audio
 if call == "lookup":
     socket.getaddrinfo = stuck
 if call == "devices":

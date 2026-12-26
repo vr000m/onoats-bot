@@ -506,3 +506,14 @@ def test_stt_model_owner_recognises_only_published_names(owner, names):
     assert {n: stt_model_owner(n) for n in names.split()} == dict.fromkeys(
         names.split(), owner
     )
+
+
+@pytest.mark.parametrize("devices", ["x", 5, True, ["x"], [{"mic": "x"}], None])
+def test_devices_that_is_no_table_reads_as_unset(monkeypatch, devices):
+    for var in ("MIC_INPUT_DEVICE", "SYSTEM_INPUT_DEVICE"):
+        monkeypatch.delenv(var, raising=False)
+    cfg = OnoatsConfig(raw={"devices": devices})
+    assert (cfg.mic_device, cfg.system_device) == (None, None)
+    assert (cfg.mic_device_source, cfg.system_device_source) == ("default", "default")
+    monkeypatch.setenv("MIC_INPUT_DEVICE", "Env Mic")
+    assert (cfg.mic_device, cfg.mic_device_source) == ("Env Mic", "from env")

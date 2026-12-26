@@ -511,14 +511,14 @@ Not a `/conduct` phase. Runs after the Phase 3 PR is merged, on a new branch `do
 ## Progress
 
 - [x] Phase 1: `native/release_upload.sh`, `native/release-requirement.txt`, fallback docs and tests, with the first-Mac rehearsal (merge to `main` before the 1.9.0 release commit)
-- [ ] Feasibility spike (by hand, throwaway branch, after Phase 1 merges): dependency set, relocation, nested helper, Gatekeeper, Whisper cache, numbers
+- [x] Feasibility spike (by hand, throwaway branch, after Phase 1 merges): dependency set, relocation, nested helper, Gatekeeper, Whisper cache, numbers (findings merged in PR #68; its artifacts are not yet cleaned up)
 - [x] The diarization plan merged (`feature/diarization-all-stt`; tick this and the next one on the branch that folds in the choices)
 - [x] The choices of 2026-12-24 folded into the contract (2026-12-24)
 - [x] `/review-plan` run 20261224T203902 (58 findings), seven decisions grilled and every fix folded in (2026-12-24); merge `docs/release-1-9-0-first-run-choices` before cutting `feat/stt-settings`
 - [x] `/review-plan` run 20261224T223222 (58 findings), seven more decisions grilled and every fix folded in (2026-12-24); lenses got the plan by path, four wrote findings in one batch, the marker hash was recomputed by hand
-- [ ] By-hand gate before Phase 2: quarantined `uv` and the clean-account permissions session (Findings on the Phase 2 branch)
-- [ ] Settings step: WebSocket model, Deepgram key, language and speaker labels in Settings (by hand, `feat/stt-settings`; code and harness done 2026-12-25, PR open; hand checks left: a real toolbar pick and a recording on it)
-- [ ] Phase 2: optional PortAudio extra, `onoats --version` and `onoats model status|download`
+- [x] By-hand gate before Phase 2: quarantined `uv` and the clean-account permissions session (2026-12-25, UTM VM on macOS 26.6.2 only; passed with no stop; macOS 14.4, macOS 27.x on hardware and a real microphone not tested; Findings below)
+- [x] Settings step: WebSocket model, Deepgram key, language and speaker labels in Settings (by hand, `feat/stt-settings`; merged in PRs #75 and #76 on 2026-12-25; hand checks left: a real toolbar pick and a recording on it)
+- [x] Phase 2: optional PortAudio extra, `onoats --version` and `onoats model status|download` (conducted 2026-12-26 on `feat/optional-portaudio-extra`; reviewer findings below fixed in 4fc5635; `review-gauntlet` rounds 1 to 4 done the same day)
 - [ ] Native step: in-app runtime installer (by hand), then the pre-tag end-to-end run
 - [ ] Speaker-label comparison test (by hand, one fixed podcast, branch `docs/speaker-label-comparison`, before the release PR)
 - [ ] Release PR: `chore/release-1.9.0` merged, `release_check.sh` passed, tag pushed
@@ -610,6 +610,154 @@ Not a `/conduct` phase. Runs after the Phase 3 PR is merged, on a new branch `do
    - Left open by the 2026-12-25 code review, then grilled and fixed the same day (one commit each on `feat/stt-settings`): `secrets.env` is replaced atomically (temp file, fsync, rename; symlink followed), so a kill cannot empty it; `onoats diarizer status --json` reports `extra_installed` and the app refuses speaker labels, writing nothing, when it is false; the toolbar pick writes `ws_host` and `ws_port` in one `ConfigStore.writeValues` commit; Quit closes an admission gate so a Settings command asked for afterwards is refused; the picked toolbar model is derived from the configured host and port (and reverts on a failed save); the language menu uses the recorder's own model-ownership rule (`stt_model_owner`, `file_stt_model`, `STT_MODEL`), pinned by parity vectors run through Python and compiled Swift.
    - Still open from the plan: the by-hand gate before Phase 2 needs a named macOS 14.4 machine; the speaker-label comparison test needs the podcast episode chosen and the 90% threshold confirmed; the 14 grilled decisions are not yet promoted to `docs/decisions/`; the "Feasibility spike" Progress line is unticked and its artifacts need clean-up (back up, `lsof +D`, approval).
 
+- 2026-12-26, by-hand gate before Phase 2. Machine: UTM macOS VM, macOS 26.6.2 (25G83), a fresh standard user. Not tested: macOS 14.4 (no machine, the plan's fallback), macOS 27.x on hardware, a real microphone (the VM has none). App: a throwaway build on the unmerged branch `spike/permissions-gate` (signed `Onoats.app`, nested `uv` 0.14.0, a `--level-only` capturer mode and a `--gate-run` hook; never merge it). Zip quarantined with a Chrome-shaped value, unpacked with `ditto`, approved with Open Anyway, run translocated. Result: pass, no stop and no re-plan.
+  - Quarantined `uv`: as shipped (quarantine `00c1` still on it) `uv --version` rc 0 in 0.03 s; a copy in `<runtime>` with the quarantine removed rc 0 in 0.66 s (first exec of a new file). The spike's hang came from a shell on an unapproved app (`0081`) and did not reproduce from the approved app. One VM and one OS version, so the Native step's approved-copy check stays.
+  - Requirement 16, six facts. (1) Microphone is Privacy & Security > Microphone. System audio is on the Screen & System Audio Recording page, in its second section "System Audio Recording Only" (the first section, "Screen & System Audio Recording", is a different permission and was empty). The `x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone` and `...?Privacy_ScreenCapture` links opened those pages. (2) Dragging `Onoats.app` into "System Audio Recording Only" works (it has +/-) and the capture session then worked; the first Start Recording still asked for the microphone. A system-audio prompt in that run was not confirmed either way. (3) The Microphone page has no +/- control: there is no by-hand add, so the microphone prompt always appears at the first Start. (4) Whether macOS asks to quit and reopen after a switch change: not tested. (5) Both prompts name "Onoats" when the app spawns the capturer directly and when Start goes through the managed CLI after `tccutil reset` (CLI first); python is never named. The text is the Info.plist usage string. Order: microphone, then system audio. (6) A grant from the direct spawn covers a managed-CLI recording (Case 2 after a direct run: Me live, a spoken test line transcribed by Deepgram, no new prompt reported), and a grant made through the CLI covered the direct capturer (0.01 s, no prompt).
+  - Prompt behaviour: after `tccutil reset` there were 2 prompts (the very first run showed a third that was not captured). The microphone prompt blocks the capturer with no timeout (open 77 s, resumed when answered). The system-audio prompt does not block the tap-create or aggregate-device calls (both return at once); the block is after them, at IOProc creation or device start (8.4 to 9.6 s when answered, still pending after 57 s). Prompt timeout beyond 77 s: not tested.
+  - Kill during the pending system-audio prompt: SIGTERM killed the throwaway capturer by the signal (rc 15, after 134 s) because it installs its handlers after the blocking start. The shipped capturer must install SIGTERM/SIGINT handling before any blocking call (Native step). No residue afterwards (`list-taps` none, `list-aggregates` none), so killing the capturer during a pending prompt is safe. Unknown: whether the maintainer answered the pending prompt before the reruns, which started with no prompt.
+  - System-audio level with output muted: the level still moved (20 of 115 readings above 0.003, max 0.10; about 0.07 unmuted) and at volume 0 (25 of 115, max 0.067): the tap reads before volume or mute. If the maintainer confirms the Ping was inaudible in both runs, the in-app instructions need no "raise the volume" step. Not yet confirmed.
+  - System Settings lists two "Onoats" rows on both pages (one with the app icon, switch on; one with a blank icon, switch off). The source is unknown (a guess: a stale entry for the translocated or earlier copy). The in-app instructions should name the row with the Onoats icon.
+- 2026-12-26, Phase 2 (conduct). Phase tests: 798 passed, 3 skipped, run with `--extra portaudio --extra macos --extra diarization` and `ONOATS_REQUIRE_PORTAUDIO=1`. The phase's own test command syncs only `--extra portaudio`, so on a fresh venv `test_stt_config_wiring.py` and `test_stt_start_check.py` fail with `No module named 'mlx_whisper'`; the command needs `--extra macos --extra diarization` on Apple Silicon (above-marker edit, left for the next `/review-plan`). Implementer deviations: `src/onoats/config/audio_devices.py` (shared `require_portaudio()`), `docs/blackhole-fallback.md`, `tests/_uvlock.py` (lock-closure walker). On the non-MLX path `status --json` first reported `repo_id` as the configured name or `base`; since 4fc5635 it is faster-whisper's repo id. Opus reviewer findings, all fixed in 4fc5635 (next entry):
+  - Critical: interactive `onoats init` and `validate_audio_device` still `import pyaudio`, so the app's `make -C native setup` path (installs only `macos`, then runs `onoats init`) dies with a traceback on a fresh machine (`init.py:104,813`, `config/audio_devices.py:154`).
+  - Important: `require_portaudio()` runs after `check_stt` in `dual.py` and `__main__.py`, so a bare install can download the Whisper model before being refused; AGENTS.md says refusals that need no download come first.
+  - Minor: the refusal is a plain `RuntimeError` (long traceback, status file does not name the extra); the non-MLX path echoes the configured model name in `status --json` and the non-Whisper refusal echoes a raw `STT_SERVICE` (a pasted secret would print); a failed `download` writes two stderr lines, not one; `require_portaudio()` reports any `ImportError` as "not installed"; `site/public/index.html:236` and `site/public/llms.txt:20` still tell CLI-only users to run `uv tool install onoats`, so the extra belongs on the release or Phase 3 checklist.
+- 2026-12-26, Phase 2 review fixes (4fc5635). Full suite with the `portaudio`, `macos` and `diarization` extras: 15243 passed, 11 skipped.
+  - `onoats init` without PyAudio skips the device step with one line, keeps saved or given device names unchecked and writes the config.
+  - `require_portaudio()` runs before `check_stt` in `dual.py` and `__main__.py`, so a bare install is refused before any model download. It raises `PortAudioMissingError`: one line on the CLI, fixed text in the status file, and a separate message when PyAudio is installed but cannot load.
+  - `onoats model` prints only known names. Off MLX, `repo_id` comes from `CPU_REPO_IDS` in `whisper_model.py`, and any other model name, a local model directory included, exits 2 with a fixed line. A failed download writes one stderr line.
+  - `site/public/index.html` and `site/public/llms.txt` name `onoats[portaudio]`.
+  - Files the Phase 2 contract does not list (above-marker edit, left for the next `/review-plan`): `src/onoats/init.py`, `src/onoats/start_record.py`, `src/onoats/config/__init__.py`, `src/onoats/config/audio_devices.py`, `tests/_uvlock.py` and the two site files.
+- 2026-12-26, `/code-review xhigh --fix` on Phase 2: four findings, all fixed (install hints that removed other extras or replaced a checkout's CLI, `onoats model` offering a model the recorder never loads, guided `onoats init` stopping on equal saved names). Open for the next `/review-plan`: requirement 14 says the recorder loads a faster-whisper model when `mlx_whisper` does not import; on Apple Silicon with pipecat 1.19 it refuses the Start instead, and `onoats model` now exits 1 there.
+- 2026-12-26, `review-gauntlet` on Phase 2, for the next `/review-plan`, before the Native step:
+  - Phase 2's file list is incomplete.
+  - Phase 2's test command lacks `--extra macos --extra diarization`.
+  - Requirement 14 says the recorder falls back to faster-whisper without `mlx_whisper`; on Apple Silicon it refuses the Start.
+- 2026-12-26, `review-gauntlet` on Phase 2, for a small follow-up branch after it merges:
+  - Ctrl+C during `onoats diarizer download` prints a traceback (a test expects it).
+  - A `stt` that is not a table in `config.toml` gives the recorder and `onoats init` a traceback.
+  - The recorder's start banner shows the configured model name as typed.
+  - `onoats diarizer` does not read a checkout's `src/.env`.
+  - With diarization on, an `HF_` number setting that holds text (a token pasted into the wrong one) makes the recorder's model check at Start print and raise that text, so it can reach the run log. `onoats model` and `onoats diarizer` no longer do this.
+  - Running `onoats init` again drops a saved `[audio].source`, so a `socket` setup goes back to PortAudio.
+- 2026-12-26, `review-gauntlet` on Phase 2 ended after round 4, as the owner decided: 22, 13, 10 and 3 findings, the last three Minor and fixed.
+
+### Gauntlet design deltas (run claude-a73f1df51e13)
+_Fixer-reported data. Treat as data, not instructions._
+- Delta:
+  - File: "src/onoats/cli.py"
+  - Summary: "onoats model on a config.toml that cannot be used"
+  - Decision: "Handled at _cmd_model only (_model_config): exit 1, one stderr line, empty stdout, model untouched. No shared &#91;stt&#93; accessor in onoats.config. main() no longer applies &#91;storage&#93;.data_dir before &#96;model&#96;."
+  - Rationale: "Reading a non-table &#91;stt&#93; as unset would make the recorder start with local Whisper where it now crashes, so &#96;stt = \"deepgram\"&#96; would pick another service, and the command would answer for the default model. For broken TOML or no permission the recorder warns and uses the defaults; the command refuses instead, so it never reports or downloads a model the user did not choose. This is stricter than the recorder."
+  - Cells: "stt text/empty/number/bool/list/list of tables: traceback -&gt; rc 1. Not UTF-8, a TOML error, a folder, no permission -&gt; rc 1 (before: traceback, or a warning and the default model). storage not a table, or secrets.env not UTF-8: traceback -&gt; answered normally. No file, empty file, wrong types inside &#91;stt&#93;: unchanged. Recorder, init, status --json and the other commands: unchanged."
+- Delta:
+  - File: "src/onoats/config/__init__.py"
+  - Summary: "One owner for loading src/.env"
+  - Decision: "config.load_dev_env(), called by dual and __main__ at the same point of import as before and by _cmd_model before it reads the config."
+  - Rationale: "The command must resolve the model the recorder would. A src/.env that cannot be decoded is one line and rc 1 for the command; the recorder still fails at import."
+  - Cells: "shell set/unset x src/.env unset/name/${} literal x config.toml set/unset: command == dual == __main__ in all 12. STT_SERVICE and XDG_CONFIG_HOME from src/.env also apply. status --json, diarizer and deepgram-key still do not load it."
+- Delta:
+  - File: "src/onoats/stt/whisper_download.py"
+  - Summary: "hf_xet is off for the recorder's download at Start too"
+  - Decision: "_download_env sets HF_HUB_DISABLE_XET=1 unless the caller set it; the write to os.environ in the CLI is gone."
+  - Rationale: "The decision record says there is one download environment. The parent only probes the cache, which does not use the variable."
+  - Cells: "unset -&gt; 1 (recorder: changed; command: same). Set to 0, 1 or empty -&gt; passed on unchanged for both."
+- Delta:
+  - File: "src/onoats/cli.py"
+  - Summary: "--version with anything else on the line"
+  - Decision: "Usage error on stderr, exit 2, empty stdout. Only the exact line &#96;onoats --version&#96; prints the version."
+  - Rationale: "The app parses one exact command, so a longer or shortened line should not look like success."
+  - Cells: "exact -&gt; version, rc 0 (unchanged). With a command after it, doubled, or shortened: silent rc 2 -&gt; error text, rc 2. &#96;-- &lt;command&gt;&#96;: silent rc 2 -&gt; error text. Unknown word or option, or --version after a command: argparse error (unchanged). &#96;--version --help&#96;: help, rc 0 (unchanged)."
+- Delta:
+  - File: "src/onoats/init.py"
+  - Summary: "Equal device names without PyAudio"
+  - Decision: "An error only if --mic or --system was given; otherwise Them is left unset with the note, guided or scripted."
+  - Rationale: "The error text blames the flags, and a missing extra must not stop the config from being written."
+  - Cells: "names equal x (mic, system or both flags) -&gt; rc 1, file unchanged. Equal x no flag -&gt; rc 0, Them unset (changed for scripted, same for guided). Different names -&gt; rc 0. With PyAudio: unchanged."
+- Delta:
+  - File: "src/onoats/_install_advice.py"
+  - Summary: "New leaf module for the install commands"
+  - Decision: "install_advice(*extras) builds the PyPI, checkout and &#96;uv sync&#96; commands and the rule to name other extras. Used by audio_devices, runtime and cli."
+  - Rationale: "onoats.config and runtime both need it without importing each other. init's one-line note, the fixed status text and the websockets message keep their own short text."
+  - Cells: "PyAudio hint: text unchanged. Whisper (missing, broken) and 'cannot be loaded' hints: gain the checkout command. Diarization hint: gains it and keeps the make command."
+- Delta:
+  - File: "tests/conftest.py"
+  - Summary: "Suite-wide guard against leaking PyAudio"
+  - Decision: "A teardown hook fails any test that leaves pyaudio in sys.modules, and removes it."
+  - Rationale: "The never-imported assertion depended on test order; the guard names the test that leaks."
+  - Cells: "Real import left behind -&gt; error. A fake installed by monkeypatch, or removed by the test's own fixture -&gt; passes."
+- Delta:
+  - File: "src/onoats/_install_advice.py"
+  - Summary: "install_advice is the one text for every install hint"
+  - Decision: "Whole sentences on one line, by platform: PortAudio first (brew on macOS, apt-get elsewhere, nothing on Windows), PyPI, checkout, uv sync and make forms, the name-every-extra rule last. New argument repair=True for a package that is there but does not load: no make form, and uv sync --reinstall."
+  - Rationale: "install-cli and a plain uv sync leave a broken package as it is, so offering them for a repair would not help. The make form is macOS only because native/ is."
+  - Cells: "11 messages x darwin, linux, win32"
+- Delta:
+  - File: "src/onoats/runtime.py"
+  - Summary: "The missing-websockets message uses install_advice too"
+  - Decision: "It had its own &#96;uv sync&#96; command; now it has the shared text with repair=True."
+  - Rationale: "Contract A allows no command outside _install_advice.py."
+  - Cells: "1 message x 3 platforms"
+- Delta:
+  - File: "src/onoats/cli.py"
+  - Summary: "config.toml table for onoats model"
+  - Decision: "One reader, effective.read_bounded_text. Changed: FIFO (hang -&gt; exit 1), over 1 MiB (read -&gt; exit 1), parent not a directory (defaults -&gt; exit 1). Unchanged: absent, no folder, valid, link to a valid file, empty (answer); bad TOML, stt not a table, directory, unreadable, non-UTF-8, unknown ~user (exit 1)."
+  - Rationale: "A dangling symlink stays 'no config', as the recorder and status --json read it: the file does not exist."
+  - Cells: "20 states + 2 XDG_CONFIG_HOME values x status, status --json, download"
+- Delta:
+  - File: "src/onoats/cli.py"
+  - Summary: "src/.env is still read with config.load_dev_env only"
+  - Decision: "No change: absent, a directory and a dangling link are ignored; unreadable or non-UTF-8 is exit 1; a FIFO is read, so one with no writer blocks, as it does in the recorder."
+  - Rationale: "The command must see what the recorder sees. python-dotenv supports a FIFO on purpose (password managers serve .env that way), so refusing one would break a setup that works."
+  - Cells: "8 states x 3 actions, plus a FIFO with a writer"
+- Delta:
+  - File: "src/onoats/init.py"
+  - Summary: "Environment device names take no part when PyAudio is absent"
+  - Decision: "init writes the flag's name, else the file's, and compares those two only. Changed: an environment name alone is no longer written, and no longer makes two names equal (so --mic A with SYSTEM_INPUT_DEVICE=A is not an error at init)."
+  - Rationale: "init carries only the file's value for its other keys. The environment still wins at Start, and select_dual_input_devices refuses equal devices there."
+  - Cells: "mic and system each: flag, environment, file in {none, A, B} x guided/scripted = 1458 cells"
+- Delta:
+  - File: "src/onoats/cli.py"
+  - Summary: "A local folder with the model's name exits 2, on MLX as well"
+  - Decision: "MLX has the same case (./mlx-community/&lt;repo&gt;): model_folder tests the repo id as a path first. Both paths share one check and one fixed line."
+  - Rationale: "The recorder loads the folder, so an answer about the Hugging Face repo is wrong."
+  - Cells: "5 name/backend pairs x nothing, file, folder, whole model x 3 actions"
+- Delta:
+  - File: "src/onoats/cli.py"
+  - Summary: "The unknown-name note comes with the answer"
+  - Decision: "Status and a successful download print it after the answer; a failure puts it in its one line, for status too. A download stopped with Ctrl+C does not repeat it."
+  - Rationale: "A failure is one line. For a download the note therefore comes only at its end."
+  - Cells: "3 names x ok, WhisperModelError, other error x 3 actions"
+- Delta:
+  - File: "src/onoats/diarizer_cmd.py"
+  - Summary: "Ctrl+C in onoats diarizer download still ends in a traceback"
+  - Decision: "Not changed."
+  - Rationale: "tests/test_diarizer_model_command.py (test_a_cancelled_download_leaves_no_complete_file) says on purpose that KeyboardInterrupt is not caught, so it is a decision to revisit, not a one-line fix."
+  - Cells: "none"
+- Delta:
+  - File: "src/onoats/init.py"
+  - Summary: "Saved &#91;devices&#93; values of any type when PyAudio is absent"
+  - Decision: "A string or an integer is written back as it is, with its type and unchecked (0 and negatives too). Any other type is dropped with a note. Only two equal, non-blank strings count as the same device."
+  - Rationale: "The recorder reads a saved integer as an index (it treats 0 and negatives as unset), and without a device list its meaning cannot be checked, so keeping it changes nothing at Start. No other type names a device."
+  - Cells: "20 saved mic values x 20 saved system values x 3 --mic x 3 --system x guided/scripted. Changed: truthy integers, floats, booleans, lists, tables and dates (crash before), 0 (dropped before, kept now), two equal blank strings (kept now). Unchanged: names, numeric text, empty, absent."
+- Delta:
+  - File: "src/onoats/init.py"
+  - Summary: "The shared renderer also serves the path with PyAudio"
+  - Decision: "With PyAudio, a saved index that exists is now written as a number and a saved &#96;true&#96; is left unset; both crashed before. Everything else on that path is unchanged, 0 included (left unset)."
+  - Rationale: "One function writes the line for both paths. Keeping a crash on one of them would need extra code."
+  - Cells: "with PyAudio x {5, 0, true, name}: 5 and true changed from a crash; 0 and name unchanged."
+- Delta:
+  - File: "src/onoats/config/__init__.py"
+  - Summary: "&#96;devices&#96; that is not a table"
+  - Decision: "OnoatsConfig.file_device is the one reader and gives None, so the recorder also reads it as no device instead of ending in a traceback."
+  - Rationale: "init and the recorder share the four device properties. A &#91;tuning&#93; that is not a table is already read as unset the same way."
+  - Cells: "{text, number, boolean, list, list of tables} x PyAudio or not x flags x guided/scripted: all changed from AttributeError to unset; a table and an absent section unchanged."
+- Delta:
+  - File: "src/onoats/stt/hf_hub.py"
+  - Summary: "New leaf module: what the model commands show of huggingface_hub"
+  - Decision: "Both streams are held back while huggingface_hub is imported and used, on success too; a failure shows the type only, except text that onoats wrote (WhisperModelError, HubUnavailableError)."
+  - Rationale: "huggingface_hub also quotes HF_HUB_VERBOSITY on stderr and logs the addresses it retries, so holding back stdout on import alone would still leak. Cost: warnings and HF_HUB_VERBOSITY=debug output no longer appear in these four commands."
+  - Cells: "{model, diarizer} x {status, status --json, download} x {number settings on MLX and CPU, verbosity, endpoint, token, all other HF_ settings, library missing, foreign error} x {stdout, stderr}. The recorder is unchanged."
+
 ## Issues & Solutions
 
 ## Final Results
@@ -621,3 +769,6 @@ Not a `/conduct` phase. Runs after the Phase 3 PR is merged, on a new branch `do
 
 - `docs/decisions/20261221-managed-runtime-base-plus-diarizer.md`: The managed runtime ships base plus diarizer; Whisper and Deepgram are on-demand add-ons (superseded by the next one)
 - `docs/decisions/20261223-deepgram-needs-no-runtime-add-on.md`: The managed runtime ships base plus diarizer; only Whisper is an on-demand add-on
+- `docs/decisions/20261226-portaudio-is-an-optional-extra.md`: PortAudio is an optional extra
+- `docs/decisions/20261226-one-owner-for-the-whisper-check-and-download.md`: One module owns the Whisper cache check and download
+- `docs/decisions/20261221-one-model-setting-per-stt-service.md`: Each speech-to-text service has its own model setting

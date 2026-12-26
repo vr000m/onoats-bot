@@ -132,6 +132,8 @@ def _download_env() -> dict[str, str]:
         if name.upper() in _ENV_NAMES or name.startswith(("HF_", "LC_"))
     }
     env["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+    # hf_xet rejects a custom root certificate and stalls (seen by the app's spike).
+    env.setdefault("HF_HUB_DISABLE_XET", "1")
     return env
 
 

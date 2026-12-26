@@ -35,7 +35,13 @@ import itertools
 
 import pytest
 
-from onoats._redact import display_uri, redact_uri, safe_exc_text, strip_query
+from onoats._redact import (
+    display_uri,
+    one_line_error,
+    redact_uri,
+    safe_exc_text,
+    strip_query,
+)
 
 
 def test_password_containing_slash_is_still_redacted():
@@ -1617,3 +1623,26 @@ def test_fuzz_a_query_borne_secret_never_survives():
             for rendered in (display_uri(uri), safe_exc_text(Exception(uri))):
                 assert "QSEKRET" not in rendered, (uri, rendered)
     assert checked > 10_000, checked
+
+
+# ---------------------------------------------------------------------------
+# `one_line_error`: the text of onoats's own errors in a command's one failure line
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected"),
+    [
+        (RuntimeError("no\n  route\tto host"), "RuntimeError: no route to host"),
+        (RuntimeError("  \n"), "RuntimeError"),
+        (
+            OSError("at https://user:s3cret@hub.example.com/m?token=abc123 (reset)"),
+            "OSError: at https://hub.example.com/m (reset)",
+        ),
+        (ValueError("x" * 300), "ValueError: " + "x" * 300),
+        (ValueError("x" * 301), "ValueError: " + "x" * 299 + "…"),
+    ],
+    ids=["whitespace", "no text", "secrets", "longest", "too long"],
+)
+def test_one_line_error(exc, expected):
+    assert one_line_error(exc) == expected

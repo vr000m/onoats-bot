@@ -35,23 +35,15 @@ import os
 import sys
 from pathlib import Path
 
-from dotenv import load_dotenv
 from loguru import logger
+
+from onoats.config import load_dev_env
 
 # ---------------------------------------------------------------------------
 # Load dev-local .env (convenience; config.toml / secrets.env is canonical)
 # ---------------------------------------------------------------------------
 
-load_dotenv(
-    os.path.join(os.path.dirname(__file__), "..", ".env"),
-    override=False,
-    # Match the `dotenv_values` readers in `onoats.config`: a `$VAR`
-    # or `${VAR}` inside a value is a literal, not an interpolation.
-    # `.env` is dev-only (`secrets.env` is the real boundary), but one
-    # reader silently rewriting values another reader passes through is
-    # a divergence worth not having.
-    interpolate=False,
-)
+load_dev_env()
 
 # ---------------------------------------------------------------------------
 # Logging setup
@@ -66,6 +58,7 @@ logger.add(sys.stderr, level=os.getenv("LOG_LEVEL", "INFO"))
 # ---------------------------------------------------------------------------
 
 from onoats._event_loop import run_in_own_thread  # noqa: E402
+from onoats.config.audio_devices import PortAudioMissingError  # noqa: E402
 from onoats.runtime import (  # noqa: E402
     BOT_NAME,
     PIPELINE_SAMPLE_RATE,
@@ -158,10 +151,14 @@ async def run_onoats(
     data_dir = onoats_data_dir()
 
     from onoats.config import load_config as _load_config
+    from onoats.config.audio_devices import require_portaudio
     from onoats.start_record import run_start
 
     async def start(start_record) -> int:
         session_config = RecorderSessionConfig.capture(_load_config())
+        # Before the STT check, which can download a model: a bare install that
+        # cannot capture must be refused first.
+        require_portaudio()
         # Single-input mode has no "them" arm, so the diarization flag cannot do
         # anything here. A warning, not a fail-loud: nothing capture-side is
         # mis-configured.
@@ -195,6 +192,10 @@ async def _record_single(
 ) -> int:
     """Record the session, with the lock held and its STT service checked."""
     cfg = session_config
+
+    from onoats.config.audio_devices import require_portaudio
+
+    require_portaudio()
 
     from pipecat.audio.vad.silero import SileroVADAnalyzer
     from pipecat.pipeline.runner import PipelineRunner
@@ -595,6 +596,9 @@ def main(argv: list[str] | None = None) -> int:
         return run_recorder_event_loop(
             run_onoats(interactive=args.interactive, locked_category=args.category)
         )
+    except PortAudioMissingError as exc:
+        print(_mask_log_text(str(exc)), file=sys.stderr)
+        return 1
     except (SttPreflightError, RecorderAlreadyRunningError) as exc:
         print(_mask_log_text(f"\n{exc}\n"), file=sys.stderr)
         return 1

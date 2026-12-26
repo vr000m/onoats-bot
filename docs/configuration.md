@@ -296,6 +296,9 @@ For a tool install:
 uv tool install 'onoats[macos,diarization]'
 ~~~
 
+Both commands remove the extras they do not name, so add any other you use, such as
+`portaudio`.
+
 For the native app:
 
 ~~~bash
@@ -357,8 +360,9 @@ Onoats supports two capture backends:
 - `socket`: recommended on macOS 14.4+. The native capturer writes framed
   PCM16 from microphone and system audio to separate Unix sockets. This path
   does not import or enumerate PortAudio devices.
-- `portaudio`: the cross-platform default. System audio needs a loopback
-  device such as BlackHole.
+- `portaudio`: the cross-platform default. It needs the `onoats[portaudio]`
+  extra; without it the recorder stops with an error that names the extra.
+  System audio needs a loopback device such as BlackHole.
 
 Select a source in `config.toml`:
 

@@ -312,6 +312,7 @@ def test_a_key_pasted_as_the_whisper_model_is_never_shown(
         raise runtime.SttPreflightError(f"The model org/{KEY} could not be loaded.")
 
     monkeypatch.setattr(whisper_download, "ensure_whisper_model", ensure)
+    monkeypatch.setattr("onoats.config.audio_devices.require_portaudio", lambda: None)
     monkeypatch.setattr(dual, "_record_dual", record)
     monkeypatch.setattr(single, "_record_single", record)
     if entry == "supervisor":
@@ -331,6 +332,43 @@ def test_a_key_pasted_as_the_whisper_model_is_never_shown(
     assert "[REDACTED]" in held and "[REDACTED]" in printed.err
     shown = [*notes, held, printed.out, printed.err, *warnings]
     assert not [text for text in shown if KEY in text]
+
+
+def test_an_unknown_mlx_model_name_is_never_shown(monkeypatch, tmp_path, warnings):
+    """It can be a Hugging Face token, which no log mask knows."""
+    token = "hf_" + "PlantedToken" * 3
+    monkeypatch.setenv("STT_SERVICE", "whisper")
+    monkeypatch.setenv("STT_MODEL", token)
+    monkeypatch.setattr(runtime, "_mlx_available", lambda: True)
+    monkeypatch.setattr(runtime, "_whisper_packages_missing", lambda: None)
+    asked, notes = [], []
+
+    async def ensure(model, *, mlx, on_download):
+        asked.append((model, mlx))
+        on_download()
+
+    monkeypatch.setattr(whisper_download, "ensure_whisper_model", ensure)
+    asyncio.run(runtime.check_stt_at_start(OnoatsConfig(raw={}), on_wait=notes.append))
+    assert asked == [("mlx-community/whisper-large-v3-turbo", True)]
+    assert any("unknown; using large-v3-turbo" in text for text in warnings)
+    assert not [text for text in [*warnings, *notes] if token in text]
+
+
+@pytest.mark.parametrize(
+    ("caller", "child"), [(None, "1"), ("0", "0"), ("1", "1"), ("", "")]
+)
+def test_every_download_child_runs_without_xet_unless_the_caller_chose(
+    monkeypatch, caller, child
+):
+    """The recorder's download at Start and `onoats model download` share this child.
+    hf_xet rejects a custom root certificate and stalls."""
+    if caller is None:
+        monkeypatch.delenv("HF_HUB_DISABLE_XET", raising=False)
+    else:
+        monkeypatch.setenv("HF_HUB_DISABLE_XET", caller)
+    script = "_report(repr(os.environ.get('HF_HUB_DISABLE_XET')))"
+    assert asyncio.run(whisper_download._run_child(script, "org/m")) == repr(child)
+    assert os.environ.get("HF_HUB_DISABLE_XET") == caller
 
 
 async def _passes(*_args, **_kwargs):
@@ -376,9 +414,7 @@ def test_a_whisper_package_that_cannot_be_imported_stops_the_start(
     name = "pipecat.services.whisper.stt"
     states = {"faster_whisper": cpu, "mlx_whisper": mlx}
     monkeypatch.setattr(sys, "platform", "darwin" if apple else "linux")
-    monkeypatch.setattr(
-        runtime.platform, "machine", lambda: "arm64" if apple else "x86_64"
-    )
+    monkeypatch.setattr("platform.machine", lambda: "arm64" if apple else "x86_64")
     for package, state in states.items():
         monkeypatch.delitem(sys.modules, package, raising=False)
         if state != "broken":
@@ -429,6 +465,9 @@ def test_a_whisper_package_that_cannot_be_imported_stops_the_start(
         cpu != "missing" and not no_mlx
     )
     assert "uv tool install" in said and "internet" not in said
+    # Both commands remove the extras they do not name, PyAudio's among them.
+    if "uv sync" in said:
+        assert "every extra you already use" in said and "portaudio" in said
 
 
 def test_a_broken_whisper_package_stops_the_start(monkeypatch, needs_whisper):
@@ -1080,6 +1119,7 @@ def test_a_recorder_without_a_supervisor_checks_before_any_device(
         raise AssertionError("a device was selected before the check")
 
     monkeypatch.setattr(runtime, "check_stt_at_start", refuse)
+    monkeypatch.setattr(audio_devices, "require_portaudio", lambda: None)
     monkeypatch.setattr(audio_devices, "select_input_device", touched)
     monkeypatch.setattr(dual, "_build_portaudio_transports", touched)
     monkeypatch.setenv("AUDIO_SOURCE", "portaudio")

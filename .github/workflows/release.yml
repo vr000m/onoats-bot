@@ -18,6 +18,9 @@ jobs:
 
   build:
     runs-on: ubuntu-latest
+    # A missing PyAudio must fail the suite, not skip the PortAudio cases.
+    env:
+      ONOATS_REQUIRE_PORTAUDIO: "1"
     steps:
       - uses: actions/checkout@v5
 
@@ -41,7 +44,7 @@ jobs:
           python-version: "3.12"
 
       - name: Sync dependencies
-        run: uv sync --dev
+        run: uv sync --dev --extra portaudio
 
       - name: Tests
         run: uv run pytest -q
