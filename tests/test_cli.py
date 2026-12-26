@@ -96,12 +96,22 @@ def test_version_needs_no_config_or_data_dir(capsys, tmp_path, monkeypatch):
         (["status", "--version"], "unrecognized arguments"),
         (["stop", "--vers"], "unrecognized arguments"),
         (["model", "status", "--version"], "unrecognized arguments"),
+        # --help wins, as argparse has it everywhere.
+        (["--version", "--help"], None),
+        (["--version", "-h"], None),
+        (["--help", "--version"], None),
+        (["--version", "model", "--help"], None),
     ],
     ids=lambda value: " ".join(value) if isinstance(value, list) else "",
 )
 def test_only_version_on_its_own_prints_the_version(capsys, argv, says):
-    """Every other line with it is an error that says something, never a silent one."""
+    """Every other line with it is an error that says something, never a silent one,
+    or the help that it asks for."""
     rc, captured = _version_output(capsys, argv)
+    if says is None:
+        assert rc == 0 and captured.err == ""
+        assert captured.out.startswith("usage: onoats")
+        return
     assert rc == 2
     assert captured.out == ""
     assert "usage: onoats" in captured.err and says in captured.err

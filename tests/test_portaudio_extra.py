@@ -8,11 +8,15 @@ machine without PortAudio ever has to build it.
 
 from __future__ import annotations
 
+import ast
+import asyncio
 import os
+import re
 import subprocess
 import sys
 import tomllib
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from _uvlock import REPO_ROOT, closure, load_lock, project_seeds
@@ -325,83 +329,249 @@ def test_scripted_init_without_pyaudio_still_refuses_two_equal_names(tmp_path):
 # --- the refusal: dedicated type, honest cause ---------------------------------
 
 
-def _whisper_hints(monkeypatch) -> list[tuple[str, str]]:
-    """Each Whisper hint, with what it must install from a checkout."""
-    from onoats import runtime
+def _import_fails_with(monkeypatch, error: ImportError) -> None:
+    class Hook:
+        def find_spec(self, name, path=None, target=None):
+            if name == "pyaudio":
+                raise error
 
-    hints = []
-    # (installed, mlx-whisper is needed, extras in the advice)
-    for installed, apple, checkout in (
-        ((), True, "'.[macos]'"),
-        (("faster_whisper",), True, "'.[macos]'"),
-        ((), False, "."),
-        (("faster_whisper", "mlx_whisper"), True, "."),  # there, but broken
-    ):
-        with monkeypatch.context() as patch:
-            for package in ("faster_whisper", "mlx_whisper"):
-                module = object() if package in installed else None
-                patch.setitem(sys.modules, package, module)
-            patch.setitem(sys.modules, "pipecat.services.whisper.stt", None)
-            patch.setattr(runtime.whisper_model, "mlx_required", lambda a=apple: a)
-            hints.append((runtime._whisper_packages_missing(), checkout))
-    return hints
+    monkeypatch.delitem(sys.modules, "pyaudio", raising=False)
+    monkeypatch.setattr(sys, "meta_path", [Hook(), *sys.meta_path])
 
 
-def test_every_install_hint_says_to_name_the_other_extras(monkeypatch):
-    """`uv sync` and `uv tool install` remove the extras they do not name. Followed as
-    written, the PyAudio hint and the Whisper hint would undo each other for ever."""
-    from onoats import runtime
+def _pyaudio_message(monkeypatch, tmp_path, error: ImportError) -> str:
     from onoats.config import audio_devices
 
-    for hint, other in (
-        (audio_devices.PORTAUDIO_MISSING_MESSAGE, "macos"),
-        (audio_devices.PORTAUDIO_UNLOADABLE_MESSAGE, "macos"),
-        (runtime._DIARIZATION_INSTALL_HINT, "portaudio"),
-        *((hint, "portaudio") for hint, _checkout in _whisper_hints(monkeypatch)),
-    ):
-        assert "extra you already use" in " ".join(hint.split()), hint
-        assert other in hint, hint
+    _import_fails_with(monkeypatch, error)
+    with pytest.raises(audio_devices.PortAudioMissingError) as info:
+        audio_devices.require_portaudio()
+    return str(info.value)
 
 
-def test_every_install_hint_has_a_command_for_an_install_from_a_checkout(monkeypatch):
-    """`make -C native` installs the checkout. The plain `uv tool install onoats[...]`
-    replaces that with the PyPI release, so the CLI no longer matches the app."""
+def _init_note(monkeypatch, tmp_path) -> str:
+    from onoats import init
+
+    monkeypatch.setattr(
+        "onoats.config.audio_devices.portaudio_available", lambda: False
+    )
+    said: list[str] = []
+    monkeypatch.setattr("builtins.print", lambda *a, **k: said.append(str(a[0])))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("ONOATS_DATA_DIR", str(tmp_path / "data"))
+    assert init.main(["--mic", "A", "--no-preflight"]) == 0
+    (note,) = (line for line in said if "PyAudio" in line)
+    return note
+
+
+def _whisper_message(monkeypatch, tmp_path, installed, apple) -> str:
     from onoats import runtime
-    from onoats.config import audio_devices
 
-    for hint, checkout in (
-        (audio_devices.PORTAUDIO_MISSING_MESSAGE, "'.[portaudio]'"),
-        (audio_devices.PORTAUDIO_UNLOADABLE_MESSAGE, "'.[portaudio]'"),
-        (runtime._DIARIZATION_INSTALL_HINT, "'.[macos,diarization]'"),
-        *_whisper_hints(monkeypatch),
-    ):
-        assert "make -C native" in hint, hint
-        assert f"--reinstall --editable {checkout}` there" in hint, hint
-    assert "make -C native install-cli EXTRAS=" in runtime._DIARIZATION_INSTALL_HINT
+    for package in ("faster_whisper", "mlx_whisper"):
+        module = object() if package in installed else None
+        monkeypatch.setitem(sys.modules, package, module)
+    monkeypatch.setitem(sys.modules, "pipecat.services.whisper.stt", None)
+    monkeypatch.setattr(runtime.whisper_model, "mlx_required", lambda: apple)
+    return runtime._whisper_packages_missing()
 
 
-@pytest.mark.parametrize(
-    ("extras", "tool", "checkout", "sync"),
-    [
-        ((), "onoats", ".", "uv sync"),
-        (("macos",), "'onoats[macos]'", "'.[macos]'", "uv sync --extra macos"),
-        (
-            ("macos", "diarization"),
-            "'onoats[macos,diarization]'",
-            "'.[macos,diarization]'",
-            "uv sync --extra macos --extra diarization",
-        ),
-    ],
-)
-def test_the_install_advice_names_the_extras_in_all_three_commands(
-    extras, tool, checkout, sync
+def _model_command_message(monkeypatch, tmp_path) -> str:
+    from onoats import cli, config
+    from onoats.stt import whisper_model
+
+    monkeypatch.setattr(config, "_DEV_ENV_PATH", tmp_path / "none")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("STT_SERVICE", "whisper")
+    monkeypatch.setattr(whisper_model, "mlx_installed", lambda: False)
+    monkeypatch.setattr(whisper_model, "mlx_required", lambda: True)
+    said: list[str] = []
+    monkeypatch.setattr("builtins.print", lambda *a, **k: said.append(str(a[0])))
+    assert cli.main(["model", "status"]) == 1
+    (line,) = said
+    return line
+
+
+def _diarization_message(monkeypatch, tmp_path, service) -> str:
+    from onoats import runtime
+    from onoats.config import OnoatsConfig
+
+    def stt_class(name, **_kwargs):
+        if service == "broken":
+            raise ImportError("no")
+        return object
+
+    monkeypatch.setenv("STT_SERVICE", "websocket")
+    monkeypatch.setattr(runtime, "_stt_service_class", stt_class)
+    monkeypatch.setattr(
+        "onoats.stt.diarization_timeline.segmented_stt_orders_spans", lambda *a: True
+    )
+    monkeypatch.setattr(runtime, "_diarization_extra_installed", lambda: False)
+    with pytest.raises(runtime.DiarizationPreflightError) as info:
+        asyncio.run(runtime._preflight_diarization(OnoatsConfig()))
+    return str(info.value)
+
+
+def _websocket_message(monkeypatch, tmp_path) -> str:
+    from onoats import runtime
+    from onoats.config import OnoatsConfig
+
+    def stt_class(name, **_kwargs):
+        raise ImportError("no websockets")
+
+    monkeypatch.setenv("STT_SERVICE", "websocket")
+    monkeypatch.setattr(runtime, "_stt_service_class", stt_class)
+    with pytest.raises(RuntimeError) as info:
+        asyncio.run(runtime._create_stt_service(config=OnoatsConfig()))
+    return str(info.value)
+
+
+# Every message that sends the user to install something: how to get it, the extras in
+# its commands, and whether the package may be there but broken.
+_MESSAGES = {
+    "PyAudio is absent": (
+        lambda *a: _pyaudio_message(*a, ModuleNotFoundError("no", name="pyaudio")),
+        ("portaudio",),
+        False,
+    ),
+    "PyAudio does not load": (
+        lambda *a: _pyaudio_message(*a, ImportError("dlopen")),
+        ("portaudio",),
+        True,
+    ),
+    "init without PyAudio": (_init_note, ("portaudio",), True),
+    "no Whisper package": (
+        lambda *a: _whisper_message(*a, (), True),
+        ("macos",),
+        False,
+    ),
+    "no mlx-whisper": (
+        lambda *a: _whisper_message(*a, ("faster_whisper",), True),
+        ("macos",),
+        False,
+    ),
+    "no faster-whisper": (lambda *a: _whisper_message(*a, (), False), (), False),
+    "Whisper does not load": (
+        lambda *a: _whisper_message(*a, ("faster_whisper", "mlx_whisper"), True),
+        (),
+        True,
+    ),
+    "onoats model without mlx-whisper": (_model_command_message, ("macos",), False),
+    "the diarized service does not load": (
+        lambda *a: _diarization_message(*a, "broken"),
+        (),
+        True,
+    ),
+    "no mlx-audio": (
+        lambda *a: _diarization_message(*a, "loads"),
+        ("macos", "diarization"),
+        False,
+    ),
+    "no websockets": (_websocket_message, (), True),
+}
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux", "win32"])
+@pytest.mark.parametrize("name", _MESSAGES)
+def test_every_message_that_advises_an_install_holds_every_rule(
+    monkeypatch, tmp_path, name, platform
 ):
-    from onoats._install_advice import install_advice
+    from onoats import _install_advice
 
-    advice = install_advice(*extras)
-    assert f"`uv tool install --reinstall {tool}`" in advice
-    assert f"`uv tool install --reinstall --editable {checkout}`" in advice
-    assert f"`{sync}`" in advice
+    message, extras, repair = _MESSAGES[name]
+    monkeypatch.setattr(_install_advice, "sys", SimpleNamespace(platform=platform))
+    with monkeypatch.context() as patch:
+        said = message(patch, tmp_path)
+    assert "\n" not in said
+    listed = ",".join(extras)
+
+    # The system PortAudio, before the first command, where PyAudio is built.
+    first = {
+        "darwin": "`brew install portaudio`",
+        "linux": "`sudo apt-get install -y portaudio19-dev` on Debian or Ubuntu",
+    }.get(platform)
+    for command in ("brew install", "apt-get"):
+        wanted = "portaudio" in extras and first is not None and command in first
+        assert (command in said) is wanted, said
+    if "portaudio" in extras and first is not None:
+        assert said.index(first) < said.index("uv tool install")
+
+    # The three commands, and the Makefile's where there is one and it can help.
+    tool = f"'onoats[{listed}]'" if extras else "onoats"
+    checkout = f"'.[{listed}]'" if extras else "."
+    assert f"`uv tool install --reinstall {tool}`" in said
+    assert f"`uv tool install --reinstall --editable {checkout}`" in said
+    sync = (
+        "uv sync" + " --reinstall" * repair + "".join(f" --extra {e}" for e in extras)
+    )
+    assert f"`{sync}`" in said
+    make = f"`make -C native install-cli EXTRAS={listed}`"
+    assert (make in said) is (platform == "darwin" and bool(extras) and not repair)
+    assert ("make -C native" in said) is (platform == "darwin")
+
+    # Last, so that it covers every command: name the extras you have.
+    rule = "Name every extra you already use too"
+    assert said.count(rule) == 1
+    assert "`" not in said[said.index(rule) :], said
+    other = "macos" if "portaudio" in extras else "portaudio"
+    assert other in said[said.index(rule) :]
+
+
+_COMMAND = re.compile(
+    r"onoats\[|uv tool|uv sync|uv pip|pip install|--extra\b|EXTRAS=|install-cli"
+    r"|brew |apt-get|portaudio19-dev"
+)
+_SRC = REPO_ROOT / "src"
+
+
+def _shown_texts(tree: ast.AST) -> list[str]:
+    """Every string in a module but its docstrings (comments are not in the tree)."""
+    docs = {
+        id(node.value)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)
+    }
+    return [
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and id(node) not in docs
+    ]
+
+
+def test_only_the_install_advice_holds_an_install_command():
+    from onoats.config.audio_devices import PortAudioMissingError
+
+    found = {}
+    for path in sorted(_SRC.rglob("*.py")):
+        texts = _shown_texts(ast.parse(path.read_text(encoding="utf-8")))
+        if commands := [text for text in texts if _COMMAND.search(text)]:
+            found[path.relative_to(_SRC).as_posix()] = commands
+    assert found.pop("onoats/_install_advice.py"), "the scan finds nothing"
+    # Short on purpose: it points to the run log, which has the whole advice.
+    assert found == {
+        "onoats/config/audio_devices.py": [PortAudioMissingError.STATUS_TEXT]
+    }
+
+
+def test_every_use_of_the_install_advice_is_in_the_table():
+    """A new message must join ``_MESSAGES``; then correct its count here."""
+    uses = {}
+    for path in sorted(_SRC.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        calls = sum(
+            isinstance(node, ast.Call)
+            and getattr(node.func, "id", getattr(node.func, "attr", None))
+            == "install_advice"
+            for node in ast.walk(tree)
+        )
+        if calls:
+            uses[path.relative_to(_SRC).as_posix()] = calls
+    assert uses == {
+        "onoats/cli.py": 1,
+        "onoats/config/audio_devices.py": 1,
+        "onoats/init.py": 1,
+        "onoats/runtime.py": 6,
+    }
 
 
 def test_the_refusal_is_a_dedicated_type_that_names_the_extra():
@@ -440,7 +610,6 @@ except PortAudioMissingError as exc:
     assert "not installed" not in text, text
     assert "cannot be loaded" in text, text
     assert "ImportError" in text, text
-    assert "brew install portaudio" in text, text
     assert "s3cret" not in text, text
 else:
     raise SystemExit("no error")

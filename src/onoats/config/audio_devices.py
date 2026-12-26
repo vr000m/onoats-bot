@@ -40,23 +40,6 @@ def _device_state_dir() -> Path:
     return base / "onoats"
 
 
-_INSTALL_PORTAUDIO = install_advice("portaudio")
-
-PORTAUDIO_MISSING_MESSAGE = (
-    "PyAudio is not installed, so the PortAudio capture path cannot run. Install it "
-    f"with {_INSTALL_PORTAUDIO} The native capturer (AUDIO_SOURCE=socket) needs no "
-    "PortAudio."
-)
-
-
-PORTAUDIO_UNLOADABLE_MESSAGE = (
-    "PyAudio is installed but cannot be loaded ({kind}), so the PortAudio capture "
-    "path cannot run. The system PortAudio library is usually missing or broken: "
-    f"run `brew install portaudio`, then reinstall with {_INSTALL_PORTAUDIO} The "
-    "native capturer (AUDIO_SOURCE=socket) needs no PortAudio."
-)
-
-
 class PortAudioMissingError(RuntimeError):
     """PyAudio (the ``portaudio`` extra) is absent or cannot be loaded.
 
@@ -83,15 +66,18 @@ def require_portaudio() -> None:
         # A PyAudio that cannot load its C module prints a line of its own first.
         with contextlib.redirect_stdout(io.StringIO()):
             import pyaudio  # noqa: F401
-    except ModuleNotFoundError as exc:
-        if exc.name == "pyaudio":
-            raise PortAudioMissingError(PORTAUDIO_MISSING_MESSAGE) from None
-        raise PortAudioMissingError(
-            PORTAUDIO_UNLOADABLE_MESSAGE.format(kind=type(exc).__name__)
-        ) from None
     except ImportError as exc:
+        absent = isinstance(exc, ModuleNotFoundError) and exc.name == "pyaudio"
+        cause = (
+            "is not installed"
+            if absent
+            else f"is installed but cannot be loaded ({type(exc).__name__}; usually "
+            "the system PortAudio library is missing or broken)"
+        )
         raise PortAudioMissingError(
-            PORTAUDIO_UNLOADABLE_MESSAGE.format(kind=type(exc).__name__)
+            f"PyAudio {cause}, so the PortAudio capture path cannot run. The native "
+            "capturer (AUDIO_SOURCE=socket) needs no PortAudio. "
+            f"{install_advice('portaudio', repair=not absent)}"
         ) from None
 
 

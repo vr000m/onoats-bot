@@ -1491,51 +1491,61 @@ def test_secrets_env_write_goes_through_a_symlink(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def _device_name_cells():
-    for tty, flags, equal in itertools.product(
-        (False, True), ((), ("mic",), ("system",), ("mic", "system")), (False, True)
-    ):
-        yield pytest.param(
-            tty,
-            flags,
-            equal,
-            id=f"{'tty' if tty else 'pipe'}-{'+'.join(flags) or 'saved'}-{equal}",
-        )
+_NAMES = (None, "A", "B")
 
 
-@pytest.mark.parametrize(("tty", "flags", "equal"), _device_name_cells())
-def test_without_pyaudio_only_a_flag_can_name_the_same_device_twice(
-    tmp_path, monkeypatch, capsys, tty, flags, equal
+@pytest.mark.parametrize("tty", [False, True])
+@pytest.mark.parametrize("mic_flag", _NAMES)
+@pytest.mark.parametrize("system_flag", _NAMES)
+def test_without_pyaudio_init_writes_a_flags_name_or_keeps_the_files(
+    tmp_path, monkeypatch, capsys, tty, mic_flag, system_flag
 ):
-    """An error blames the flags, so one must have been given. Any flag makes init
-    scripted, at a terminal too."""
+    """Where each name comes from (flag, environment, file) x equal or not. The
+    environment gives none: it goes before the file at every Start anyway. An error
+    blames the flags, so one must have been given."""
     monkeypatch.setattr(
         "onoats.config.audio_devices.portaudio_available", lambda: False
     )
-    _force_tty(monkeypatch, tty)
+    _force_tty(monkeypatch, tty)  # any flag makes init scripted, at a terminal too
     monkeypatch.setattr("builtins.input", lambda _prompt="": "")
-    names = {"mic": "Same", "system": "Same" if equal else "Other"}
-    # The name that a flag gives is not the saved one.
-    saved = {arm: "Old " + arm if arm in flags else names[arm] for arm in names}
     config = tmp_path / "config" / "onoats" / "config.toml"
     config.parent.mkdir(parents=True)
-    old = f'[devices]\nmic = "{saved["mic"]}"\nsystem = "{saved["system"]}"\n'
-    config.write_text(old)
+    flags = {"mic": mic_flag, "system": system_flag}
+    argv = [p for arm, name in flags.items() if name for p in (f"--{arm}", name)]
 
-    argv = [part for arm in flags for part in (f"--{arm}", names[arm])]
-    rc = init_mod.main([*argv, "--no-preflight"])
-    said = capsys.readouterr()
+    for mic_env, system_env, mic_file, system_file in itertools.product(
+        _NAMES, repeat=4
+    ):
+        cell = (mic_env, system_env, mic_file, system_file)
+        for variable, name in (
+            ("MIC_INPUT_DEVICE", mic_env),
+            ("SYSTEM_INPUT_DEVICE", system_env),
+        ):
+            if name:
+                monkeypatch.setenv(variable, name)
+            else:
+                monkeypatch.delenv(variable, raising=False)
+        old = "[devices]\n" + "".join(
+            f'{arm} = "{name}"\n'
+            for arm, name in (("mic", mic_file), ("system", system_file))
+            if name
+        )
+        config.write_text(old)
+        rc = init_mod.main([*argv, "--no-preflight"])
+        said = capsys.readouterr()
 
-    if equal and flags:
-        assert rc == 1 and config.read_text() == old
-        assert "--mic and --system are the same device" in said.err
-        return
-    assert rc == 0, said.err
-    assert "--mic" not in said.out + said.err
-    assert ("Them is left unset" in said.out) is equal
-    devices = _load_toml(config)["devices"]
-    assert devices.get("mic") == "Same"
-    assert (devices.get("system") or None) == (None if equal else "Other")
+        mic, system = mic_flag or mic_file, system_flag or system_file
+        equal = mic is not None and mic == system
+        if equal and argv:
+            assert rc == 1 and config.read_text() == old, cell
+            assert "--mic and --system are the same device" in said.err, cell
+            continue
+        assert rc == 0, (cell, said.err)
+        assert "--mic" not in said.out + said.err, cell
+        assert ("Them is left unset" in said.out) is equal, cell
+        devices = _load_toml(config).get("devices", {})
+        assert (devices.get("mic") or None) == mic, cell
+        assert (devices.get("system") or None) == (None if equal else system), cell
 
 
 @pytest.mark.parametrize("flags", [(), ("--mic", "Same", "--system", "Same")])

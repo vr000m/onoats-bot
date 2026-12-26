@@ -2072,12 +2072,12 @@ def _whisper_packages_missing() -> str | None:
         return None
     if not absent:
         return (
-            f"Whisper is installed but cannot be loaded ({kind}). Install onoats "
-            f"again with {install_advice()}"
+            f"Whisper is installed but cannot be loaded ({kind}). "
+            f"{install_advice(repair=True)}"
         )
     packages = " and ".join(absent)
     advice = install_advice("macos") if "mlx-whisper" in absent else install_advice()
-    return f"Whisper needs {packages}, which is not installed. Install it with {advice}"
+    return f"Whisper needs {packages}, which is not installed. {advice}"
 
 
 async def _whisper_model_missing(
@@ -2260,9 +2260,8 @@ async def _create_stt_service(
             )
         except ImportError as exc:
             raise RuntimeError(
-                "STT_SERVICE=websocket requires the 'websockets' package, "
-                "a root dependency installed by `uv sync`. Re-run `uv sync`, "
-                "with every extra you already use, to repair the environment. "
+                "STT_SERVICE=websocket requires the 'websockets' package, which "
+                f"every install of onoats has. {install_advice(repair=True)} "
                 f"Original error: {exc}"
             ) from exc
 
@@ -2865,10 +2864,6 @@ def _refuse_if_live_recorder(pid_path: Path) -> None:
 # Aliases of the single owner (``onoats.stt.diarization_model``), shared with
 # the worker's loader so the preflight probes exactly what the loader needs.
 DIARIZATION_REPO_ID = _diarization_model.REPO_ID
-_DIARIZATION_INSTALL_HINT = (
-    f"{install_advice('macos', 'diarization')} An install made with make can also use "
-    "`make -C native install-cli EXTRAS=macos,diarization`."
-)
 _DIARIZATION_DOWNLOAD_HINT = _diarization_model.DOWNLOAD_HINT
 
 
@@ -2940,7 +2935,7 @@ async def _preflight_diarization(cfg) -> None:
         except Exception as exc:  # a missing package, or one that is broken
             _fail(
                 f"STT_SERVICE={service} cannot be loaded ({type(exc).__name__}). "
-                f"Install onoats again with {install_advice()}"
+                f"{install_advice(repair=True)}"
             )
     if not segmented_stt_orders_spans(service_class):
         _fail(
@@ -2978,7 +2973,7 @@ async def _preflight_diarization(cfg) -> None:
     if not _diarization_extra_installed():
         _fail(
             "diarization is enabled but the 'mlx_audio' package is not "
-            f"installed. Install the extra with {_DIARIZATION_INSTALL_HINT}"
+            f"installed. {install_advice('macos', 'diarization')}"
         )
     if not _diarization_weights_cached(DIARIZATION_REPO_ID):
         _fail(

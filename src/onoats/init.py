@@ -40,6 +40,7 @@ import tomllib
 from collections.abc import Iterable
 from pathlib import Path
 
+from onoats._install_advice import install_advice
 from onoats.config import (
     _DEFAULTS,
     _read_secrets,
@@ -90,12 +91,6 @@ def _confirm(text: str, default: bool = True) -> bool:
         return default
     return raw.lower().startswith("y")
 
-
-_NO_PORTAUDIO_NOTE = (
-    "  note: PyAudio is not available, so the device step is skipped and device names "
-    "are not checked; install onoats[portaudio] to pick a device. The native "
-    "capturer needs none."
-)
 
 # ---------------------------------------------------------------------------
 # Device enumeration (reuses onoats.config.audio_devices)
@@ -821,10 +816,18 @@ def main(argv: list[str] | None = None) -> int:
     if not has_portaudio and (interactive or default_mic or default_system):
         # One line, then on: devices matter only to the PortAudio path, and a
         # missing extra must not stop the config from being written.
-        print(_NO_PORTAUDIO_NOTE)
+        print(
+            "  note: PyAudio is not available, so the device step is skipped and device "
+            "names are not checked. The native capturer needs no PyAudio; to pick a "
+            f"device, install it. {install_advice('portaudio', repair=True)}"
+        )
     if not has_portaudio:
-        # Saved or given names stay as they are, unchecked.
-        mic, system = default_mic, default_system
+        # The names to write, unchecked: a flag's, else the file's. Never one that
+        # only MIC_INPUT_DEVICE or SYSTEM_INPUT_DEVICE gives: it goes before the file
+        # at every Start anyway, and written here it would replace the saved name.
+        saved = existing.raw.get("devices", {})
+        mic = args.mic or saved.get("mic")
+        system = args.system or saved.get("system")
         if mic and system and mic == system:
             if args.mic or args.system:
                 print(

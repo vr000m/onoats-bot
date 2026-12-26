@@ -83,7 +83,7 @@ macos = [
 # `uv tool install 'onoats[macos,diarization]'` (tool install) or
 # `make -C native install-cli EXTRAS=macos,diarization` (installed with make). None
 # of them merges extras, so repeat any you already have. Keep in sync with
-# `runtime._DIARIZATION_INSTALL_HINT`.
+# `_install_advice.install_advice`.
 diarization = [
     "mlx-audio>=0.5.8,<0.6",
     "mlx>=0.32.1",  # same reason as in `macos`

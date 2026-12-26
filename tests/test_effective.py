@@ -107,7 +107,7 @@ def test_resolve_effective_restores_environ_when_a_read_raises(
     def boom(path):
         raise RuntimeError("path read failed")
 
-    monkeypatch.setattr(effective, "_read_bounded_text", boom)
+    monkeypatch.setattr(effective, "read_bounded_text", boom)
     with pytest.raises(RuntimeError, match="path read failed"):
         _resolve(clean_env, absent_legacy)
     assert os.environ is original

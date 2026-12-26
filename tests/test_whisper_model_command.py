@@ -13,8 +13,11 @@ import ast
 import importlib.util
 import json
 import os
+import signal
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -139,6 +142,7 @@ def test_mlx_is_never_available_off_apple_silicon(monkeypatch):
 # The command, in a subprocess with the hub stubbed
 # ---------------------------------------------------------------------------
 
+_ACTIONS = [["status", "--json"], ["status"], ["download"]]
 _HEAVY = ("pipecat", "onoats.runtime", "mlx", "mlx_whisper", "mlx_audio")
 
 # Argument 1 is a JSON spec; the result goes to a file so stdout stays the command's.
@@ -164,6 +168,8 @@ if spec["folder"] != "real":
         calls.append(["model_folder", model, mlx])
         if spec["folder"] == "raise":
             raise wd.WhisperModelError("the folder is not a model")
+        if spec["folder"] == "boom":
+            raise RuntimeError(spec["message"])
         return "/cache/model" if spec["folder"] == "cached" else None
 
     wd.model_folder = model_folder
@@ -248,6 +254,8 @@ def _run(
     download: str = "ok",
     message: str = "",
     env: dict[str, str] | None = None,
+    cwd: Path | None = None,
+    timeout: float = 120,
 ) -> Run:
     out = tmp_path / "side.json"
     spec = {
@@ -266,7 +274,8 @@ def _run(
         capture_output=True,
         text=True,
         env=env if env is not None else _env(tmp_path),
-        timeout=120,
+        cwd=cwd,
+        timeout=timeout,
     )
     assert out.exists(), f"the driver did not finish:\n{proc.stderr}"
     return Run(proc, json.loads(out.read_text()))
@@ -395,6 +404,147 @@ def test_a_failed_download_exits_non_zero_with_one_redacted_line(home, download)
         assert secret not in run.err + run.out
 
 
+@pytest.mark.parametrize("name", ["", "medium", "no-such-model"])
+@pytest.mark.parametrize("outcome", ["ok", "fail", "boom"])
+@pytest.mark.parametrize("action", _ACTIONS)
+def test_a_failure_is_one_line_and_an_answer_says_when_the_default_is_used(
+    home, action, outcome, name
+):
+    """Name x outcome x action. The name itself is never shown."""
+    download = action == ["download"]
+    # For status, WhisperModelError is an answer ("not cached") and not a failure.
+    failed = outcome == "boom" or (download and outcome == "fail")
+    run = _run(
+        home,
+        *action,
+        folder={"ok": "cached", "fail": "raise", "boom": "boom"}[outcome],
+        download=outcome,
+        message="no route",
+        env=_env(home, STT_MODEL=name),
+    )
+    unknown = name == "no-such-model"
+    note = "the configured Whisper model name is unknown; using large-v3-turbo"
+    assert run.rc == (1 if failed else 0), run.err
+    assert bool(run.out) is not failed
+    assert len(run.err.splitlines()) == (1 if failed or unknown else 0), run.err
+    assert (note in run.err) is unknown and "no-such-model" not in run.err
+    assert (f"{action[0]} failed (" in run.err) is failed
+
+
+# The recorder loads a folder with the model's name instead of the model, and only a
+# folder: ``whisper_download.model_folder``.
+@pytest.mark.parametrize("action", _ACTIONS)
+@pytest.mark.parametrize("there", ["nothing", "a file", "a folder", "a whole model"])
+@pytest.mark.parametrize(
+    ("name", "mlx"),
+    # Without MLX an unknown name is refused before: it is none of faster-whisper's.
+    [
+        ("", True),
+        ("medium", True),
+        ("no-such-model", True),
+        ("", False),
+        ("medium", False),
+    ],
+)
+def test_a_folder_with_the_models_name_is_no_hugging_face_model(
+    home, name, mlx, there, action
+):
+    model = (
+        whisper_model.resolve_mlx_repo(name)[0]
+        if mlx
+        else name or whisper_model.CPU_DEFAULT_MODEL
+    )
+    cwd = home / "work"
+    local = cwd / model
+    local.parent.mkdir(parents=True)
+    if there == "a file":
+        local.write_bytes(b"")
+    elif there != "nothing":
+        local.mkdir()
+    if there == "a whole model":
+        files = (
+            ("config.json", "weights.npz") if mlx else ("model.bin", "vocabulary.txt")
+        )
+        for file in (*files, "tokenizer.json"):
+            (local / file).write_bytes(b"{}")
+    run = _run(
+        home,
+        *action,
+        mlx=mlx,
+        folder="real",
+        cwd=cwd,
+        env=_env(home, STT_MODEL=name, HF_HOME=str(home / "hf")),
+    )
+    if there in ("nothing", "a file"):
+        assert run.rc == 0, run.err
+        if "--json" in action:
+            assert run.json()["cached"] is False
+        return
+    assert run.rc == 2 and run.out == "" and run.calls == []
+    assert len(run.err.splitlines()) == 1 and "folder" in run.err, run.err
+    assert model not in run.err
+
+
+# Reports its own pid and that of a helper, which must not outlive it either.
+_SLOW_CHILD = """
+import os, subprocess, time
+helper = subprocess.Popen(["sleep", "60"])
+with open("PIDS.tmp", "w") as file:
+    file.write(f"{os.getpid()} {helper.pid}")
+os.rename("PIDS.tmp", "PIDS")
+time.sleep(60)
+"""
+_SLOW_DOWNLOAD = """
+import sys
+from pathlib import Path
+import onoats.config
+from onoats import cli
+from onoats.stt import whisper_download, whisper_model
+
+onoats.config._DEV_ENV_PATH = Path("/nonexistent")
+whisper_model.mlx_installed = lambda: True
+whisper_download.model_folder = lambda model, *, mlx: None
+whisper_download._DOWNLOAD_MLX = sys.argv[1]
+sys.exit(cli.main(["model", "download"]))
+"""
+
+
+def _is_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def test_ctrl_c_stops_the_download_with_one_line(home):
+    pids = home / "pids"
+    child = _SLOW_CHILD.replace("PIDS", str(pids))
+    command = subprocess.Popen(
+        [sys.executable, "-c", _SLOW_DOWNLOAD, child],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=_env(home),
+    )
+    try:
+        deadline = time.monotonic() + 30
+        while not pids.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert pids.exists(), "the download did not start"
+        command.send_signal(signal.SIGINT)
+        out, err = command.communicate(timeout=30)
+    finally:
+        command.kill()
+    assert (command.returncode, out) == (130, "")
+    assert err == "onoats model: download stopped\n"
+    deadline = time.monotonic() + 5
+    left = [int(pid) for pid in pids.read_text().split()]
+    while any(map(_is_running, left)) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert not any(map(_is_running, left)), "the download or its helper still runs"
+
+
 # --- the CPU path: faster-whisper's repo, and never a configured value -----------
 
 _KEY = "DGKEY0123456789abcdef0123456789abcdef01"
@@ -500,43 +650,97 @@ def test_the_known_service_names_are_the_recorders():
 
 # --- a config.toml that cannot be used -------------------------------------------
 
-_BAD_CONFIGS = {
-    "stt is text": b'stt = "whisper"\n',
-    "stt is empty text": b'stt = ""\n',
-    "stt is a number": b"stt = 5\n",
-    "stt is a boolean": b"stt = false\n",
-    "stt is a list": b'stt = ["whisper"]\n',
-    "stt is a list of tables": b'[[stt]]\nservice = "whisper"\n',
-    "not TOML": b'[stt\nservice = "s3cret"\n',
-    "not UTF-8": b'[stt]\nservice = "\xff"\n',
-    "a folder": None,
-    "no permission": b"[stt]\n",
+_GOOD = b'[stt.whisper]\nmodel = "medium"\n'
+
+
+def _put(content: bytes):
+    return lambda path: path.write_bytes(content)
+
+
+def _no_permission(path: Path) -> None:
+    path.write_bytes(_GOOD)
+    path.chmod(0)
+    if os.access(path, os.R_OK):
+        pytest.skip("this user can read every file")
+
+
+def _link(target: str, content: bytes | None):
+    def make(path: Path) -> None:
+        if content is not None:
+            path.with_name(target).write_bytes(content)
+        path.symlink_to(path.with_name(target))
+
+    return make
+
+
+def _parent_is_a_file(path: Path) -> None:
+    path.parent.rmdir()
+    path.parent.write_bytes(b"")
+
+
+def _no_parent(path: Path) -> None:
+    path.parent.rmdir()
+
+
+# What is at config.toml, and the model it names; None: it cannot be used.
+_CONFIGS = {
+    "absent": (lambda path: None, "large-v3-turbo"),
+    "no config folder": (_no_parent, "large-v3-turbo"),
+    "a link to nothing": (_link("gone.toml", None), "large-v3-turbo"),
+    "empty": (_put(b""), "large-v3-turbo"),
+    "valid": (_put(_GOOD), "medium"),
+    "a link to a valid file": (_link("real.toml", _GOOD), "medium"),
+    "as large as is read": (_put(_GOOD + b"#" * ((1 << 20) - len(_GOOD))), "medium"),
+    "too large": (_put(_GOOD + b"#" * (1 << 20)), None),
+    "stt is text": (_put(b'stt = "whisper"\n'), None),
+    "stt is empty text": (_put(b'stt = ""\n'), None),
+    "stt is a number": (_put(b"stt = 5\n"), None),
+    "stt is a boolean": (_put(b"stt = false\n"), None),
+    "stt is a list": (_put(b'stt = ["whisper"]\n'), None),
+    "stt is a list of tables": (_put(b'[[stt]]\nservice = "whisper"\n'), None),
+    "not TOML": (_put(b'[stt\nservice = "s3cret"\n'), None),
+    "not UTF-8": (_put(b'[stt]\nservice = "\xff"\n'), None),
+    "a folder": (Path.mkdir, None),
+    "a FIFO": (os.mkfifo, None),
+    "no permission": (_no_permission, None),
+    "a file where its folder should be": (_parent_is_a_file, None),
 }
 
 
-@pytest.mark.parametrize("action", [["status", "--json"], ["status"], ["download"]])
-@pytest.mark.parametrize("bad", _BAD_CONFIGS)
-def test_a_config_that_cannot_be_used_is_one_line_and_no_answer(home, action, bad):
-    """Not the default model's answer, or its download: nobody chose that one."""
+@pytest.mark.parametrize("action", _ACTIONS)
+@pytest.mark.parametrize("what", _CONFIGS)
+def test_only_a_config_that_does_not_exist_means_the_defaults(home, action, what):
+    """Any other that cannot be used is one line and no answer: the default model's
+    answer, or its download, is for a model that nobody chose."""
+    make, model = _CONFIGS[what]
     path = home / "config" / "onoats" / "config.toml"
     path.parent.mkdir(parents=True)
-    if _BAD_CONFIGS[bad] is None:
-        path.mkdir()
-    else:
-        path.write_bytes(_BAD_CONFIGS[bad])
-    if bad == "no permission":
-        path.chmod(0)
-        if os.access(path, os.R_OK):
-            pytest.skip("this user can read every file")
+    make(path)
     # Without ONOATS_DATA_DIR every other command reads the config for it first.
     env = _env(home)
     del env["ONOATS_DATA_DIR"]
-    run = _run(home, *action, env=env)
+    run = _run(home, *action, env=env, timeout=30)
+    if model is None:
+        _refused_config(home, run)
+        return
+    assert run.rc == 0 and run.err == ""
+    call = "ensure" if action == ["download"] else "model_folder"
+    assert run.calls == [[call, whisper_model.MLX_REPO_IDS[model], True]]
+
+
+def _refused_config(home: Path, run: Run) -> None:
     assert run.rc == 1
     assert run.out == ""
     assert len(run.err.splitlines()) == 1 and "config.toml" in run.err, run.err
     assert "s3cret" not in run.err and str(home) not in run.err
     assert run.calls == []
+
+
+@pytest.mark.parametrize("action", _ACTIONS)
+@pytest.mark.parametrize("folder", ["/dev/null", "~no-such-user-s3cret"])
+def test_a_config_home_that_cannot_be_used_is_refused_too(home, action, folder):
+    run = _run(home, *action, env=_env(home, XDG_CONFIG_HOME=folder))
+    _refused_config(home, run)
 
 
 @pytest.mark.parametrize(
@@ -716,11 +920,46 @@ def test_the_service_and_the_config_folder_can_come_from_the_dev_env(home):
     assert _run(home, "status", "--json", env=env).json()["repo_id"] == medium
 
 
-def test_a_dev_env_that_cannot_be_read_is_one_line(home):
-    (home / "dev.env").write_bytes(b"STT_MODEL=\xff\n")
-    run = _run(home, "download")
-    assert run.rc == 1 and run.out == "" and run.calls == []
-    assert run.err == "onoats model: src/.env cannot be read (UnicodeDecodeError)\n"
+_DEV = b"STT_MODEL=medium\n"
+
+# What is at src/.env, and the model it names; None: it cannot be used. The recorder
+# reads it with the same function, so what that ignores is ignored here too.
+_DEV_ENVS = {
+    "absent": (lambda path: None, "large-v3-turbo"),
+    "a folder": (Path.mkdir, "large-v3-turbo"),
+    "a link to nothing": (_link("gone.env", None), "large-v3-turbo"),
+    "empty": (_put(b""), "large-v3-turbo"),
+    "valid": (_put(_DEV), "medium"),
+    "a link to a valid file": (_link("real.env", _DEV), "medium"),
+    "not UTF-8": (_put(b"STT_MODEL=\xff\n"), None),
+    "no permission": (_no_permission, None),
+}
+
+
+@pytest.mark.parametrize("action", _ACTIONS)
+@pytest.mark.parametrize("what", _DEV_ENVS)
+def test_a_dev_env_is_used_ignored_or_refused_in_one_line(home, action, what):
+    make, model = _DEV_ENVS[what]
+    make(home / "dev.env")
+    run = _run(home, *action)
+    if model is None:
+        assert run.rc == 1 and run.out == "" and run.calls == []
+        assert run.err.startswith("onoats model: src/.env cannot be read (")
+        assert len(run.err.splitlines()) == 1
+        return
+    assert run.rc == 0 and run.err == ""
+    assert run.calls[0][1] == whisper_model.MLX_REPO_IDS[model]
+
+
+def test_a_dev_env_that_a_program_serves_through_a_fifo_is_read(home):
+    """Password managers do that, and python-dotenv supports it. So it is not refused
+    as a FIFO at config.toml is: the recorder reads it too."""
+    fifo = home / "dev.env"
+    os.mkfifo(fifo)
+    writer = threading.Thread(target=fifo.write_bytes, args=(_DEV,), daemon=True)
+    writer.start()
+    run = _run(home, "status", "--json", timeout=30)
+    assert run.json()["repo_id"] == whisper_model.MLX_REPO_IDS["medium"], run.err
 
 
 # --- the real cache probe, on a temp HF_HOME -----------------------------------

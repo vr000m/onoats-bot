@@ -1880,6 +1880,7 @@ def _model_config():
     import tomllib
 
     from onoats.config import OnoatsConfig, config_toml_path, load_dev_env
+    from onoats.effective import read_bounded_text
 
     # The type of an error only: its text can quote the file.
     try:
@@ -1887,12 +1888,12 @@ def _model_config():
     except (OSError, ValueError) as exc:
         raise ValueError(f"src/.env cannot be read ({type(exc).__name__})") from None
     try:
-        with config_toml_path().open("rb") as file:
-            raw = tomllib.load(file)
-    except (FileNotFoundError, NotADirectoryError):
-        raw = {}
-    except Exception as exc:  # noqa: BLE001 - bad TOML, no permission, an unknown ~user
+        text, reason = read_bounded_text(str(config_toml_path()))
+        raw = tomllib.loads(text or "")
+    except Exception as exc:  # noqa: BLE001 - bad TOML, an unknown ~user
         raise ValueError(f"config.toml cannot be read ({type(exc).__name__})") from None
+    if reason is not None:
+        raise ValueError(f"config.toml is {reason}")
     if not isinstance(raw.get("stt", {}), dict):
         raise ValueError("stt in config.toml is not a [stt] table")
     return OnoatsConfig(raw=raw)
@@ -1936,22 +1937,22 @@ def _cmd_model(rest: list[str]) -> int:
         # download that nothing loads.
         print(
             "onoats model: Whisper needs mlx-whisper on Apple Silicon, and it is not "
-            "installed, so there is no model to check or download. Install it with "
-            f"{install_advice('macos')}",
+            f"installed, so there is no model to check or download. {install_advice('macos')}",
             file=sys.stderr,
         )
         return 1
 
     name = cfg.stt_model
+    # Printed with the answer, or as part of a failure's one line.
+    note = ""
     if mlx:
         model, known = whisper_model.resolve_mlx_repo(name)
         repo_id = model
         if not known:
             # Not the name: it can be a secret pasted into the wrong setting.
-            print(
-                "onoats model: the configured Whisper model name is unknown; using "
-                f"{whisper_model.DEFAULT_MODEL}.",
-                file=sys.stderr,
+            note = (
+                "the configured Whisper model name is unknown; using "
+                f"{whisper_model.DEFAULT_MODEL}"
             )
     else:
         repo_id = whisper_model.resolve_cpu_repo(name)
@@ -1966,16 +1967,25 @@ def _cmd_model(rest: list[str]) -> int:
             )
             return 2
         model = name or whisper_model.CPU_DEFAULT_MODEL
+    if os.path.isdir(model):
+        # The recorder loads that folder, so nothing here is about ``repo_id``.
+        print(
+            "onoats model: a folder in the working directory has the name of the "
+            "Whisper model, and the recorder loads that folder, so the model can be "
+            "neither checked nor downloaded here.",
+            file=sys.stderr,
+        )
+        return 2
 
     if args.action == "download":
-        return _model_download(whisper_download, model, mlx)
+        return _model_download(whisper_download, model, mlx, note)
 
     try:
         cached = whisper_download.model_folder(model, mlx=mlx) is not None
     except whisper_download.WhisperModelError:
         cached = False
     except Exception as exc:  # noqa: BLE001 - one redacted line, whatever it was
-        print(f"onoats model: status failed ({one_line_error(exc)})", file=sys.stderr)
+        _model_failed("status", one_line_error(exc), note)
         return 1
     if args.json:
         import json
@@ -1993,10 +2003,17 @@ def _cmd_model(rest: list[str]) -> int:
         )
     else:
         print("cached" if cached else "not cached")
+    if note:
+        print(f"onoats model: {note}.", file=sys.stderr)
     return 0
 
 
-def _model_download(whisper_download, model: str, mlx: bool) -> int:
+def _model_failed(what: str, why: str, note: str) -> None:
+    line = f"onoats model: {what} failed ({why})"
+    print(f"{line}; {note}" if note else line, file=sys.stderr)
+
+
+def _model_download(whisper_download, model: str, mlx: bool, note: str) -> int:
     import asyncio
 
     from onoats._redact import one_line_error
@@ -2009,10 +2026,15 @@ def _model_download(whisper_download, model: str, mlx: bool) -> int:
                 model, mlx=mlx, on_download=lambda: None
             )
         )
+    except KeyboardInterrupt:
+        print("onoats model: download stopped", file=sys.stderr)
+        return 130
     except Exception as exc:  # noqa: BLE001 - every failure is one redacted line
-        print(f"onoats model: download failed ({one_line_error(exc)})", file=sys.stderr)
+        _model_failed("download", one_line_error(exc), note)
         return 1
     print("cached")
+    if note:
+        print(f"onoats model: {note}.", file=sys.stderr)
     return 0
 
 
