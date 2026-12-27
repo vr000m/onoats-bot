@@ -1994,7 +1994,7 @@ def _run_model(args: argparse.Namespace) -> int:
         return 2
 
     if args.action == "download":
-        return _model_download(whisper_download, model, mlx, note)
+        return _model_download(whisper_download, model, repo_id, mlx, note)
 
     try:
         with quiet_hub():
@@ -2030,15 +2030,18 @@ def _model_failed(what: str, why: str, note: str) -> None:
     print(f"{line}; {note}" if note else line, file=sys.stderr)
 
 
-def _model_download(whisper_download, model: str, mlx: bool, note: str) -> int:
+def _model_download(
+    whisper_download, model: str, repo_id: str, mlx: bool, note: str
+) -> int:
     import asyncio
 
-    from onoats.stt.hf_hub import failure_text, quiet_hub
+    from onoats.stt.hf_hub import failure_text, quiet_hub, remove_old_partials
 
     # No progress line: a failed download writes one line, the error, and nothing
     # else (a progress line is not a failure's one line).
     try:
         with quiet_hub():
+            remove_old_partials(repo_id)
             asyncio.run(
                 whisper_download.ensure_whisper_model(
                     model, mlx=mlx, on_download=lambda: None

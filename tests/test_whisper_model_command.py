@@ -24,6 +24,7 @@ from types import SimpleNamespace
 import pytest
 
 from onoats.stt import whisper_model
+from _partial_files import PartialFiles
 
 TURBO = whisper_model.MLX_REPO_IDS["large-v3-turbo"]
 
@@ -401,6 +402,20 @@ def test_download_of_the_default_names_the_default_repo(home):
     run = _run(home, "download")
     assert run.rc == 0, run.err
     assert run.calls == [["ensure", TURBO, True]]
+
+
+@pytest.mark.parametrize("mlx", [True, False])
+@pytest.mark.parametrize("outcome", ["ok", "fail"])
+def test_download_first_deletes_what_killed_downloads_left(home, mlx, outcome):
+    repo = TURBO if mlx else whisper_model.CPU_REPO_IDS["base"]
+    partials = PartialFiles(home / "hf" / "hub", repo)
+    env = _env(home, HF_HOME=str(home / "hf"))
+    # Only the download deletes anything.
+    _run(home, "status", "--json", mlx=mlx, env=env)
+    partials.check(deleted=False)
+    run = _run(home, "download", mlx=mlx, download=outcome, env=env)
+    assert run.rc == (0 if outcome == "ok" else 1), run.err
+    partials.check()
 
 
 _SECRETS = ("s3cret", "abc123", "hf_SECRETTOKEN")

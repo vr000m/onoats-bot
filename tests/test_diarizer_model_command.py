@@ -18,8 +18,17 @@ import pytest
 
 from onoats import cli, diarizer_cmd
 from onoats.stt import diarization_model as dm
+from _partial_files import PartialFiles
 
 ALL = {name: f"/cache/snap/{name}" for name in dm.WEIGHT_FILES}
+
+
+@pytest.fixture(autouse=True)
+def hub(monkeypatch, tmp_path):
+    """Never the user's own cache: ``download`` deletes old partial files in it."""
+    folder = tmp_path / "hub"
+    monkeypatch.setattr("huggingface_hub.constants.HF_HUB_CACHE", str(folder))
+    return folder
 
 
 def _cache(monkeypatch, cached: dict[str, str]) -> None:
@@ -105,6 +114,40 @@ def test_download_downloads_the_repo_and_reports_cached(monkeypatch, capsys):
     assert diarizer_cmd.main(["download"]) == 0
     assert asked == [dm.REPO_ID]
     assert capsys.readouterr().out.strip() == "cached"
+
+
+def test_download_first_deletes_what_killed_downloads_left(hub, monkeypatch):
+    partials = PartialFiles(hub, dm.REPO_ID)
+    state: dict[str, str] = {}
+    monkeypatch.setattr(
+        "huggingface_hub.try_to_load_from_cache",
+        lambda repo_id, filename: state.get(filename),
+    )
+
+    def fake_download(repo_id, *a, **k):
+        partials.check()
+        state.update(ALL)
+
+    monkeypatch.setattr("huggingface_hub.snapshot_download", fake_download)
+    assert diarizer_cmd.main(["download"]) == 0
+    partials.check()
+
+
+def test_a_partial_file_that_cannot_be_deleted_does_not_stop_the_download(
+    hub, monkeypatch, capsys
+):
+    PartialFiles(hub, dm.REPO_ID)
+    _cache(monkeypatch, ALL)
+
+    def refused(path):
+        raise PermissionError(13, "not permitted", path)
+
+    asked: list[str] = []
+    monkeypatch.setattr("huggingface_hub.snapshot_download", asked.append)
+    monkeypatch.setattr("onoats.stt.hf_hub.os.unlink", refused)
+    assert diarizer_cmd.main(["download"]) == 0
+    assert asked == [dm.REPO_ID]
+    assert capsys.readouterr() == ("cached\n", "")
 
 
 def test_a_failed_download_is_one_redacted_line_and_not_cached(monkeypatch, capsys):

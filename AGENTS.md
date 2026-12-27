@@ -1764,7 +1764,11 @@ list is a pointer, not the contract itself.
   (`diarization_model`, `whisper_download`, `runtime._whisper_packages_missing`), because
   its own output must not be hidden. Never import `huggingface_hub` in the recorder
   without it, nor a package that needs it after `load_hub()` failed: the second import
-  prints the setting. Its `onoats` imports are the leaves
+  prints the setting. `remove_old_partials()`
+  deletes what a killed download of one model left (`*.incomplete`, unchanged for an
+  hour), before `onoats model download` and `onoats diarizer download` only. A test that
+  runs either in-process must point `huggingface_hub.constants.HF_HUB_CACHE` at a
+  temporary folder. Its `onoats` imports are the leaves
   `_event_loop` and `_redact`. Pinned by `tests/test_hf_hub_output.py`.
 - `src/onoats/stt/whisper_download.py` — `model_folder()`: where the complete Whisper
   model is on this computer. `ensure_whisper_model()`: its download in a child process with a deny-by-default

@@ -14,14 +14,20 @@ from __future__ import annotations
 
 import contextlib
 import io
+import os
+import stat
 import sys
 import threading
+import time
 from collections.abc import Iterable, Iterator
 from types import ModuleType
 
 from onoats._event_loop import own_calls
 from onoats._redact import one_line_error
 
+
+# A partial file that did not change for this long belongs to no download that runs.
+_PARTIAL_AGE_SEC = 3600.0
 
 # The module that load_hub() imported, not a flag: another one can take its place.
 _loaded: ModuleType | None = None
@@ -98,6 +104,36 @@ def quiet_hub() -> Iterator[None]:
                     target=_release_after, args=(left, held.pop_all()), daemon=True
                 ).start()
             raise
+
+
+def remove_old_partials(repo_id: str) -> None:
+    """Delete what killed downloads of the model ``repo_id`` left in the cache.
+
+    huggingface_hub writes each file to a new ``<etag>.<random>.incomplete`` and never
+    reads an old one, so a killed download leaves up to the whole model behind. Only in
+    this model's folder, and only regular files that did not change for an hour, because
+    another program can be downloading the same model. A file that cannot be deleted
+    stays: it must not stop the download.
+    """
+    load_hub()
+    newest = time.time() - _PARTIAL_AGE_SEC
+    try:
+        from huggingface_hub import constants
+        from huggingface_hub.file_download import repo_folder_name
+
+        folder = repo_folder_name(repo_id=repo_id, repo_type="model")
+        blobs = os.path.join(constants.HF_HUB_CACHE, folder, "blobs")
+        names = os.listdir(blobs)
+    except Exception:  # noqa: BLE001 - no folder yet, or another huggingface_hub
+        return
+    for name in names:
+        if not name.endswith(".incomplete"):
+            continue
+        path = os.path.join(blobs, name)
+        with contextlib.suppress(OSError):
+            found = os.lstat(path)
+            if stat.S_ISREG(found.st_mode) and found.st_mtime <= newest:
+                os.unlink(path)
 
 
 def _release_after(
