@@ -575,7 +575,7 @@ def _run_socket_supervisor(rest: list[str], *, config=None) -> int:
     from loguru import logger
 
     from onoats._event_loop import run_bounded_event_loop
-    from onoats.config import ConfigTableError
+    from onoats.config import ConfigError
     from onoats.runtime import (
         RecorderAlreadyRunningError,
         SttPreflightError,
@@ -589,7 +589,7 @@ def _run_socket_supervisor(rest: list[str], *, config=None) -> int:
         except (
             SttPreflightError,
             RecorderAlreadyRunningError,
-            ConfigTableError,
+            ConfigError,
         ) as exc:
             # Mirror dual.main: actionable hint, not a traceback.
             print(_mask_log_text(f"\n{exc}\n"), file=sys.stderr)

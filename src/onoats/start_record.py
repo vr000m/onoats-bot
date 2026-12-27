@@ -42,7 +42,7 @@ from pathlib import Path
 from loguru import logger
 
 from onoats import runtime, status
-from onoats.config import ConfigTableError
+from onoats.config import ConfigError
 from onoats.config.audio_devices import PortAudioMissingError
 
 _STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM)
@@ -163,7 +163,7 @@ class StartRecord:
                 self.settle(1, error=str(exc))
         elif isinstance(exc, runtime.SttStartCheckError):
             self.settle(1, exit_reason="stt-check-failed", error=str(exc))
-        elif isinstance(exc, (runtime.SttPreflightError, ConfigTableError)):
+        elif isinstance(exc, (runtime.SttPreflightError, ConfigError)):
             self.settle(1, error=str(exc))
         elif isinstance(exc, PortAudioMissingError):
             # Fixed text: the import error's own text is a library's.

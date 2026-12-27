@@ -286,6 +286,8 @@ def _source_of(env_name: str, file_value: Any) -> str:
 STT_MODEL_SERVICES = ("deepgram", "whisper")
 #: Every value of `[stt].service` the recorder accepts.
 KNOWN_STT_SERVICES = ("whisper", "websocket", "deepgram")
+#: Every value of `[audio].source` the recorder accepts.
+KNOWN_AUDIO_SOURCES = ("portaudio", "socket")
 
 #: Sent explicitly so a pipecat update cannot change the model.
 DEEPGRAM_DEFAULT_MODEL = "nova-3-general"
@@ -361,7 +363,29 @@ def _diarization_sec(
 TABLE_SECTIONS = ("storage", "audio", "stt", "speakers", "categories")
 
 
-class ConfigTableError(ValueError):
+class ConfigError(ValueError):
+    """A setting that the recorder refuses, as one line for the user.
+
+    The text never holds the value: a secret can be pasted into the wrong setting.
+    """
+
+
+def require_known(setting: str, value: str, known: tuple[str, ...]) -> None:
+    """Raise :class:`ConfigError` if ``value`` is not one of ``known``."""
+    if value not in known:
+        names = ", ".join(f'"{name}"' for name in known[:-1])
+        raise ConfigError(f'{setting} must be {names} or "{known[-1]}"')
+
+
+def require_known_stt_service(value: str) -> None:
+    require_known("STT_SERVICE or [stt].service", value, KNOWN_STT_SERVICES)
+
+
+def require_known_audio_source(value: str) -> None:
+    require_known("AUDIO_SOURCE or [audio].source", value, KNOWN_AUDIO_SOURCES)
+
+
+class ConfigTableError(ConfigError):
     """A section of config.toml is not a table. The text is fixed but for its name."""
 
 

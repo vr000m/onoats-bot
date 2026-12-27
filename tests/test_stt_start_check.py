@@ -1401,6 +1401,82 @@ def test_a_section_that_is_not_a_table_refuses_the_start_in_one_line(
     assert not record.running and record.last_error == text
 
 
+_SERVICES = 'STT_SERVICE or [stt].service must be "whisper", "websocket" or "deepgram"'
+_SOURCES = 'AUDIO_SOURCE or [audio].source must be "portaudio" or "socket"'
+
+
+@pytest.mark.parametrize("where", ["env", "file"])
+@pytest.mark.parametrize("diarization", ["0", "1"])
+@pytest.mark.parametrize(
+    ("entry", "source", "service", "text"),
+    [
+        ("bot", "socket", "hf_SECRET", _SERVICES),
+        ("bot", "portaudio", "hf_SECRET", _SERVICES),
+        ("single", "portaudio", "hf_SECRET", _SERVICES),
+        # `bot-single` reads no audio source: it always records with PortAudio.
+        ("bot", "hf_SECRET", "whisper", _SOURCES),
+        ("dual", "hf_SECRET", "whisper", _SOURCES),
+        ("bot", "hf_SECRET", "hf_SECRET", _SERVICES),
+    ],
+)
+def test_an_unknown_service_or_source_refuses_the_start_without_its_value(
+    monkeypatch, tmp_path, capsys, entry, source, service, text, diarization, where
+):
+    """It can be a pasted key. Nothing that can download or capture runs first."""
+    from loguru import logger
+
+    from onoats import __main__ as single
+    from onoats import dual
+
+    async def too_late(*_args, **_kwargs):
+        pytest.fail("the Start went on")
+
+    data_dir = tmp_path / "data"
+    config = tmp_path / "config" / "onoats" / "config.toml"
+    config.parent.mkdir(parents=True)
+    monkeypatch.setenv("ONOATS_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("ONOATS_CAPTURER_BIN", "/usr/bin/true")
+    monkeypatch.setenv("ONOATS_DIARIZATION", diarization)
+    for name, value in (("AUDIO_SOURCE", source), ("STT_SERVICE", service)):
+        if where == "env":
+            monkeypatch.setenv(name, value)
+        else:
+            monkeypatch.delenv(name, raising=False)
+    if where == "file":
+        config.write_text(
+            f'[audio]\nsource = "{source}"\n[stt]\nservice = "{service}"\n'
+        )
+    monkeypatch.setattr("onoats.config.audio_devices.require_portaudio", lambda: None)
+    monkeypatch.setattr(runtime, "check_stt_at_start", too_late)
+    monkeypatch.setattr(runtime, "_preflight_diarization", too_late)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", too_late)
+    monkeypatch.setattr(dual, "_record_dual", too_late)
+    monkeypatch.setattr(single, "_record_single", too_late)
+    run = {
+        "bot": lambda: cli.main(["bot"]),
+        "dual": lambda: dual.main([]),
+        "single": lambda: single.main([]),
+    }[entry]
+    logged = []
+    sink = logger.add(logged.append, level="TRACE")
+    try:
+        assert run() == 1
+    finally:
+        logger.remove(sink)
+    out, err = capsys.readouterr()
+    assert text in err.splitlines()
+    written = (data_dir / ".active" / status.STATUS_FILENAME).read_text()
+    shown = out + err + "".join(logged) + written
+    # The settings are read in lower case.
+    assert "secret" not in shown.lower() and "Traceback" not in shown
+    record = status.read_status(data_dir)
+    assert not record.running and record.last_error == text
+    # The service is checked first, when the source is not read yet.
+    known = "socket" if (entry, source) == ("bot", "socket") else "portaudio"
+    assert record.audio_source == ("" if text == _SOURCES else known)
+
+
 @pytest.mark.parametrize(
     ("section", "command"),
     [

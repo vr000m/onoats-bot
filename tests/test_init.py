@@ -1716,7 +1716,7 @@ def _source_the_recorder_opens(monkeypatch, tmp_path) -> str | None:
             asyncio.run(dual.run_onoats_dual(data_dir=tmp_path / "data"))
     if stopped.type is _Stop:
         return calls[-1]
-    assert "Unknown AUDIO_SOURCE" in str(stopped.value)
+    assert "AUDIO_SOURCE or [audio].source must be" in str(stopped.value)
     return None
 
 

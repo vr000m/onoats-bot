@@ -66,7 +66,7 @@ from onoats._vendor.pid import (  # noqa: F401
 from onoats._vendor.pid import (
     read_pid_file as _read_pid_file,
 )
-from onoats.config import KNOWN_STT_SERVICES
+from onoats.config import KNOWN_STT_SERVICES, require_known_stt_service
 from onoats.stt import diarization_model as _diarization_model
 from onoats.stt import endpoint as _endpoint
 from onoats.stt import whisper_model
@@ -231,6 +231,8 @@ class RecorderSessionConfig:
         # The app passes its data folder in ONOATS_DATA_DIR, so nothing else at its
         # Start reads [storage], and one that is no table would not be refused.
         config.table("storage")
+        # Before the banner and the status file, which name the service.
+        require_known_stt_service(config.stt_service)
         # Backend-specific validation belongs to the selected backend.  A stale
         # or malformed websocket-only setting must not abort a whisper or
         # Deepgram session that will never consume it.
@@ -2241,11 +2243,7 @@ async def _create_stt_service(
     vocabulary = _vocabulary_bias()
     # Enforce the canonical set, not just document it: a typo'd STT_SERVICE
     # used to silently fall through to the whisper branch — fail loud instead.
-    if service not in VALID_STT_SERVICES:
-        raise RuntimeError(
-            _mask_log_text(f"Unknown STT_SERVICE {service!r} — valid values: ")
-            + ", ".join(VALID_STT_SERVICES)
-        )
+    require_known_stt_service(service)
 
     # Per branch, as two writers can share one (the preflight's and the live one).
     retries: dict[str, asyncio.TimerHandle] = {}
@@ -2940,11 +2938,7 @@ async def _preflight_diarization(cfg) -> None:
             "ONOATS_DIARIZATION / [stt].diarization."
         )
     service = cfg.stt_service
-    if service not in VALID_STT_SERVICES:
-        _fail(
-            _mask_log_text(f"Unknown STT_SERVICE {service!r} — valid values: ")
-            + ", ".join(VALID_STT_SERVICES)
-        )
+    require_known_stt_service(service)
 
     def _class() -> type:
         return _stt_service_class(service, stamp_segment_samples=True)
