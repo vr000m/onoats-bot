@@ -1070,10 +1070,11 @@ def main(argv: list[str] | None = None) -> int:
             # the user is most likely to think self-healing is configured and
             # be wrong. Only a genuinely blank string stays quiet: that is
             # "absent", not "malformed".
+            # Never the value, here and in the notes below: a secret can be pasted there.
             print(
-                f"  note: ignoring malformed [stt].launchd_label "
-                f"{carried_label!r} — it is already inert at runtime and is "
-                "not carried into the regenerated config.toml."
+                "  note: ignoring malformed [stt].launchd_label — it is already "
+                "inert at runtime and is not carried into the regenerated "
+                "config.toml."
             )
     # `diarization`: parsed with the runtime reader's own helper
     # (`parse_diarization_value`, shared with `OnoatsConfig.diarization`, which
@@ -1087,9 +1088,9 @@ def main(argv: list[str] | None = None) -> int:
             parsed_diar = parse_diarization_value(carried_diar)
         except ValueError:
             print(
-                f"  note: ignoring unrecognised [stt].diarization "
-                f"{carried_diar!r} — it already resolves to off at runtime and "
-                "is not carried into the regenerated config.toml."
+                "  note: ignoring unrecognised [stt].diarization (expected "
+                "true/false) — it already resolves to off at runtime and is not "
+                "carried into the regenerated config.toml."
             )
         else:
             if parsed_diar is not None:
@@ -1102,8 +1103,8 @@ def main(argv: list[str] | None = None) -> int:
             parsed_sec = parse(carried_sec)
         except ValueError:
             print(
-                f"  note: ignoring invalid [stt].{key} "
-                f"{carried_sec!r} — it already falls back to the default at "
+                f"  note: ignoring invalid [stt].{key} (expected a positive "
+                "number of seconds) — it already falls back to the default at "
                 "runtime and is not carried into the regenerated config.toml."
             )
         else:
@@ -1132,9 +1133,9 @@ def main(argv: list[str] | None = None) -> int:
             stt["ws_port"] = port_val
         else:
             print(
-                f"  note: ignoring invalid [stt].ws_host/ws_port "
-                f"{carried_host!r}/{carried_port!r} — both must be set (host "
-                "string, port 1-65535); not carried into the regenerated config.toml."
+                "  note: ignoring invalid [stt].ws_host/ws_port — both must be set "
+                "(host string, port 1-65535); not carried into the regenerated "
+                "config.toml."
             )
     if stt.get("ws_socket") and stt.get("ws_host"):
         print(

@@ -167,7 +167,8 @@ download, and before the capturer. They raise `ConfigError`, the base of
 entrypoints print it and the status file stores it. The status file's `audio_source` is
 empty for an unknown source. What only reports the service (`onoats status --json`,
 `onoats init`) shows `config.shown_stt_service`: the name, or `unknown`. A warning in `config` or `runtime` that a setting is
-ignored names the setting and never shows text typed there; `audio_devices` still shows
+ignored, and a note of `onoats init` that a setting is not carried over, name the
+setting and never show text typed there; `audio_devices` still shows
 a device name it cannot find. `int()` quotes what it was given, so a port
 (`runtime._resolve_stt_ws_target`) or `INPUT_DEVICE` that is no number is a
 `ConfigError` too.

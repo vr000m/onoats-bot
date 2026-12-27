@@ -1060,7 +1060,39 @@ def test_rerun_drops_an_unrecognised_diarization_with_note(
     cfg = _load_toml(config_toml_path())
     assert "diarization" not in cfg["stt"]
     out = capsys.readouterr().out
-    assert "[stt].diarization" in out and "'maybe'" in out
+    assert "[stt].diarization" in out and "maybe" not in out
+
+
+@pytest.mark.parametrize(
+    ("line", "named"),
+    [
+        ('launchd_label = "hf_SECRET!"', "[stt].launchd_label"),
+        ('launchd_label = ["hf_SECRET"]', "[stt].launchd_label"),
+        ('diarization = "hf_SECRET"', "[stt].diarization"),
+        ('diarization_idle_remint_sec = "hf_SECRET"', "diarization_idle_remint_sec"),
+        (
+            'diarization_other_speaker_sec = "hf_SECRET"',
+            "diarization_other_speaker_sec",
+        ),
+        ('ws_host = "hf_SECRET"', "[stt].ws_host/ws_port"),
+        ('ws_host = "127.0.0.1"\nws_port = "hf_SECRET"', "[stt].ws_host/ws_port"),
+    ],
+)
+def test_rerun_names_a_dropped_setting_without_its_value(
+    _isolate_env, monkeypatch, capsys, line, named
+):
+    """It can be a pasted key, and the output is what people send with a question."""
+    from onoats.config import config_toml_path
+
+    path = config_toml_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f'[stt]\nservice = "whisper"\n{line}\n')
+    _force_tty(monkeypatch, value=False)
+    assert init_mod.main(["--no-preflight"]) == 0
+    out, err = capsys.readouterr()
+    assert any("note: ignoring" in n and named in n for n in out.splitlines()), out
+    assert "SECRET" not in out + err
+    assert "SECRET" not in path.read_text()
 
 
 def test_rerun_drops_a_blank_diarization_quietly(_isolate_env, monkeypatch, capsys):
