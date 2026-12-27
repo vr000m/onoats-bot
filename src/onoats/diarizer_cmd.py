@@ -5,8 +5,10 @@ file set and imports neither ``mlx`` nor ``onoats.runtime``; ``download`` fetche
 into the Hugging Face cache. A failure is one line with at most the type of the error
 (``stt/hf_hub.py``). A cancelled or failed download reads as not cached, so the app
 writes ``[stt].diarization = true`` only after ``status`` says cached.
-``status --json`` also says whether the ``diarization`` extra (``mlx_audio``) is
-installed, so the app does not download a model that this install cannot use.
+Both read a checkout's ``src/.env`` first, as the recorder does, because it can name
+another cache (``HF_HOME``). Ctrl+C is one line and exit 130. ``status --json`` also says
+whether the ``diarization`` extra (``mlx_audio``) is installed, so the app does not
+download a model that this install cannot use.
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ import argparse
 import json
 import sys
 
+from onoats.config import load_dev_env_for_command
 from onoats.stt import diarization_model
 from onoats.stt.hf_hub import failure_text, quiet_hub
 
@@ -80,4 +83,14 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str]) -> int:
     args = _parser().parse_args(argv)
-    return args.run(args)
+    try:
+        # Before huggingface_hub is imported: it reads HF_HOME and the rest only then.
+        load_dev_env_for_command()
+    except ValueError as exc:
+        print(f"diarizer: {exc}", file=sys.stderr)
+        return 1
+    try:
+        return args.run(args)
+    except KeyboardInterrupt:
+        print(f"diarizer: {args.action} stopped", file=sys.stderr)
+        return 130

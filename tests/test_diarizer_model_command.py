@@ -8,6 +8,7 @@ cancelled or failed download reads as not cached, because the app writes
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 
@@ -130,16 +131,16 @@ def test_a_download_that_leaves_the_model_partial_fails(monkeypatch, capsys):
     assert "not complete" in capsys.readouterr().err
 
 
-def test_a_cancelled_download_leaves_no_complete_file(monkeypatch):
-    """A KeyboardInterrupt (the app's Cancel) is not caught, and the cache stays a miss."""
+def test_a_cancelled_download_leaves_no_complete_file(monkeypatch, capsys):
+    """Ctrl+C is one line and exit 130, and the cache stays a miss."""
     _cache(monkeypatch, {})
 
     def interrupted(*a, **k):
         raise KeyboardInterrupt
 
     monkeypatch.setattr("huggingface_hub.snapshot_download", interrupted)
-    with pytest.raises(KeyboardInterrupt):
-        diarizer_cmd.main(["download"])
+    assert diarizer_cmd.main(["download"]) == 130
+    assert capsys.readouterr() == ("", "diarizer: download stopped\n")
     assert dm.weights_cached() is False
 
 
@@ -176,3 +177,36 @@ def test_the_status_path_imports_no_mlx_pipecat_or_runtime():
         [sys.executable, "-c", code], capture_output=True, text=True
     )
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("action", [["status"], ["status", "--json"], ["download"]])
+def test_a_checkouts_env_file_is_read_before_the_cache(
+    monkeypatch, tmp_path, capsys, action
+):
+    """It can name another cache, and the recorder reads it."""
+    env = tmp_path / ".env"
+    env.write_text("ONOATS_TEST_CACHE=/elsewhere\nnot a line\n")
+    monkeypatch.setattr("onoats.config._DEV_ENV_PATH", env)
+    monkeypatch.setenv("ONOATS_TEST_CACHE", "x")  # so that teardown removes it
+    monkeypatch.delenv("ONOATS_TEST_CACHE")
+    seen = []
+
+    def cached(*_a):
+        seen.append(os.environ.get("ONOATS_TEST_CACHE"))
+        return True
+
+    monkeypatch.setattr(dm, "weights_cached", cached)
+    monkeypatch.setattr(dm, "download", cached)
+    assert diarizer_cmd.main(action) == 0
+    assert set(seen) == {"/elsewhere"}
+    assert capsys.readouterr().err == ""
+
+
+def test_an_env_file_that_cannot_be_read_is_one_line(monkeypatch, tmp_path, capsys):
+    env = tmp_path / ".env"
+    env.write_bytes(b"HF_TOKEN=\xff\xfe")
+    monkeypatch.setattr("onoats.config._DEV_ENV_PATH", env)
+    assert diarizer_cmd.main(["status", "--json"]) == 1
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert err == "diarizer: src/.env cannot be read (UnicodeDecodeError)\n"

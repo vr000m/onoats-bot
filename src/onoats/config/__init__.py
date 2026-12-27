@@ -32,6 +32,7 @@ The ``[speakers]`` labels are consumed ONLY at render time by the converter
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import re
@@ -217,6 +218,143 @@ def load_dev_env() -> None:
     # boundary), but one reader silently rewriting values another reader passes
     # through is a divergence worth not having.
     load_dotenv(_DEV_ENV_PATH, override=False, interpolate=False)
+
+
+def load_dev_env_for_command() -> None:
+    """:func:`load_dev_env` for a command whose failure is one line.
+
+    Raises ``ValueError`` with that line's reason if the file cannot be read.
+    """
+    # python-dotenv skips a line it cannot parse, for the recorder too, and logs that.
+    # Here it would be a second line beside the command's own.
+    dotenv_log = logging.getLogger("dotenv.main")
+    was_disabled, dotenv_log.disabled = dotenv_log.disabled, True
+    try:
+        load_dev_env()
+    except (OSError, ValueError) as exc:
+        # The type only: the text can quote the file.
+        raise ValueError(f"src/.env cannot be read ({type(exc).__name__})") from None
+    finally:
+        dotenv_log.disabled = was_disabled
+
+
+# ---------------------------------------------------------------------------
+# Built-in defaults
+# ---------------------------------------------------------------------------
+
+_DEFAULTS: dict[str, dict[str, Any]] = {
+    "audio": {"source": "portaudio"},
+    "stt": {"service": "whisper", "language": "en"},
+    "speakers": {"me": "Me", "them": "Them"},
+    "categories": {"set": ["uncategorized"]},
+    "tuning": {
+        "silence_timeout_sec": 300.0,
+        "segment_hint_threshold": 120.0,
+        "audio_heartbeat_sec": 0.0,
+    },
+}
+
+
+def _env_or_with_source(env_name: str, file_value: Any) -> tuple[Any, str]:
+    """Resolve a value and its provenance in one place.
+
+    Encodes the precedence (env var > config.toml > default) exactly once so
+    the resolved value and the "where did this come from" label can never
+    drift apart. Returns ``(value, label)`` where ``label`` is one of
+    "from env" / "from config" / "default".
+    """
+    env = os.environ.get(env_name, "")
+    if env.strip():
+        return env, "from env"
+    if file_value not in (None, ""):
+        return file_value, "from config"
+    # file_value is None or "" here — caller falls through to a built-in default.
+    return file_value, "default"
+
+
+def _env_or(env_name: str, file_value: Any) -> Any:
+    """Process env var wins; else the config.toml value; else None."""
+    return _env_or_with_source(env_name, file_value)[0]
+
+
+def _source_of(env_name: str, file_value: Any) -> str:
+    """Provenance label for the value :func:`_env_or` would return."""
+    return _env_or_with_source(env_name, file_value)[1]
+
+
+#: The services that pick their own model. The websocket server pins its own.
+STT_MODEL_SERVICES = ("deepgram", "whisper")
+#: Every value of `[stt].service` the recorder accepts.
+KNOWN_STT_SERVICES = ("whisper", "websocket", "deepgram")
+
+#: Sent explicitly so a pipecat update cannot change the model.
+DEEPGRAM_DEFAULT_MODEL = "nova-3-general"
+
+# Whisper's published names, exactly: a local directory or a custom Deepgram model
+# can have any other name, ``nova-3-ct2`` and ``large-v3-support`` included. ``base``
+# is left out because both services have it.
+_WHISPER_MODEL_NAMES = frozenset({*CPU_REPO_IDS, *MLX_REPO_IDS}) - {"base"}
+
+
+def stt_model_owner(name: str) -> str | None:
+    """The service a model name clearly belongs to, or ``None`` if unclear.
+
+    A path or Hugging Face id is always Whisper's: Deepgram names have no ``/``.
+    """
+    if name.lower() == "base":
+        return None
+    if "/" in name or name.lower() in _WHISPER_MODEL_NAMES:
+        return "whisper"
+    return "deepgram" if is_published_deepgram_model(name) else None
+
+
+def stt_model_name(table: Any) -> str:
+    """``table["model"]`` from config.toml, or ``""`` unless it is a string."""
+    value = table.get("model") if isinstance(table, dict) else None
+    return value.strip() if isinstance(value, str) else ""
+
+
+def file_stt_model(stt: dict[str, Any], service: str) -> str:
+    """``service``'s model in a config.toml ``[stt]`` table, or ``""``.
+
+    ``[stt.<service>].model`` wins. The older ``[stt].model`` is shared by every
+    service, and the menu bar changes only ``service``, so it is skipped when its
+    name belongs to a different one. ``onoats init`` writes what this returns to
+    each service's table, so replacing the shared key changes no service's model.
+    """
+    own = stt_model_name(stt.get(service))
+    if own:
+        return own
+    shared = stt_model_name(stt)
+    return shared if stt_model_owner(shared) in (None, service) else ""
+
+
+#: Unrecognised ``diarization`` values already warned about (warn-once dedupe).
+_warned_diarization_values: set[str] = set()
+
+
+def _diarization_sec(
+    key: str, parse: Callable[[Any], float | None], val: Any, default: Any
+) -> float | None:
+    """*val*, or the wrapper's *default* if *val* is unset; ``None`` if unusable."""
+    origin = ""
+    # "Unset" is whatever *parse* calls absent (None or a blank string), so a
+    # whitespace-only config value still lets the wrapper default apply.
+    if val is None or (isinstance(val, str) and not val.strip()):
+        val = default
+        origin = f" from ONOATS_{key.upper()}_DEFAULT"
+    try:
+        return parse(val)
+    except ValueError:
+        pass
+    text = f"{key}:{val}"
+    if text not in _warned_diarization_values:
+        _warned_diarization_values.add(text)
+        logger.warning(
+            f"STT: ignoring invalid {key} {val!r}{origin} "
+            "(expected a positive number of seconds); using the default"
+        )
+    return None
 
 
 # ---------------------------------------------------------------------------
