@@ -54,8 +54,30 @@ swiftc -parse-as-library \
   "$ROOT/native/onoats-menubar/Tests/SttChoicesHarness.swift" \
   -o "$BUILD_DIR/recorder-model-harness"
 
-CFFIXED_USER_HOME="$BUILD_DIR/home" HOME="$BUILD_DIR/home" XDG_CONFIG_HOME="$BUILD_DIR/home/.config" \
-  "$BUILD_DIR/recorder-model-harness" "$BUILD_DIR/home"
+# The interleavings take minutes in one process, so several share them.
+MIC_PARTS="${ONOATS_HARNESS_PARTS:-6}"
+run_part() { # name, part
+  local home="$BUILD_DIR/home/$1"
+  mkdir -p "$home"
+  CFFIXED_USER_HOME="$home" HOME="$home" XDG_CONFIG_HOME="$home/.config" \
+    "$BUILD_DIR/recorder-model-harness" "$home" "$2" >"$BUILD_DIR/$1.out"
+}
+pids=()
+run_part others others &
+pids+=("$!")
+for ((part = 0; part < MIC_PARTS; part++)); do
+  run_part "mic-$part" "$part/$MIC_PARTS" &
+  pids+=("$!")
+done
+status=0
+for pid in "${pids[@]}"; do wait "$pid" || status=1; done
+cat "$BUILD_DIR"/*.out
+if [ "$status" -ne 0 ]; then
+  echo "RecorderModelHarness: a part failed" >&2
+  exit 1
+fi
+awk '/mic-pick/ { total += $2 } END { print "RecorderModelHarness: " total " interleavings in all" }' \
+  "$BUILD_DIR"/mic-*.out
 
 cleanup_harness_defaults
 if find "$HOST_PREFERENCES" -maxdepth 1 -name 'onoats.harness.*.plist' -print -quit \

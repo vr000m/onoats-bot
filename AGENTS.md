@@ -955,7 +955,7 @@ which would hand the abandoned task more turns — and the process hard-exits.
   (at most two), the deadline firing (its callback queued, so a cancelled one
   can still arrive), Quit, main-queue deliveries, the poll adopting a CLI
   recorder, Stop Recording on it and that recorder exiting, our recorder exiting
-  and a Flush helper exiting: 311,702 sequences in about three minutes
+  and a Flush helper exiting: 311,702 sequences, shared by six processes, in about a minute
   (`ONOATS_INTERLEAVING_DEPTH` runs it deeper). After every step it checks the
   monitor's record against an outcome derived from the trace alone (not from
   `PickRecord`'s rule) and the Start against the contract's own account of it: a

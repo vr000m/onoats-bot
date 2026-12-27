@@ -3734,7 +3734,28 @@ private final class InterleavingWorld {
     }
 }
 
+/// Its own domain in each part, because the parts run at the same time.
 private let interleavingSuite = "onoats.harness.audio-devices"
+    + (HarnessPart.current.mic.map { ".\($0.index)" } ?? "")
+
+/// Which cases this process runs. `native/test_recorder_model.sh` starts one process for
+/// everything but the mic-pick/Start interleavings and some that share those, because
+/// they take most of the time. With no argument one process runs all of it.
+private struct HarnessPart {
+    var others = true
+    var mic: (index: Int, count: Int)? = (0, 1)
+
+    static let current: HarnessPart = {
+        let text = CommandLine.arguments.count > 2 ? CommandLine.arguments[2] : "all"
+        if text == "others" { return HarnessPart(others: true, mic: nil) }
+        let numbers = text.split(separator: "/").compactMap { Int($0) }
+        if numbers.count == 2, numbers[1] > 0, (0..<numbers[1]).contains(numbers[0]) {
+            return HarnessPart(others: false, mic: (numbers[0], numbers[1]))
+        }
+        precondition(text == "all", "unknown part \(text)")
+        return HarnessPart()
+    }()
+}
 
 @MainActor
 private func makeInterleavingWorld(
@@ -3758,9 +3779,13 @@ private func makeInterleavingWorld(
 /// helper exiting (until it does, Quit waits and the run log stays held). No
 /// real time and no CoreAudio: the monitor runs on a hand-stepped runner and
 /// the model's main-actor hop is delivered by hand. `InterleavingWorld.check`
-/// holds the invariants after every step.
+/// holds the invariants after every step. One of `part.count` processes takes every
+/// `part.count`-th branch below the second step; a sequence that ends sooner is the
+/// first one's.
 @MainActor
-private func testMicPickAndStartInterleavings(_ root: URL, depth: Int) throws -> Int {
+private func testMicPickAndStartInterleavings(
+    _ root: URL, depth: Int, part: (index: Int, count: Int)
+) throws -> Int {
     let defaults = UserDefaults(suiteName: interleavingSuite)!
     defaults.removePersistentDomain(forName: interleavingSuite)
     defaults.set("/fake/onoats", forKey: "cliPath")
@@ -3775,13 +3800,18 @@ private func testMicPickAndStartInterleavings(_ root: URL, depth: Int) throws ->
         close(devNull)
     }
     var sequences = 0
+    var branches = 0
     func explore(_ seed: [InterleavingStep], _ suffix: [InterleavingStep]) throws {
+        if suffix.count == 2 {
+            defer { branches += 1 }
+            guard branches % part.count == part.index else { return }
+        }
         let world = try makeInterleavingWorld(root, defaults: defaults)
         for step in seed + suffix { try world.perform(step) }
         let next = world.enabled
         if suffix.count == depth || next.isEmpty {
             try world.finish()
-            sequences += 1
+            if suffix.count >= 2 || part.index == 0 { sequences += 1 }
             return
         }
         for step in next { try explore(seed, suffix + [step]) }
@@ -4447,12 +4477,21 @@ struct RecorderModelHarness {
             FileHandle.standardOutput.write(Data(CommandLine.arguments[3].utf8))
             return
         }
-        guard CommandLine.arguments.count == 2 else {
-            throw HarnessFailure(description: "usage: harness <isolated-home>")
+        guard (2...3).contains(CommandLine.arguments.count) else {
+            throw HarnessFailure(description: "usage: harness <isolated-home> [others|<index>/<count>]")
         }
         let home = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         let root = home.appendingPathComponent("data")
+        if let part = HarnessPart.current.mic {
+            let began = Date()
+            let sequences = try testMicPickAndStartInterleavings(
+                root, depth: interleavingDepth, part: part)
+            cleanupSuite(interleavingSuite)
+            print("RecorderModelHarness: \(sequences) mic-pick/Start interleavings to depth "
+                  + "\(interleavingDepth) in \(Int(Date().timeIntervalSince(began))) s")
+        }
+        guard HarnessPart.current.others else { return }
         try testMenuBarStatus()
         try testLoginItemRegistration()
         try testLaunchStateRefreshAndQuit(root)
@@ -4497,10 +4536,6 @@ struct RecorderModelHarness {
         try testDeferredStartStateSpace(root)
         try testDeferredStartLifecycleStateSpace(root)
         try testPickerOptionsAlwaysContainTheSelection(root)
-        let began = Date()
-        let sequences = try testMicPickAndStartInterleavings(root, depth: interleavingDepth)
-        print("RecorderModelHarness: \(sequences) mic-pick/Start interleavings to depth "
-              + "\(interleavingDepth) in \(Int(Date().timeIntervalSince(began))) s")
         try testWaitingStartRereadsTheMicAtLaunch(root)
         try testStoppingAnAdoptedRecorderCannotReviveARetiredStart(root)
         try testStaleTimerCallbacksCannotDecideALaterStart(root)
