@@ -1105,6 +1105,17 @@ def test_resource_verification_precedes_codesigning():
     )
 
 
+def test_only_the_capturer_and_the_bundle_carry_the_app_identifier():
+    """The mic and system-audio grants key on it, and uv can start any program."""
+    _, sign = _make_target(NATIVE_MAKEFILE.read_text(encoding="utf-8"), "sign")
+    signed = re.findall(r"--identifier (\S+) --timestamp=none (\S+)$", sign, re.M)
+    assert signed == [
+        ("$(BUNDLE_ID)", "$(BIN)"),
+        ("$(BUNDLE_ID).uv", "$(UV_BIN)"),
+        ("$(BUNDLE_ID)", "$(APP)"),
+    ]
+
+
 def test_staged_installer_never_resolves_trust_executables_through_path():
     """All install trust/copy tools have fixed platform-owned authority."""
     source = NATIVE_INSTALL_SCRIPT.read_text(encoding="utf-8")

@@ -211,7 +211,9 @@ check-identity:
 # Inner-first signing: the embedded capturer is signed as its own code object
 # (unsigned, every AudioHardwareCreateProcessTap call blocks ~4 s in security
 # verification — the signature on the capturer BINARY is what avoids that),
-# then the embedded uv, then the bundle. Same identity + identifier for all => one DR.
+# then the embedded uv, then the bundle. Capturer and bundle share identity and
+# identifier => one DR. uv has its own identifier: it starts any program it is told
+# to, so it must not satisfy the DR that the mic and system-audio grants key on.
 # NO --deep, deliberately: the capturer and uv are the only nested code and each
 # is signed explicitly. If a resource/helper is ever ADDED to the bundle,
 # it must get its own explicit codesign line here — an unsigned addition
@@ -219,7 +221,7 @@ check-identity:
 sign: app check-identity
 	$(MAKE) verify-resources
 	codesign --force --sign "$(IDENTITY)" --identifier $(BUNDLE_ID) --timestamp=none $(BIN)
-	codesign --force --sign "$(IDENTITY)" --identifier $(BUNDLE_ID) --timestamp=none $(UV_BIN)
+	codesign --force --sign "$(IDENTITY)" --identifier $(BUNDLE_ID).uv --timestamp=none $(UV_BIN)
 	codesign --force --sign "$(IDENTITY)" --identifier $(BUNDLE_ID) --timestamp=none $(APP)
 	codesign --verify --deep --strict $(APP)
 	@echo "--- designated requirement (must be byte-stable across rebuilds) ---"
