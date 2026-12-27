@@ -223,6 +223,16 @@ private final class FakeSystemOps: SystemOps {
     var checkAnswers: ([String]) -> SessionResult = { arguments in
         checkResult(arguments == ["--version"] ? "onoats 1.9.0\n" : modelJSON(cached: true))
     }
+    /// The installer's folder: one that does not exist, unless a test sets its own.
+    var runtimeStore = RuntimeStore(
+        root: URL(fileURLWithPath: "/nonexistent/onoats-runtime"),
+        bundle: RuntimeBundle(
+            uv: URL(fileURLWithPath: "/nonexistent/uv"), resources: URL(fileURLWithPath: "/nonexistent")),
+        ops: NativeRuntimeOps(), log: { _ in }) {
+        didSet { usesRuntimeStore = true }
+    }
+    private(set) var usesRuntimeStore = false
+    var runtimeRunner = BackgroundRunner.inline
     var holdChecks = false
     private(set) var checks: [[String]] = []
     private(set) var heldChecks: [(arguments: [String], completion: SttCommands.Completion)] = []
@@ -346,6 +356,7 @@ private final class FakeSystemOps: SystemOps {
     func runtimeStatus(appVersion: String, service: String) -> RuntimeStatus {
         blockingCalls += 1
         runtimeArguments = [appVersion, service]
+        if usesRuntimeStore { return runtimeStore.status(appVersion: appVersion, service: service) }
         return runtime
     }
     func readData(at url: URL, maxBytes: Int) -> Data? {
@@ -1414,6 +1425,111 @@ private func testDeepgramKeyNotice(_ root: URL) throws {
                         "\(service), \(output), \(status): \(model.startNotices)")
         }
     }
+}
+
+/// The installer inside the model: what refuses an install, what an install refuses, and
+/// when a runtime that nothing uses is deleted.
+@MainActor
+private func testInstallerInTheModel(_ root: URL) throws {
+    let suite = "onoats.harness.installer"
+    defer { cleanupSuite(suite) }
+    defer { try? writeSttConfig(nil) }
+    try writeSttConfig("service = \"websocket\"")
+    let home = root.appendingPathComponent("installer home")
+    let native = URL(fileURLWithPath: ProcessInfo.processInfo.environment["ONOATS_NATIVE_DIR"]!)
+    let store = RuntimeStore(
+        root: home.appendingPathComponent(RuntimeStore.rootRelative),
+        bundle: try makeFakeBundle(in: home, native: native), ops: NativeRuntimeOps(), log: { _ in })
+    let directory = root.appendingPathComponent("installer")
+    var versions: Set<String> {
+        Set(((try? FileManager.default.contentsOfDirectory(atPath: store.root.path)) ?? [])
+            .filter { RuntimeDirectoryName($0) != nil })
+    }
+    func plant(_ name: String) throws {
+        try FileManager.default.createDirectory(
+            at: store.root.appendingPathComponent(name), withIntermediateDirectories: true)
+    }
+    func launch(_ prepare: (FakeSystemOps) -> Void = { _ in }) -> (FakeSystemOps, RecorderModel) {
+        let ops = FakeSystemOps()
+        ops.runtimeStore = store
+        prepare(ops)
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        // The fake `uv` finds its control folder through HOME.
+        let model = RecorderModel(
+            systemOps: ops, userDefaults: defaults, resolveDataDir: { directory },
+            appVersion: "1.9.0", startPolling: false,
+            installerEnvironment: ["HOME": home.path])
+        return (ops, model)
+    }
+    func settle() { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+
+    // A leftover is deleted only once nothing can be using it.
+    try plant("1.8.0-0000beef")
+    for reason in ["an external recorder", "a process ps cannot name"] {
+        let (ops, model) = launch { ops in
+            ops.alive.insert(88)
+            putPid(ops, directory: directory, pid: 88, epoch: 40)
+            if reason == "a process ps cannot name" { ops.unknownCommands.insert(88) }
+        }
+        settle()
+        try require(versions == ["1.8.0-0000beef"], "\(reason): the leftover was deleted")
+        try require(model.installer.refusal != nil, "\(reason): an install was offered")
+        ops.alive.remove(88)
+        removePid(ops, directory: directory, pid: 88)
+        ops.unknownCommands = []
+        let generation = model.spawnAdmission.openGeneration!
+        try require(model.spawnAdmission.beginSpawn(generation), "no admission")
+        model.refresh()
+        settle()
+        try require(versions == ["1.8.0-0000beef"], "\(reason): deleted while a command starts")
+        model.spawnAdmission.finishSpawn(generation)
+        model.refresh()
+        pumpMain { versions.isEmpty }
+        try require(versions.isEmpty, "\(reason): the leftover stays for ever")
+        try plant("1.8.0-0000beef")
+    }
+
+    // A first install, with the recorder states that refuse it.
+    let (ops, model) = launch()
+    pumpMain { versions.isEmpty }
+    try require(model.startRefusal == .notInstalled && model.installer.refusal == nil, "a new Mac")
+    let request = RuntimeInstallRequest(kind: .firstInstall, service: "websocket", installed: nil)
+    var published = 0
+    model.installer.begin(request) { if case .published = $0 { published += 1 } }
+    pumpMain { model.installer.state == .needsConsent(request) }
+    model.installer.consent()
+    try require(model.startRefusal == .installing && !model.canStart, "Start during an install")
+    pumpMain { !model.installer.isInstalling }
+    try require(published == 1 && model.runtimeStatus.installed?.name.version == "1.9.0",
+                "\(String(describing: model.installer.state)), \(model.runtimeStatus)")
+    try require(model.canStart && ops.checks.contains(["--version"]), "Start after the install")
+    let first = versions
+
+    // A reinstall while Start is on: refused during it, and the answer about the old
+    // runtime, which has the same path, is asked for again.
+    let asked = ops.checks.count
+    let again = RuntimeInstallRequest(
+        kind: .reinstall, service: "websocket", installed: model.runtimeStatus.installed)
+    model.installer.begin(again)
+    pumpMain { model.installer.state == .needsConsent(again) }
+    try require(model.canStart, "the question alone refused Start")
+    model.installer.consent()
+    model.start()
+    try require(ops.requests.isEmpty && !model.startDeferred, "a click during an install")
+    pumpMain { !model.installer.isInstalling }
+    try require(versions.count == 1 && versions != first, "\(versions)")
+    try require(ops.checks.count > asked && model.canStart, "the new runtime was not checked")
+
+    // With our own recorder, in each of its states, there is no install.
+    model.start()
+    try require(model.installer.refusal != nil, "an install while starting")
+    model.installer.begin(again)
+    settle()
+    try require(model.installer.state == .ready, "\(String(describing: model.installer.state))")
+    ops.finish(ops.processes.last!, status: 1)
+    pumpMain { model.installer.refusal == nil }
+    try require(model.installer.refusal == nil, "a failed recording refused an install: \(model.state)")
 }
 
 /// With no CLI the app cannot run `stop` or `flush` for a recorder it did not start.
@@ -3802,6 +3918,8 @@ private final class InterleavingWorld {
             })
         guard let monitor = box.monitor else { throw HarnessFailure(description: "no monitor") }
         self.monitor = monitor
+        try require(main.count == 1, "the launch cleanup did not run")
+        main.deliverNext()
         runner.runNext()  // the first read: the old default
         blocks = []
         main.deliverNext()
@@ -4500,6 +4618,7 @@ private func testStalledPollDoesNotHoldBackANewGeneration(_ root: URL) throws {
         on: background.background)
     ops.alive.insert(900)
     let model = makeModel(ops, suite: "onoats.harness.background-poll", directory: DirectoryChoice(directory))
+    main.deliverNext()  // the launch cleanup
     model.refreshInBackground()
     model.refreshInBackground()
     try require(background.count == 1, "ticks during a read of the same generation were not skipped")
@@ -4999,6 +5118,7 @@ struct RecorderModelHarness {
         try testCommandLineResolutionStateSpace(root)
         try testStartChecksStateSpace(root)
         try testStartCheckLifecycle(root)
+        try testInstallerInTheModel(root)
         try testDeepgramKeyNotice(root)
         try testExternalControlsWithoutACommandLine(root)
         try testPerRunLogsPruningAndOwnedRouting(home)

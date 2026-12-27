@@ -1143,10 +1143,16 @@ which would hand the abandoned task more turns — and the process hard-exits.
   `.lock` held; `RuntimeInstaller` is the state machine, and `NativeRuntimeOps` has the
   effects. The order at the end of an install is fixed: version check, config keys,
   `.addons`, `.complete`, `current`, then the delete of the old directory. Only a name
-  of the form `<version>-<8 hex>` is ever deleted. The lock is closed and never
+  of the form `<version>-<8 hex>` is ever deleted. `RecorderModel` owns the one
+  installer: `isRecorderFree` is the condition for an install and for deleting an old
+  runtime (nil, so neither, while `ps` cannot say what the recorded PID is), and a delete
+  also waits until no command of the app runs, since that one can still read the old
+  runtime. Start is refused during an install (`StartRefusal.installing`), and at its end
+  the model refreshes inline and asks the CLI again, because the path stays the same. The lock is closed and never
   unlocked, because an install that outlived the app still holds it. Pinned by
   `native/test_runtime_installer.sh` (by hand, about 30 s, a fake `uv`, no network),
-  which also stops the installer before each change it makes to the disk.
+  which also stops the installer before each change it makes to the disk, and by
+  `testInstallerInTheModel`. Both use the fake `uv` in `Tests/FakeUV.swift`.
 - **One mandatory release identity.** Staged installation and signed-app smoke
   consume the same immutable `ReleaseIdentity`: canonical bundle identifier,
   designated requirement, cdhash, app-tree hash, main-executable hash, canonical

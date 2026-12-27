@@ -53,6 +53,7 @@ swiftc -O -parse-as-library \
   "$BUILD_DIR/Sources/RecorderRecords.swift" \
   "$BUILD_DIR/Sources/RuntimeInstaller.swift" \
   "$BUILD_DIR/Sources/RecorderModel.swift" \
+  "$ROOT/native/onoats-menubar/Tests/FakeUV.swift" \
   "$ROOT/native/onoats-menubar/Tests/RecorderModelHarness.swift" \
   "$ROOT/native/onoats-menubar/Tests/SttChoicesHarness.swift" \
   -o "$BUILD_DIR/recorder-model-harness"
@@ -62,7 +63,8 @@ MIC_PARTS="${ONOATS_HARNESS_PARTS:-10}"
 run_part() { # name, part
   local home="$BUILD_DIR/home/$1"
   mkdir -p "$home"
-  CFFIXED_USER_HOME="$home" HOME="$home" XDG_CONFIG_HOME="$home/.config" \
+  ONOATS_NATIVE_DIR="$ROOT/native" \
+    CFFIXED_USER_HOME="$home" HOME="$home" XDG_CONFIG_HOME="$home/.config" \
     "$BUILD_DIR/recorder-model-harness" "$home" "$2" >"$BUILD_DIR/$1.out"
 }
 pids=()

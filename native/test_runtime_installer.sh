@@ -19,6 +19,7 @@ build() { # name, extra flags
     "$SOURCES/RuntimeInstaller.swift" \
     "$SOURCES/SessionProcess.swift" \
     "$SOURCES/SttChoices.swift" \
+    "$ROOT/native/onoats-menubar/Tests/FakeUV.swift" \
     "$ROOT/native/onoats-menubar/Tests/RuntimeInstallerHarness.swift" \
     -o "$BUILD_DIR/$name"
 }

@@ -207,6 +207,7 @@ final class CommandLineChecks: ObservableObject {
 /// What the app itself refuses a Start for, before the recorder runs. An `onoats` that
 /// the user chose is only refused while its version is not read yet.
 enum StartRefusal: Equatable {
+    case installing
     case notInstalled
     case outdated
     case needsAddon(RuntimeAddon)
@@ -216,6 +217,7 @@ enum StartRefusal: Equatable {
 
     var message: String {
         switch self {
+        case .installing: return "Onoats is being installed."
         case .notInstalled: return "Onoats is not set up yet."
         case .outdated: return "The app was updated. Update its runtime to record."
         case .needsAddon(.whisper): return "Local Whisper is not installed yet."

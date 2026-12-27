@@ -579,6 +579,9 @@ final class RuntimeInstaller: ObservableObject {
     struct Host {
         /// The one no-recorder condition. nil before the first settled poll.
         var isRecorderFree: @MainActor () -> Bool?
+        /// A command of the app runs: it can still be reading a runtime that `current` no
+        /// longer names, so nothing is deleted meanwhile.
+        var isCommandRunning: @MainActor () -> Bool = { false }
         /// The files changed: a gather that started before this must be dropped.
         var runtimeChanged: @MainActor (RuntimeStatus) -> Void
         var isConfigKeySet: @MainActor (_ section: String, _ key: String) -> Bool = {
@@ -687,6 +690,8 @@ final class RuntimeInstaller: ObservableObject {
     var refusal: String? {
         host.isRecorderFree() == true ? nil : Self.recorderShown
     }
+
+    private var mayDelete: Bool { host.isRecorderFree() == true && !host.isCommandRunning() }
 
     /// The model's gather settled. Also the moment to clean up, once no recorder runs.
     func noteStatus(_ new: RuntimeStatus) {
@@ -873,7 +878,7 @@ final class RuntimeInstaller: ObservableObject {
     /// The new runtime is in use. Delete the old one, unless a recorder that was started
     /// outside the app may be running from it.
     private func finish(_ session: Session) {
-        let mayPrune = host.isRecorderFree() == true
+        let mayPrune = mayDelete
         cleanupPending = !mayPrune
         let store = store
         let version = appVersion
@@ -1014,7 +1019,7 @@ final class RuntimeInstaller: ObservableObject {
 
     /// Once per launch, and again after an install that had to leave the old directory.
     private func cleanUpIfDue() {
-        guard cleanupPending, !isCleaning, session == nil, host.isRecorderFree() == true else { return }
+        guard cleanupPending, !isCleaning, session == nil, mayDelete else { return }
         isCleaning = true
         let store = store
         let hop = hop

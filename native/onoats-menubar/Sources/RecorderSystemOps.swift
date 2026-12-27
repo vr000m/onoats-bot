@@ -161,6 +161,10 @@ protocol SystemOps: AnyObject {
     func processIsAlive(_ pid: Int32) -> Bool
     func commandLine(_ pid: Int32) -> CommandLineProbe
     func runtimeStatus(appVersion: String, service: String) -> RuntimeStatus
+    /// The app's own runtime, for the installer, and where its short file work runs, in
+    /// order.
+    var runtimeStore: RuntimeStore { get }
+    var runtimeRunner: BackgroundRunner { get }
     /// One short check of the CLI (`CommandLineChecks`), its standard output alone.
     func runCheck(
         _ arguments: [String], timeout: TimeInterval, through commands: () -> SttCommands,
@@ -313,6 +317,9 @@ private final class NativePollHandle: PollHandle {
 
 @MainActor
 final class NativeSystemOps: SystemOps {
+    var runtimeStore: RuntimeStore { .standard }
+    let runtimeRunner = BackgroundRunner.serial(label: "net.varunsingh.onoats.runtime")
+
     func runCheck(
         _ arguments: [String], timeout: TimeInterval, through commands: () -> SttCommands,
         completion: @escaping SttCommands.Completion

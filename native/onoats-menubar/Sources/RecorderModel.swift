@@ -127,6 +127,7 @@ final class RecorderModel: ObservableObject {
     private let defaults: UserDefaults
     private let dataDirResolver: @Sendable () -> URL
     private let appVersion: String
+    private let installerEnvironment: [String: String]
     private var forwarded: Set<AnyCancellable> = []
     private var proc: ProcessHandle? {
         didSet { invalidateBackgroundRefresh() }
@@ -244,6 +245,7 @@ final class RecorderModel: ObservableObject {
     /// to keep up to date. A Start that already waits keeps the last answers until newer
     /// ones are here, so that asking again cannot retire it.
     private func startRefusal(waiting: Bool) -> StartRefusal? {
+        if installer.isInstalling { return .installing }
         guard let cli else { return .notInstalled }
         if cli.kind == .managed {
             switch runtimeStatus {
@@ -336,8 +338,10 @@ final class RecorderModel: ObservableObject {
         appVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"]
             as? String ?? "",
         startPolling: Bool = true,
-        makeAudioMonitor: AudioMonitorFactory? = nil
+        makeAudioMonitor: AudioMonitorFactory? = nil,
+        installerEnvironment: [String: String] = ProcessInfo.processInfo.environment
     ) {
+        self.installerEnvironment = installerEnvironment
         ops = systemOps ?? NativeSystemOps()
         hop = ops.mainActorHop
         defaults = userDefaults
@@ -362,7 +366,8 @@ final class RecorderModel: ObservableObject {
         }
         checks.onSettled = { [weak self] in self?.reconsiderPendingStart() }
         // The views observe the model only.
-        checks.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
+        checks.objectWillChange.merge(with: installer.objectWillChange)
+            .sink { [weak self] in self?.objectWillChange.send() }
             .store(in: &forwarded)
         refresh()
         if startPolling {
@@ -432,11 +437,11 @@ final class RecorderModel: ObservableObject {
     nonisolated fileprivate static func probeAlive(
         _ pid: Int32, storedCmdline: String, startEpoch: Double,
         prior: IdentityVerdict?, reader: some RefreshReading
-    ) -> (alive: Bool, verdict: IdentityVerdict?) {
+    ) -> (alive: Bool, verdict: IdentityVerdict?, unproven: Bool) {
         guard !storedCmdline.isEmpty, startEpoch.isFinite, startEpoch > 0 else {
-            return (false, prior)
+            return (false, prior, false)
         }
-        guard reader.isAlive(pid) else { return (false, nil) }
+        guard reader.isAlive(pid) else { return (false, nil, false) }
         // A PID may be recycled while a cached fingerprint is still fresh.
         // Revalidate the live command on every lifecycle refresh; the PID file's
         // positive epoch still keys downstream status and telemetry authority.
@@ -446,18 +451,18 @@ final class RecorderModel: ObservableObject {
         case .command(let live):
             let matches = live == storedCmdline
             return (matches, IdentityVerdict(
-                pid: pid, cmdline: storedCmdline, startEpoch: startEpoch, alive: matches))
+                pid: pid, cmdline: storedCmdline, startEpoch: startEpoch, alive: matches), false)
         case .absent:
-            return (false, nil)
+            return (false, nil, false)
         case .unknown:
             // A stalled probe proves nothing: keep the last proven verdict for
             // this exact generation (so a slow `ps` cannot flip a live recorder
             // to Stopped and invite a second Start). With no prior proof the
             // refresh fails closed.
             if let prior, prior.sameGeneration(as: generation) {
-                return (prior.alive, prior)
+                return (prior.alive, prior, false)
             }
-            return (false, prior)
+            return (false, prior, true)
         }
     }
 
@@ -542,6 +547,9 @@ final class RecorderModel: ObservableObject {
         let pid: RecorderPidRecord?
         var alive: Bool
         var verdict: IdentityVerdict?
+        /// A process has the recorded PID, but `ps` did not say what it is. It shows as no
+        /// recorder; a delete must not rely on that.
+        let unproven: Bool
     }
 
     /// The blocking half of a refresh: config, runtime, status and PID file reads and
@@ -565,14 +573,15 @@ final class RecorderModel: ObservableObject {
         let pid = RecorderRecordReader.pid(under: directory, read: read)
         var verdict = prior
         var alive = false
+        var unproven = false
         if let pid {
-            (alive, verdict) = probeAlive(
+            (alive, verdict, unproven) = probeAlive(
                 pid.pid, storedCmdline: pid.cmdline, startEpoch: pid.startEpoch,
                 prior: prior, reader: reader)
         }
         return RefreshFacts(
             sttService: stt, selection: selection, cli: cli, runtime: runtime, configured: configured, directory: directory,
-            status: status, pid: pid, alive: alive, verdict: verdict)
+            status: status, pid: pid, alive: alive, verdict: verdict, unproven: unproven)
     }
 
     /// A background result gathered before a bump is dropped instead of applied
@@ -645,6 +654,9 @@ final class RecorderModel: ObservableObject {
     }
 
     private func applyRefresh(_ facts: RefreshFacts) {
+        recorderUnproven = facts.unproven
+        // Last, because the installer asks what this refresh found.
+        defer { installer.noteStatus(facts.runtime) }
         sttService = facts.sttService
         if runtimeStatus != facts.runtime { runtimeStatus = facts.runtime }
         applyCommandLine(facts)
@@ -1548,6 +1560,32 @@ final class RecorderModel: ObservableObject {
                 arguments, timeout: timeout, through: { self.sttCommands }, completion: completion)
         }
     }()
+
+    /// nil before the first refresh, and while `ps` cannot say what the recorded PID is.
+    private var recorderUnproven: Bool?
+    /// No recorder of ours or anyone else's, and none about to start: the one condition
+    /// for an install and for deleting an old runtime.
+    private var isRecorderFree: Bool? {
+        guard let recorderUnproven, !recorderUnproven else { return nil }
+        return proc == nil && !state.showsRecorder && pendingStart == nil
+            && !automaticRecoveryActive && auxiliary.isEmpty
+    }
+
+    /// Installs, updates and repairs the app's own runtime.
+    private(set) lazy var installer = RuntimeInstaller(
+        store: ops.runtimeStore, appVersion: appVersion,
+        host: .init(
+            isRecorderFree: { [weak self] in self?.isRecorderFree },
+            isCommandRunning: { [weak self] in
+                self?.spawnAdmission.hasPendingSpawns != false || !SessionRegistry.shared.isEmpty
+            },
+            runtimeChanged: { [weak self] _ in
+                // Inline, so a poll that read the old runtime is dropped.
+                self?.refresh()
+                self?.recheckCommandLine()
+            }),
+        admission: spawnAdmission, environment: installerEnvironment, hop: ops.mainActorHop,
+        files: ops.runtimeRunner)
 
     private(set) lazy var modelDownload = ModelDownload(
         commands: sttCommands, onEnd: { [weak self] in self?.checks.recheck() })
