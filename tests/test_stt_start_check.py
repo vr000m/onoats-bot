@@ -100,7 +100,7 @@ async def _check_against(monkeypatch, answer, check=None):
     ("answer", "says"),
     [
         (401, "rejected the API key"),
-        (403, "does not allow model 'nova-3"),
+        (403, "does not allow the model nova-3"),
         (400, "HTTP 400"),
     ],
 )
@@ -326,10 +326,12 @@ def test_a_key_pasted_as_the_whisper_model_is_never_shown(
     }[entry]
     assert run([]) == 1
     if fails != "packages":
-        assert "Downloading the Whisper model org/[REDACTED] before" in notes[0]
+        assert "Downloading the configured Whisper model before" in notes[0]
     held = status.status_path(data_dir).read_text()
     printed = capsys.readouterr()
-    assert "[REDACTED]" in held and "[REDACTED]" in printed.err
+    # The download's own texts leave the name out; the others only have it masked.
+    instead = "configured Whisper model" if fails == "download" else "[REDACTED]"
+    assert instead in held and instead in printed.err
     shown = [*notes, held, printed.out, printed.err, *warnings]
     assert not [text for text in shown if KEY in text]
 
@@ -474,6 +476,7 @@ def test_a_broken_whisper_package_stops_the_start(monkeypatch, needs_whisper):
     def broken(name, *args):
         raise OSError("dlopen failed")
 
+    monkeypatch.setattr(runtime, "load_hub", lambda: None)
     monkeypatch.setattr(runtime.importlib, "import_module", broken)
     monkeypatch.setattr(runtime.importlib.util, "find_spec", lambda name: object())
     with pytest.raises(runtime.SttStartCheckError, match="cannot be loaded .OSError"):
@@ -840,6 +843,8 @@ def test_a_model_is_here_only_with_all_the_files_it_needs(
         for name in have:
             (folder / name).write_text("")
         hub = types.ModuleType("huggingface_hub")
+        hub.hf_hub_download = hub.snapshot_download = None
+        hub.try_to_load_from_cache = None
         hub.try_to_load_from_cache = lambda repo, name, folder=folder: (
             str(folder / name) if (folder / name).exists() else None
         )
@@ -882,6 +887,8 @@ def test_a_cpu_model_without_a_tokenizer_needs_the_one_faster_whisper_takes(
     assert whisper_download.english_only(str(tmp_path)) == (not multilingual)
 
     hub = types.ModuleType("huggingface_hub")
+    hub.hf_hub_download = hub.snapshot_download = None
+    hub.try_to_load_from_cache = None
     hub.try_to_load_from_cache = lambda repo, name: (
         "/cache/tokenizer.json" if (repo, name) == (cached, "tokenizer.json") else None
     )
@@ -974,6 +981,8 @@ def test_only_a_tokenizer_that_the_model_needs_is_downloaded(
     faster = types.ModuleType("faster_whisper")
     faster.download_model = download_model
     hub = types.ModuleType("huggingface_hub")
+    hub.hf_hub_download = hub.snapshot_download = None
+    hub.try_to_load_from_cache = None
     hub.try_to_load_from_cache = lambda repo, name: (
         str(path) if (path := cache / repo.replace("/", "--")).exists() else None
     )
@@ -1019,6 +1028,8 @@ def test_the_downloads_ask_for_what_they_are_given(monkeypatch):
     faster = types.ModuleType("faster_whisper")
     faster.download_model = lambda *args: asked.append(args)
     hub = types.ModuleType("huggingface_hub")
+    hub.hf_hub_download = hub.snapshot_download = None
+    hub.try_to_load_from_cache = None
     hub.hf_hub_download = lambda *args: asked.append(args)
     hub.snapshot_download = lambda *, repo_id: asked.append((repo_id,))
     monkeypatch.setitem(sys.modules, "faster_whisper", faster)
@@ -1295,3 +1306,30 @@ def test_a_late_load_does_not_overwrite_a_lines_outcome(
 @pytest.mark.parametrize("service", ["whisper", "websocket"])
 def test_the_panel_starts_at_starting(service):
     assert runtime._initial_stt_state(service) == "starting"
+
+
+@pytest.mark.parametrize(
+    ("service", "model", "shown"),
+    [
+        ("whisper", "", "default"),
+        ("whisper", "large-v3", "large-v3"),
+        ("whisper", "org/SECRET", "custom"),
+        ("whisper", "hf_SECRET", "custom"),
+        ("deepgram", "nova-3-medical", "nova-3-medical"),
+        ("deepgram", "SECRET", "custom"),
+    ],
+)
+def test_the_banner_shows_a_published_model_name_only(
+    monkeypatch, service, model, shown
+):
+    monkeypatch.delenv("STT_MODEL", raising=False)
+    monkeypatch.delenv("STT_SERVICE", raising=False)
+    config = _config(service, **{service: {"model": model}})
+    label = runtime.RecorderSessionConfig.capture(config).display_label
+    assert label == f"{service} / model={shown}"
+
+
+@pytest.mark.parametrize("kind", ["OSError", "ValueError"])
+def test_a_failed_download_names_a_published_model_only(kind):
+    assert "SECRET" not in whisper_download._download_failure("org/SECRET", kind)
+    assert "large-v3" in whisper_download._download_failure("large-v3", kind)

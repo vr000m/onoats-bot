@@ -209,3 +209,68 @@ def test_a_normal_run_still_prints_its_answer(tmp_path):
     )
     result = _run(tmp_path, ["diarizer", "download"], first=first)
     assert (result.returncode, result.stdout, result.stderr) == (0, "cached\n", "")
+
+
+# Each check that a Start makes, in an order in which nothing imported the library yet.
+_START_CHECKS = {
+    "speaker labels": """
+cfg = SimpleNamespace(stt_service="websocket")
+runtime._diarization_extra_installed = lambda: True
+asyncio.run(runtime._preflight_diarization(cfg))
+""",
+    "speaker labels, header": "diarization_model.provenance()",
+    "whisper, packages": "print(runtime._whisper_packages_missing())",
+    "whisper, model on MLX": """
+asyncio.run(whisper_download.ensure_whisper_model(
+    "mlx-community/none", mlx=True, on_download=stop))
+""",
+    "whisper, model on the CPU": """
+asyncio.run(whisper_download.ensure_whisper_model(
+    "tiny", mlx=False, on_download=stop))
+""",
+}
+_START = """
+import asyncio, sys
+from types import SimpleNamespace
+from onoats import runtime
+from onoats.stt import diarization_model, whisper_download
+
+def stop():
+    raise SystemExit("a download would start")
+
+try:
+    exec(sys.argv[1])
+except runtime.DiarizationPreflightError as exc:
+    print("refused:", exc)
+except whisper_download.WhisperModelError as exc:
+    print("refused:", exc)
+"""
+
+
+@pytest.mark.parametrize("setting", ["HF_HUB_DOWNLOAD_TIMEOUT", "HF_HUB_VERBOSITY"])
+@pytest.mark.parametrize("check", _START_CHECKS)
+def test_a_start_never_prints_a_token_from_an_hf_setting(tmp_path, check, setting):
+    """The recorder's stdout and stderr are the run log that the app keeps."""
+    result = subprocess.run(
+        [sys.executable, "-c", _START, _START_CHECKS[check]],
+        env={
+            "PATH": os.environ["PATH"],
+            "HOME": str(tmp_path),
+            "HF_HOME": str(tmp_path / "hf"),
+            "HF_HUB_OFFLINE": "1",
+            setting: TOKEN,
+        },
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    shown = result.stdout + result.stderr
+    assert TOKEN not in shown
+    assert "Traceback" not in shown
+    if setting == "HF_HUB_DOWNLOAD_TIMEOUT" and check in (
+        "speaker labels",
+        "whisper, model on MLX",
+        "whisper, model on the CPU",
+    ):
+        assert "refused:" in result.stdout
+        assert "check the HF_ settings" in result.stdout

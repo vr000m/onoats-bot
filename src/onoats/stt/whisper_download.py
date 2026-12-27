@@ -27,6 +27,8 @@ import sys
 from collections.abc import Callable
 
 from onoats._event_loop import run_in_own_thread
+from onoats.stt.hf_hub import HubUnavailableError, load_hub
+from onoats.stt.whisper_model import described
 
 # The child reports one line: "ok", or the type of its error (see above). Only the
 # child itself holds the pipe, not a helper of it, so its end is always seen. It has
@@ -174,6 +176,7 @@ def _missing_tokenizer(folder: str) -> str | None:
     """
     if os.path.isfile(os.path.join(folder, "tokenizer.json")):
         return None
+    load_hub()
     from huggingface_hub import try_to_load_from_cache
 
     repo = "openai/whisper-tiny" + (".en" if english_only(folder) else "")
@@ -206,6 +209,7 @@ def model_folder(model: str, *, mlx: bool) -> str | None:
                 f"model. {_CHECK_NAME}"
             )
         return model if mlx or _missing_tokenizer(model) is None else None
+    load_hub()
     if mlx:
         from huggingface_hub import try_to_load_from_cache
 
@@ -243,7 +247,7 @@ async def _download(model: str, mlx: bool) -> None:
                     said = await _run_child(_DOWNLOAD_TOKENIZER, repo)
     except TimeoutError:
         raise WhisperModelError(
-            f"The download of the Whisper model {model} took longer than an hour and "
+            f"The download of {described(model)} took longer than an hour and "
             "was stopped. Check the internet connection and start again, or choose a "
             "smaller model with STT_MODEL or [stt.whisper].model."
         ) from None
@@ -310,12 +314,12 @@ def _download_failure(model: str, kind: str) -> str:
         )
     if kind in _BAD_ADDRESS:
         return (
-            f"The Whisper model {model} could not be downloaded, because the proxy "
+            f"T{described(model)[1:]} could not be downloaded, because the proxy "
             "or Hugging Face address cannot be used. Check HTTPS_PROXY, "
             "HTTP_PROXY, ALL_PROXY and HF_ENDPOINT."
         )
     return (
-        f"The Whisper model {model} is not complete on this computer and could not be "
+        f"T{described(model)[1:]} is not complete on this computer and could not be "
         f"downloaded ({kind}). Check the internet connection and the free disk space, "
         "and start again."
     )
@@ -338,11 +342,13 @@ async def ensure_whisper_model(
             return
     except WhisperModelError:
         raise
+    except HubUnavailableError as exc:
+        raise WhisperModelError(f"{exc}.") from None
     except Exception as exc:
         kind = type(exc).__name__
         raise WhisperModelError(_download_failure(model, kind)) from None
     raise WhisperModelError(
-        f"Files of the Whisper model {model} are still missing after the download. "
+        f"Files of {described(model)} are still missing after the download. "
         "Check the internet connection and start again. If it is up, this is not a "
         f"model that Whisper can load here. {_CHECK_NAME}"
     )

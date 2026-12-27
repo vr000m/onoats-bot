@@ -4,9 +4,10 @@ Its text can hold the value of any ``HF_`` setting, and a token can be pasted in
 wrong one. It prints on stdout when a part of it fails to import, quotes an unknown
 ``HF_HUB_VERBOSITY`` on stderr, and logs the address of each request that it repeats.
 
-Shared by ``onoats model`` and ``onoats diarizer``. Not for the recorder: what is held
-back here is held back for the whole process. A leaf: its one ``onoats`` import is the
-leaf ``_redact``.
+``onoats model`` and ``onoats diarizer`` run their whole call in :func:`quiet_hub`. The
+recorder's own checks call :func:`load_hub` before the library is first used: they hold
+back only what the import prints, because the recorder's own output must not be held back
+with it. A leaf: its one ``onoats`` import is the leaf ``_redact``.
 """
 
 from __future__ import annotations
@@ -23,18 +24,23 @@ class HubUnavailableError(RuntimeError):
 
 
 @contextlib.contextmanager
-def quiet_hub() -> Iterator[None]:
-    """Load huggingface_hub and run the block, with stdout and stderr held back.
-
-    The command prints its own answer after the block. The import is part of it because
-    the library's log handler keeps the stderr that it finds then.
-
-    Raises :class:`HubUnavailableError` before the block runs.
-    """
+def _held_back() -> Iterator[None]:
     with (
         contextlib.redirect_stdout(io.StringIO()),
         contextlib.redirect_stderr(io.StringIO()),
     ):
+        yield
+
+
+def load_hub() -> None:
+    """Import huggingface_hub with stdout and stderr held back.
+
+    The library's log handler keeps the stderr that it finds then, so what it logs later
+    is not shown either.
+
+    Raises :class:`HubUnavailableError`.
+    """
+    with _held_back():
         try:
             # By name: the package itself imports these parts only when asked.
             from huggingface_hub import (  # noqa: F401
@@ -47,6 +53,16 @@ def quiet_hub() -> Iterator[None]:
                 f"huggingface_hub cannot be loaded: {type(exc).__name__}; check the "
                 "HF_ settings in the environment"
             ) from None
+
+
+@contextlib.contextmanager
+def quiet_hub() -> Iterator[None]:
+    """:func:`load_hub`, then the block, with stdout and stderr held back for it too.
+
+    The command prints its own answer after the block.
+    """
+    load_hub()
+    with _held_back():
         yield
 
 
