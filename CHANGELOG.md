@@ -123,6 +123,8 @@ Annotated tags exist from `v0.9.0` forward.
   - An `STT_WS_PORT` or `[stt].ws_port` that is not a number refuses the Start with one line, and so does such an `INPUT_DEVICE` with `onoats bot-single`. Both were a Python traceback that quoted the value. `onoats init` reports such a port and goes on. A `LOG_LEVEL` that `onoats bot-single` does not know gives a warning and INFO.
   - `onoats status --json` reports a service it does not know as `unknown`, with the valid names in `errors`, and `onoats init` prints `unknown` too. Both used to repeat what was typed.
   - `onoats init` names a `[stt]` setting that it does not carry over (`launchd_label`, the speaker label settings, `ws_host` and `ws_port`) without its value.
+- **The recorder warns again when your speech-to-text token goes to another computer unencrypted.** With `STT_WS_TOKEN` set and a server elsewhere that is reached through `ws://`, the run log says so at Start. This warning had been missing since 1.6.0.
+  - `RecorderSessionConfig.capture` resolves the endpoint for both STT services, and it had the warning turned off. It now gives it, once per Start.
 - **`onoats diarizer` stops cleanly with Ctrl+C and reads a checkout's `src/.env`.** Ctrl+C gives one line and exit 130, as `onoats model` does, also while the settings are read.
 
 ## [1.8.0] - 2026-12-17

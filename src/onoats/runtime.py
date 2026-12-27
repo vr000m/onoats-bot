@@ -241,8 +241,10 @@ class RecorderSessionConfig:
         # Backend-specific validation belongs to the selected backend.  A stale
         # or malformed websocket-only setting must not abort a whisper or
         # Deepgram session that will never consume it.
+        # The one place a Start warns about a token sent in cleartext: both STT arms
+        # and the RSS probe reuse this endpoint, so none of them resolves it again.
         endpoint = MappingProxyType(
-            dict(_resolve_stt_ws_target(_ws_env(config), warn_on_cleartext=False))
+            dict(_resolve_stt_ws_target(_ws_env(config)))
             if config.stt_service == "websocket"
             else {}
         )

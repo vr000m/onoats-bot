@@ -1719,6 +1719,54 @@ def test_cleartext_token_warning_does_not_echo_query_string_token():
     assert not any("s3cr3t" in r for r in records)
 
 
+@pytest.mark.parametrize(
+    ("stt", "token", "expected"),
+    [
+        ({"ws_host": "stt.example.com", "ws_port": 9565}, "sekret-token", 1),
+        ({"ws_uri": "ws://stt.example.com:9565/"}, "sekret-token", 1),
+        ({"ws_uri": "wss://stt.example.com/"}, "sekret-token", 0),
+        ({"ws_host": "127.0.0.1", "ws_port": 9565}, "sekret-token", 0),
+        ({"ws_host": "stt.example.com", "ws_port": 9565}, None, 0),
+    ],
+)
+def test_a_start_warns_once_about_a_token_sent_in_cleartext(
+    monkeypatch, stt, token, expected
+):
+    """Both STT arms reuse the endpoint that the session snapshot resolved, so the
+    warning has to come from there. It was silenced there, and no Start gave it."""
+    from loguru import logger
+
+    from onoats.config import OnoatsConfig
+
+    async def _reachable(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(runtime, "_preflight_stt_ws", _reachable)
+    for name in ("URI", "SOCKET", "HOST", "PORT", "TOKEN", "DEFAULT_SOCKET"):
+        monkeypatch.delenv(f"STT_WS_{name}", raising=False)
+    monkeypatch.delenv("STT_SERVICE", raising=False)
+    if token is not None:
+        monkeypatch.setenv("STT_WS_TOKEN", token)
+
+    async def _both_arms(snapshot):
+        for arm in ("mic", "system"):
+            await runtime._create_stt_service(config=snapshot, branch_instance=arm)
+
+    records: list[str] = []
+    sink_id = logger.add(lambda msg: records.append(str(msg)), level="TRACE")
+    try:
+        snapshot = runtime.RecorderSessionConfig.capture(
+            OnoatsConfig(raw={"stt": {"service": "websocket", **stt}})
+        )
+        asyncio.run(_both_arms(snapshot))
+    finally:
+        logger.remove(sink_id)
+
+    assert snapshot.stt_endpoint["auth_token"] == token
+    assert sum("in cleartext" in r for r in records) == expected
+    assert not any("sekret-token" in r for r in records)
+
+
 def test_create_stt_service_gives_the_instance_a_stable_identity_token(
     monkeypatch, tmp_path
 ):
