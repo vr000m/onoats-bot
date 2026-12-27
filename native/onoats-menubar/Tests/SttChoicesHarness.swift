@@ -818,6 +818,91 @@ private func testEachChoiceWritesOnlyItsOwnKey() throws {
     try? FileManager.default.removeItem(at: ConfigStore.configURL)
 }
 
+/// Collects the lines a child's reading thread hands over.
+private final class LineLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: [String] = []
+    var lines: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
+    }
+    func add(_ line: String) {
+        lock.lock()
+        stored.append(line)
+        lock.unlock()
+    }
+}
+
+@MainActor
+private func testSessionProcessOutputModes() throws {
+    func run(_ script: String, _ output: SessionOutput, max: Int = 4096) throws -> SessionResult {
+        try SessionProcess.run(
+            SessionSpec(
+                executable: URL(fileURLWithPath: "/bin/sh"), arguments: ["-c", script],
+                environment: ["PATH": "/usr/bin:/bin"], workingDirectory: URL(fileURLWithPath: "/"),
+                maxOutputBytes: max, output: output),
+            timeout: 20)
+    }
+    func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self) }
+
+    // Merged: one stream, nothing in `standardOutput`.
+    let merged = try run("echo out; echo err >&2; echo out2", .merged)
+    try check(text(merged.outputTail) == "out\nerr\nout2\n" && merged.standardOutput.isEmpty, "merged output")
+
+    // Separate: each stream by itself, each with its own bound, neither blocks the other.
+    let split = try run("echo warning >&2; echo onoats 1.9.0; echo late >&2; exit 3", .separate)
+    try check(text(split.standardOutput) == "onoats 1.9.0\n", "stdout alone: \(text(split.standardOutput))")
+    try check(text(split.outputTail) == "warning\nlate\n" && split.status == 3, "stderr alone")
+    try check(!split.standardOutputTruncated && !split.outputTruncated, "nothing was cut")
+    for (script, outCut, errCut) in [
+        ("head -c 300000 /dev/zero | tr '\\0' x; echo E >&2", true, false),
+        ("head -c 300000 /dev/zero | tr '\\0' x >&2; echo O", false, true),
+    ] {
+        let loud = try run(script, .separate)
+        try check(loud.status == 0 && loud.standardOutputTruncated == outCut && loud.outputTruncated == errCut,
+                  "each stream has its own bound: \(script)")
+        try check(loud.standardOutput.count == (outCut ? 4096 : 2) && loud.outputTail.count == (errCut ? 4096 : 2),
+                  "sizes: \(loud.standardOutput.count), \(loud.outputTail.count)")
+    }
+
+    // Lines: in order, split writes joined, empty lines kept, stderr apart; an
+    // unfinished last line and one over the bound are dropped, the next ones are not.
+    for (script, expected) in [
+        ("printf 'a\\nb\\n'", ["a", "b"]),
+        ("printf 'LEVEL 0.'; sleep 0.2; printf '25 0\\n'", ["LEVEL 0.25 0"]),
+        ("printf 'a\\n\\nb\\n'; echo no >&2", ["a", "", "b"]),
+        ("printf 'a\\nLEVEL 0.2'", ["a"]),
+        ("printf '12345678\\n123456789\\nok\\n'", ["12345678", "ok"]),
+        ("head -c 100000 /dev/zero | tr '\\0' x; printf '\\nok\\n'", ["ok"]),
+        ("true", []),
+    ] {
+        let log = LineLog()
+        let result = try run(script, .lines { log.add($0) }, max: script.contains("LEVEL 0.'") ? 64 : 8)
+        try check(result.status == 0 && log.lines == expected, "lines of \(script): \(log.lines)")
+        try check(result.standardOutput.isEmpty, "lines are not kept")
+    }
+
+    // A line arrives while the child still runs, and none after `wait()` returned,
+    // although a helper outside the group keeps the pipe and goes on writing.
+    let log = LineLog()
+    let child = try SessionProcess.start(SessionSpec(
+        executable: URL(fileURLWithPath: "/usr/bin/perl"),
+        arguments: ["-e", """
+            $| = 1; print "first\\n"; sleep 1;
+            if (!fork) { setpgrp(0, 0); for (1..50) { print "helper\\n"; select(undef, undef, undef, 0.1); } }
+            """],
+        environment: [:], workingDirectory: URL(fileURLWithPath: "/"), output: .lines { log.add($0) }))
+    let by = Date().addingTimeInterval(5)
+    while log.lines.isEmpty, Date() < by { Thread.sleep(forTimeInterval: 0.01) }
+    try check(log.lines == ["first"] && child.isRunning, "the first line came before the exit: \(log.lines)")
+    try check(child.wait().status == 0, "the leader ended")
+    let atEnd = log.lines.count
+    try check(atEnd > 1, "the helper's lines were read while wait() drained")
+    Thread.sleep(forTimeInterval: 0.5)
+    try check(log.lines.count == atEnd, "no line after wait() returned")
+}
+
 @MainActor
 private func testSessionProcessRealSpawns() throws {
     let work = URL(fileURLWithPath: NSTemporaryDirectory())
@@ -1169,6 +1254,7 @@ func runSttChoicesHarness() throws {
     try testLanguageMenus()
     try testSpeakerLabelsSequence()
     try testEachChoiceWritesOnlyItsOwnKey()
+    try testSessionProcessOutputModes()
     try testSessionProcessRealSpawns()
     try testTimeLimitMarksTheResult()
     try testRefreshKeepsHeldChoices()

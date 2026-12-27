@@ -529,63 +529,6 @@ final class CommandSink: SttCommitSink {
     }
 }
 
-/// Thrown instead of starting a command once Quit has begun.
-struct SttAppQuitting: Error, CustomStringConvertible {
-    var description: String { "the app is quitting" }
-}
-
-/// Atomically stops admitting commands and tracks spawns that are still being
-/// registered. A timed-out Quit reopens admission for the next generation.
-final class AdmissionGate: @unchecked Sendable {
-    private let lock = NSLock()
-    private var closed = false
-    private var generation = 0
-    private var pending = 0
-
-    var hasPendingSpawns: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return pending > 0
-    }
-
-    var openGeneration: Int? {
-        lock.lock()
-        defer { lock.unlock() }
-        return closed ? nil : generation
-    }
-
-    func beginSpawn(_ requestedGeneration: Int) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !closed, requestedGeneration == generation else { return false }
-        pending += 1
-        return true
-    }
-
-    /// True if Quit began after this spawn was admitted. That child may have
-    /// missed Quit's snapshot, even if the gate has since reopened.
-    @discardableResult
-    func finishSpawn(_ admittedGeneration: Int) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        pending -= 1
-        return admittedGeneration != generation
-    }
-
-    func close() {
-        lock.lock()
-        closed = true
-        generation += 1
-        lock.unlock()
-    }
-
-    func reopen() {
-        lock.lock()
-        closed = false
-        lock.unlock()
-    }
-}
-
 /// What `onoats diarizer status --json` says.
 struct DiarizerStatus: Equatable, Sendable {
     let cached: Bool
