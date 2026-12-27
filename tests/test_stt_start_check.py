@@ -483,6 +483,34 @@ def test_a_broken_whisper_package_stops_the_start(monkeypatch, needs_whisper):
         asyncio.run(runtime.check_stt_at_start(_config("whisper")))
 
 
+def test_a_missing_huggingface_hub_gets_the_install_advice(monkeypatch, needs_whisper):
+    """No ``HF_`` setting is to blame for a package that is missing or broken."""
+    monkeypatch.setitem(sys.modules, "huggingface_hub", None)
+    monkeypatch.setattr(runtime.importlib.util, "find_spec", lambda name: object())
+    with pytest.raises(runtime.SttStartCheckError) as info:
+        asyncio.run(runtime.check_stt_at_start(_config("whisper")))
+    said = str(info.value)
+    assert "cannot be loaded (ModuleNotFoundError)" in said
+    assert "uv tool install" in said and "HF_" not in said
+
+
+def test_the_packages_are_not_imported_after_huggingface_hub_failed(
+    monkeypatch, needs_whisper
+):
+    """They would import it again, and it prints the setting when that fails."""
+
+    def fails():
+        raise runtime.HubUnavailableError(ValueError("SECRET"))
+
+    imported = []
+    monkeypatch.setattr(runtime, "load_hub", fails)
+    monkeypatch.setattr(runtime.importlib, "import_module", imported.append)
+    monkeypatch.setattr(runtime.importlib.util, "find_spec", lambda name: object())
+    said = runtime._whisper_packages_missing()
+    assert imported == []
+    assert "check the HF_ settings" in said and "SECRET" not in said
+
+
 # --- Whisper model download --------------------------------------------------
 
 
@@ -1385,6 +1413,31 @@ def test_the_banner_shows_a_published_model_name_only(
     config = _config(service, **{service: {"model": model}})
     label = runtime.RecorderSessionConfig.capture(config).display_label
     assert label == f"{service} / model={shown}"
+
+
+@pytest.mark.parametrize("stamped", [False, True])
+@pytest.mark.parametrize(
+    ("model", "shown"), [("nova-3-medical", "nova-3-medical"), ("SECRET", "custom")]
+)
+def test_the_log_names_a_published_deepgram_model_only(
+    monkeypatch, tmp_path, model, shown, stamped
+):
+    monkeypatch.delenv("STT_MODEL", raising=False)
+    monkeypatch.delenv("STT_SERVICE", raising=False)
+    monkeypatch.setenv("DEEPGRAM_API_KEY", KEY)
+    lines = []
+    sink = runtime.logger.add(lines.append, level="DEBUG", format="{message}")
+    try:
+        asyncio.run(
+            runtime._create_stt_service(
+                config=_config("deepgram", deepgram={"model": model}),
+                stamp_segment_samples=stamped,
+            )
+        )
+    finally:
+        runtime.logger.remove(sink)
+    assert [line for line in lines if f"STT: deepgram (model={shown}," in line]
+    assert not [line for line in lines if "SECRET" in line]
 
 
 @pytest.mark.parametrize("kind", ["OSError", "ValueError"])

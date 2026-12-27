@@ -20,7 +20,19 @@ from onoats._redact import one_line_error
 
 
 class HubUnavailableError(RuntimeError):
-    """huggingface_hub is missing, or fails to import. The text is fixed but for a type."""
+    """huggingface_hub is missing, or fails to import. The text is fixed but for a type.
+
+    ``kind`` is the type of the error. ``by_setting`` is False for an ``ImportError``:
+    the package is missing or broken, and no ``HF_`` setting is to blame.
+    """
+
+    def __init__(self, cause: Exception):
+        self.kind = type(cause).__name__
+        self.by_setting = not isinstance(cause, ImportError)
+        text = f"huggingface_hub cannot be loaded: {self.kind}"
+        if self.by_setting:
+            text += "; check the HF_ settings in the environment"
+        super().__init__(text)
 
 
 @contextlib.contextmanager
@@ -49,10 +61,7 @@ def load_hub() -> None:
                 try_to_load_from_cache,
             )
         except Exception as exc:
-            raise HubUnavailableError(
-                f"huggingface_hub cannot be loaded: {type(exc).__name__}; check the "
-                "HF_ settings in the environment"
-            ) from None
+            raise HubUnavailableError(exc) from None
 
 
 @contextlib.contextmanager

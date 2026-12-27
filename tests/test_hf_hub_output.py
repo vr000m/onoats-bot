@@ -171,6 +171,7 @@ def test_without_huggingface_hub_it_is_one_line_too(tmp_path, argv):
     assert result.returncode == 1
     _one_answer(result, argv)
     assert "huggingface_hub cannot be loaded: ModuleNotFoundError" in result.stderr
+    assert "HF_" not in result.stderr
 
 
 def test_what_huggingface_hub_logs_during_a_download_is_not_printed(tmp_path):

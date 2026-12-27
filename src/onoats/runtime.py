@@ -2074,24 +2074,27 @@ def _whisper_packages_missing() -> str | None:
     absent = [] if installed("faster_whisper") else ["faster-whisper"]
     if whisper_model.mlx_required() and not installed("mlx_whisper"):
         absent.append("mlx-whisper")
-    kind = hub_error = None
+    kind = None
     try:
         # First: these packages import it, and what it prints can hold a token.
         load_hub()
     except HubUnavailableError as exc:
-        hub_error = str(exc)
-    try:
-        importlib.import_module("pipecat.services.whisper.stt")
-        if not _mlx_available():
-            # pipecat 1.3 imports it only to load the model, and then goes on
-            # without a model if it cannot.
-            importlib.import_module("faster_whisper")
-    except Exception as exc:  # a package that is there but broken, too
-        kind = type(exc).__name__
+        # They are not imported after that: they would import it again, and it would
+        # print the token then.
+        if exc.by_setting and not absent:
+            return f"{exc}."
+        kind = exc.kind
+    else:
+        try:
+            importlib.import_module("pipecat.services.whisper.stt")
+            if not _mlx_available():
+                # pipecat 1.3 imports it only to load the model, and then goes on
+                # without a model if it cannot.
+                importlib.import_module("faster_whisper")
+        except Exception as exc:  # a package that is there but broken, too
+            kind = type(exc).__name__
     if kind is None:
         return None
-    if not absent and hub_error is not None:
-        return f"{hub_error}."
     if not absent:
         return (
             f"Whisper is installed but cannot be loaded ({kind}). "
@@ -2391,7 +2394,7 @@ async def _create_stt_service(
         api_key, dg_settings = _deepgram_options(cfg, language, vocabulary)
         bias = dg_settings.get("keyterm") or dg_settings.get("keywords") or []
         logger.info(
-            f"STT: deepgram (model={model_name}, "
+            f"STT: deepgram (model={_shown_model(model_name, 'custom')}, "
             f"language={dg_settings['language']}, "
             f"vocabulary_bias={len(bias)} term(s))"
         )

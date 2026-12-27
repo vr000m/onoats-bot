@@ -1677,7 +1677,8 @@ its scope; this list is a pointer, not the contract itself.
   holds them back for the import only: the recorder's checks call it before each first use
   (`diarization_model`, `whisper_download`, `runtime._whisper_packages_missing`), because
   its own output must not be hidden. Never import `huggingface_hub` in the recorder
-  without it. Its one `onoats` import is the leaf
+  without it, nor a package that needs it after `load_hub()` failed: the second import
+  prints the setting. Its one `onoats` import is the leaf
   `_redact`. Pinned by `tests/test_hf_hub_output.py`.
 - `src/onoats/stt/whisper_download.py` — `model_folder()`: where the complete Whisper
   model is on this computer. `ensure_whisper_model()`: its download in a child process with a deny-by-default
