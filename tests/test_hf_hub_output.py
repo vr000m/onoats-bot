@@ -13,6 +13,7 @@ import http.server
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -214,6 +215,178 @@ def test_a_normal_run_still_prints_its_answer(tmp_path):
     )
     result = _run(tmp_path, ["diarizer", "download"], first=first)
     assert (result.returncode, result.stdout, result.stderr) == (0, "cached\n", "")
+
+
+# What the hub call does once the command was interrupted.
+_NOISE = f"""
+import logging, sys, threading, warnings
+
+warnings.simplefilter("always")
+
+def noise(kind):
+    if kind == "stdout":
+        print({TOKEN!r})
+    elif kind == "stderr":
+        print({TOKEN!r}, file=sys.stderr)
+    elif kind == "warns":
+        warnings.warn({TOKEN!r})
+    elif kind == "logs":
+        logging.getLogger("some_library").warning({TOKEN!r})
+    elif kind == "raises":
+        raise RuntimeError({TOKEN!r})
+"""
+_KINDS = ["stdout", "stderr", "warns", "logs", "raises", "nothing"]
+
+# Runs one command in every cell and prints {cell: [exit code, stdout, stderr]}. The
+# hub calls are stubs. A call in a thread of its own is interrupted by a real SIGINT and
+# makes its noise only after the command has returned; any other call is on the main
+# thread, so it makes its noise first and the interrupt ends it.
+_CELLS = """
+import io, json, signal, time, types
+import onoats.config
+from onoats import _event_loop, cli, diarizer_cmd
+from onoats.stt import diarization_model, hf_hub, whisper_download, whisper_model
+
+argv = sys.argv[2:]
+whisper_model.mlx_installed = lambda: True
+
+def interrupted(kind):
+    try:
+        noise(kind)
+    finally:
+        raise KeyboardInterrupt
+
+def cell(moment, kind):
+    returned = threading.Event()
+
+    class Hub(types.ModuleType):
+        def __getattr__(self, name):
+            if name.startswith("__"):
+                raise AttributeError(name)
+            return interrupted(kind) if moment == "import" else None
+
+    def call(*_args, **_kwargs):
+        if moment == "never":
+            noise(kind)
+        elif threading.current_thread() is threading.main_thread():
+            interrupted(kind)
+        else:
+            signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+            assert returned.wait(20)
+            noise(kind)
+        return "/a/folder"
+
+    def settings():
+        if moment == "settings":
+            interrupted("nothing")
+
+    onoats.config.load_dev_env = settings
+    hf_hub._loaded = None
+    sys.modules["huggingface_hub"] = Hub("huggingface_hub")
+    diarization_model.weights_cached = call
+    diarization_model.download = call
+    if moment == "call" and argv == ["diarizer", "download"]:
+        diarization_model.weights_cached = lambda: True
+    whisper_download.model_folder = call
+
+    streams = sys.stdout, sys.stderr = io.StringIO(), io.StringIO()
+    run = diarizer_cmd.main if argv[0] == "diarizer" else cli._cmd_model
+    code = run(argv[1:])
+    calls = list(_event_loop._own_threads)
+    returned.set()
+    for thread in calls:
+        thread.join(20)
+    for _ in range(500):  # the streams come back once the call has returned
+        if (sys.stdout, sys.stderr) == streams:
+            break
+        time.sleep(0.01)
+    back = (sys.stdout, sys.stderr) == streams
+    sys.stdout, sys.stderr = sys.__stdout__, sys.__stderr__
+    return [code, *(s.getvalue() for s in streams), back, bool(calls)]
+
+result = {}
+for moment, kind in json.loads(sys.argv[1]):
+    result[f"{moment}/{kind}"] = cell(moment, kind)
+print(json.dumps(result))
+"""
+
+
+@pytest.mark.parametrize("argv", _COMMANDS, ids=" ".join)
+def test_nothing_of_the_hub_is_shown_whenever_ctrl_c_comes(tmp_path, argv):
+    """Moment of the interrupt x what the call does with its output."""
+    cells = [("settings", "nothing")]
+    cells += [(m, k) for m in ("import", "call", "never") for k in _KINDS]
+    result = subprocess.run(
+        [sys.executable, "-c", _NOISE + _CELLS, json.dumps(cells), *argv],
+        env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)},
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert (result.returncode, result.stderr) == (0, "")
+    name = "onoats model" if argv[0] == "model" else "diarizer"
+    in_thread = argv[1] == "download"
+    seen = json.loads(result.stdout)
+    assert len(seen) == len(cells)
+    for (moment, kind), got in zip(cells, seen.values()):
+        cell = (moment, kind)
+        code, out, err, streams_back, left_running = got
+        assert TOKEN not in out + err, cell
+        assert streams_back, cell
+        assert left_running is (moment == "call" and in_thread), cell
+        if moment != "never":
+            assert (code, out) == (130, ""), cell
+            assert err == f"{name}: {argv[1]} stopped\n", cell
+        elif kind == "raises":
+            assert (code, out) == (1, ""), cell
+            assert err.startswith(f"{name}: {argv[1]} failed ("), cell
+            assert len(err.splitlines()) == 1, cell
+        else:
+            assert (code, err) == (0, ""), cell
+            assert "cached" in out and len(out.splitlines()) == 1, cell
+
+
+# The call goes on after Ctrl+C, and makes its noise while the process is ending.
+_INTERRUPTED = """
+import os, signal, time
+import huggingface_hub
+
+def snapshot_download(_repo_id):
+    os.write(1, b"fetching")
+    while signal.getsignal(signal.SIGINT) != signal.SIG_IGN:
+        time.sleep(0.01)
+    try:
+        noise(sys.argv[1])
+    finally:
+        os.write(1, b", noisy")
+    if sys.argv[2] == "runs on":
+        time.sleep(60)
+
+huggingface_hub.snapshot_download = snapshot_download
+from onoats import cli
+sys.exit(cli.main(["diarizer", "download"]))
+"""
+
+
+@pytest.mark.parametrize("then", ["returns", "runs on"])
+@pytest.mark.parametrize("kind", _KINDS)
+def test_a_download_left_by_a_real_ctrl_c_prints_nothing(tmp_path, kind, then):
+    command = subprocess.Popen(
+        [sys.executable, "-c", _NOISE + _INTERRUPTED, kind, then],
+        env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        assert command.stdout.read(8) == b"fetching"
+        command.send_signal(signal.SIGINT)
+        out, err = command.communicate(timeout=20)
+    finally:
+        command.kill()
+        command.wait()
+    assert (command.returncode, out) == (130, b", noisy")
+    assert err == b"diarizer: download stopped\n"
 
 
 @pytest.mark.parametrize("before", ["never", "imported", "failed"])

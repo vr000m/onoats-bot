@@ -1915,10 +1915,11 @@ def _cmd_model(rest: list[str]) -> int:
     except that an install where ``mlx_whisper`` is present but broken counts as MLX.
     """
     args = _model_parser().parse_args(rest)
+    stderr = sys.stderr  # quiet_hub can still hold it back after Ctrl+C
     try:
         return _run_model(args)
     except KeyboardInterrupt:
-        print(f"onoats model: {args.action} stopped", file=sys.stderr)
+        print(f"onoats model: {args.action} stopped", file=stderr, flush=True)
         return 130
 
 

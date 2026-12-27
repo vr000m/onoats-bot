@@ -88,10 +88,11 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str]) -> int:
     args = _parser().parse_args(argv)
+    stderr = sys.stderr  # quiet_hub can still hold it back after Ctrl+C
     try:
         return _run(args)
     except KeyboardInterrupt:
-        print(f"diarizer: {args.action} stopped", file=sys.stderr)
+        print(f"diarizer: {args.action} stopped", file=stderr, flush=True)
         return 130
 
 

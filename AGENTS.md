@@ -1682,13 +1682,15 @@ its scope; this list is a pointer, not the contract itself.
 - `src/onoats/stt/hf_hub.py` — `quiet_hub()` and `failure_text()`: what `onoats model`
   and `onoats diarizer` show of `huggingface_hub`, which is at most the type of its
   error. Its text can hold the value of any `HF_` setting, and it prints and logs such
-  text itself, so both streams are held back around its import and the call. `load_hub()`
+  text itself, so both streams are held back around its import and the call. After Ctrl+C
+  `quiet_hub()` holds them until a call that was left in its own thread has returned, so a
+  command prints its stop line on the stderr it had before. `load_hub()`
   holds them back for the import only: the recorder's checks call it before each first use
   (`diarization_model`, `whisper_download`, `runtime._whisper_packages_missing`), because
   its own output must not be hidden. Never import `huggingface_hub` in the recorder
   without it, nor a package that needs it after `load_hub()` failed: the second import
-  prints the setting. Its one `onoats` import is the leaf
-  `_redact`. Pinned by `tests/test_hf_hub_output.py`.
+  prints the setting. Its `onoats` imports are the leaves
+  `_event_loop` and `_redact`. Pinned by `tests/test_hf_hub_output.py`.
 - `src/onoats/stt/whisper_download.py` — `model_folder()`: where the complete Whisper
   model is on this computer. `ensure_whisper_model()`: its download in a child process with a deny-by-default
   environment and its own process group, which ends itself if its parent dies without

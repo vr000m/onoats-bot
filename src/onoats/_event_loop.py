@@ -235,6 +235,11 @@ async def run_in_own_thread(function: Callable[..., T], *args, **kwargs) -> T:
     return await future
 
 
+def own_calls() -> frozenset[threading.Thread]:
+    """The threads of the calls from :func:`run_in_own_thread` that still run."""
+    return frozenset(_own_threads)
+
+
 async def _getaddrinfo(host, port, *, family=0, type=0, proto=0, flags=0):
     return await run_in_own_thread(
         socket.getaddrinfo, host, port, family, type, proto, flags

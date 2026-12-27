@@ -7,7 +7,7 @@ wrong one. It prints on stdout when a part of it fails to import, quotes an unkn
 ``onoats model`` and ``onoats diarizer`` run their whole call in :func:`quiet_hub`. The
 recorder's own checks call :func:`load_hub` before the library is first used: they hold
 back only what the import prints, because the recorder's own output must not be held back
-with it. A leaf: its one ``onoats`` import is the leaf ``_redact``.
+with it. A leaf: its ``onoats`` imports are the leaves ``_event_loop`` and ``_redact``.
 """
 
 from __future__ import annotations
@@ -15,9 +15,11 @@ from __future__ import annotations
 import contextlib
 import io
 import sys
-from collections.abc import Iterator
+import threading
+from collections.abc import Iterable, Iterator
 from types import ModuleType
 
+from onoats._event_loop import own_calls
 from onoats._redact import one_line_error
 
 
@@ -79,11 +81,31 @@ def load_hub() -> None:
 def quiet_hub() -> Iterator[None]:
     """:func:`load_hub`, then the block, with stdout and stderr held back for it too.
 
-    The command prints its own answer after the block.
+    The command prints its own answer after the block. But Ctrl+C can leave a call of
+    ``run_in_own_thread`` running: then the streams stay held back until it returns, and
+    the command says that it stopped on the stderr that it had before the block.
     """
     load_hub()
-    with _held_back():
-        yield
+    before = own_calls()
+    with contextlib.ExitStack() as held:
+        held.enter_context(_held_back())
+        try:
+            yield
+        except KeyboardInterrupt:
+            if left := own_calls() - before:
+                # pop_all: the end of this block no longer gives the streams back.
+                threading.Thread(
+                    target=_release_after, args=(left, held.pop_all()), daemon=True
+                ).start()
+            raise
+
+
+def _release_after(
+    calls: Iterable[threading.Thread], held: contextlib.ExitStack
+) -> None:
+    with held:
+        for call in calls:
+            call.join()
 
 
 def failure_text(exc: Exception, *own: type[Exception]) -> str:
