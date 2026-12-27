@@ -445,8 +445,10 @@ Load-bearing invariants (pinned by `tests/test_cli.py`):
   every host name lookup, through the loop's `getaddrinfo`) runs through
   `_event_loop.run_in_own_thread`, and every process that may record ends through
   `_event_loop.exit_code_of`: the `onoats` command for `bot` and `bot-single`, and the
-  two `if __name__ == "__main__"` blocks. If such a call is still running it waits
-  `OWN_CALL_GRACE_SECONDS`, flushes the logs and ends the process with the code it
+  two `if __name__ == "__main__"` blocks. `onoats diarizer` does both too, for its
+  download: huggingface_hub fetches in threads that Python waits for, so Ctrl+C would
+  otherwise take effect only once the file is complete. If such a call is still running
+  the process waits `OWN_CALL_GRACE_SECONDS`, flushes the logs and ends the process with the code it
   already had; stop signals are ignored in that time. Do not use a plain daemon thread instead: a daemon in MLX aborted the
   interpreter's own shutdown (rc 134) in 1 of 45 stops. Nor a non-daemon one: Python
   waits for it, and the app gives up on Quit after 15 s. Two calls of onoats's own stay in

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 
@@ -177,6 +178,44 @@ def test_the_status_path_imports_no_mlx_pipecat_or_runtime():
         [sys.executable, "-c", code], capture_output=True, text=True
     )
     assert result.returncode == 0, result.stderr
+
+
+# Like the real one, it fetches in a pool, whose threads Python waits for at its exit.
+_SLOW_DOWNLOAD = """
+import os, sys, time
+from concurrent.futures import ThreadPoolExecutor
+import huggingface_hub
+
+def fetch(_file):
+    os.write(1, b"fetching")
+    time.sleep(60)
+
+def snapshot_download(_repo_id):
+    with ThreadPoolExecutor() as pool:
+        list(pool.map(fetch, ["model.safetensors"]))
+
+huggingface_hub.snapshot_download = snapshot_download
+from onoats import cli
+sys.exit(cli.main(["diarizer", "download"]))
+"""
+
+
+def test_ctrl_c_ends_a_download_that_is_still_fetching(tmp_path):
+    command = subprocess.Popen(
+        [sys.executable, "-c", _SLOW_DOWNLOAD],
+        env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        assert command.stdout.read(8) == b"fetching"
+        command.send_signal(signal.SIGINT)
+        out, err = command.communicate(timeout=20)
+    finally:
+        command.kill()
+        command.wait()
+    assert (command.returncode, out) == (130, b"")
+    assert err == b"diarizer: download stopped\n"
 
 
 @pytest.mark.parametrize("action", [["status"], ["status", "--json"], ["download"]])

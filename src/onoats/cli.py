@@ -2050,8 +2050,10 @@ def _model_download(whisper_download, model: str, mlx: bool, note: str) -> int:
 def _cmd_diarizer(argv: list[str]) -> int:
     # Lazy: the status path imports no mlx and no onoats.runtime.
     from onoats import diarizer_cmd
+    from onoats._event_loop import exit_code_of
 
-    return diarizer_cmd.main(argv)
+    # Ctrl+C leaves the download running in its thread.
+    return exit_code_of(lambda: diarizer_cmd.main(argv))
 
 
 _HANDLERS = {
