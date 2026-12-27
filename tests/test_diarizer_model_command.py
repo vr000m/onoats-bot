@@ -145,6 +145,26 @@ def test_a_cancelled_download_leaves_no_complete_file(monkeypatch, capsys):
     assert dm.weights_cached() is False
 
 
+@pytest.mark.parametrize("while_", ["the settings are read", "it works"])
+@pytest.mark.parametrize("action", [["status"], ["status", "--json"], ["download"]])
+def test_ctrl_c_at_any_time_is_one_line(monkeypatch, tmp_path, capsys, action, while_):
+    def interrupted(*_a):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("onoats.config._DEV_ENV_PATH", tmp_path / "none")
+    if while_ == "it works":
+        monkeypatch.setattr(dm, "weights_cached", interrupted)
+        monkeypatch.setattr(dm, "download", interrupted)
+    else:
+        monkeypatch.setattr("onoats.config.load_dev_env", interrupted)
+    try:
+        rc = cli.main(["diarizer", *action])
+    except KeyboardInterrupt:  # it would end pytest
+        pytest.fail("the interrupt got out of the command")
+    assert rc == 130
+    assert capsys.readouterr() == ("", f"diarizer: {action[0]} stopped\n")
+
+
 def test_the_download_hint_names_the_command_and_the_loader_uses_it(monkeypatch):
     assert dm.DOWNLOAD_HINT == "onoats diarizer download"
     _cache(monkeypatch, {})

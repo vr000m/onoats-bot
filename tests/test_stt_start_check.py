@@ -1399,6 +1399,47 @@ def test_a_section_that_is_not_a_table_is_never_a_traceback(
     assert "Traceback" not in err and "SECRET" not in err
 
 
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["deepgram-key", "status"],
+        ["devices"],
+        ["diarizer", "status", "--json"],
+        ["init", "--non-interactive", "--no-preflight"],
+        ["model", "status", "--json"],
+    ],
+    ids=lambda argv: argv[0],
+)
+def test_a_broken_storage_section_stops_no_command_without_a_data_folder(
+    monkeypatch, tmp_path, capsys, argv
+):
+    from onoats.config.audio_devices import PortAudioMissingError
+    from onoats.stt import diarization_model
+
+    config = tmp_path / "onoats" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text('storage = "SECRET"\n')
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.delenv("ONOATS_DATA_DIR", raising=False)
+    monkeypatch.setattr("onoats.config._DEV_ENV_PATH", tmp_path / "none")
+    monkeypatch.setattr(diarization_model, "weights_cached", lambda: False)
+    monkeypatch.setattr(whisper_download, "model_folder", lambda *a, **k: None)
+    monkeypatch.setattr("onoats.stt.whisper_model.mlx_required", lambda: False)
+
+    def no_portaudio():
+        raise PortAudioMissingError("no PortAudio here")
+
+    # `devices` would list the devices of this machine; its own error is enough.
+    monkeypatch.setattr("onoats.config.audio_devices.require_portaudio", no_portaudio)
+    rc = cli.main(argv)
+    out, err = capsys.readouterr()
+    assert "storage in config.toml" not in err and "SECRET" not in out + err
+    if argv == ["devices"]:
+        assert (rc, err) == (1, "onoats devices: no PortAudio here\n")
+    else:
+        assert rc == 0 and out
+
+
 @pytest.mark.parametrize("entry", ["bot", "supervisor", "dual", "single", "convert"])
 def test_a_module_entrypoint_shows_a_broken_section_in_one_line(
     monkeypatch, tmp_path, capsys, entry

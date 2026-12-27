@@ -89,13 +89,17 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: list[str]) -> int:
     args = _parser().parse_args(argv)
     try:
+        return _run(args)
+    except KeyboardInterrupt:
+        print(f"diarizer: {args.action} stopped", file=sys.stderr)
+        return 130
+
+
+def _run(args: argparse.Namespace) -> int:
+    try:
         # Before huggingface_hub is imported: it reads HF_HOME and the rest only then.
         load_dev_env_for_command()
     except ValueError as exc:
         print(f"diarizer: {exc}", file=sys.stderr)
         return 1
-    try:
-        return args.run(args)
-    except KeyboardInterrupt:
-        print(f"diarizer: {args.action} stopped", file=sys.stderr)
-        return 130
+    return args.run(args)

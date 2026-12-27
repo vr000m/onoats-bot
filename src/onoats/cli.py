@@ -2077,6 +2077,12 @@ _HANDLERS = {
 }
 
 
+# These use no data folder, so [storage] of config.toml does not concern them.
+_NO_DATA_DIR_COMMANDS = frozenset(
+    {"init", "devices", "deepgram-key", "diarizer", "model"}
+)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="onoats",
@@ -2140,9 +2146,8 @@ def main(argv: list[str] | None = None) -> int:
         # some lines that do nothing here, such as `--version bot` and `--vers`.
         parser.parse_args(raw)
         parser.error("expected a command first, or --version on its own")
-    # Honor config.toml [storage].data_dir for every command (env still wins).
-    # `init` writes config to XDG_CONFIG_HOME, unaffected by the data dir.
-    # `model` uses no data dir and reads the config itself (`_model_config`).
+    # Honor config.toml [storage].data_dir for every command that uses a data folder
+    # (env still wins).
     # `status --json` resolves the data root itself from _PRE_APPLY_ENV and must
     # print one JSON object whatever the config holds; the apply would raise on
     # invalid UTF-8 or an unknown ~user, and block on a FIFO.
@@ -2153,7 +2158,9 @@ def main(argv: list[str] | None = None) -> int:
         from onoats.config import ConfigTableError
 
         try:
-            if command not in ("init", "model") and not _is_status_json(command, rest):
+            if command not in _NO_DATA_DIR_COMMANDS and not _is_status_json(
+                command, rest
+            ):
                 _apply_config_data_dir()
             return handler(rest)
         except ConfigTableError as exc:

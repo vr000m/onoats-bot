@@ -53,8 +53,9 @@ status file's `STATUS_SCHEMA_VERSION` (`src/onoats/status.py`) and starts at `1`
   the `onoats status` call, while Onoats.app resolves it against its own, so for a
   relative setting `data_root.app` and `view.app_cli_path` can name a different path.
 - **Pre-apply env.** `main()` runs `_apply_config_data_dir()`, which exports
-  `ONOATS_DATA_DIR` from config, before every command except `init` and a
-  well-formed `status --json` (`cli._is_status_json`). `status --json` reads the
+  `ONOATS_DATA_DIR` from config, before every command except those that use no data
+  folder (`cli._NO_DATA_DIR_COMMANDS`) and a well-formed `status --json`
+  (`cli._is_status_json`). `status --json` reads the
   data root and config by the rules above from the environment snapshotted before
   that point, so a config-only `[storage].data_dir` reports a `config:` source, not
   `env:ONOATS_DATA_DIR`, and a config.toml that cannot be read or parsed is listed
