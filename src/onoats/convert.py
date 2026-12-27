@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import sys
 import tempfile
 from pathlib import Path
 
@@ -31,7 +32,7 @@ from loguru import logger
 from onoats._vendor.dictionary import Dictionary
 from onoats._vendor.session_queue import ensure_queue_dirs, queue_dir
 from onoats._vendor.store import onoats_data_dir
-from onoats.config import load_config
+from onoats.config import ConfigTableError, load_config
 from onoats.jsonl import Session, read_session_file
 from onoats.pipeline import Step, apply_steps, default_steps
 from onoats.render import render_session, session_date
@@ -158,7 +159,11 @@ def main(argv: list[str] | None = None) -> int:
     if not args.once:
         parser.error("nothing to do: pass --once")
 
-    result = convert_once(args.data_dir)
+    try:
+        result = convert_once(args.data_dir)
+    except ConfigTableError as exc:
+        print(f"onoats convert: {exc}", file=sys.stderr)
+        return 1
     logger.info(
         f"convert --once: converted={result['converted']} failed={result['failed']}"
     )

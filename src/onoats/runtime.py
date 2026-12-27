@@ -228,6 +228,9 @@ class RecorderSessionConfig:
         # follows logs settings and puts them in the status file.
         _keep_deepgram_key_out_of_logs(config)
         _keep_proxy_passwords_out_of_logs()
+        # The app passes its data folder in ONOATS_DATA_DIR, so nothing else at its
+        # Start reads [storage], and one that is no table would not be refused.
+        config.table("storage")
         # Backend-specific validation belongs to the selected backend.  A stale
         # or malformed websocket-only setting must not abort a whisper or
         # Deepgram session that will never consume it.

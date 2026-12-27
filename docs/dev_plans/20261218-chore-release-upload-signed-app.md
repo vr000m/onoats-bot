@@ -639,6 +639,7 @@ Not a `/conduct` phase. Runs after the Phase 3 PR is merged, on a new branch `do
   - `onoats diarizer` does not read a checkout's `src/.env`.
   - With diarization on, an `HF_` number setting that holds text (a token pasted into the wrong one) makes the recorder's model check at Start print and raise that text, so it can reach the run log. `onoats model` and `onoats diarizer` no longer do this.
   - Running `onoats init` again drops a saved `[audio].source`, so a `socket` setup goes back to PortAudio.
+- 2026-12-26, `/code-review xhigh --fix` on that branch (PR #78): seven findings, all fixed. The Deepgram start line still logged a model name as typed; a broken `[audio]` left no reason in the status file, and a broken `[storage]` was not refused at a Start from the app; Ctrl+C in `onoats diarizer download` took effect only after the file was complete.
 - 2026-12-26, those fixes supersede the first design delta below in one point: there is now a shared reader for config sections (`OnoatsConfig.table`). It refuses a section that is not a table, so the reason given there against reading one as unset still holds.
 - 2026-12-26, `review-gauntlet` on Phase 2 ended after round 4, as the owner decided: 22, 13, 10 and 3 findings, the last three Minor and fixed.
 

@@ -141,7 +141,12 @@ A section that is not a table (`stt = "deepgram"`) refuses the Start and every c
 that reads it, in one line: read `[stt]`, `[audio]`, `[storage]`, `[speakers]` and
 `[categories]` through `OnoatsConfig.table()`, never through `raw.get`, because the
 defaults would record with another service, source or folder. `[devices]` and `[tuning]`
-read as unset instead. `onoats init` replaces such a section, with a note.
+read as unset instead. `onoats init` replaces such a section, with a note. For `[stt]`,
+`[audio]` and `[storage]` the refusal comes from `RecorderSessionConfig.capture`, with the
+lock held, so the status file has the reason: `cli._cmd_bot` leaves a broken `[audio]` to
+it, and it reads `[storage]` because the app passes its folder in `ONOATS_DATA_DIR`. A
+broken `[categories]` with `--category` prints the invalid-category tag, which the app
+reads.
 Neither imports pipecat, `onoats.runtime`, `mlx` or `mlx_whisper` (MLX is
 detected with `find_spec`). On Apple Silicon without `mlx_whisper` both exit 1 with one
 line and touch no model, because the recorder refuses that Start

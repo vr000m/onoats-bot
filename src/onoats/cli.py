@@ -124,7 +124,7 @@ def _cmd_bot(rest: list[str]) -> int:
     The branch is read here (and only here) so the PortAudio path never imports
     or touches the supervisor / socket machinery.
     """
-    from onoats.config import load_config
+    from onoats.config import ConfigTableError, load_config
     from onoats.dual import _parse_args
 
     # Resolve --help and argument errors via the bot's own parser BEFORE
@@ -146,7 +146,13 @@ def _cmd_bot(rest: list[str]) -> int:
         os.environ["AUDIO_SOURCE"] = args.source
 
     config = load_config()
-    if config.audio_source == "socket":
+    try:
+        source = config.audio_source
+    except ConfigTableError:
+        # dual's Start refuses it too, but with the lock held, so that the status file
+        # gets the reason and the menu bar can show it.
+        source = None
+    if source == "socket":
         # The supervisor must capture the immutable recorder snapshot only after
         # it has minted and exported this generation's socket paths + nonce.
         return _run_socket_supervisor(rest, config=config)

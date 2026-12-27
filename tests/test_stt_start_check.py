@@ -1336,30 +1336,35 @@ def test_the_panel_starts_at_starting(service):
     assert runtime._initial_stt_state(service) == "starting"
 
 
-@pytest.mark.parametrize("entry", ["supervisor", "dual", "single"])
-def test_an_stt_that_is_not_a_table_refuses_the_start_in_one_line(
-    monkeypatch, tmp_path, capsys, entry
+@pytest.mark.parametrize("section", ["stt", "audio", "storage"])
+@pytest.mark.parametrize("source", ["socket", "portaudio"])
+@pytest.mark.parametrize("entry", ["bot", "supervisor", "dual", "single"])
+def test_a_section_that_is_not_a_table_refuses_the_start_in_one_line(
+    monkeypatch, tmp_path, capsys, entry, source, section
 ):
+    """``bot`` with ``socket`` is how the app starts it, with its own data folder."""
     from onoats import __main__ as single
     from onoats import dual
 
     data_dir = tmp_path / "data"
     config = tmp_path / "config" / "onoats" / "config.toml"
     config.parent.mkdir(parents=True)
-    config.write_text('stt = "SECRET"\n')
+    config.write_text(f'{section} = "SECRET"\n')
     monkeypatch.setenv("ONOATS_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("AUDIO_SOURCE", source)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("ONOATS_CAPTURER_BIN", "/usr/bin/true")
     monkeypatch.delenv("STT_SERVICE", raising=False)
     monkeypatch.setattr("onoats.config.audio_devices.require_portaudio", lambda: None)
     run = {
+        "bot": lambda rest: cli.main(["bot", *rest]),
         "supervisor": cli._run_socket_supervisor,
         "dual": dual.main,
         "single": single.main,
     }[entry]
     assert run([]) == 1
     err = capsys.readouterr().err
-    text = "stt in config.toml is not a [stt] table"
+    text = f"{section} in config.toml is not a [{section}] table"
     assert text in err.splitlines()
     assert "Traceback" not in err and "SECRET" not in err
     record = status.read_status(data_dir)
@@ -1392,6 +1397,37 @@ def test_a_section_that_is_not_a_table_is_never_a_traceback(
     err = capsys.readouterr().err
     assert f"{section} in config.toml is not a [{section}] table" in err
     assert "Traceback" not in err and "SECRET" not in err
+
+
+@pytest.mark.parametrize("entry", ["bot", "supervisor", "dual", "single", "convert"])
+def test_a_module_entrypoint_shows_a_broken_section_in_one_line(
+    monkeypatch, tmp_path, capsys, entry
+):
+    from onoats import __main__ as single
+    from onoats import convert, dual
+
+    section = "speakers" if entry == "convert" else "categories"
+    config = tmp_path / "onoats" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text(f'{section} = "SECRET"\n')
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("ONOATS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("AUDIO_SOURCE", "socket")
+    monkeypatch.delenv("ONOATS_CATEGORIES", raising=False)
+    run = {
+        "bot": lambda rest: cli.main(["bot", *rest]),
+        "supervisor": cli._run_socket_supervisor,
+        "dual": dual.main,
+        "single": single.main,
+        "convert": convert.main,
+    }[entry]
+    argv = ["--once"] if entry == "convert" else ["--category", "seminars"]
+    assert run(argv) == 1
+    err = capsys.readouterr().err
+    assert f"{section} in config.toml is not a [{section}] table" in err
+    assert "Traceback" not in err and "SECRET" not in err
+    # The app reads this tag, and then points at [categories].
+    assert ("ONOATS-ERROR invalid-category" in err) == (entry != "convert")
 
 
 @pytest.mark.parametrize(
