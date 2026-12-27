@@ -351,6 +351,36 @@ if cliArgs.contains("--selftest-concurrent") {
     exit(sysFrames > Int(seconds * 40) ? 0 : 1)
 }
 
+// The app's permissions test: levels on standard output, no sockets (LevelMode.swift). Its
+// signal handling comes before the microphone request, unlike the recording path below,
+// where the supervisor ends the whole group.
+if cliArgs.contains(LevelMode.flag) {
+    LevelMode(
+        startMic: { meter in
+            guard requestMicGrantBlocking() else { return .refused }
+            let capture = MicCapture { pcm, _ in meter.add(pcm) }
+            Teardown.shared.registerMic(capture)
+            do { try capture.start() } catch {
+                logLine("ERROR: mic capture: \(error)")
+                return .failed
+            }
+            return .running
+        },
+        startSystem: { meter in
+            emitEvent("waiting-for-permission", "branch=system hint=creating the system-audio tap")
+            let capture = SystemCapture { pcm, _ in meter.add(pcm) }
+            Teardown.shared.registerSystem(capture)
+            do { try capture.start() } catch {
+                logLine("ERROR: system capture: \(error)")
+                return .failed
+            }
+            return .running
+        },
+        // A start that a prompt blocks can block its own cleanup too.
+        finish: { Teardown.shared.trigger(rc: $0, reason: $1, hardExitAfterSeconds: 1.5) }
+    ).run()
+}
+
 guard let micSocketPath, let systemSocketPath else {
     logLine(
         "usage: onoats-capturer --mic-socket <path> --system-socket <path> "

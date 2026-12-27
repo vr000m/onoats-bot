@@ -95,6 +95,15 @@ swiftc \
 "$tmp_dir/tap-retry-harness"
 echo "PASS: tap-create retry schedule"
 
+swiftc -parse-as-library \
+  -module-cache-path "$tmp_dir/swift-module-cache" \
+  "$script_dir/onoats-capturer/Sources/Support.swift" \
+  "$script_dir/onoats-capturer/Sources/LevelMode.swift" \
+  "$script_dir/onoats-capturer/Tests/LevelModeHarness.swift" \
+  -o "$tmp_dir/level-mode-harness"
+"$tmp_dir/level-mode-harness" unit
+python3 "$script_dir/onoats-capturer/Tests/level_mode_checks.py" "$tmp_dir/level-mode-harness"
+
 make -C "$script_dir" build/onoats-capturer >/dev/null
 python3 - "$script_dir/build/onoats-capturer" <<'PY'
 import subprocess

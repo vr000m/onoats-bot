@@ -409,6 +409,10 @@ success with no stop request) is **reserved for a future capturer exit-code
 contract** — adopting it would also require redefining the transport's
 EOF-is-fatal rule, so it is out of scope for v1.
 
+### Outside this contract: `--levels`
+
+`onoats-capturer --levels` is the menu-bar app's permissions test. It opens no socket, takes no nonce and has no supervisor, so nothing in this document applies to it, and changing it bumps no wire version. It writes `LEVEL <mic> <system>` lines to standard output. The rules are in the header of `native/onoats-capturer/Sources/LevelMode.swift`, and `tests/test_native_contract_parity.py` pins them to the app's reader.
+
 ## Status-file schema (v2)
 
 `src/onoats/status.py` (`StatusRecord` / `STATUS_SCHEMA_VERSION`) is the source
