@@ -69,6 +69,29 @@ to `EXTRAS` if you also use `onoats devices` or record through PortAudio. Do not
 `uv tool install 'onoats[portaudio]'` for that: it replaces the CLI of your checkout
 with the PyPI release.
 
+### Which `onoats` the app runs
+
+The app runs the `onoats` that its `cliPath` setting names. `make -C native setup`,
+`install` and `install-cli` set it to `~/.local/bin/onoats`. If you installed the CLI
+another way, set it yourself:
+
+~~~bash
+defaults write net.varunsingh.onoats cliPath "$(uv tool dir --bin)/onoats"
+~~~
+
+Without `cliPath` the app installs and runs its own copy, in
+`~/Library/Application Support/Onoats/runtime`, and never looks for
+`~/.local/bin/onoats`. To go back to that copy:
+
+~~~bash
+defaults delete net.varunsingh.onoats cliPath
+~~~
+
+The app's own copy is not on your `PATH`.
+See [Setup](menu-bar.md#setup) for what it installs.
+
+### Signing and configuration
+
 The setup and install targets reuse the signing identity and preserve an
 existing configuration. See the [native build and release guide](../native/README.md)
 for signing, exact-byte staging, smoke, rollback, and TCC details.

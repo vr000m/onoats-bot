@@ -13,6 +13,28 @@ is active. A triangle flags a warning during recording, and a cross indicates
 failure. VoiceOver names the current state, including the separate stages
 that share the ring.
 
+## Setup
+
+If the app has no recorder to run, it opens a setup window. The window:
+
+1. asks where to keep recordings and which speech-to-text service to use, unless
+   `config.toml` or the environment already says so;
+2. says what it will download, and installs the recorder after you agree;
+3. saves a Deepgram key, or downloads a model, if your choices need one; and
+4. tests the microphone and the sound of your Mac (see
+   [First-run permissions](#first-run-permissions)). You can skip this.
+
+The recorder goes into `~/Library/Application Support/Onoats/runtime`. The app does not
+use a recorder that you installed yourself unless its `cliPath` setting names it; see
+[Which `onoats` the app runs](installation.md#which-onoats-the-app-runs).
+
+The panel has a button for each later need: a new app version needs a new recorder, and
+Whisper needs an extra install. The old recorder is deleted once the new one works. You
+cannot install while recording, or start a recording during an install.
+
+A cancelled model download starts over. The app does not use `HF_ENDPOINT`; to download
+the Whisper model from a Hugging Face mirror, run `onoats model download` in a terminal.
+
 ## Primary controls
 
 ### Start, Stop, and Flush
@@ -54,7 +76,7 @@ missing, the failed-Start panel explains the problem and offers **Open Config**.
 The gear opens:
 
 - **Appearance** and **Open at Login**;
-- the microphone picker;
+- the microphone picker, and a test of the microphone and the sound of your Mac;
 - the configured STT service;
 - the data-directory chooser;
 - the latest-transcript preview preference;
@@ -114,7 +136,7 @@ read, so while macOS is slow to answer about devices, turning access on can
 take that long to clear it. If access is restricted (a management profile or
 Screen Time controls it, so the switch cannot be changed), the warning says so
 and asks whoever manages the Mac to allow it. System-audio access cannot be
-checked ahead of time; see the permission prompts above.
+checked ahead of time, only tested: see [First-run permissions](#first-run-permissions).
 
 The app and CLI share `$XDG_CONFIG_HOME/onoats/config.toml` (normally `~/.config/onoats/config.toml`) for recorder settings. A
 running session keeps its captured configuration. Edits apply at the next Start.
@@ -253,7 +275,16 @@ are labelled as not captured by the menu bar.
 
 ## First-run permissions
 
-The first Start requests:
+The last step of setup asks for both permissions and then listens for five seconds, with
+a level bar for each side. Say something meanwhile; Onoats plays a short sound for the
+other side. Nothing is saved. **Test Microphone and Mac Sound…** in Settings opens the
+step again. You cannot record during the test, or test during a recording.
+
+macOS does not report that system audio was refused: it delivers silence. So a side that
+stayed silent gets a button that opens System Settings, and a small panel that says which
+switch to turn on.
+
+If you skipped the step, the first Start requests:
 
 1. **Microphone** permission; and
 2. **Screen & System Audio Recording** permission.

@@ -17,6 +17,13 @@ Annotated tags exist from `v0.9.0` forward.
 
 ### Added
 
+- **Onoats.app installs its own recorder.** The app no longer needs a separate command-line install: a setup window asks where to keep recordings and which speech-to-text service to use, installs the recorder after you agree, and then tests your microphone and the sound of your Mac.
+  - The app carries a pinned `uv` and hashed package lists, and installs into `~/Library/Application Support/Onoats/runtime`. It puts nothing on your `PATH`. Each app version has its own runtime: after an app update, Start is refused until you update the runtime, and the old one is deleted once the new one works and nothing uses it.
+  - Whisper is an extra install, offered in setup and when you pick Whisper in Settings. Its model and the speaker-labels model are separate downloads.
+  - Before each Start the app checks the recorder's version and, for Whisper, that the model is there. The panel says what is missing and has a button for it.
+  - The permissions step runs the recorder's own audio capture for five seconds, saves nothing, and opens the right page of System Settings for a side it did not hear. Settings opens it again (**Test Microphone and Mac Sound…**).
+  - An unfinished or cancelled install is never used, and quitting the app ends it. The app does not use `HF_ENDPOINT`: to download a model from a Hugging Face mirror, run `onoats model download` in a terminal.
+  - New: `RuntimeInstaller`, `SetupModel`, `PermissionsModel`, `CommandLineChecks`, and the capturer's `--levels` mode. `native/README.md` says how to change the pinned `uv` and the package lists.
 - **`onoats --version` prints the installed version.** The output is one line, `onoats X.Y.Z`, so a script or the menu-bar app can read it.
   - Only `onoats --version` on its own does this; with anything else on the line, or shortened, it is a usage error (exit 2), except that `--help` still prints help. It reads `importlib.metadata` before any config or heavy import, and `tests/test_release_meta.py` pins it to the `pyproject.toml` version.
 - **`onoats model status` and `onoats model download` check and fetch the Whisper model.** `status` says whether the model is already downloaded (`--json` gives one line the app can read), and `download` fetches it before you record.
@@ -47,6 +54,10 @@ Annotated tags exist from `v0.9.0` forward.
 
 ### Changed
 
+- **Onoats.app no longer runs `~/.local/bin/onoats` by itself.** It runs its own recorder, unless you name another one. `make -C native install` and `setup` do that for you; if you installed the command-line tool another way, run `defaults write net.varunsingh.onoats cliPath "$(uv tool dir --bin)/onoats"`.
+  - `defaults delete net.varunsingh.onoats cliPath` goes back to the app's own recorder. A `~/.local/bin/onoats` stays where it is.
+- **`onoats status --json` is now `schema_version` 2.** A program that reads it and accepts only version 1 needs an update.
+  - One key changed: `view.app_cli_path` is `null` when the app has no recorder to run, and its sources are `defaults` and `managed` (`docs/status-json-contract.md`).
 - **A plain `uv tool install onoats` no longer installs PyAudio, so it needs no PortAudio.** If you record through PortAudio, install `onoats[portaudio]` (add any extras you already use). A bare install that still records through PortAudio now stops with an error that names the extra.
   - `make -C native install` has no PyAudio either: add it with `EXTRAS=macos,portaudio`, not with `uv tool install 'onoats[portaudio]'`, which replaces the checkout's CLI with the PyPI release.
   - `onoats init` on such an install no longer stops: it skips the device step with one line that says how to install `onoats[portaudio]`, leaves any saved or `--mic`/`--system` names unchecked and writes the config. A saved device index stays a number, and a saved value of any other type is dropped with a note. A name that only `MIC_INPUT_DEVICE` or `SYSTEM_INPUT_DEVICE` gives is not written. `onoats bot` and `bot-single` check for PyAudio before the speech-to-text check, so a bare install never downloads a model only to be refused, and print the refusal as one line (`audio_devices.PortAudioMissingError`; the status file keeps fixed text). A PyAudio that is installed but cannot load (usually the system PortAudio library) is reported as that, not as missing.
