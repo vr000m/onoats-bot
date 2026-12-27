@@ -140,12 +140,16 @@ the recorder, which warns and uses the defaults, they exit 1 with one line on a
 `config.toml` that cannot be read (`cli._model_config`, through
 `effective.read_bounded_text`, as `status --json` reads it). Only a file that does not
 exist means no config.
-A section that is not a table (`stt = "deepgram"`) refuses the Start and every command
-that reads it, in one line: read `[stt]`, `[audio]`, `[storage]`, `[speakers]` and
-`[categories]` through `OnoatsConfig.table()`, never through `raw.get`, because the
+A section that is not a table (`stt = "deepgram"`) stops what reads it, in one line. The
+recorder refuses the Start for `[stt]`, `[audio]` and `[storage]`, and for `[categories]`
+only with `--category`. `[speakers]` stops only `onoats convert`; any other command stops
+only for a section it reads. Two that do read them go on: `onoats init` replaces the
+section, with a note, and `onoats status --json` lists in `errors` what it could not read
+(its contract page has the entries).
+Read the five through `OnoatsConfig.table()`, never through `raw.get`, because the
 defaults would record with another service, source or folder. `[devices]` and `[tuning]`
 read as unset instead. `config.TABLE_SECTIONS` is the one list of the five; `table()`
-raises `KeyError` for any other name. `onoats init` replaces such a section, with a note.
+raises `KeyError` for any other name.
 For `[stt]` and `[audio]` the refusal comes from `RecorderSessionConfig.capture`, with the
 lock held, so the status file has the reason: `cli._cmd_bot` leaves a broken `[audio]` to
 it. For `[storage]` that is so only when the caller passes the folder in
@@ -1603,10 +1607,10 @@ neither import each other (`runtime.py`, the startup/preflight path, and
 `stt/websocket_stt_service.py`, the live-session reconnect path) both need
 the same small piece of logic. Rather than one importing it from the other
 (inverting the dependency direction) or duplicating it, the logic moves into
-a small **leaf module** — one with no imports from `onoats` itself (stdlib,
-and third-party only) — that both sides import from as a shared meeting
-point with no cycle. Check a leaf module's own docstring before assuming
-its scope; this list is a pointer, not the contract itself.
+a small **leaf module** — one that imports nothing from `onoats` but other
+leaves — that both sides import from as a shared meeting point with no
+cycle. Check a leaf module's own docstring before assuming its scope; this
+list is a pointer, not the contract itself.
 
 - `src/onoats/stt/endpoint.py` — STT websocket endpoint selection
   (`select_endpoint`, `layer_ws_env`, `endpoint_kind`) over a caller-supplied env,

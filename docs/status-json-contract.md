@@ -64,6 +64,14 @@ status file's `STATUS_SCHEMA_VERSION` (`src/onoats/status.py`) and starts at `1`
   same file (invalid UTF-8, a FIFO) or accept one this report does not read (larger
   than its 1 MiB read bound), while the report falls back to defaults for the
   affected values.
+- **A section that is not a table** (`stt = "deepgram"`) does not stop
+  `status --json` either: it exits 0 and reports the defaults for what it could not
+  read. `errors` then holds `stt.service` and each `stt.ws_*` for `[stt]`,
+  `category_set` for `[categories]` (unless `ONOATS_CATEGORIES` is set) and
+  `data_root.cli` for `[storage]` (unless `ONOATS_DATA_DIR` or `--data-dir` is given).
+  This report does not read `[audio]` and `[speakers]`, so they give no entry, although
+  the recorder or `onoats convert` refuses them. `[devices]` and `[tuning]` count as
+  unset everywhere.
 - **`data_root.cli` is always the CLI rule over the caller's own environment**, also
   under `--app-view` (the app pins `ONOATS_DATA_DIR` to its own root, so evaluating
   the CLI rule over the app-view env would always agree by construction).

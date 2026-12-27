@@ -23,9 +23,17 @@ The main configuration contains:
 - `[tuning]`: recorder timing and buffering values; and
 - `[app]`: native app settings such as `launch_at_login`.
 
-`[stt]`, `[audio]`, `[storage]`, `[speakers]` and `[categories]` must be tables: a
-setting such as `stt = "deepgram"` in place of `[stt]` stops the recorder and every
-command that reads it with one line, and `onoats init` replaces it.
+`[stt]`, `[audio]`, `[storage]`, `[speakers]` and `[categories]` must be tables. A
+setting such as `stt = "deepgram"` in place of `[stt]` stops what reads it with one line:
+
+- `[stt]`, `[audio]` or `[storage]`: recording does not start;
+- `[categories]`: recording with `--category` does not start;
+- `[speakers]`: `onoats convert` stops; and
+- any other command stops only if it reads that section.
+
+`onoats init` replaces such a setting. `onoats status --json` goes on, and lists in
+`errors` what it could not read.
+`[devices]` and `[tuning]` that are not tables count as unset.
 
 ### `secrets.env`
 

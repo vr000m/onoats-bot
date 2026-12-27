@@ -465,6 +465,32 @@ def test_stt_service_source_names_the_input_whose_value_is_used(
     assert snap.errors == ()
 
 
+@pytest.mark.parametrize(
+    ("section", "wheres"),
+    [
+        (
+            "stt",
+            {"stt.service"}
+            | {f"stt.ws_{n}" for n in ("socket", "host", "port", "uri")},
+        ),
+        ("categories", {"category_set"}),
+        ("storage", {"data_root.cli"}),
+        ("audio", set()),
+        ("speakers", set()),
+        ("devices", set()),
+        ("tuning", set()),
+    ],
+)
+def test_a_section_that_is_not_a_table_is_reported_where_the_contract_page_says(
+    clean_env, absent_legacy, section, wheres
+):
+    _write_config(clean_env, f"{section} = 'x'\n")
+    snap = _resolve(clean_env, absent_legacy)
+    assert {e["where"] for e in snap.errors} == wheres
+    reason = f"{section} in config.toml is not a [{section}] table"
+    assert {e["reason"] for e in snap.errors} == ({reason} if wheres else set())
+
+
 @pytest.mark.parametrize("env_cats", [None, " ", " , ", "Seminars"])
 @pytest.mark.parametrize(
     "section",
