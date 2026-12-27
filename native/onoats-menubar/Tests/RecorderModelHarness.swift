@@ -1409,7 +1409,12 @@ private func testDeepgramKeyNotice(_ root: URL) throws {
                 wasSignaled: false, timedOut: false))
         }
     }
-    for (output, status, missing) in [("none\n", Int32(0), true), ("saved\n", 0, false), ("?\n", 0, false), ("none\n", 1, false)] {
+    defer { unsetenv("DEEPGRAM_API_KEY") }
+    for (output, status, missing, inEnvironment) in [
+        ("none\n", Int32(0), true, false), ("saved\n", 0, false, false), ("?\n", 0, false, false),
+        ("none\n", 1, false, false), ("none\n", 0, false, true),
+    ] {
+        if inEnvironment { setenv("DEEPGRAM_API_KEY", "k", 1) }
         for service in ["deepgram", "websocket"] {
             try writeSttConfig("service = \"websocket\"")
             let ops = FakeSystemOps()
@@ -1421,7 +1426,7 @@ private func testDeepgramKeyNotice(_ root: URL) throws {
             RunLoop.current.run(until: Date().addingTimeInterval(0.05))
             let expected = missing && service == "deepgram"
             try require(model.deepgramKeyMissing == expected && model.canStart,
-                        "\(service), \(output), \(status): \(model.startNotices)")
+                        "\(service), \(output), \(status), \(inEnvironment): \(model.startNotices)")
         }
     }
 }
@@ -1575,6 +1580,17 @@ private final class SetupWorld {
         shown = { count.value }
     }
 
+    /// The model looks for its CLI in the home folder, which is a temporary one here. The
+    /// caller removes the link.
+    func linkHome() throws -> URL {
+        let support = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+        try require(NSHomeDirectory().contains("/onoats-recorder-model."), "not the harness's home: \(NSHomeDirectory())")
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        let link = support.appendingPathComponent("Onoats")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: store.root.deletingLastPathComponent())
+        return link
+    }
+
     /// What the installed `onoats` does, by its first argument and the next one.
     func command(_ script: String) throws {
         try Data(("control=\"$(dirname \"${BASH_SOURCE[0]}\")\"\n" + script).utf8)
@@ -1695,6 +1711,140 @@ private func testSetupOpening(_ root: URL) throws {
     }
 }
 
+/// What follows from the runtime alone: the size an update names, the words in Diagnostics,
+/// and a path that the user chose, whether or not anything is there.
+@MainActor
+private func testRuntimeStateInTheApp(_ root: URL) throws {
+    defer { cleanupSuite("onoats.harness.setup") }
+    defer { try? writeSttConfig(nil) }
+    for (addons, size) in [([], "0.6 GB"), ([.whisper], "1.2 GB")] as [([RuntimeAddon], String)] {
+        let old = InstalledRuntime(name: RuntimeDirectoryName("1.8.0-0000beef")!, addons: addons)
+        let world = try SetupWorld(root, "size", config: "[stt]\nservice = \"websocket\"\n", runtime: .outdated(old))
+        world.setup.open()
+        pumpMain { world.isAsking }
+        try require(world.setup.consent[0].contains("about \(size),"), "\(addons): \(world.setup.consent[0])")
+    }
+
+    let ready = InstalledRuntime(name: RuntimeDirectoryName("1.9.0-0000beef")!, addons: [])
+    for (status, words) in [
+        (.notInstalled, "Not installed"), (.outdated(ready), "Made for another version of the app"),
+        (.needsAddon(.whisper, ready), "Whisper is not installed"), (.ready(ready), "Ready"),
+    ] as [(RuntimeStatus, String)] {
+        let world = try SetupWorld(root, "words", runtime: status)
+        try require(world.model.installer.state?.summary == words, "\(status): \(String(describing: world.model.installer.state))")
+    }
+    try require(RuntimeInstallerState.unsupported("x").summary == "This Mac is not supported", "unsupported")
+
+    for executable in [true, false] {
+        let world = try SetupWorld(root, "explicit", config: "[stt]\nservice = \"websocket\"\n", runtime: .notInstalled, explicit: true)
+        world.ops.executable = executable
+        world.model.refresh()
+        world.setup.open()
+        world.settle()
+        // The panel says "Recorder unavailable" when nothing else refuses Start.
+        try require(world.model.cliAvailable == executable && world.model.startRefusal == nil
+                    && world.model.canStart == executable, "executable \(executable): \(String(describing: world.model.startRefusal))")
+        try require(world.setup.page == .done && !world.isAsking, "executable \(executable): \(world.setup.page)")
+        let shown = world.shown()
+        world.model.sttChoices.pickService("whisper")
+        try require(ConfigStore.readValue(section: "stt", key: "service") == "whisper"
+                    && world.model.sttChoices.serviceState == .saved && world.shown() == shown,
+                    "executable \(executable): the pick waits: \(world.model.sttChoices.serviceState)")
+        world.model.refresh()
+        try require(world.model.neededInstall == nil, "executable \(executable): an add-on for the user's own CLI")
+    }
+}
+
+/// While a first install runs: a poll that read the disk before it, and a folder picked in
+/// Settings. And a typed key goes nowhere when the install is cancelled.
+@MainActor
+private func testSetupRaces(_ root: URL) throws {
+    defer { cleanupSuite("onoats.harness.setup") }
+    defer { try? writeSttConfig(nil) }
+    for key in ["", "dg-secret-9"] {
+        let world = try SetupWorld(root, "races", config: "# mine\n")
+        let (setup, model) = (world.setup, world.model)
+        let link = try world.linkHome()
+        defer { try? FileManager.default.removeItem(at: link) }
+        let control = world.home.appendingPathComponent("control")
+        try world.command("""
+            echo "$@" >> "$control/commands"
+            case "$1" in deepgram-key) cat > /dev/null; echo saved ;; *) echo "onoats 1.9.0" ;; esac
+            """)
+        try world.step("packages", "touch \"$control/waiting\"; while [ ! -f \"$control/go\" ]; do sleep 0.02; done")
+        try world.next(to: .storage)
+        try world.next(to: .speech)
+        setup.choices!.pickService("deepgram")
+        setup.choices!.keyField = key
+        try world.next(to: .runtime)
+        try require(setup.consent[0].contains("about 0.6 GB,"), "\(setup.consent[0])")
+        model.installer.consent()
+        let waiting = control.appendingPathComponent("waiting").path
+        pumpMain { FileManager.default.fileExists(atPath: waiting) }
+        func commands() -> String {
+            (try? String(contentsOf: control.appendingPathComponent("commands"), encoding: .utf8)) ?? ""
+        }
+        if !key.isEmpty {
+            model.installer.cancel()
+            pumpMain { !model.installer.isInstalling }
+            world.settle()
+            try require(world.config == "# mine\n" && commands().isEmpty && setup.page == .speech,
+                        "Cancel: \(setup.page) \(commands()) \(world.config)")
+            continue
+        }
+        let stale = GatedRefreshReader(pidText: nil)
+        world.ops.readOffMain(stale.reader, on: .concurrent)
+        model.refreshInBackground()
+        try require(waitUntil(5) { stale.entered }, "the poll never started")
+        try ConfigStore.writeValue(section: "storage", key: "data_dir", value: "/picked")
+        try Data().write(to: control.appendingPathComponent("go"))
+        pumpMain { setup.page == .finish }
+        guard case .ready = model.runtimeStatus else { throw HarnessFailure(description: "\(model.runtimeStatus)") }
+        stale.gate.signal()
+        try require(waitUntil(5) { stale.done }, "the poll never finished")
+        world.settle()
+        guard case .ready = model.runtimeStatus else {
+            throw HarnessFailure(description: "a poll from before the install was applied: \(model.runtimeStatus)")
+        }
+        try require(ConfigStore.readValue(section: "storage", key: "data_dir") == "/picked"
+                    && ConfigStore.readValue(section: "stt", key: "service") == "deepgram", world.config)
+        // No key was typed, so one that is saved already stays.
+        try require(setup.finishing == [.key] && !commands().contains("deepgram-key set"), commands())
+    }
+}
+
+/// The Whisper download, from "not downloaded" to a Start that is allowed, or not.
+@MainActor
+private func testModelDownloadAllowsStart(_ root: URL) throws {
+    defer { cleanupSuite("onoats.harness.setup") }
+    defer { try? writeSttConfig(nil) }
+    struct Ends: SttCommandRunning {
+        let status: Int32
+        final class Done: SttRunningCommand, @unchecked Sendable {
+            let status: Int32
+            init(_ status: Int32) { self.status = status }
+            func wait() -> SessionResult { checkResult("", status: status) }
+            func cancel() {}
+        }
+        func start(_ spec: SessionSpec) throws -> any SttRunningCommand { Done(status) }
+    }
+    let ready = InstalledRuntime(name: RuntimeDirectoryName("1.9.0-0000beef")!, addons: [.whisper])
+    for status in [Int32(0), 1] {
+        let world = try SetupWorld(root, "download", config: "[stt]\nservice = \"whisper\"\n", runtime: .ready(ready))
+        let (ops, model) = (world.ops, world.model)
+        var cached = false
+        ops.checkAnswers = { checkResult($0 == ["--version"] ? "onoats 1.9.0\n" : modelJSON(cached: cached)) }
+        model.recheckCommandLine()
+        try require(model.startRefusal == .modelMissing, "\(String(describing: model.startRefusal))")
+        model.sttCommandRunner = Ends(status: status)
+        model.modelDownload.start()
+        cached = status == 0
+        pumpMain { !model.modelDownload.state.isBusy }
+        world.settle()
+        try require(model.canStart == (status == 0), "exit \(status): \(String(describing: model.startRefusal))")
+    }
+}
+
 /// A first install with Deepgram and speaker labels, from the first page to the last.
 @MainActor
 private func testSetupFirstInstall(_ root: URL) throws {
@@ -1702,17 +1852,12 @@ private func testSetupFirstInstall(_ root: URL) throws {
     defer { try? writeSttConfig(nil) }
     let world = try SetupWorld(root, "first", config: "# mine\n")
     let (setup, model) = (world.setup, world.model)
-    // The model looks for its CLI in the home folder, which is a temporary one here.
-    let support = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
-    try require(NSHomeDirectory().contains("/onoats-recorder-model."), "not the harness's home: \(NSHomeDirectory())")
-    try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
-    try FileManager.default.createSymbolicLink(
-        at: support.appendingPathComponent("Onoats"),
-        withDestinationURL: world.store.root.deletingLastPathComponent())
-    defer { try? FileManager.default.removeItem(at: support.appendingPathComponent("Onoats")) }
+    let link = try world.linkHome()
+    defer { try? FileManager.default.removeItem(at: link) }
     try world.command("""
         case "$1 $2" in
           "deepgram-key set") cat > "$control/key"; echo "$@" > "$control/key.argv"
+            ls "$(dirname "$0")/../../.complete" > "$control/key.complete"
             exit "$(cat "$control/key.exit")" ;;
           "deepgram-key status") echo none ;;
           "diarizer status") if [ -f "$control/model" ]; then c=true; else c=false; fi
@@ -1766,6 +1911,8 @@ private func testSetupFirstInstall(_ root: URL) throws {
         throw HarnessFailure(description: "\(String(describing: model.installer.state))")
     }
     try require(setup.page == .runtime && world.config == "# mine\n", "a failed install")
+    try require(!FileManager.default.fileExists(atPath: control.appendingPathComponent("key.argv").path),
+                "a failed install handed the key over")
     try world.step("packages", nil)
     model.installer.retry()
     pumpMain { setup.page == .finish }
@@ -1785,6 +1932,18 @@ private func testSetupFirstInstall(_ root: URL) throws {
     }
     try require(read("key").contains("dg-secret-123") && !read("key.argv").contains("dg-secret"), read("key.argv"))
     try require(!world.config.contains("dg-secret"), "the key is in config.toml")
+    try require(read("key.complete").contains("/current/"), "the key went out before the install was published")
+    // Refused: the field is back, and the runtime stays ready.
+    try Data("3".utf8).write(to: control.appendingPathComponent("key.exit"))
+    live.checkKeyAgain()
+    pumpMain { !live.keyState.isBusy }
+    guard case .rejected = live.keyState, case .ready = model.runtimeStatus else {
+        throw HarnessFailure(description: "\(live.keyState) \(model.runtimeStatus)")
+    }
+    try Data("4".utf8).write(to: control.appendingPathComponent("key.exit"))
+    live.keyField = "dg-secret-124"
+    live.saveKey()
+    pumpMain { !live.keyState.isBusy }
     try Data("0".utf8).write(to: control.appendingPathComponent("key.exit"))
     live.checkKeyAgain()
     pumpMain { !live.keyState.isBusy }
@@ -5714,6 +5873,9 @@ struct RecorderModelHarness {
         try testInstallerInTheModel(root)
         try testSetupQuestionsStateSpace(root)
         try testSetupOpening(root)
+        try testRuntimeStateInTheApp(root)
+        try testSetupRaces(root)
+        try testModelDownloadAllowsStart(root)
         try testSetupFirstInstall(root)
         try testSettingsPickInstallsTheAddon(root)
         try testSuggestedFolder(root)

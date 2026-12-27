@@ -1919,6 +1919,19 @@ def test_runtime_addons_match_services_groups_and_bundled_files():
         assert f"--only-group runtime-{name} " in head
 
 
+def test_only_the_debug_build_asks_an_older_cli_for_its_model():
+    swift = (
+        REPO / "native" / "onoats-menubar" / "Sources" / "CommandLineChecks.swift"
+    ).read_text(encoding="utf-8")
+    assert re.findall(r"#if DEBUG_INSTALLER\n(.*?)#else\n(.*?)#endif", swift, re.S) == [
+        tuple(
+            f'    nonisolated static let modelCommandVersion = "{version}"\n    '
+            for version in ("1.8.0", "1.9.0")
+        )
+    ]
+    assert swift.count("static let modelCommandVersion") == 2
+
+
 def test_only_the_debug_build_can_install_a_local_wheel():
     swift = RUNTIME_INSTALLER.read_text(encoding="utf-8")
     seam = re.search(r"#if DEBUG_INSTALLER\n(.*?)#endif", swift, re.DOTALL)

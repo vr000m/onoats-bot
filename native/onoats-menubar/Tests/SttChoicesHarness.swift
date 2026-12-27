@@ -1000,6 +1000,13 @@ private func testSessionProcessRealSpawns() throws {
     try check(lines.contains("payload"), "the payload reached standard input")
     try check(lines.contains("[]"), "nothing is inherited from the app's environment")
 
+    let idle = try SessionProcess.start(spec("sleep 60"))
+    try check(getsid(idle.pid) == idle.pid && getsid(0) != idle.pid, "the child leads its own session")
+    _ = idle.terminate(grace: 1)
+    let input = try SessionProcess.run(spec("stat -f %Hr,%Lr; stat -f %Hr,%Lr /dev/null"), timeout: 10)
+    let devices = text(input).split(separator: "\n")
+    try check(devices.count == 2 && devices[0] == devices[1], "standard input is /dev/null: \(text(input))")
+
     // Descriptors above 2 are closed unless named.
     let opened = open("/dev/null", O_RDONLY)  // no O_CLOEXEC: it would be inherited by a plain fork
     defer { Darwin.close(opened) }
