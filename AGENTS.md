@@ -69,7 +69,8 @@ non-obvious parts; the code and `docs/` cover the rest.
   raises `PortAudioMissingError` (printed as one line at each entrypoint; the status
   file stores its fixed `STATUS_TEXT`, never the import error's text), and each
   entrypoint's `start()` calls it BEFORE `check_stt`, which can download a model.
-  `onoats init` skips its device step with one line when `portaudio_available()` is
+  `onoats init` writes the file's `[audio]` values back (`init._saved_audio`), never the
+  environment's. It skips its device step with one line when `portaudio_available()` is
   false and still writes the config, with device names unvalidated: a flag's name, else
   the file's, never one that only `MIC_INPUT_DEVICE` or `SYSTEM_INPUT_DEVICE` gives. Two
   equal saved names leave Them unset; equal names are an error only if `--mic` or
@@ -129,11 +130,18 @@ service exits 2, empty stdout). `status --json` is one line with exactly the key
 `whisper_download.model_folder` and `ensure_whisper_model`, so the recorder's start
 check, the status and the download share one file-set check and one download
 environment (`whisper_download._download_env`, with `HF_HUB_DISABLE_XET=1` unless the
-caller set it). They load a checkout's `src/.env` first, as `dual` and `__main__` do at
-import (`config.load_dev_env`, its one owner). Unlike the recorder, which warns and uses
-the defaults, they exit 1 with one line on a `config.toml` that cannot be read or whose
-`stt` is not a table (`cli._model_config`, through `effective.read_bounded_text`, as
-`status --json` reads it). Only a file that does not exist means no config.
+caller set it). They and `onoats diarizer` load a checkout's `src/.env` first, as `dual`
+and `__main__` do at import (`config.load_dev_env`, its one owner; a command calls it
+through `load_dev_env_for_command`, so a file that cannot be read is one line). Unlike
+the recorder, which warns and uses the defaults, they exit 1 with one line on a
+`config.toml` that cannot be read (`cli._model_config`, through
+`effective.read_bounded_text`, as `status --json` reads it). Only a file that does not
+exist means no config.
+A section that is not a table (`stt = "deepgram"`) refuses the Start and every command
+that reads it, in one line: read `[stt]`, `[audio]`, `[storage]`, `[speakers]` and
+`[categories]` through `OnoatsConfig.table()`, never through `raw.get`, because the
+defaults would record with another service, source or folder. `[devices]` and `[tuning]`
+read as unset instead. `onoats init` replaces such a section, with a note.
 Neither imports pipecat, `onoats.runtime`, `mlx` or `mlx_whisper` (MLX is
 detected with `find_spec`). On Apple Silicon without `mlx_whisper` both exit 1 with one
 line and touch no model, because the recorder refuses that Start
@@ -145,7 +153,10 @@ writes one stderr line and no progress line. Nothing that `huggingface_hub` prin
 raises is shown, only the type of its error, and `onoats diarizer` follows the same rule
 (`stt/hf_hub.py`). A folder in the working directory with the
 model's name (on MLX the repo id) is what the recorder loads, so that exits 2 too.
-Ctrl+C is one line and exit 130, also while the settings are read. The model name table lives in the leaf
+Ctrl+C is one line and exit 130, also while the settings are read; the same holds for
+`onoats diarizer`. The recorder's log, banner, status file and errors show a model name
+only if it is published (`runtime._shown_model`, `whisper_model.published_or` and
+`described`), because a key can be pasted there. The model name table lives in the leaf
 `stt/whisper_model.py` (see "Leaf modules"); the dependency groups `runtime-base`,
 `runtime-diarization` and `runtime-whisper` in `pyproject.toml` are the package
 sets of the app's managed runtime and are not part of the wheel.
@@ -1642,7 +1653,7 @@ its scope; this list is a pointer, not the contract itself.
   weight-file tuple and non-downloading HF-cache probes (`weights_cached()`
   for `runtime`'s startup preflight, `cached_snapshot_dir()` for the
   feeder's loader), so both check the same files; `huggingface_hub` is
-  imported lazily inside the functions. Also `one_row_per_frame()`, the one
+  imported lazily inside the functions, through the leaf `hf_hub`. Also `one_row_per_frame()`, the one
   frame-rate predicate (`output_subsampling_factor` exactly `int` 1 AND
   `processor_config.hop_length` exactly `int` 160 = `ROW_HOP_SAMPLES`, pinned
   equal to the timeline's `FRAME_SAMPLES`) shared by the worker's load-time
@@ -1660,8 +1671,11 @@ its scope; this list is a pointer, not the contract itself.
 - `src/onoats/stt/hf_hub.py` — `quiet_hub()` and `failure_text()`: what `onoats model`
   and `onoats diarizer` show of `huggingface_hub`, which is at most the type of its
   error. Its text can hold the value of any `HF_` setting, and it prints and logs such
-  text itself, so both streams are held back around its import and the call. Not for the
-  recorder, whose own output that would hide. Its one `onoats` import is the leaf
+  text itself, so both streams are held back around its import and the call. `load_hub()`
+  holds them back for the import only: the recorder's checks call it before each first use
+  (`diarization_model`, `whisper_download`, `runtime._whisper_packages_missing`), because
+  its own output must not be hidden. Never import `huggingface_hub` in the recorder
+  without it. Its one `onoats` import is the leaf
   `_redact`. Pinned by `tests/test_hf_hub_output.py`.
 - `src/onoats/stt/whisper_download.py` — `model_folder()`: where the complete Whisper
   model is on this computer. `ensure_whisper_model()`: its download in a child process with a deny-by-default
@@ -1676,8 +1690,8 @@ its scope; this list is a pointer, not the contract itself.
   the parent applies it once the model is here and has a second child download that
   repository only. A failed download is not looked at again: the check for a complete
   model does not cover the optional `preprocessor_config.json`, without which a
-  large-v3 model loads but cannot transcribe. Its one `onoats`
-  import is the leaf `_event_loop`.
+  large-v3 model loads but cannot transcribe. Its `onoats` imports are the leaves
+  `_event_loop`, `hf_hub` and `whisper_model`.
 - `src/onoats/stt/whisper_mlx.py` — `serialize_mlx_whisper()`, the one
   process-wide lock around `mlx_whisper.transcribe`. The recorder's mic and
   system services share one MLX model, and two decodes at once crash the

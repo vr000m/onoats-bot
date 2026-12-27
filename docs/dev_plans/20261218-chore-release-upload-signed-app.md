@@ -632,13 +632,14 @@ Not a `/conduct` phase. Runs after the Phase 3 PR is merged, on a new branch `do
   - Phase 2's file list is incomplete.
   - Phase 2's test command lacks `--extra macos --extra diarization`.
   - Requirement 14 says the recorder falls back to faster-whisper without `mlx_whisper`; on Apple Silicon it refuses the Start.
-- 2026-12-26, `review-gauntlet` on Phase 2, for a small follow-up branch after it merges:
+- 2026-12-26, `review-gauntlet` on Phase 2, for a small follow-up branch after it merges. All six are fixed on `fix/start-and-init-followups`. Two were wider than written: any section that is not a table gave the traceback, and the `HF_` text was also printed at a Start with Whisper without diarization:
   - Ctrl+C during `onoats diarizer download` prints a traceback (a test expects it).
   - A `stt` that is not a table in `config.toml` gives the recorder and `onoats init` a traceback.
   - The recorder's start banner shows the configured model name as typed.
   - `onoats diarizer` does not read a checkout's `src/.env`.
   - With diarization on, an `HF_` number setting that holds text (a token pasted into the wrong one) makes the recorder's model check at Start print and raise that text, so it can reach the run log. `onoats model` and `onoats diarizer` no longer do this.
   - Running `onoats init` again drops a saved `[audio].source`, so a `socket` setup goes back to PortAudio.
+- 2026-12-26, those fixes supersede the first design delta below in one point: there is now a shared reader for config sections (`OnoatsConfig.table`). It refuses a section that is not a table, so the reason given there against reading one as unset still holds.
 - 2026-12-26, `review-gauntlet` on Phase 2 ended after round 4, as the owner decided: 22, 13, 10 and 3 findings, the last three Minor and fixed.
 
 ### Gauntlet design deltas (run claude-a73f1df51e13)

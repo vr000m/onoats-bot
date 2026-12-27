@@ -374,6 +374,8 @@ system_socket = "~/onoats/system.sock"   # or ONOATS_SYSTEM_SOCKET
 capturer_nonce = ""                      # usually supervisor-managed
 ~~~
 
+Rerunning `onoats init` keeps these values.
+
 Or use `AUDIO_SOURCE` and `onoats bot --source socket`. The CLI flag has
 the highest precedence.
 

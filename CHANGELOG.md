@@ -109,6 +109,14 @@ Annotated tags exist from `v0.9.0` forward.
 - **Choosing a speech-to-text service or data folder in the menu bar no longer breaks a hand-edited `config.toml`.** This happened when the file used dotted keys such as `stt.language = "de"`, or had a comment after a `[stt]` or `[storage]` header.
 - **Rerunning `onoats init` can no longer write a `config.toml` that does not load.** This happened when a section header after `[app]` had a comment on its line.
 - **`onoats init` no longer crashes on a device number saved in `config.toml`.** It keeps the number. A `devices` entry that is not a table now counts as no device, in `onoats init` and in the recorder.
+- **Running `onoats init` again keeps your audio source.** It used to drop the `[audio]` section, so a setup that recorded with the native capturer went back to PortAudio.
+  - `source`, `mic_socket`, `system_socket` and `capturer_nonce` are written back from the file, never from the environment. A value that is not text is dropped with a note.
+- **A mistake such as `stt = "deepgram"` in `config.toml` is now one clear line, not a Python traceback.** Recording does not start until it is fixed, and the menu bar shows the reason. `onoats init` replaces the wrong setting and says so.
+  - `OnoatsConfig.table()` is the one reader of `[stt]`, `[audio]`, `[storage]`, `[speakers]` and `[categories]`. The Start is refused instead of using the defaults, which would record with another service or into another folder.
+- **A token or key pasted into the wrong setting no longer reaches the run log.** This covers an `HF_` setting that `huggingface_hub` prints when recording starts, and the speech-to-text model name.
+  - `hf_hub.load_hub()` holds the output back while the recorder first imports `huggingface_hub`, with Whisper and with speaker labels. A setting that stops that import refuses the Start with a line that points at the `HF_` settings.
+  - The start banner, the status file and errors name a model only if it is a published one; any other is shown as `custom` or "the configured model".
+- **`onoats diarizer` stops cleanly with Ctrl+C and reads a checkout's `src/.env`.** Ctrl+C gives one line and exit 130, as `onoats model` does.
 
 ## [1.8.0] - 2026-12-17
 
