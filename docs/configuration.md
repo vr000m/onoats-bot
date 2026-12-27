@@ -375,11 +375,11 @@ Select a source in `config.toml`:
 source = "socket"                        # "portaudio" | "socket"
 mic_socket = "~/onoats/mic.sock"         # or ONOATS_MIC_SOCKET
 system_socket = "~/onoats/system.sock"   # or ONOATS_SYSTEM_SOCKET
-capturer_nonce = ""                      # usually supervisor-managed
+# capturer_nonce = "..."                 # or ONOATS_CAPTURER_NONCE
 ~~~
 
-Rerunning `onoats init` keeps these values. An empty one, such as the
-`capturer_nonce` above, means unset and is left out.
+Leave `capturer_nonce` out unless your capturer sends one: the capturer must then send
+exactly this value, even an empty one. Rerunning `onoats init` keeps these values.
 
 Or use `AUDIO_SOURCE` and `onoats bot --source socket`. The CLI flag has
 the highest precedence.

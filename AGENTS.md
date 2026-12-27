@@ -69,10 +69,13 @@ non-obvious parts; the code and `docs/` cover the rest.
   raises `PortAudioMissingError` (printed as one line at each entrypoint; the status
   file stores its fixed `STATUS_TEXT`, never the import error's text), and each
   entrypoint's `start()` calls it BEFORE `check_stt`, which can download a model.
-  `onoats init` writes the file's `[audio]` values back (`init._saved_audio`), never the
-  environment's. It skips its device step with one line when `portaudio_available()` is
-  false and still writes the config, with device names unvalidated: a flag's name, else
-  the file's, never one that only `MIC_INPUT_DEVICE` or `SYSTEM_INPUT_DEVICE` gives. Two
+  `onoats init` writes the file's `[audio]` text back exactly (`init._saved_audio`), never
+  the environment's: an empty `capturer_nonce` is a nonce the capturer must send. Its last
+  line suggests `onoats bot` only if that can open the next Start's audio source;
+  `init._next_step` owns that and names what each source needs, so add a new source
+  there. It skips its device step with one line when `portaudio_available()` is false
+  and still writes the config, with device names unvalidated: a flag's name, else the
+  file's, never one that only `MIC_INPUT_DEVICE` or `SYSTEM_INPUT_DEVICE` gives. Two
   equal saved names leave Them unset; equal names are an error only if `--mic` or
   `--system` gave one. A saved index is written back as a number, unchecked and never
   compared; a saved value of any other type is dropped with a note. `uv sync`, `uv tool install` and `make install-cli` remove the

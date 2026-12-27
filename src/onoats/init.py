@@ -442,20 +442,48 @@ _AUDIO_KEYS = ("source", "mic_socket", "system_socket", "capturer_nonce")
 def _saved_audio(existing: OnoatsConfig) -> dict[str, str]:
     """``[audio]`` of the config FILE, to write back; never the environment's.
 
-    A name that is no audio source is kept: the recorder refuses it by name, and
-    without it the next Start would record from another source.
+    Text is kept as it is, so that the recorder reads the same after a rerun. A name
+    that is no audio source is refused at the next Start; without it another source
+    would record. An empty ``capturer_nonce`` is one that the capturer must send;
+    without it the recorder checks none.
     """
     saved = {}
     for key in _AUDIO_KEYS:
         value = existing.table("audio").get(key)
-        if isinstance(value, str) and value.strip():
+        if isinstance(value, str):
             saved[key] = value
-        elif value is not None and not isinstance(value, str):
+        elif value is not None:
             print(
                 f"  note: [audio].{key} is not text, so it is not carried into the "
                 "regenerated config.toml."
             )
     return saved
+
+
+def _next_step(written: OnoatsConfig, *, has_portaudio: bool) -> str:
+    """How to record next: can ``onoats bot`` open the audio source it will read?
+
+    That source is AUDIO_SOURCE, else the one in ``written``, the file just written.
+    This says nothing about speech to text, permissions or devices. The Onoats app
+    passes a source and a capturer of its own, so it can record where that fails.
+    """
+    # As the supervisor starts it: a path, or a name on PATH.
+    capturer = shutil.which(os.environ.get("ONOATS_CAPTURER_BIN", "").strip())
+    # What each source needs, and whether it is here. The recorder refuses any other.
+    needs = {
+        "portaudio": ("PyAudio here", has_portaudio),
+        "socket": (
+            "ONOATS_CAPTURER_BIN to name the native capturer",
+            capturer is not None,
+        ),
+    }
+    names = " or ".join(f'"{name}"' for name in needs)
+    # Never the value itself: a secret can be pasted there.
+    refused = (f"AUDIO_SOURCE or [audio].source to be {names}", False)
+    need, is_here = needs.get(written.audio_source, refused)
+    if is_here:
+        return "`onoats bot` to record"
+    return f"record with the Onoats app (`onoats bot` needs {need})"
 
 
 def _saved_device(existing, key: str) -> str | int | None:
@@ -1191,17 +1219,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Speakers: me={me!r} them={them!r}")
     if data_dir:
         print(f"Data dir: {data_dir}  (recordings + queue; a worker here drains it)")
-    # What the next Start reads: AUDIO_SOURCE, else the file just written.
-    if OnoatsConfig(raw={"audio": audio}).audio_source == "socket":
-        # As the supervisor starts it: a path, or a name on PATH.
-        capturer = shutil.which(os.environ.get("ONOATS_CAPTURER_BIN", "").strip())
-        missing = "" if capturer else "ONOATS_CAPTURER_BIN to name the native capturer"
-    else:
-        missing = "" if has_portaudio else "PyAudio here"
-    if missing:
-        record = f"record with the Onoats app (`onoats bot` needs {missing})"
-    else:
-        record = "`onoats bot` to record"
+    record = _next_step(OnoatsConfig(raw={"audio": audio}), has_portaudio=has_portaudio)
     print(f"\nNext: {record}, `onoats convert` to render transcripts.")
     return 0
 
