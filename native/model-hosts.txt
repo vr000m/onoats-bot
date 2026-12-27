@@ -1,0 +1,2 @@
+huggingface.co
+us.aws.cdn.hf.co

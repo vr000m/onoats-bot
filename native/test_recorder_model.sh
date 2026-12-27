@@ -26,7 +26,7 @@ cleanup_on_exit() {
 
 trap cleanup_on_exit EXIT
 cleanup_harness_defaults
-for source in AudioDevices.swift ConfigStore.swift LaunchState.swift LoginItemManager.swift MenuBarStatus.swift PanelChrome.swift RecorderModel.swift RecorderRecords.swift RecorderSystemOps.swift SessionProcess.swift SettingsPanelView.swift SttChoices.swift SttChoicesModel.swift SttChoicesView.swift SttLanguages.swift ToolbarModels.swift UiTelemetry.swift; do
+for source in AudioDevices.swift ConfigStore.swift LaunchState.swift LoginItemManager.swift MenuBarStatus.swift PanelChrome.swift RecorderModel.swift RecorderRecords.swift RecorderSystemOps.swift RuntimeInstaller.swift SessionProcess.swift SettingsPanelView.swift SttChoices.swift SttChoicesModel.swift SttChoicesView.swift SttLanguages.swift ToolbarModels.swift UiTelemetry.swift; do
   cp "$ROOT/native/onoats-menubar/Sources/$source" "$BUILD_DIR/Sources/$source"
 done
 
@@ -49,6 +49,7 @@ swiftc -parse-as-library \
   "$BUILD_DIR/Sources/UiTelemetry.swift" \
   "$BUILD_DIR/Sources/RecorderSystemOps.swift" \
   "$BUILD_DIR/Sources/RecorderRecords.swift" \
+  "$BUILD_DIR/Sources/RuntimeInstaller.swift" \
   "$BUILD_DIR/Sources/RecorderModel.swift" \
   "$ROOT/native/onoats-menubar/Tests/RecorderModelHarness.swift" \
   "$ROOT/native/onoats-menubar/Tests/SttChoicesHarness.swift" \

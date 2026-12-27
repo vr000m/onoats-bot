@@ -1789,3 +1789,69 @@ def test_the_key_is_never_an_argument_or_an_environment_value_in_swift():
     # The key is built into standard input and nowhere else.
     assert swift.count("secret + ") == 1
     assert "input: input" in swift
+
+
+# --- the app's runtime installer ----------------------------------------------
+
+RUNTIME_INSTALLER = (
+    REPO / "native" / "onoats-menubar" / "Sources" / "RuntimeInstaller.swift"
+)
+
+
+@pytest.mark.parametrize(
+    ("literal", "tracked"),
+    [("consentHosts", "runtime-hosts.txt"), ("modelHosts", "model-hosts.txt")],
+)
+def test_consent_hosts_match_the_tracked_files(literal: str, tracked: str):
+    raw = _extract(rf"static let {literal} = \[([^\]]+)\]", RUNTIME_INSTALLER)
+    swift = re.findall(r'"([^"]+)"', raw)
+    lines = (REPO / "native" / tracked).read_text(encoding="utf-8").splitlines()
+    assert swift == lines
+    assert lines and lines == sorted(set(lines))
+
+
+def test_runtime_addons_match_services_groups_and_bundled_files():
+    """Service -> `.addons` name -> requirements file -> dependency group."""
+    from onoats.runtime import VALID_STT_SERVICES
+
+    swift = RUNTIME_INSTALLER.read_text(encoding="utf-8")
+    addons = _swift_string_enum_raw_values(swift, "RuntimeAddon")
+    assert '"requirements-\\(rawValue).txt"' in swift
+    assert "-> RuntimeAddon? { RuntimeAddon(rawValue: service) }" in swift
+    assert addons == {"whisper"}
+    assert addons < set(VALID_STT_SERVICES)
+
+    groups = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))[
+        "dependency-groups"
+    ]
+    default = {"runtime-base", "runtime-diarization"}
+    assert {g for g in groups if g.startswith("runtime-")} == default | {
+        f"runtime-{name}" for name in addons
+    }
+    exports = {p.name for p in (REPO / "native").glob("requirements-*.txt")}
+    assert exports == {"requirements-runtime.txt"} | {
+        f"requirements-{name}.txt" for name in addons
+    }
+    makefile = (REPO / "native" / "Makefile").read_text(encoding="utf-8")
+    named = set(re.findall(r'"([\w-]+\.txt)"', swift)) | {
+        f"requirements-{name}.txt" for name in addons
+    }
+    assert named == exports | {
+        "runtime-build-constraints.txt",
+        "runtime-sdist-allow.txt",
+    }
+    for name in named:
+        assert name in makefile
+    for name in addons:
+        head = (REPO / "native" / f"requirements-{name}.txt").read_text()[:400]
+        assert f"--only-group runtime-{name} " in head
+
+
+def test_only_the_debug_build_can_install_a_local_wheel():
+    swift = RUNTIME_INSTALLER.read_text(encoding="utf-8")
+    seam = re.search(r"#if DEBUG_INSTALLER\n(.*?)#endif", swift, re.DOTALL)
+    assert seam is not None
+    outside = swift.replace(seam.group(0), "")
+    for word in ("--no-index", "--find-links", "ONOATS_INSTALL_FIND_LINKS"):
+        assert word in seam.group(1)
+        assert word not in outside

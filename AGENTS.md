@@ -1110,6 +1110,16 @@ which would hand the abandoned task more turns — and the process hard-exits.
   works only on the make command line and builds a binary with its own name, so a
   release build cannot pick it up. A cached `docopt` build makes `uv` ignore
   `runtime-build-constraints.txt`: test that pin with a fresh `UV_CACHE_DIR`.
+- **The runtime installer's file rules live in one place.** `RuntimeStore`
+  (`RuntimeInstaller.swift`) is the only code that changes
+  `~/Library/Application Support/Onoats/runtime`, off the main actor and with
+  `.lock` held; `RuntimeInstaller` is the state machine, and `NativeRuntimeOps` has the
+  effects. The order at the end of an install is fixed: version check, config keys,
+  `.addons`, `.complete`, `current`, then the delete of the old directory. Only a name
+  of the form `<version>-<8 hex>` is ever deleted. The lock is closed and never
+  unlocked, because an install that outlived the app still holds it. Pinned by
+  `native/test_runtime_installer.sh` (by hand, about 30 s, a fake `uv`, no network),
+  which also stops the installer before each change it makes to the disk.
 - **One mandatory release identity.** Staged installation and signed-app smoke
   consume the same immutable `ReleaseIdentity`: canonical bundle identifier,
   designated requirement, cdhash, app-tree hash, main-executable hash, canonical

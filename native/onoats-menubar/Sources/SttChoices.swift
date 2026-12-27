@@ -179,6 +179,44 @@ struct SessionCommandRunner: SttCommandRunning {
     }
 }
 
+/// One command behind the app's admission gate, from the spawn to the reap. It
+/// blocks, so call it off the main actor.
+enum AdmittedCommand {
+    static func run(
+        _ spec: SessionSpec, runner: any SttCommandRunning, admission: AdmissionGate,
+        generation: Int, timeout: TimeInterval?,
+        onStart: (@Sendable (SttRunningCommand) -> Void)? = nil
+    ) -> Result<SessionResult, Error> {
+        // The admission remains pending until start publishes the child in
+        // the registry or fails. Quit checks pending spawns before the registry.
+        guard admission.beginSpawn(generation) else { return .failure(SttAppQuitting()) }
+        let command: any SttRunningCommand
+        do { command = try runner.start(spec) } catch {
+            admission.finishSpawn(generation)
+            return .failure(error)
+        }
+        if admission.finishSpawn(generation) { command.cancel() }
+        onStart?(command)
+        var timer: DispatchWorkItem?
+        let limit = TimeoutFlag()
+        if let timeout {
+            let item = DispatchWorkItem {
+                limit.fire()
+                command.cancel()
+            }
+            timer = item
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: item)
+        }
+        var ended = command.wait()
+        timer?.cancel()
+        // `cancel` only signals the group, so the result says "signaled"; the
+        // flag is what lets `failure` say the command took too long. A command
+        // that ended by itself, even a failing one, is not a timeout.
+        if limit.fired && ended.wasSignaled { ended.timedOut = true }
+        return .success(ended)
+    }
+}
+
 /// How the app runs `onoats` subcommands for Settings.
 @MainActor
 final class SttCommands {
@@ -280,38 +318,10 @@ final class SttCommands {
         let hop = hop
         let admission = admission
         background.submit {
-            // The admission remains pending until start publishes the child in
-            // the registry or fails. Quit checks pending spawns before the registry.
-            guard admission.beginSpawn(generation) else {
-                hop.submit { completion(.failure(SttAppQuitting())) }
-                return
-            }
-            let command: any SttRunningCommand
-            do { command = try runner.start(spec) } catch {
-                admission.finishSpawn(generation)
-                hop.submit { completion(.failure(error)) }
-                return
-            }
-            if admission.finishSpawn(generation) { command.cancel() }
-            onStart?(command)
-            var timer: DispatchWorkItem?
-            let limit = TimeoutFlag()
-            if let timeout {
-                let item = DispatchWorkItem {
-                    limit.fire()
-                    command.cancel()
-                }
-                timer = item
-                DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: item)
-            }
-            var ended = command.wait()
-            timer?.cancel()
-            // `cancel` only signals the group, so the result says "signaled"; the
-            // flag is what lets `failure` say the command took too long. A command
-            // that ended by itself, even a failing one, is not a timeout.
-            if limit.fired && ended.wasSignaled { ended.timedOut = true }
-            let result = ended
-            hop.submit { completion(.success(result)) }
+            let result = AdmittedCommand.run(
+                spec, runner: runner, admission: admission, generation: generation,
+                timeout: timeout, onStart: onStart)
+            hop.submit { completion(result) }
         }
         return true
     }
@@ -555,7 +565,7 @@ private final class TimeoutFlag: @unchecked Sendable {
 }
 
 /// Cancel for a command that may not have started yet.
-private final class CancelFlag: @unchecked Sendable {
+final class CancelFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
     private var command: (any SttRunningCommand)?
