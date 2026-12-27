@@ -1036,6 +1036,8 @@ def test_ctrl_c_while_the_settings_are_read_is_one_line(
             except OSError:
                 time.sleep(0.02)
         assert writer is not None, "the command did not open src/.env"
+        # Between its open and its read Python only notes a signal, and then waits.
+        time.sleep(0.5)
         command.send_signal(signal.SIGINT)
         out, err = command.communicate(timeout=30)
     finally:

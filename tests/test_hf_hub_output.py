@@ -13,6 +13,7 @@ import http.server
 import json
 import os
 import re
+import select
 import signal
 import subprocess
 import sys
@@ -351,6 +352,9 @@ def test_nothing_of_the_hub_is_shown_whenever_ctrl_c_comes(tmp_path, argv):
 _INTERRUPTED = """
 import os, signal, time
 import huggingface_hub
+import onoats.config
+
+onoats.config._DEV_ENV_PATH = "/nonexistent"
 
 def snapshot_download(_repo_id):
     os.write(1, b"fetching")
@@ -379,6 +383,7 @@ def test_a_download_left_by_a_real_ctrl_c_prints_nothing(tmp_path, kind, then):
         stderr=subprocess.PIPE,
     )
     try:
+        assert select.select([command.stdout], [], [], 60)[0], "it did not start"
         assert command.stdout.read(8) == b"fetching"
         command.send_signal(signal.SIGINT)
         out, err = command.communicate(timeout=20)

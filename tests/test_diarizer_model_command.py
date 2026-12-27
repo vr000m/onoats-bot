@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -186,7 +187,8 @@ def test_an_unknown_action_is_a_usage_error_not_a_crash():
 
 def test_the_status_path_imports_no_mlx_pipecat_or_runtime():
     code = (
-        "import sys, onoats.cli;"
+        "import sys, onoats.cli, onoats.config;"
+        "onoats.config._DEV_ENV_PATH = '/nonexistent';"
         "from onoats import diarizer_cmd;"
         "diarizer_cmd.main(['status', '--json']);"
         "bad = [m for m in sys.modules if m.split('.')[0] in "
@@ -195,7 +197,7 @@ def test_the_status_path_imports_no_mlx_pipecat_or_runtime():
         "assert 'onoats.runtime' not in sys.modules"
     )
     result = subprocess.run(
-        [sys.executable, "-c", code], capture_output=True, text=True
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=60
     )
     assert result.returncode == 0, result.stderr
 
@@ -205,6 +207,9 @@ _SLOW_DOWNLOAD = """
 import os, sys, time
 from concurrent.futures import ThreadPoolExecutor
 import huggingface_hub
+import onoats.config
+
+onoats.config._DEV_ENV_PATH = "/nonexistent"
 
 def fetch(_file):
     os.write(1, b"fetching")
@@ -228,6 +233,7 @@ def test_ctrl_c_ends_a_download_that_is_still_fetching(tmp_path):
         stderr=subprocess.PIPE,
     )
     try:
+        assert select.select([command.stdout], [], [], 60)[0], "it did not start"
         assert command.stdout.read(8) == b"fetching"
         command.send_signal(signal.SIGINT)
         out, err = command.communicate(timeout=20)

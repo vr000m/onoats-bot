@@ -48,7 +48,10 @@ def test_import_pulls_nothing_heavy():
         "assert not bad, bad"
     )
     r = subprocess.run(
-        [sys.executable, "-I", "-c", code], capture_output=True, text=True
+        [sys.executable, "-I", "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=60,
     )
     assert r.returncode == 0, r.stderr
 
