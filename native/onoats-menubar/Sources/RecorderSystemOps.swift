@@ -81,6 +81,8 @@ protocol RefreshReading {
     func read(_ url: URL, maxBytes: Int) -> Data?
     func isAlive(_ pid: Int32) -> Bool
     func command(of pid: Int32) -> CommandLineProbe
+    /// What the app's own runtime folder holds.
+    func runtime(appVersion: String, service: String) -> RuntimeStatus
 }
 
 /// The reads for the 1 s poll, callable from any thread (the poll's queue), so a
@@ -90,10 +92,14 @@ struct RefreshReader: RefreshReading, Sendable {
     let readData: @Sendable (URL, Int) -> Data?
     let processIsAlive: @Sendable (Int32) -> Bool
     let commandLine: @Sendable (Int32) -> CommandLineProbe
+    let runtimeStatus: @Sendable (_ appVersion: String, _ service: String) -> RuntimeStatus
 
     func read(_ url: URL, maxBytes: Int) -> Data? { readData(url, maxBytes) }
     func isAlive(_ pid: Int32) -> Bool { processIsAlive(pid) }
     func command(of pid: Int32) -> CommandLineProbe { commandLine(pid) }
+    func runtime(appVersion: String, service: String) -> RuntimeStatus {
+        runtimeStatus(appVersion, service)
+    }
 }
 
 /// Hands work to the main actor from any thread, delivered in the order it was
@@ -141,7 +147,7 @@ extension BackgroundRunner {
 /// used by the model.
 @MainActor
 protocol SystemOps: AnyObject {
-    /// Off-main-actor versions of `readData`/`processIsAlive`/`commandLine`.
+    /// Off-main-actor versions of `readData`/`processIsAlive`/`commandLine`/`runtimeStatus`.
     var backgroundReader: RefreshReader { get }
     /// Where `backgroundReader` reads run.
     var backgroundRunner: BackgroundRunner { get }
@@ -154,6 +160,7 @@ protocol SystemOps: AnyObject {
     ) throws -> ProcessHandle
     func processIsAlive(_ pid: Int32) -> Bool
     func commandLine(_ pid: Int32) -> CommandLineProbe
+    func runtimeStatus(appVersion: String, service: String) -> RuntimeStatus
     /// Every read is bounded and no-follow; there is deliberately no unbounded
     /// read requirement, so a conformer cannot silently regress to one.
     func readData(at url: URL, maxBytes: Int) -> Data?
@@ -349,7 +356,12 @@ final class NativeSystemOps: SystemOps {
             processIsAlive: { pid in Self.signalProbe(pid) },
             commandLine: { pid in
                 Self.probeCommandLine(pid, executable: executable, timeout: timeout)
-            })
+            },
+            runtimeStatus: { RuntimeStore.standard.status(appVersion: $0, service: $1) })
+    }
+
+    func runtimeStatus(appVersion: String, service: String) -> RuntimeStatus {
+        RuntimeStore.standard.status(appVersion: appVersion, service: service)
     }
 
     /// Upper bound on the wait for one `ps` identity probe. A stalled `ps` is

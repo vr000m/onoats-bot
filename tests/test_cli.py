@@ -469,7 +469,7 @@ def test_status_and_status_json_share_one_liveness_verdict(
     monkeypatch.setattr(
         app_view,
         "read_app_cli_path",
-        lambda caller_env=None, **kw: (effective.Resolved("/x", "app-default"), None),
+        lambda caller_env=None, **kw: (effective.Resolved("/x", "managed"), None),
     )
     if pid_file:
         pid_path = cli._pid_path(_isolate_env)
@@ -542,7 +542,7 @@ def _status_json_subprocess(env: dict[str, str]):
     code = (
         "import onoats.app_view as a, onoats.effective as e\n"
         "a.read_app_cli_path = lambda caller_env=None, **k: "
-        "(e.Resolved('/x', 'app-default'), None)\n"
+        "(e.Resolved('/x', 'managed'), None)\n"
         "from onoats import cli\n"
         "raise SystemExit(cli.main(['status', '--json']))\n"
     )
@@ -727,14 +727,14 @@ def test_status_json_prints_one_object_and_exits_zero(
     monkeypatch.setattr(
         app_view,
         "read_app_cli_path",
-        lambda *a, **k: (app_view.Resolved("/x/onoats", "app-default"), None),
+        lambda *a, **k: (app_view.Resolved("/x/onoats", "managed"), None),
     )
     rc = cli.main(["status", "--json"])
     out = capsys.readouterr().out
     assert rc == 0
     assert out.endswith("\n")
     obj = json.loads(out)
-    assert obj["schema_version"] == 1
+    assert obj["schema_version"] == 2
     assert obj["view"]["app_view"] is False
     assert obj["view"]["launchctl"] == "not-requested"
 
@@ -749,7 +749,7 @@ def test_status_json_data_dir_flag_sets_flag_source(
     monkeypatch.setattr(
         app_view,
         "read_app_cli_path",
-        lambda *a, **k: (app_view.Resolved("/x/onoats", "app-default"), None),
+        lambda *a, **k: (app_view.Resolved("/x/onoats", "managed"), None),
     )
     flagged = tmp_path / "flagged"
     rc = cli.main(["status", "--json", "--data-dir", str(flagged)])
@@ -778,7 +778,7 @@ def test_status_json_app_view_flag_reaches_probe(capsys, _isolate_env, monkeypat
             env_keys=(),
             launchctl="skipped:not-macos",
             shadowed=(),
-            app_cli_path=app_view.Resolved("/a/onoats", "app-default"),
+            app_cli_path=app_view.Resolved("/a/onoats", "managed"),
         )
 
     monkeypatch.setattr(app_view, "probe_app_view", fake_probe)
@@ -847,7 +847,7 @@ def test_status_json_config_only_data_dir_reports_config_source_end_to_end(
     monkeypatch.setattr(
         app_view,
         "read_app_cli_path",
-        lambda *a, **k: (app_view.Resolved("/x/onoats", "app-default"), None),
+        lambda *a, **k: (app_view.Resolved("/x/onoats", "managed"), None),
     )
     rc = cli.main(["status", "--json"])
     obj = json.loads(capsys.readouterr().out)

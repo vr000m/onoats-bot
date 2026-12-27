@@ -115,25 +115,26 @@ def test_installed_smoke_dynamic_pid_identity_is_exact(
             SMOKE._verify_dynamic_release_identity(4242, expected)
 
 
-@pytest.mark.parametrize(
-    ("configured", "expected"),
-    [("", "/approved/onoats"), ("/override/wrapper", "/override/wrapper")],
-    ids=["canonical-default", "configured-override"],
-)
-def test_installed_smoke_reads_effective_app_cli_configuration(
-    monkeypatch, configured: str, expected: str
+@pytest.mark.parametrize("returncode", [0, 1])
+@pytest.mark.parametrize("configured", ["", "/override/wrapper"])
+def test_installed_smoke_needs_an_explicit_app_cli(
+    monkeypatch, configured: str, returncode: int
 ):
     monkeypatch.setattr(
         SMOKE.subprocess,
         "run",
         lambda *_args, **_kwargs: SimpleNamespace(
-            returncode=0 if configured else 1, stdout=configured
+            returncode=returncode, stdout=configured
         ),
     )
     release = SimpleNamespace(
         bundle_id="net.varunsingh.onoats", cli_path="/approved/onoats"
     )
-    assert str(SMOKE._effective_app_cli_path(release)) == expected
+    if configured and returncode == 0:
+        assert str(SMOKE._effective_app_cli_path(release)) == configured
+    else:
+        with pytest.raises(SMOKE.SmokeFailure, match="cliPath default is not set"):
+            SMOKE._effective_app_cli_path(release)
 
 
 def test_installed_smoke_preserves_receipt_leaf_for_no_follow_writer():

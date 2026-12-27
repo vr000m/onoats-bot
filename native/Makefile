@@ -20,7 +20,8 @@
 #   make rebuild  build + app + sign + dr in one go
 #   make print-bin  print the signed capturer path (for ONOATS_CAPTURER_BIN)
 #   make test-capturer-watchdog  run the native heartbeat + hard-exit harness
-#   make install-cli  uv tool install --editable the repo → ~/.local/bin/onoats
+#   make install-cli  uv tool install --editable the repo → ~/.local/bin/onoats,
+#                     and point the app's cliPath default at it
 #                     (idempotent; re-run after dependency changes = the update;
 #                      EXTRAS=macos,portaudio,diarization keeps all three extras)
 #   make install  sign + install-cli + copy Onoats.app → ~/Applications
@@ -245,10 +246,17 @@ cert:
 # REPLACES the env's extras, so an install that omits one you already have
 # (e.g. portaudio or diarization) uninstalls it: pass the full set, e.g.
 #   make -C native install EXTRAS=macos,portaudio,diarization
+#
+# The app runs its own runtime unless its `cliPath` default names another CLI, so a CLI
+# built here must be named there (undo: defaults delete $(BUNDLE_ID) cliPath).
+DEFAULTS := /usr/bin/defaults
+CLI_SHIM := $(HOME)/.local/bin/onoats
 install-cli:
 	uv tool install --editable '$(REPO)[$(EXTRAS)]'
+	$(DEFAULTS) write $(BUNDLE_ID) cliPath -string "$(CLI_SHIM)"
 	@echo "✓ CLI shim: $$HOME/.local/bin/onoats (editable — Python edits apply"
 	@echo "  on next run; re-run this target after dependency changes)"
+	@echo "✓ Onoats.app runs this CLI (its cliPath default)"
 
 # rm before ditto: ditto MERGES into an existing tree, which would leave stale
 # files behind across bundle-layout changes. TCC grants key on the DR, not the

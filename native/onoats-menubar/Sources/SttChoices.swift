@@ -236,7 +236,7 @@ final class SttCommands {
     private static let cacheNames = ["HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "XDG_CACHE_HOME"]
 
     private let runner: any SttCommandRunning
-    private let cliPath: @MainActor () -> String
+    private let cliPath: @MainActor () -> String?
     private let home: String
     private let source: [String: String]
     private let background: BackgroundRunner
@@ -245,7 +245,7 @@ final class SttCommands {
 
     init(
         runner: any SttCommandRunning = SessionCommandRunner(),
-        cliPath: @escaping @MainActor () -> String,
+        cliPath: @escaping @MainActor () -> String?,
         home: String = NSHomeDirectory(),
         environment: [String: String] = ProcessInfo.processInfo.environment,
         background: BackgroundRunner = .concurrent,
@@ -259,6 +259,18 @@ final class SttCommands {
         self.source = environment
         self.background = background
         self.hop = hop
+    }
+
+    /// The service the recorder will use (`OnoatsConfig.stt_service`): `STT_SERVICE`
+    /// outranks the file, and neither means Whisper.
+    nonisolated static func effectiveService(
+        file: String?, environment: [String: String]
+    ) -> String {
+        for value in [environment["STT_SERVICE"], file] {
+            let name = (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !name.isEmpty { return name }
+        }
+        return "whisper"
     }
 
     /// Keep the key helper's environment small. Only diarizer commands need
@@ -293,9 +305,11 @@ final class SttCommands {
         return env
     }
 
-    func spec(_ arguments: [String], input: Data? = nil) -> SessionSpec {
-        SessionSpec(
-            executable: URL(fileURLWithPath: cliPath()), arguments: arguments,
+    /// nil when the app has no `onoats` to run.
+    func spec(_ arguments: [String], input: Data? = nil) -> SessionSpec? {
+        guard let path = cliPath() else { return nil }
+        return SessionSpec(
+            executable: URL(fileURLWithPath: path), arguments: arguments,
             environment: environment(for: arguments.first),
             workingDirectory: URL(fileURLWithPath: home),
             standardInput: input, inheritedDescriptors: [], maxOutputBytes: 4096)
@@ -313,7 +327,10 @@ final class SttCommands {
             completion(.failure(SttAppQuitting()))
             return false
         }
-        let spec = spec(arguments, input: input)
+        guard let spec = spec(arguments, input: input) else {
+            completion(.failure(SttNoCommandLine()))
+            return false
+        }
         let runner = runner
         let hop = hop
         let admission = admission
@@ -394,6 +411,7 @@ final class SttCommands {
 
     static func spawnFailure(_ error: Error) -> String {
         if error is SttAppQuitting { return "The app is quitting." }
+        if error is SttNoCommandLine { return "Onoats is not installed yet." }
         return "Could not run onoats: \(error)"
     }
 

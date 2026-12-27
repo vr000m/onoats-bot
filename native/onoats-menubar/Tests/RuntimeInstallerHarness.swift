@@ -505,6 +505,14 @@ private func testUpdates() throws {
 private func testCurrentThatCannotBeUsed() throws {
     let world = try World()
     try world.install(world.request())
+    // The status report reads the same table (`tests/test_app_view.py`).
+    let table = World.native.appendingPathComponent("onoats-menubar/Tests/runtime-directory-names.json")
+    let rows = try JSONSerialization.jsonObject(with: Data(contentsOf: table)) as! [[Any]]
+    try check(rows.count > 20, "the table of directory names is short")
+    for row in rows {
+        let name = row[0] as! String
+        try equal(RuntimeDirectoryName(name) != nil, row[1] as! Bool, "directory name \(name.debugDescription)")
+    }
     let good = world.current!
     let link = world.root.appendingPathComponent("current")
     func point(_ target: String) throws {

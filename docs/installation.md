@@ -39,7 +39,7 @@ make -C native setup
 1. creates or reuses the local signing certificate;
 2. builds and signs the native capturer and **Onoats.app**;
 3. installs the app in `~/Applications`;
-4. installs the CLI in `~/.local/bin`; and
+4. installs the CLI in `~/.local/bin` and points the app at it (its `cliPath` setting); and
 5. runs `onoats init` for guided configuration.
 
 Launch `~/Applications/Onoats.app` through Finder, Spotlight, or

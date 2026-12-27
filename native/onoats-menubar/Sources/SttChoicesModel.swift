@@ -334,9 +334,7 @@ final class SttChoicesModel: ObservableObject {
     // MARK: Language
 
     var effectiveService: String {
-        let override = (environment["STT_SERVICE"] ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return override.isEmpty ? service : override
+        SttCommands.effectiveService(file: service, environment: environment)
     }
 
     var languageChoices: [LanguageChoice] {

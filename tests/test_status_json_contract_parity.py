@@ -127,8 +127,8 @@ def test_schema_version_matches_doc():
     note = _key_rows()["schema_version"][2]
     assert re.search(r"`(\d+)`", note).group(1) == str(status_json.SCHEMA_VERSION)
     assert f"(v{status_json.SCHEMA_VERSION})" in _TEXT.splitlines()[0]
-    assert re.search(rf"starts at `{status_json.SCHEMA_VERSION}`", _TEXT), (
-        "versioning policy no longer states the starting version"
+    assert re.search(rf"current\s+version is `{status_json.SCHEMA_VERSION}`", _TEXT), (
+        "versioning policy no longer states the current version"
     )
 
 
@@ -269,10 +269,18 @@ def test_every_emitted_source_has_a_documented_form(tmp_path):
     patterns = _source_patterns()
     sources = set()
     for probe in _emitted_probes(tmp_path):
-        sources.add(probe.app_cli_path.source)
-    assert any(s.startswith("defaults:") for s in sources)
+        if probe.app_cli_path is not None:
+            sources.add(probe.app_cli_path.source)
+    assert sources == {app_view.SOURCE_EXPLICIT}
+    sources.add(app_view.SOURCE_MANAGED)
     unmatched = sorted(s for s in sources if not any(p.fullmatch(s) for p in patterns))
     assert unmatched == []
+
+
+def test_app_cli_path_sources_and_path_match_the_doc():
+    kinds = status_json.CONTRACT_KEYS["view.app_cli_path.source"].split("|")
+    assert kinds == [app_view.SOURCE_EXPLICIT, app_view.SOURCE_MANAGED]
+    assert f"`~/{app_view.MANAGED_CLI_RELATIVE}`" in _TEXT
 
 
 def test_doc_names_the_app_pinned_keys():

@@ -95,6 +95,29 @@ enum RuntimeStatus: Equatable, Sendable {
     }
 }
 
+/// The `onoats` that the app runs. One order: the `cliPath` default, then the app's own
+/// runtime. nil means that the app has none and offers the install. A
+/// `~/.local/bin/onoats` that nobody named is never run.
+struct OnoatsCLI: Equatable, Sendable {
+    enum Kind: Sendable { case explicit, managed }
+    let path: String
+    let kind: Kind
+
+    static let defaultsKey = "cliPath"
+    static let managedRelative =
+        "Library/Application Support/Onoats/runtime/current/venv/bin/onoats"
+
+    /// An explicit path counts whatever is there: the user set it, so a missing file
+    /// shows as an unavailable recorder and starts no install.
+    static func resolve(explicit: String?, runtime: RuntimeStatus, home: String) -> OnoatsCLI? {
+        if let explicit, !explicit.isEmpty {
+            return OnoatsCLI(path: (explicit as NSString).expandingTildeInPath, kind: .explicit)
+        }
+        guard runtime.installed != nil else { return nil }
+        return OnoatsCLI(path: home + "/" + managedRelative, kind: .managed)
+    }
+}
+
 // MARK: Effects
 
 struct RuntimeMachine: Equatable, Sendable {
@@ -176,6 +199,25 @@ struct RuntimeStore: Sendable {
     let bundle: RuntimeBundle
     let ops: any RuntimeInstallerOps
     var log: @Sendable (String) -> Void = { NSLog("onoats runtime: %@", $0) }
+
+    /// The user's own runtime. The poll reads it every second, so a message that repeats
+    /// is logged once.
+    static let standard = RuntimeStore(
+        root: URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(rootRelative),
+        bundle: .main, ops: NativeRuntimeOps(), log: { repeats.log($0) })
+
+    private static let repeats = RepeatFilter()
+    private final class RepeatFilter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var last: String?
+        func log(_ message: String) {
+            let isNew = lock.withLock {
+                defer { last = message }
+                return last != message
+            }
+            if isNew { NSLog("onoats runtime: %@", message) }
+        }
+    }
 
     var helper: URL { root.appendingPathComponent("bin/uv") }
     var current: URL { root.appendingPathComponent("current") }

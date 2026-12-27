@@ -1018,7 +1018,11 @@ def test_recording_panel_keeps_primary_actions_and_live_distinctions_visible():
     assert ".frame(maxWidth: .infinity)" in recording
     assert re.search(r"\.disabled\s*\(\s*!model\.canStart\s*\)", recording)
     assert ".disabled(launch.isQuitPending)" in recording
-    assert re.search(r"\.disabled\s*\(\s*model\.stopRequested\s*\)", recording)
+    # Stop of a recorder that the app did not start, and Flush, run the CLI.
+    assert (
+        ".disabled(model.stopRequested || (!ours && !model.cliAvailable))" in recording
+    )
+    assert ".disabled(!model.cliAvailable)" in recording
     assert "model.categoryUnavailable" in recording
     assert "model.activeDataDirDisplay" in recording
     assert "model.nextDataDirDisplay" in recording
@@ -1252,6 +1256,7 @@ def test_audio_device_monitor_registers_removable_coreaudio_listeners():
 
 CONFIG_STORE = REPO / "native" / "onoats-menubar" / "Sources" / "ConfigStore.swift"
 MENU_BAR_INFO_PLIST = REPO / "native" / "onoats-menubar" / "Info.plist"
+MENU_BAR_SOURCES = REPO / "native" / "onoats-menubar" / "Sources"
 CONFIG_READ_HARNESS = (
     REPO / "native" / "onoats-menubar" / "Tests" / "ConfigStoreReadHarness.swift"
 )
@@ -1267,19 +1272,31 @@ def test_app_view_bundle_id_matches_menu_bar_info_plist():
     assert swift == APP_BUNDLE_ID
 
 
-def test_app_view_cli_path_key_and_default_match_swift():
+def test_app_view_cli_path_order_matches_swift():
+    from onoats import app_view
+
+    installer = (MENU_BAR_SOURCES / "RuntimeInstaller.swift").read_text("utf-8")
+    cli = re.search(r"(?s)struct OnoatsCLI\b.*?\n}\n", installer).group(0)
+    assert f'defaultsKey = "{app_view.CLI_PATH_KEY}"' in cli
+    managed = re.search(r'managedRelative =\s*"([^"]+)"', cli)
+    assert managed and managed.group(1) == app_view.MANAGED_CLI_RELATIVE
+    assert f'rootRelative = "{app_view.MANAGED_ROOT_RELATIVE}"' in installer
+    assert f'completeMarker = "{app_view.MANAGED_COMPLETE_MARKER}"' in installer
+    # An empty override is unset, and a set one is not trimmed.
+    assert "!explicit.isEmpty" in cli and "trimming" not in cli
+    # The app picks no CLI by itself: no source names the shim's folder.
+    for path in sorted(MENU_BAR_SOURCES.glob("*.swift")):
+        code = re.sub(r"(?m)//.*$", "", path.read_text(encoding="utf-8"))
+        assert app_view.DEFAULT_CLI_RELATIVE not in code, path.name
+
+
+def test_install_cli_installs_where_app_view_says():
     from onoats.app_view import CLI_PATH_KEY, DEFAULT_CLI_RELATIVE
 
-    getter = _extract(r"(?s)var cliPath: String \{(.*?)\n    \}", RECORDER_MODEL)
-    key = re.search(r'defaults\.string\(forKey:\s*"([^"]+)"\)', getter)
-    default = re.search(r'return NSHomeDirectory\(\)\s*\+\s*"/([^"]+)"', getter)
-    assert key and default, "RecorderModel.cliPath no longer has the parsed shape"
-    assert key.group(1) == CLI_PATH_KEY
-    assert default.group(1) == DEFAULT_CLI_RELATIVE
-    # An empty override falls back to the default (app_view treats it as unset).
-    assert "!override.isEmpty" in getter
-    # The override is not trimmed, so app_view keeps surrounding spaces too.
-    assert "trimming" not in getter
+    makefile = (REPO / "native" / "Makefile").read_text(encoding="utf-8")
+    assert f"CLI_SHIM := $(HOME)/{DEFAULT_CLI_RELATIVE}\n" in makefile
+    recipe = re.search(r"(?m)^install-cli:\n((?:\t.*\n)+)", makefile).group(1)
+    assert f'write $(BUNDLE_ID) {CLI_PATH_KEY} -string "$(CLI_SHIM)"' in recipe
 
 
 def test_app_view_pinned_environment_matches_swift():

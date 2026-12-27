@@ -222,7 +222,7 @@ struct SettingsPanelView: View {
             }
 
             GroupBox("Command line") {
-                diagnosticRow("CLI path", model.cliPath)
+                diagnosticRow("CLI path", model.cliPath ?? "None")
                 Divider()
                 diagnosticRow("Status", model.cliAvailable ? "Available" : "Missing or not executable")
                 if !model.cliAvailable {

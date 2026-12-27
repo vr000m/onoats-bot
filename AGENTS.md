@@ -1110,6 +1110,18 @@ which would hand the abandoned task more turns — and the process hard-exits.
   works only on the make command line and builds a binary with its own name, so a
   release build cannot pick it up. A cached `docopt` build makes `uv` ignore
   `runtime-build-constraints.txt`: test that pin with a fresh `UV_CACHE_DIR`.
+- **The app has one order for which `onoats` it runs.** `OnoatsCLI.resolve`: an explicit
+  `cliPath` default (whatever is at that path), then the app's own runtime when
+  `current` names a complete one, else none. It never picks `~/.local/bin/onoats` by
+  itself, so `make install-cli` writes `cliPath`, `release_install.sh` sets it for the
+  smoke (and puts the old state back unless the install succeeds), and the smoke fails
+  when it is unset. `gatherRefresh` reads the runtime folder off the main actor into
+  `RecorderModel.cli` and `runtimeStatus`; the checks and the spawn read only those two.
+  `runtimeAllowsStart` refuses a user's Start on an outdated runtime or one that lacks
+  the service's add-on, never on an explicit path. `app_view.read_app_cli_path` mirrors
+  the order for `status --json`, and both sides run one table of directory names
+  (`Tests/runtime-directory-names.json`). Pinned by `testCommandLineResolutionStateSpace`,
+  `tests/test_app_view.py` and `tests/test_release_install_script.py`.
 - **The runtime installer's file rules live in one place.** `RuntimeStore`
   (`RuntimeInstaller.swift`) is the only code that changes
   `~/Library/Application Support/Onoats/runtime`, off the main actor and with
@@ -1590,7 +1602,7 @@ when unset),
 
 ## `onoats status --json` (public status surface)
 
-`docs/status-json-contract.md` is the versioned (`v1`) contract for
+`docs/status-json-contract.md` is the versioned (`v2`) contract for
 `onoats status --json [--app-view]`; `src/onoats/status_json.py` is the source of
 truth (`CONTRACT_KEYS`, `WARNING_BRANCH_KEYS`, `SCHEMA_VERSION`) and
 `tests/test_status_json_contract_parity.py` fails CI if the page drifts. Rules that

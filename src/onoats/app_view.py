@@ -18,23 +18,23 @@ platform=None) -> AppViewProbe``: never raises. Every failure becomes a recorded
 reason. ``caller_env`` defaults to ``os.environ``; ``app_data_root`` is the value of
 ``data_root.app`` (the app pins ``ONOATS_DATA_DIR`` to it).
 
-``read_app_cli_path(caller_env=None, *, runner=None, ...) -> (Resolved, note | None)``:
-the ``cliPath`` read alone, for ``status --json`` without ``--app-view``.
+``read_app_cli_path(caller_env=None, *, runner=None, ...) -> (Resolved | None, note | None)``:
+the CLI path alone, for ``status --json`` without ``--app-view``. The order is the
+app's (``OnoatsCLI.resolve``): an explicit ``cliPath``, whatever is at that path, then
+the app's own runtime when it is complete (``managed_cli``), else ``None``.
 
 ``AppViewProbe`` (frozen): ``env`` (the mapping to hand ``effective.resolve_effective``),
 ``sources`` (key -> ``caller`` | ``fixed`` | ``launchctl`` | ``app-pinned``),
 ``env_keys`` (sorted tuple of the keys in ``env``), ``launchctl`` (status string, see
 below), ``shadowed`` (sorted tuple of pinned keys for which launchctl reported a
-value that was ignored), ``app_cli_path`` (``effective.Resolved``), ``cli_path_note``
-(reason text whenever ``cliPath`` fell back to the default, else ``None``), ``notes``
+value that was ignored), ``app_cli_path`` (``effective.Resolved`` or ``None``), ``cli_path_note``
+(reason text whenever no ``cliPath`` was read, else ``None``), ``notes``
 (tuple of human-readable skip/failure details).
 
 ``is_benign_cli_path_note(note) -> bool``: the one classifier of a ``cliPath`` note.
-True for the fallbacks that are the app's own default or a skipped read rather
-than a failure (``CLI_PATH_NOTE_NOT_MACOS``, ``CLI_PATH_NOTE_MISSING`` for a
+True when there is no ``cliPath`` or its read was skipped, rather than failed (``CLI_PATH_NOTE_NOT_MACOS``, ``CLI_PATH_NOTE_MISSING`` for a
 missing ``defaults`` tool, ``CLI_PATH_NOTE_EMPTY``, a note starting with
-``CLI_PATH_NOTE_UNSET_PREFIX``); ``RecorderModel.cliPath`` treats an empty override
-as absent. A non-empty value is used verbatim, as the app does: no trimming, so
+``CLI_PATH_NOTE_UNSET_PREFIX``); the app treats an empty override as absent. A non-empty value is used verbatim, as the app does: no trimming, so
 surrounding spaces stay part of the path.
 
 launchctl status vocabulary (exactly, ``LAUNCHCTL_VOCABULARY``): ``ok`` |
@@ -45,7 +45,7 @@ launchctl status vocabulary (exactly, ``LAUNCHCTL_VOCABULARY``): ``ok`` |
 ``allowlist-unavailable``. Partial detail: comma-joined failing keys, with
 ``deadline`` listed when the shared deadline cut the probe short. A value longer
 than ``MAX_VALUE_CHARS`` is a failing key (not applied), never a shortened value;
-a ``cliPath`` that long falls back to the default with ``CLI_PATH_NOTE_TOO_LONG``.
+a ``cliPath`` that long is not used and gives ``CLI_PATH_NOTE_TOO_LONG``.
 
 Runner contract: ``runner(argv, env, timeout) -> RunResult``. Tests inject a fake;
 the default is ``run_bounded``.
@@ -66,8 +66,10 @@ from __future__ import annotations
 import ast
 import contextlib
 import os
+import re
 import selectors
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -82,7 +84,15 @@ LAUNCHCTL_PATH = "/bin/launchctl"
 DEFAULTS_PATH = "/usr/bin/defaults"
 APP_BUNDLE_ID = "net.varunsingh.onoats"
 CLI_PATH_KEY = "cliPath"
+# Where `make install-cli` puts its CLI. The app runs it only when ``cliPath`` names it.
 DEFAULT_CLI_RELATIVE = ".local/bin/onoats"
+# The app's own runtime (``RuntimeStore`` and ``OnoatsCLI`` in RuntimeInstaller.swift).
+MANAGED_ROOT_RELATIVE = "Library/Application Support/Onoats/runtime"
+MANAGED_CLI_RELATIVE = MANAGED_ROOT_RELATIVE + "/current/venv/bin/onoats"
+MANAGED_COMPLETE_MARKER = ".complete"
+_MANAGED_NAME = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{8}")
+SOURCE_EXPLICIT = "defaults"
+SOURCE_MANAGED = "managed"
 
 CLI_PATH_NOTE_NOT_MACOS = "not-macos"
 CLI_PATH_NOTE_MISSING = "defaults-missing"
@@ -195,7 +205,7 @@ class AppViewProbe:
     env_keys: tuple[str, ...]
     launchctl: str
     shadowed: tuple[str, ...]
-    app_cli_path: Resolved
+    app_cli_path: Resolved | None
     cli_path_note: str | None = None
     notes: tuple[str, ...] = field(default_factory=tuple)
 
@@ -442,6 +452,29 @@ def _tool_missing(path: str) -> bool:
     return not (os.path.isfile(path) and os.access(path, os.X_OK))
 
 
+def is_managed_directory_name(name: str) -> bool:
+    """``RuntimeDirectoryName`` in RuntimeInstaller.swift; both run one table of cases."""
+    return _MANAGED_NAME.fullmatch(name) is not None
+
+
+def managed_cli(home: str) -> Resolved | None:
+    """The CLI of the app's own runtime, if ``current`` names a complete one."""
+    root = os.path.join(home, MANAGED_ROOT_RELATIVE)
+    try:
+        name = os.readlink(os.path.join(root, "current"))
+        if not is_managed_directory_name(name):
+            return None
+        directory = os.path.join(root, name)
+        marker = os.path.join(directory, MANAGED_COMPLETE_MARKER)
+        if not stat.S_ISDIR(os.lstat(directory).st_mode):
+            return None
+        if not stat.S_ISREG(os.lstat(marker).st_mode):
+            return None
+    except (OSError, ValueError):
+        return None
+    return Resolved(os.path.join(home, MANAGED_CLI_RELATIVE), SOURCE_MANAGED)
+
+
 def _read_cli_path(
     runner: Runner,
     child_env: Mapping[str, str],
@@ -449,37 +482,47 @@ def _read_cli_path(
     defaults_path: str,
     home: str,
     macos: bool,
-) -> tuple[Resolved, str | None]:
-    default = Resolved(os.path.join(home, DEFAULT_CLI_RELATIVE), "app-default")
+) -> tuple[Resolved | None, str | None]:
     if not macos:
-        return default, CLI_PATH_NOTE_NOT_MACOS
+        return None, CLI_PATH_NOTE_NOT_MACOS
+    explicit, note = _read_explicit_cli(runner, child_env, timeout, defaults_path, home)
+    return explicit if explicit is not None else managed_cli(home), note
+
+
+def _read_explicit_cli(
+    runner: Runner,
+    child_env: Mapping[str, str],
+    timeout: float,
+    defaults_path: str,
+    home: str,
+) -> tuple[Resolved | None, str | None]:
     if _tool_missing(defaults_path) and runner is _default_runner:
-        return default, CLI_PATH_NOTE_MISSING
+        return None, CLI_PATH_NOTE_MISSING
     if timeout <= 0:
-        return default, "deadline"
+        return None, "deadline"
     result = _safe_run(
         runner, [defaults_path, "read", APP_BUNDLE_ID, CLI_PATH_KEY], child_env, timeout
     )
     if result.timed_out:
-        return default, "defaults-timeout"
+        return None, "defaults-timeout"
     if result.error:
-        return default, f"defaults-{result.error}"
+        return None, f"defaults-{result.error}"
     if result.returncode != 0:
-        # `defaults read` exits non-zero for an unset key; the app uses its default.
-        return default, f"{CLI_PATH_NOTE_UNSET_PREFIX}rc={result.returncode}"
-    # `defaults read` prints the string plus one newline; RecorderModel.cliPath uses
+        # `defaults read` exits non-zero for an unset key.
+        return None, f"{CLI_PATH_NOTE_UNSET_PREFIX}rc={result.returncode}"
+    # `defaults read` prints the string plus one newline; the app uses
     # the string untrimmed, so spaces are part of the path.
     value = result.stdout.removesuffix("\n")
     if len(value) > MAX_VALUE_CHARS:
-        return default, CLI_PATH_NOTE_TOO_LONG
+        return None, CLI_PATH_NOTE_TOO_LONG
     if not value:
-        return default, CLI_PATH_NOTE_EMPTY
+        return None, CLI_PATH_NOTE_EMPTY
     try:
         path = normalize_path(value, home)
     except ValueError:
         # ``expanduser`` raises for a NUL after a ``~user`` prefix.
-        return default, CLI_PATH_NOTE_INVALID
-    return Resolved(path, f"defaults:{APP_BUNDLE_ID}[{CLI_PATH_KEY}]"), None
+        return None, CLI_PATH_NOTE_INVALID
+    return Resolved(path, SOURCE_EXPLICIT), None
 
 
 def is_benign_cli_path_note(note: str) -> bool:
@@ -498,8 +541,8 @@ def read_app_cli_path(
     defaults_path: str = DEFAULTS_PATH,
     home: str | None = None,
     platform: str | None = None,
-) -> tuple[Resolved, str | None]:
-    """The app's ``cliPath`` alone (no launchctl spawn). Never raises.
+) -> tuple[Resolved | None, str | None]:
+    """The app's CLI path alone (no launchctl spawn). Never raises.
 
     The app rule applies with or without ``--app-view``, so ``status --json`` calls
     this on its own when no probe was requested. Returns ``(Resolved, note)``.
@@ -530,7 +573,7 @@ def probe_app_view(
     platform: str | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> AppViewProbe:
-    """Build the app-view env and read the app's ``cliPath``. Never raises."""
+    """Build the app-view env and resolve the app's CLI path. Never raises."""
     caller = os.environ if caller_env is None else caller_env
     run = runner if runner is not None else _default_runner
     plat = sys.platform if platform is None else platform

@@ -70,6 +70,10 @@ final class RecorderModel: ObservableObject {
     @Published var warning: String?
     @Published var schemaDrift = false
     @Published var sttService = "whisper"
+    /// The CLI and the state of the app's own runtime, both from the same read. Every
+    /// spawn and every check before it uses this one record.
+    @Published private(set) var cli: OnoatsCLI?
+    @Published private(set) var runtimeStatus: RuntimeStatus = .notInstalled
     @Published var seminarMode = false
     @Published var dataDirDisplay = ""
     @Published private(set) var activeDataDir: URL? {
@@ -117,6 +121,7 @@ final class RecorderModel: ObservableObject {
     private let hop: MainActorHop
     private let defaults: UserDefaults
     private let dataDirResolver: @Sendable () -> URL
+    private let appVersion: String
     private var proc: ProcessHandle? {
         didSet { invalidateBackgroundRefresh() }
     }
@@ -224,13 +229,17 @@ final class RecorderModel: ObservableObject {
     }
     private var controlAuthority: ControlAuthority?
 
-    var cliPath: String {
-        if let override = defaults.string(forKey: "cliPath"), !override.isEmpty {
-            return (override as NSString).expandingTildeInPath
-        }
-        return NSHomeDirectory() + "/.local/bin/onoats"
+    var cliPath: String? { cli?.path }
+    var cliAvailable: Bool {
+        cli.map { ops.isExecutable(at: URL(fileURLWithPath: $0.path)) } ?? false
     }
-    var cliAvailable: Bool { ops.isExecutable(at: URL(fileURLWithPath: cliPath)) }
+    /// The app's own runtime must fit the app and the service before a user's Start. A
+    /// CLI that the user chose is theirs to keep up to date.
+    private var runtimeAllowsStart: Bool {
+        guard cli?.kind == .managed else { return true }
+        if case .ready = runtimeStatus { return true }
+        return false
+    }
     var capturerPath: String { Bundle.main.bundlePath + "/Contents/MacOS/onoats-capturer" }
     var dataDir: URL { nextDataDir }
     var logsDirectory: URL {
@@ -277,12 +286,15 @@ final class RecorderModel: ObservableObject {
         systemOps: SystemOps? = nil,
         userDefaults: UserDefaults = .standard,
         resolveDataDir: (@Sendable () -> URL)? = nil,
+        appVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"]
+            as? String ?? "",
         startPolling: Bool = true,
         makeAudioMonitor: AudioMonitorFactory? = nil
     ) {
         ops = systemOps ?? NativeSystemOps()
         hop = ops.mainActorHop
         defaults = userDefaults
+        self.appVersion = appVersion
         dataDirResolver = resolveDataDir ?? { Self.resolveDataDir() }
         nextDataDir = dataDirResolver()
         transcriptPreviewEnabled = userDefaults.bool(forKey: Self.transcriptPreviewDefaultsKey)
@@ -411,6 +423,11 @@ final class RecorderModel: ObservableObject {
         func command(of pid: Int32) -> CommandLineProbe {
             MainActor.assumeIsolated { ops.commandLine(pid) }
         }
+        func runtime(appVersion: String, service: String) -> RuntimeStatus {
+            MainActor.assumeIsolated {
+                ops.runtimeStatus(appVersion: appVersion, service: service)
+            }
+        }
     }
 
     fileprivate struct IdentityVerdict {
@@ -465,6 +482,8 @@ final class RecorderModel: ObservableObject {
     /// Everything the lifecycle poll reads from disk and the process table.
     fileprivate struct RefreshFacts {
         let sttService: String
+        let cli: OnoatsCLI?
+        let runtime: RuntimeStatus
         let configured: URL
         let directory: URL
         let status: StatusRecordRead
@@ -473,14 +492,20 @@ final class RecorderModel: ObservableObject {
         var verdict: IdentityVerdict?
     }
 
-    /// The blocking half of a refresh: config, status and PID file reads and the
-    /// `ps` identity probe. Takes copies of the model state it needs and touches
+    /// The blocking half of a refresh: config, runtime, status and PID file reads and
+    /// the `ps` identity probe. Takes copies of the model state it needs and touches
     /// none, so it can run on a background queue.
     nonisolated fileprivate static func gatherRefresh(
         resolveDataDir: @Sendable () -> URL, activeDataDir: URL?, prior: IdentityVerdict?,
-        reader: some RefreshReading
+        explicitCLI: String?, appVersion: String, reader: some RefreshReading
     ) -> RefreshFacts {
         let stt = ConfigStore.readValue(section: "stt", key: "service") ?? "whisper"
+        let runtime = reader.runtime(
+            appVersion: appVersion,
+            service: SttCommands.effectiveService(
+                file: stt, environment: ProcessInfo.processInfo.environment))
+        let cli = OnoatsCLI.resolve(
+            explicit: explicitCLI, runtime: runtime, home: NSHomeDirectory())
         let configured = resolveDataDir()
         let directory = activeDataDir ?? configured
         let read = { (url: URL, maxBytes: Int) in reader.read(url, maxBytes: maxBytes) }
@@ -495,7 +520,7 @@ final class RecorderModel: ObservableObject {
                 prior: prior, reader: reader)
         }
         return RefreshFacts(
-            sttService: stt, configured: configured, directory: directory,
+            sttService: stt, cli: cli, runtime: runtime, configured: configured, directory: directory,
             status: status, pid: pid, alive: alive, verdict: verdict)
     }
 
@@ -527,10 +552,13 @@ final class RecorderModel: ObservableObject {
         let resolve = dataDirResolver
         let activeDir = activeDataDir
         let prior = identityVerdict
+        let explicit = defaults.string(forKey: OnoatsCLI.defaultsKey)
+        let appVersion = appVersion
         let hop = hop
         ops.backgroundRunner.submit { [weak self] in
             let facts = Self.gatherRefresh(
-                resolveDataDir: resolve, activeDataDir: activeDir, prior: prior, reader: reader)
+                resolveDataDir: resolve, activeDataDir: activeDir, prior: prior,
+                explicitCLI: explicit, appVersion: appVersion, reader: reader)
             hop.submit { [weak self] in
                 guard let self else { return }
                 self.pollGathers.remove(generation)
@@ -561,11 +589,14 @@ final class RecorderModel: ObservableObject {
         invalidateBackgroundRefresh()
         applyRefresh(Self.gatherRefresh(
             resolveDataDir: dataDirResolver, activeDataDir: activeDataDir,
-            prior: identityVerdict, reader: MainActorRefreshReader(ops: ops)))
+            prior: identityVerdict, explicitCLI: defaults.string(forKey: OnoatsCLI.defaultsKey),
+            appVersion: appVersion, reader: MainActorRefreshReader(ops: ops)))
     }
 
     private func applyRefresh(_ facts: RefreshFacts) {
         sttService = facts.sttService
+        if runtimeStatus != facts.runtime { runtimeStatus = facts.runtime }
+        if cli != facts.cli { cli = facts.cli }
         let configured = facts.configured
         let directory = facts.directory
         refreshDirectoryDisplays(configured: configured)
@@ -702,8 +733,8 @@ final class RecorderModel: ObservableObject {
     /// which never asked a new recorder to stop, and while the menu shows a
     /// recorder (the panel offers Start only when it shows none).
     private var userStartAllowed: Bool {
-        canSpawnRecorder && !automaticRecoveryActive && quitRequestedAt == nil
-            && !state.showsRecorder
+        canSpawnRecorder && runtimeAllowsStart && !automaticRecoveryActive
+            && quitRequestedAt == nil && !state.showsRecorder
     }
     var canStart: Bool { userStartAllowed && pendingStart == nil }
 
@@ -814,7 +845,7 @@ final class RecorderModel: ObservableObject {
     func refreshAudioDevices() { audioMonitor?.requestRefresh() }
 
     private func beginStart(directory pinned: URL, seminar: Bool, automatic: Bool) {
-        guard canSpawnRecorder else { return }
+        guard canSpawnRecorder, let cliPath else { return }
         userRequestedStop = false
         if !automatic { flushNote = nil }
         prestartDetail = nil
@@ -1022,6 +1053,11 @@ final class RecorderModel: ObservableObject {
         arguments: [String], logOwnedOutput: Bool, failureAction: String,
         clearExternalStopOnFailure: Bool = false
     ) {
+        guard let cliPath else {
+            if clearExternalStopOnFailure { clearExternalStopRequest() }
+            flushNote = "\(failureAction) failed: Onoats is not installed yet"
+            return
+        }
         let request = ProcessRequest(
             executable: URL(fileURLWithPath: cliPath), arguments: arguments,
             environment: Self.auxiliaryEnvironment(),

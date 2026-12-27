@@ -490,10 +490,18 @@ private func testDeepgramKeyHandling() throws {
     try check(locations.allSatisfy { $0.environment["XDG_CONFIG_HOME"] == "/elsewhere/settings" },
               "set, status, and remove all resolve the same file")
     let fallback = SttCommands(cliPath: { "/fake/onoats" }, home: "/fake/home", environment: [:])
-    try check(fallback.spec(["deepgram-key", "status"]).environment["XDG_CONFIG_HOME"] == "/fake/home/.config",
+    try check(fallback.spec(["deepgram-key", "status"])?.environment["XDG_CONFIG_HOME"] == "/fake/home/.config",
               "the unset override uses the default config base")
-    try check(commands.spec(["deepgram-key", "status"]).environment["HF_HOME"] == nil,
+    try check(commands.spec(["deepgram-key", "status"])!.environment["HF_HOME"] == nil,
               "the key helper does not inherit the model cache environment")
+    let none = SttCommands(runner: runner, cliPath: { nil }, home: "/fake/home", environment: [:])
+    let before = runner.calls.count
+    var refused: String?
+    let started = none.run(["deepgram-key", "status"], timeout: 1) { result in
+        if case .failure(let error) = result { refused = SttCommands.spawnFailure(error) }
+    }
+    try check(!started && refused == "Onoats is not installed yet." && runner.calls.count == before,
+              "with no CLI a command is refused and nothing runs")
 }
 
 @MainActor

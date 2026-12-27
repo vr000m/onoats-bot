@@ -93,7 +93,11 @@ def _preserve_final_component(path: Path) -> Path:
 
 
 def _effective_app_cli_path(expected) -> Path:
-    """Read the launch configuration without resolving its final component."""
+    """Read the launch configuration without resolving its final component.
+
+    With no ``cliPath`` the app would run its own runtime, which is not the CLI that
+    this release's identity names.
+    """
     result = subprocess.run(
         ["/usr/bin/defaults", "read", expected.bundle_id, "cliPath"],
         capture_output=True,
@@ -101,7 +105,12 @@ def _effective_app_cli_path(expected) -> Path:
         timeout=5,
     )
     configured = result.stdout.strip() if result.returncode == 0 else ""
-    return Path(configured or expected.cli_path).expanduser()
+    if not configured:
+        raise SmokeFailure(
+            "the app's cliPath default is not set, so it would not run "
+            f"{expected.cli_path}; run `make -C native install-cli`"
+        )
+    return Path(configured).expanduser()
 
 
 def _verify_effective_cli_authority(expected) -> Path:

@@ -8,9 +8,11 @@ only ``/bin/sleep`` and ``/bin/echo``.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import time
+from pathlib import Path
 
 import pytest
 
@@ -202,7 +204,7 @@ def test_status_not_macos_never_calls_runner() -> None:
     assert probe.launchctl == "skipped:not-macos"
     assert runner.calls == []
     assert probe.cli_path_note == "not-macos"
-    assert probe.app_cli_path == ("/home/u/.local/bin/onoats", "app-default")
+    assert probe.app_cli_path is None
     assert probe.env["AUDIO_SOURCE"] == "socket"
 
 
@@ -219,7 +221,7 @@ def test_status_launchctl_missing_without_spawning(tmp_path) -> None:
     )
     assert probe.launchctl == "skipped:launchctl-missing"
     assert probe.cli_path_note == "defaults-missing"
-    assert probe.app_cli_path.source == "app-default"
+    assert probe.app_cli_path is None
 
 
 def test_status_allowlist_unavailable_when_derivation_raises(monkeypatch) -> None:
@@ -337,10 +339,10 @@ def test_over_long_cli_path_falls_back_with_a_failure_note(length, kept) -> None
     value = "/" + "x" * (length - 1)
     probe = _probe(FakeRunner(defaults=RunResult(0, value + "\n")))
     if kept:
-        assert probe.app_cli_path == (value, f"defaults:{APP_BUNDLE_ID}[cliPath]")
+        assert probe.app_cli_path == (value, "defaults")
         assert probe.cli_path_note is None
     else:
-        assert probe.app_cli_path == ("/home/u/.local/bin/onoats", "app-default")
+        assert probe.app_cli_path is None
         assert probe.cli_path_note == app_view.CLI_PATH_NOTE_TOO_LONG
         assert not app_view.is_benign_cli_path_note(probe.cli_path_note)
 
@@ -356,11 +358,11 @@ def test_over_long_cli_path_falls_back_with_a_failure_note(length, kept) -> None
 def test_cli_path_that_cannot_be_expanded_falls_back_with_a_note(value, shown) -> None:
     probe = _probe(FakeRunner(defaults=RunResult(0, value + "\n")))
     if shown is None:
-        assert probe.app_cli_path == ("/home/u/.local/bin/onoats", "app-default")
+        assert probe.app_cli_path is None
         assert probe.cli_path_note == app_view.CLI_PATH_NOTE_INVALID
         assert not app_view.is_benign_cli_path_note(probe.cli_path_note)
     else:
-        assert probe.app_cli_path == (shown, f"defaults:{APP_BUNDLE_ID}[cliPath]")
+        assert probe.app_cli_path == (shown, "defaults")
         assert probe.cli_path_note is None
 
 
@@ -379,7 +381,7 @@ def test_misbehaving_runner_is_recorded_not_propagated(bad, reason) -> None:
     assert probe.launchctl == "skipped:partial:A"
     assert f"launchctl-{reason}:A" in probe.notes
     assert probe.cli_path_note == f"defaults-{reason}"
-    assert probe.app_cli_path.source == "app-default"
+    assert probe.app_cli_path is None
 
 
 def test_runner_exception_does_not_stop_later_keys() -> None:
@@ -471,7 +473,7 @@ def test_cli_path_override_expands_against_home() -> None:
     probe = _probe(runner)
     assert probe.app_cli_path == (
         "/home/u/bin/onoats",
-        f"defaults:{APP_BUNDLE_ID}[cliPath]",
+        "defaults",
     )
     assert probe.cli_path_note is None
 
@@ -483,21 +485,21 @@ def test_cli_path_absolute_override_kept() -> None:
 
 def test_cli_path_unset_falls_back_with_note() -> None:
     probe = _probe(FakeRunner(defaults=RunResult(1, "")))
-    assert probe.app_cli_path == ("/home/u/.local/bin/onoats", "app-default")
+    assert probe.app_cli_path is None
     assert probe.cli_path_note == "defaults-unset-or-failed:rc=1"
 
 
 def test_cli_path_empty_stdout_falls_back() -> None:
     probe = _probe(FakeRunner(defaults=RunResult(0, "\n")))
     assert probe.cli_path_note == "defaults-empty"
-    assert probe.app_cli_path.source == "app-default"
+    assert probe.app_cli_path is None
 
 
 @pytest.mark.parametrize(
     ("stored", "expected"),
     [
         # `defaults read` output is the stored string plus one newline;
-        # RecorderModel.cliPath uses the string untrimmed (only "" is unset).
+        # the app uses the string untrimmed (only "" is unset).
         ("/opt/onoats", "/opt/onoats"),
         ("/opt/onoats ", "/opt/onoats "),
         ("/opt/my onoats", "/opt/my onoats"),
@@ -510,7 +512,7 @@ def test_cli_path_empty_stdout_falls_back() -> None:
 )
 def test_cli_path_override_is_used_verbatim_like_the_app(stored, expected) -> None:
     probe = _probe(FakeRunner(defaults=RunResult(0, stored + "\n")))
-    assert probe.app_cli_path == (expected, f"defaults:{APP_BUNDLE_ID}[cliPath]")
+    assert probe.app_cli_path == (expected, "defaults")
     assert probe.cli_path_note is None
 
 
@@ -743,3 +745,124 @@ def test_run_bounded_nonzero_exit_is_reported() -> None:
     result = run_bounded(["/bin/sleep", "-bad"], {"PATH": CHILD_PATH}, 5.0)
     assert result.error is None
     assert result.returncode not in (0, None)
+
+
+# ---------------------------------------------------------------------------
+# The app's own runtime
+# ---------------------------------------------------------------------------
+
+NAME_CASES = (
+    Path(__file__).resolve().parents[1]
+    / "native/onoats-menubar/Tests/runtime-directory-names.json"
+)
+
+
+def _runtime(home: Path, name: str = "1.9.0-0123abcd") -> Path:
+    root = home / app_view.MANAGED_ROOT_RELATIVE
+    (root / name).mkdir(parents=True)
+    (root / name / app_view.MANAGED_COMPLETE_MARKER).touch()
+    (root / "current").symlink_to(name)
+    return root
+
+
+@pytest.mark.skipif(not NAME_CASES.exists(), reason="native tree not present")
+def test_the_directory_name_rule_reads_the_table_swift_reads() -> None:
+    rows = json.loads(NAME_CASES.read_text(encoding="utf-8"))
+    assert len(rows) > 20
+    for name, valid in rows:
+        assert app_view.is_managed_directory_name(name) is valid, repr(name)
+
+
+def _no_current(root: Path) -> None:
+    (root / "current").unlink()
+
+
+def _point_at(target: str):
+    def change(root: Path) -> None:
+        (root / "current").unlink()
+        (root / "current").symlink_to(target)
+
+    return change
+
+
+def _current_is_a_directory(root: Path) -> None:
+    (root / "current").unlink()
+    (root / "1.9.0-0123abcd").rename(root / "current")
+
+
+def _no_marker(root: Path) -> None:
+    (root / "1.9.0-0123abcd/.complete").unlink()
+
+
+def _marker_is_a_directory(root: Path) -> None:
+    _no_marker(root)
+    (root / "1.9.0-0123abcd/.complete").mkdir()
+
+
+def _marker_is_a_link(root: Path) -> None:
+    _no_marker(root)
+    (root / "marker").touch()
+    (root / "1.9.0-0123abcd/.complete").symlink_to("../marker")
+
+
+def _version_directory_is_a_link(root: Path) -> None:
+    (root / "1.9.0-0123abcd").rename(root / "elsewhere")
+    (root / "1.9.0-0123abcd").symlink_to("elsewhere")
+
+
+def _absolute(root: Path) -> None:
+    _point_at(str(root / "1.9.0-0123abcd"))(root)
+
+
+@pytest.mark.parametrize(
+    ("change", "complete"),
+    [
+        (lambda root: None, True),
+        (_no_current, False),
+        (_point_at("1.9.0-ffffffff"), False),
+        (_point_at("./1.9.0-0123abcd"), False),
+        (_point_at("1.8.0-L-all"), False),
+        (_absolute, False),
+        (_current_is_a_directory, False),
+        (_no_marker, False),
+        (_marker_is_a_directory, False),
+        (_marker_is_a_link, False),
+        (_version_directory_is_a_link, False),
+    ],
+)
+@pytest.mark.parametrize("explicit", [None, "", "/opt/missing/onoats"])
+def test_cli_path_order(tmp_path, change, complete, explicit) -> None:
+    root = _runtime(tmp_path)
+    (root / "1.8.0-L-all").mkdir()
+    (root / "1.8.0-L-all/.complete").touch()
+    # A CLI that nobody named is never reported.
+    stale = tmp_path / app_view.DEFAULT_CLI_RELATIVE
+    stale.parent.mkdir(parents=True)
+    stale.touch(mode=0o755)
+    change(root)
+    result = RunResult(1, "") if explicit is None else RunResult(0, explicit + "\n")
+    found, note = app_view.read_app_cli_path(
+        {},
+        runner=lambda argv, env, timeout: result,
+        home=str(tmp_path),
+        platform="darwin",
+    )
+    if explicit:
+        assert found == (explicit, "defaults")
+    elif complete:
+        assert found == (str(tmp_path / app_view.MANAGED_CLI_RELATIVE), "managed")
+    else:
+        assert found is None
+    assert note is None or app_view.is_benign_cli_path_note(note)
+
+
+def test_a_failed_cli_path_read_goes_on_with_the_runtime_and_says_so(tmp_path) -> None:
+    _runtime(tmp_path)
+    found, note = app_view.read_app_cli_path(
+        {},
+        runner=lambda *a: RunResult(None, timed_out=True, error="timeout"),
+        home=str(tmp_path),
+        platform="darwin",
+    )
+    assert found is not None and found.source == "managed"
+    assert note == "defaults-timeout" and not app_view.is_benign_cli_path_note(note)

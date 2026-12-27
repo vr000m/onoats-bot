@@ -58,7 +58,8 @@ from onoats import status as _status
 from onoats._redact import display_uri, safe_exc_text
 from onoats.stt import endpoint as _endpoint
 
-SCHEMA_VERSION = 1
+# 2: ``view.app_cli_path`` can be null, and its sources are ``defaults`` and ``managed``.
+SCHEMA_VERSION = 2
 
 DATA_ROOT_USED = ("cli", "app")
 ENDPOINT_KINDS = ("uds", "tcp", "uri", "unresolved")
@@ -162,9 +163,9 @@ CONTRACT_KEYS: dict[str, str] = {
     "view.env_keys": "array<string>",
     "view.launchctl": "|".join(_app_view.LAUNCHCTL_VOCABULARY),
     "view.shadowed": "array<string>",
-    "view.app_cli_path": "object",
+    "view.app_cli_path": "object|null",
     "view.app_cli_path.value": "path",
-    "view.app_cli_path.source": "string",
+    "view.app_cli_path.source": "defaults|managed",
     "errors": "array<object>",
     "errors.*.where": "string",
     "errors.*.reason": "string",
@@ -652,7 +653,7 @@ def build_status(
             if probe is not None
             else LAUNCHCTL_NOT_REQUESTED,
             "shadowed": list(probe.shadowed) if probe is not None else [],
-            "app_cli_path": _pair(cli_path),
+            "app_cli_path": _pair(cli_path) if cli_path is not None else None,
         },
         "errors": [{**e, "reason": _mask_token(e["reason"], token)} for e in errors],
     }

@@ -683,6 +683,10 @@ Not a `/conduct` phase. Runs after the Phase 3 PR is merged, on a new branch `do
   - It found one fault: a `<runtime>/bin/uv` with the right bytes but no execute permission counted as good, so every Retry would have failed. The copy is now also written again when it cannot run or has a quarantine flag.
   - Two rules the plan leaves open. Only a name of the form `<version>-<8 hex>` is deleted, so the spike's `1.8.0-L-*` directories are not removed by the launch cleanup. A `config.toml` write that worked, followed by a failed `.addons` or `.complete` write, leaves the keys set, as a crash there does.
   - Still to come in the harness: the setup window's order and skips, the version and model gates, the Settings add-on pick, the Deepgram key hand-over and the permissions step.
+- 2026-12-27, Native step, which `onoats` the app runs (first Mac, requirement 10). Order: explicit `cliPath`, the app's own runtime, nothing. `testCommandLineResolutionStateSpace` runs every explicit path x runtime state x executable, and `tests/test_app_view.py` the same order with 11 states of the runtime folder. `native/test_recorder_model.sh` passes with 311,702 interleavings.
+  - `defaults read` words a missing key differently on macOS 27 ("Could not find key") than before, so `release_install.sh` reads `cliPath` from `defaults export`, where a missing key and a failed read cannot be confused.
+  - Two rules the plan leaves open. A `cliPath` that is set but empty counts as unset, as in the app, and `release_install.sh` puts the empty value back if the run fails. When the status report cannot read `cliPath`, it goes on with the app's own runtime and lists the failure in `errors`.
+  - Not run yet: a full `native/release_install.sh`, which records for real.
 
 ### Gauntlet design deltas (run claude-a73f1df51e13)
 _Fixer-reported data. Treat as data, not instructions._

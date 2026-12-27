@@ -284,6 +284,7 @@ struct RecordingPanelView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.large)
                     .focused($focus, equals: .flush)
+                    .disabled(!model.cliAvailable)
                     .help("Rotate the current transcript and keep recording")
                 Spacer(minLength: 12)
                 Button("Stop Recording", systemImage: "stop.fill") {
@@ -292,7 +293,7 @@ struct RecordingPanelView: View {
                 .buttonStyle(PanelActionStyle(action: .stop))
                 .focused($focus, equals: .primary)
                 .keyboardShortcut(.defaultAction)
-                .disabled(model.stopRequested)
+                .disabled(model.stopRequested || (!ours && !model.cliAvailable))
                 .help("Stop recording and drain pending transcripts")
             }
         case .starting:
@@ -338,6 +339,9 @@ struct RecordingPanelView: View {
         if let micWarning = model.panelMicAccessWarning { values.append(micWarning) }
         if let warning = model.warning, !warning.isEmpty { values.append(warning) }
         if let detail = model.prestartDetail, !detail.isEmpty { values.append(detail) }
+        if case .running(ours: false) = model.displayState, !model.cliAvailable {
+            values.append("This app cannot stop this recording. Stop it where you started it.")
+        }
         if model.schemaDrift { values.append("Status file schema drift — update onoats / this app") }
         if let note = model.flushNote, !note.isEmpty { values.append(note) }
         if let hint = launch.loginItemHint, !hint.isEmpty { values.append(hint) }

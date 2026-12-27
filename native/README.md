@@ -100,8 +100,11 @@ What each kind of change needs:
 
 The CLI is installed with `uv tool install --editable`, giving an isolated venv
 under `~/.local/share/uv/tools/onoats/` and a stable shim at
-`~/.local/bin/onoats` — this fixed path is what the menu-bar app invokes (a
-LaunchServices-launched GUI app inherits no shell PATH). Reinstalling the app
+`~/.local/bin/onoats`. The menu-bar app runs that CLI only because `install-cli` also
+sets its `cliPath` default (a GUI app inherits no shell PATH, and the app never picks
+the shim by itself). Without a `cliPath` it runs its own runtime
+(`~/Library/Application Support/Onoats/runtime/current/venv/bin/onoats`); to go back to
+that, run `defaults delete net.varunsingh.onoats cliPath`. Reinstalling the app
 bundle does **not** re-prompt TCC: grants key on the designated requirement
 (bundle id + cert), not the filesystem path or cdhash.
 
@@ -123,9 +126,10 @@ internals behind that surface:
   LaunchServices makes `Onoats.app` its own TCC responsible process,
   restoring ~200 ms tap creation; terminal launches attribute grants to the
   terminal.
-- **Start** runs `~/.local/bin/onoats bot` with `AUDIO_SOURCE=socket` and
-  `ONOATS_CAPTURER_BIN` pointing at the embedded capturer. Override the CLI
-  path with `defaults write net.varunsingh.onoats cliPath /abs/path`.
+- **Start** runs `onoats bot` with `AUDIO_SOURCE=socket` and `ONOATS_CAPTURER_BIN`
+  pointing at the embedded capturer. The CLI is the one that `cliPath` names
+  (`defaults write net.varunsingh.onoats cliPath /abs/path`), else the app's own
+  runtime.
 - **Stop** asks the supervisor it spawned for a graceful drain — never the
   capturer directly. A verified external session routes Stop and Flush through
   the recorder-owned, generation-authenticated control socket; neither command

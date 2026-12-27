@@ -245,6 +245,9 @@ struct SttAppQuitting: Error, CustomStringConvertible {
     var description: String { "the app is quitting" }
 }
 
+/// The app has no `onoats` to run: no `cliPath` and no runtime of its own.
+struct SttNoCommandLine: Error {}
+
 /// Stands before every `SessionProcess` spawn; the app has one (`RecorderModel.
 /// spawnAdmission`), so Quit closes them all at once. Atomically stops admitting
 /// commands and tracks spawns that are still being registered. A timed-out Quit reopens admission for the next generation.

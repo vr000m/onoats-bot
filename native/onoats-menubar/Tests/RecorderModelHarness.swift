@@ -204,6 +204,9 @@ private final class FakeSystemOps: SystemOps {
     var alive: Set<Int32> = []
     var commands: [Int32: String] = [:]
     var executable = true
+    /// What the app's own runtime folder holds, and the arguments of the last read.
+    var runtime = RuntimeStatus.notInstalled
+    var runtimeArguments: [String] = []
     var nextPid: Int32 = 900
     var requests: [ProcessRequest] = []
     var processes: [FakeProcess] = []
@@ -248,7 +251,8 @@ private final class FakeSystemOps: SystemOps {
                     unknownCommands.contains(pid)
                         ? .unknown : commands[pid].map(CommandLineProbe.command) ?? .absent
                 }
-            })
+            },
+            runtimeStatus: { [unowned self] _, _ in MainActor.assumeIsolated { runtime } })
     }
     /// Where the poll's reads run: inline by default (its result still hops),
     /// `.concurrent` for a reader that blocks, or stepped by hand.
@@ -304,6 +308,11 @@ private final class FakeSystemOps: SystemOps {
         blockingCalls += 1
         if unknownCommands.contains(pid) { return .unknown }
         return commands[pid].map(CommandLineProbe.command) ?? .absent
+    }
+    func runtimeStatus(appVersion: String, service: String) -> RuntimeStatus {
+        blockingCalls += 1
+        runtimeArguments = [appVersion, service]
+        return runtime
     }
     func readData(at url: URL, maxBytes: Int) -> Data? {
         blockingCalls += 1
@@ -1098,6 +1107,103 @@ private func testMissingCliDisablesStart(_ root: URL) throws {
     model.start()
     try require(ops.requests.isEmpty, "Start spawned an unresolvable CLI")
     try require(model.state == .stopped, "missing CLI changed recorder state")
+}
+
+@MainActor
+private func pumpMain(until done: () -> Bool) {
+    let deadline = Date().addingTimeInterval(5)
+    while !done(), Date() < deadline {
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+    }
+}
+
+/// Explicit path x runtime state: which `onoats` runs, and whether Start may use it. The
+/// spawn runs what the check saw. A stale `~/.local/bin/onoats` counts for nothing.
+@MainActor
+private func testCommandLineResolutionStateSpace(_ root: URL) throws {
+    let home = NSHomeDirectory()
+    let stale = URL(fileURLWithPath: home + "/.local/bin/onoats")
+    let name = RuntimeDirectoryName(version: "1.9.0", id: "0123abcd")
+    let plain = InstalledRuntime(name: name, addons: [])
+    let managed = home + "/Library/Application Support/Onoats/runtime/current/venv/bin/onoats"
+    let suite = "onoats.harness.cli-resolution"
+    let states: [(RuntimeStatus, installed: Bool, starts: Bool)] = [
+        (.notInstalled, false, false), (.outdated(plain), true, false),
+        (.needsAddon(.whisper, plain), true, false), (.ready(plain), true, true),
+    ]
+    let choices: [(String?, String?)] = [
+        (nil, nil), ("", nil), ("/opt/onoats", "/opt/onoats"), ("~/bin/onoats", home + "/bin/onoats"),
+        (" /opt/onoats", " /opt/onoats"),
+    ]
+    for (runtime, installed, starts) in states {
+        for (explicit, expanded) in choices {
+            for executable in [true, false] {
+                let ops = FakeSystemOps()
+                ops.put("stale", stale)
+                ops.runtime = runtime
+                ops.executable = executable
+                let defaults = UserDefaults(suiteName: suite)!
+                defaults.removePersistentDomain(forName: suite)
+                if let explicit { defaults.set(explicit, forKey: OnoatsCLI.defaultsKey) }
+                let directory = root.appendingPathComponent("cli-resolution")
+                let model = RecorderModel(
+                    systemOps: ops, userDefaults: defaults, resolveDataDir: { directory },
+                    appVersion: "1.9.0", startPolling: false)
+                let cell = "\(runtime), \(explicit ?? "unset"), executable \(executable)"
+                let expected = expanded ?? (installed ? managed : nil)
+                try require(model.cliPath == expected, "\(cell): ran \(model.cliPath ?? "nothing")")
+                try require(ops.runtimeArguments == ["1.9.0", "whisper"], "\(cell): \(ops.runtimeArguments)")
+                let allowed = executable && (expanded != nil || starts)
+                try require(model.canStart == allowed, "\(cell): canStart is \(model.canStart)")
+                model.start()
+                try require(
+                    ops.requests.map(\.executable) == (allowed ? [URL(fileURLWithPath: expected!)] : []),
+                    "\(cell): spawned \(ops.requests.map(\.executable.path))")
+            }
+        }
+    }
+    // The next poll takes over a runtime that was installed or a path that was set.
+    let ops = FakeSystemOps()
+    let defaults = UserDefaults(suiteName: suite)!
+    defaults.removePersistentDomain(forName: suite)
+    let directory = root.appendingPathComponent("cli-resolution")
+    let model = RecorderModel(
+        systemOps: ops, userDefaults: defaults, resolveDataDir: { directory },
+        appVersion: "1.9.0", startPolling: false)
+    try require(model.cliPath == nil && !model.canStart, "an app without a CLI offered Start")
+    ops.runtime = .ready(plain)
+    ops.hop = .mainQueue
+    model.refreshInBackground()
+    pumpMain { model.cliPath == managed }
+    try require(model.cliPath == managed && model.canStart, "the poll did not find the new runtime")
+    defaults.set("/opt/onoats", forKey: OnoatsCLI.defaultsKey)
+    model.refreshInBackground()
+    pumpMain { model.cliPath == "/opt/onoats" }
+    try require(model.cli == OnoatsCLI(path: "/opt/onoats", kind: .explicit), "an explicit path did not win")
+    cleanupSuite(suite)
+}
+
+/// With no CLI the app cannot run `stop` or `flush` for a recorder it did not start.
+@MainActor
+private func testExternalControlsWithoutACommandLine(_ root: URL) throws {
+    let directory = root.appendingPathComponent("external-no-cli")
+    let ops = FakeSystemOps()
+    ops.alive.insert(88)
+    ops.commands[88] = "onoats bot"
+    ops.put("88\nonoats-bot\nonoats bot\n40\n", directory.appendingPathComponent(".active/onoats.pid"))
+    let suite = "onoats.harness.cli-resolution"
+    let defaults = UserDefaults(suiteName: suite)!
+    defaults.removePersistentDomain(forName: suite)
+    let model = RecorderModel(
+        systemOps: ops, userDefaults: defaults, resolveDataDir: { directory }, startPolling: false)
+    try require(model.state == .running(ours: false), "the external recorder is not shown: \(model.state)")
+    model.flush()
+    try require(ops.requests.isEmpty && model.flushNote?.contains("not installed") == true, "flush without a CLI")
+    model.stopExternal()
+    try require(
+        ops.requests.isEmpty && !model.stopRequested && model.flushNote?.contains("not installed") == true,
+        "stop without a CLI")
+    cleanupSuite(suite)
 }
 
 @MainActor
@@ -2360,7 +2466,8 @@ private func testModelReadsAudioDevicesOffTheMainActor(_ root: URL) throws {
             if url.lastPathComponent == "onoats.pid" { gathers.note() }  // once per gather
             return nil
         },
-        processIsAlive: { _ in false }, commandLine: { _ in .absent }), on: .concurrent)
+        processIsAlive: { _ in false }, commandLine: { _ in .absent },
+        runtimeStatus: { _, _ in .notInstalled }), on: .concurrent)
     try require(ops.scheduledIntervals.first == 1.0, "the lifecycle poll is not the first timer")
     let before = probe.calls
     let direct = AudioDevices.coreAudioCallCount
@@ -4018,7 +4125,8 @@ private func testStalledPollDoesNotHoldBackANewGeneration(_ root: URL) throws {
             url.lastPathComponent == "onoats.pid" && published.pid
                 ? Data("900\nonoats-bot\nonoats bot\n1700000000\n".utf8) : nil
         },
-        processIsAlive: { _ in true }, commandLine: { _ in .command("onoats bot") }),
+        processIsAlive: { _ in true }, commandLine: { _ in .command("onoats bot") },
+        runtimeStatus: { _, _ in .notInstalled }),
         on: background.background)
     ops.alive.insert(900)
     let model = makeModel(ops, suite: "onoats.harness.background-poll", directory: DirectoryChoice(directory))
@@ -4330,7 +4438,8 @@ private func testLifecycleTimerPollsOffTheMainActor(_ root: URL) throws {
     ops.readOffMain(RefreshReader(
         readData: { _, _ in off.note(); return nil },
         processIsAlive: { _ in off.note(); return false },
-        commandLine: { _ in off.note(); return .absent }), on: .concurrent)
+        commandLine: { _ in off.note(); return .absent },
+        runtimeStatus: { _, _ in off.note(); return .notInstalled }), on: .concurrent)
     let defaults = UserDefaults(suiteName: "onoats.harness.background-poll")!
     defaults.removePersistentDomain(forName: "onoats.harness.background-poll")
     let directory = root.appendingPathComponent("bg-timer")
@@ -4376,7 +4485,8 @@ private final class GatedRefreshReader: @unchecked Sendable {
                 return nil
             },
             processIsAlive: { _ in true },
-            commandLine: { [self] _ in finish(); return .command("onoats bot") })
+            commandLine: { [self] _ in finish(); return .command("onoats bot") },
+            runtimeStatus: { _, _ in .notInstalled })
     }
 }
 
@@ -4511,6 +4621,8 @@ struct RecorderModelHarness {
         try testPanelTelemetryPresentationInputs(root)
         try testOwnedSeminarBadgeSurvivesTelemetryLoss(root)
         try testMissingCliDisablesStart(root)
+        try testCommandLineResolutionStateSpace(root)
+        try testExternalControlsWithoutACommandLine(root)
         try testPerRunLogsPruningAndOwnedRouting(home)
         try testRunLogOwnerOutlivesOverlappingFlush(home)
         try testActiveRunLogSurvivesClockRollback(home)
