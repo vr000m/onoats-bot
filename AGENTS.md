@@ -202,6 +202,10 @@ tag time by `scripts/release_check.sh vX.Y.Z <commit>` (run before pushing
 any release tag). That pre-tag gate also runs the macOS-only capturer heartbeat
 suite, including real STOP/CONT against the production `FrameChunker`; it fails
 on non-macOS rather than silently skipping the native contract.
+It also builds the wheel, installs it over the app's default set as the app does, and
+imports every onoats module (`scripts/check_runtime_imports.py`; only
+`onoats.stt.whisper_service` may fail, on `faster_whisper`). This is the one check that
+sees an import of a pipecat extra the managed runtime drops. It needs the network.
 Increment the numeric `CFBundleVersion` in the same release commit for each
 distributed macOS build. Settings shows this build number alongside the release
 version.

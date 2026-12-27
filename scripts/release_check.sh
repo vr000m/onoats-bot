@@ -23,6 +23,11 @@
 #   6. native capturer heartbeat contract (working tree, macOS only):
 #      native/test_capturer_watchdog.sh, including a real FrameChunker child
 #      stopped and resumed across both sides of the 2 s threshold.
+#   7. the app's default runtime (working tree, macOS only): the wheel built
+#      here, installed as the app installs it (pinned uv, hashed requirements,
+#      no extras), imports every onoats module except the Whisper add-on's.
+#      Needs the network: uv's cache starts empty, because a cached docopt
+#      build would hide a wrong setuptools pin.
 set -euo pipefail
 
 tag="${1:?usage: release_check.sh vX.Y.Z [commit-ish]}"
@@ -113,6 +118,56 @@ elif bash native/test_capturer_watchdog.sh; then
     check "native capturer heartbeat contract" 1 ""
 else
     check "native capturer heartbeat contract" 0 "native/test_capturer_watchdog.sh failed"
+fi
+
+# In a subshell, so its EXIT trap removes the environment (about 1 GB) whatever ends it.
+runtime_imports() (
+    set -euo pipefail
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT
+    root=$PWD
+    make -C native fetch-uv
+    uv="$root/native/build/uv-$(cut -d ' ' -f 1 native/uv-pin.txt)/uv"
+    pinned_uv() {
+        env -i HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" PATH=/usr/bin:/bin \
+            UV_NO_CONFIG=1 UV_SYSTEM_CERTS=1 UV_CACHE_DIR="$work/cache" \
+            UV_PYTHON_INSTALL_DIR="$work/python" "$uv" "$@"
+    }
+    pinned_uv build --wheel --out-dir "$work/dist" "$root"
+    wheel="$work/dist/onoats-$version-py3-none-any.whl"
+    [ -f "$wheel" ] || {
+        echo "the wheel is not version $version: $(ls "$work/dist")" >&2
+        exit 1
+    }
+    sdists=()
+    while IFS= read -r name; do
+        sdists+=(--no-binary "$name")
+    done < native/runtime-sdist-allow.txt
+    pinned_uv venv --python 3.12 --python-preference only-managed "$work/venv"
+    pinned_uv pip install --python "$work/venv/bin/python" --require-hashes \
+        --build-constraints native/runtime-build-constraints.txt \
+        --only-binary :all: "${sdists[@]}" -r native/requirements-runtime.txt
+    pinned_uv pip install --python "$work/venv/bin/python" --no-deps \
+        --only-binary :all: "$wheel"
+    # -I: neither the checkout nor PYTHONPATH may supply a module.
+    cd "$work"
+    "$work/venv/bin/python" -I "$root/scripts/check_runtime_imports.py"
+)
+
+if [ "$head_sha" != "$target_sha" ]; then
+    check "default runtime imports" 0 "working tree HEAD ($head_sha) is not ${commit} ($target_sha); run release_check.sh from a clean checkout of ${commit}"
+elif [ -n "$(git status --porcelain)" ]; then
+    check "default runtime imports" 0 "working tree is dirty; run release_check.sh from a clean checkout of ${commit}"
+elif [ "$(uname -s)" != "Darwin" ]; then
+    check "default runtime imports" 0 "requires macOS: the runtime's packages are macOS wheels"
+else
+    # Not as an `if` condition: bash ignores `set -e` inside one, subshell included.
+    set +e
+    runtime_imports
+    imports_rc=$?
+    set -e
+    check "default runtime imports" "$([ "$imports_rc" -eq 0 ] && echo 1 || echo 0)" \
+        "the app's default set cannot import every onoats module (or could not be installed); see above"
 fi
 
 if [ "$fail" -ne 0 ]; then
