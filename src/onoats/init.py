@@ -44,7 +44,9 @@ from pathlib import Path
 
 from onoats._install_advice import install_advice
 from onoats.config import (
+    ConfigError,
     ConfigTableError,
+    KNOWN_STT_SERVICES,
     OnoatsConfig,
     _DEFAULTS,
     _read_secrets,
@@ -59,6 +61,7 @@ from onoats.config import (
     parse_idle_remint_sec,
     parse_other_speaker_sec,
     secrets_env_path,
+    shown_stt_service,
 )
 
 # --- STT backend identifiers written into config.toml [stt].service ---------
@@ -276,7 +279,11 @@ def _run_preflight(stt: dict, secrets: dict) -> None:
     if stt.get("ws_host") and stt.get("ws_port"):
         env["STT_WS_HOST"] = stt["ws_host"]
         env["STT_WS_PORT"] = str(stt["ws_port"])
-    kwargs = _resolve_stt_ws_target(env)
+    try:
+        kwargs = _resolve_stt_ws_target(env)
+    except ConfigError as exc:
+        print(f"  preflight: FAILED — {exc}", file=sys.stderr)
+        return
     target = _display_target(kwargs)
     print(f"  preflight: probing stt_server at {target} …")
     try:
@@ -988,8 +995,12 @@ def main(argv: list[str] | None = None) -> int:
                 stt[runs] = {"model": args.stt_model}
             else:
                 print(
-                    f"  note: ignoring --stt-model: the {runs} server picks "
-                    "its own model."
+                    "  note: ignoring --stt-model: "
+                    + (
+                        f"the {runs} server picks its own model."
+                        if runs in KNOWN_STT_SERVICES
+                        else "the configured STT service is unknown."
+                    )
                 )
         ws_socket = args.ws_socket or existing_stt.get("ws_socket")
         if ws_socket:
@@ -1059,10 +1070,11 @@ def main(argv: list[str] | None = None) -> int:
             # the user is most likely to think self-healing is configured and
             # be wrong. Only a genuinely blank string stays quiet: that is
             # "absent", not "malformed".
+            # Never the value, here and in the notes below: a secret can be pasted there.
             print(
-                f"  note: ignoring malformed [stt].launchd_label "
-                f"{carried_label!r} — it is already inert at runtime and is "
-                "not carried into the regenerated config.toml."
+                "  note: ignoring malformed [stt].launchd_label — it is already "
+                "inert at runtime and is not carried into the regenerated "
+                "config.toml."
             )
     # `diarization`: parsed with the runtime reader's own helper
     # (`parse_diarization_value`, shared with `OnoatsConfig.diarization`, which
@@ -1076,9 +1088,9 @@ def main(argv: list[str] | None = None) -> int:
             parsed_diar = parse_diarization_value(carried_diar)
         except ValueError:
             print(
-                f"  note: ignoring unrecognised [stt].diarization "
-                f"{carried_diar!r} — it already resolves to off at runtime and "
-                "is not carried into the regenerated config.toml."
+                "  note: ignoring unrecognised [stt].diarization (expected "
+                "true/false) — it already resolves to off at runtime and is not "
+                "carried into the regenerated config.toml."
             )
         else:
             if parsed_diar is not None:
@@ -1091,8 +1103,8 @@ def main(argv: list[str] | None = None) -> int:
             parsed_sec = parse(carried_sec)
         except ValueError:
             print(
-                f"  note: ignoring invalid [stt].{key} "
-                f"{carried_sec!r} — it already falls back to the default at "
+                f"  note: ignoring invalid [stt].{key} (expected a positive "
+                "number of seconds) — it already falls back to the default at "
                 "runtime and is not carried into the regenerated config.toml."
             )
         else:
@@ -1121,9 +1133,9 @@ def main(argv: list[str] | None = None) -> int:
             stt["ws_port"] = port_val
         else:
             print(
-                f"  note: ignoring invalid [stt].ws_host/ws_port "
-                f"{carried_host!r}/{carried_port!r} — both must be set (host "
-                "string, port 1-65535); not carried into the regenerated config.toml."
+                "  note: ignoring invalid [stt].ws_host/ws_port — both must be set "
+                "(host string, port 1-65535); not carried into the regenerated "
+                "config.toml."
             )
     if stt.get("ws_socket") and stt.get("ws_host"):
         print(
@@ -1214,7 +1226,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"\nWrote {config_path}")
     print(f"Wrote {secrets_path} (0600)")
     print(f"Dictionary: {dict_path}")
-    print(f"STT backend: {stt.get('service')}")
+    print(f"STT backend: {shown_stt_service(stt.get('service'))}")
     print(f"Categories: {', '.join(categories)}")
     print(f"Speakers: me={me!r} them={them!r}")
     if data_dir:

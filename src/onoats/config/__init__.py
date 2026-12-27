@@ -104,8 +104,9 @@ def validate_launchd_label(value: str | None) -> str | None:
         return None
     if _LAUNCHD_LABEL_RE.fullmatch(value):
         return value
+    # Never the value, here and in every warning below: a secret can be pasted there.
     logger.warning(
-        f"STT: ignoring malformed launchd label {value!r} — expected "
+        "STT: ignoring malformed STT_LAUNCHD_LABEL or [stt].launchd_label — expected "
         "[A-Za-z0-9][A-Za-z0-9._-]{0,127}; self-healing kickstart disabled"
     )
     return None
@@ -286,6 +287,8 @@ def _source_of(env_name: str, file_value: Any) -> str:
 STT_MODEL_SERVICES = ("deepgram", "whisper")
 #: Every value of `[stt].service` the recorder accepts.
 KNOWN_STT_SERVICES = ("whisper", "websocket", "deepgram")
+#: Every value of `[audio].source` the recorder accepts.
+KNOWN_AUDIO_SOURCES = ("portaudio", "socket")
 
 #: Sent explicitly so a pipecat update cannot change the model.
 DEEPGRAM_DEFAULT_MODEL = "nova-3-general"
@@ -351,7 +354,7 @@ def _diarization_sec(
     if text not in _warned_diarization_values:
         _warned_diarization_values.add(text)
         logger.warning(
-            f"STT: ignoring invalid {key} {val!r}{origin} "
+            f"STT: ignoring invalid {key}{origin} "
             "(expected a positive number of seconds); using the default"
         )
     return None
@@ -361,7 +364,34 @@ def _diarization_sec(
 TABLE_SECTIONS = ("storage", "audio", "stt", "speakers", "categories")
 
 
-class ConfigTableError(ValueError):
+class ConfigError(ValueError):
+    """A setting that the recorder refuses, as one line for the user.
+
+    The text never holds the value: a secret can be pasted into the wrong setting.
+    """
+
+
+def require_known(setting: str, value: str, known: tuple[str, ...]) -> None:
+    """Raise :class:`ConfigError` if ``value`` is not one of ``known``."""
+    if value not in known:
+        names = ", ".join(f'"{name}"' for name in known[:-1])
+        raise ConfigError(f'{setting} must be {names} or "{known[-1]}"')
+
+
+def require_known_stt_service(value: str) -> None:
+    require_known("STT_SERVICE or [stt].service", value, KNOWN_STT_SERVICES)
+
+
+def shown_stt_service(value: str) -> str:
+    """The service as it may be shown: a name that is not known can be a pasted key."""
+    return value if value in KNOWN_STT_SERVICES else "unknown"
+
+
+def require_known_audio_source(value: str) -> None:
+    require_known("AUDIO_SOURCE or [audio].source", value, KNOWN_AUDIO_SOURCES)
+
+
+class ConfigTableError(ConfigError):
     """A section of config.toml is not a table. The text is fixed but for its name."""
 
 
@@ -585,7 +615,7 @@ class OnoatsConfig:
             # value the user never intended as a label. Env vars are always
             # strings already, so this branch only fires for config.toml.
             logger.warning(
-                f"STT: ignoring non-string [stt].launchd_label {val!r} "
+                "STT: ignoring non-string [stt].launchd_label "
                 "(expected a TOML string); self-healing kickstart disabled"
             )
             val = None
@@ -618,7 +648,7 @@ class OnoatsConfig:
         if text not in _warned_diarization_values:
             _warned_diarization_values.add(text)
             logger.warning(
-                f"STT: ignoring unrecognised diarization value {val!r} "
+                "STT: ignoring unrecognised diarization value "
                 "(expected true/false); diarization disabled"
             )
         return False

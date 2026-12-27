@@ -561,21 +561,26 @@ def test_speech_open_at_stop_is_transcribed_once_and_in_full(
     """Both sides of the recording. The text of a line is what the decoder heard."""
     if name in ("mlx", "cpu"):
         pytest.importorskip("faster_whisper")
+    chunks_of_lines = list(_LINES[speech])
+    if end == "cancel" and speech in _OPEN:
+        chunks_of_lines.pop()  # a cancel transcribes nothing more
 
     async def _main():
         async with scene.serving():
             async with _Session(scene, tmp_path, name, builder, diarization) as session:
                 await session.say(speech)
-                if end == "cancel":  # it overtakes the audio that waits
+                if end == "cancel":  # it overtakes the audio and the answers that wait
                     await asyncio.sleep(0.3)
+                    due = len(chunks_of_lines)
+                    await _until(
+                        lambda: all(len(session.side(v)) >= due for v in session.arms)
+                    )
                 await _finish(session.task, session.run, end)
         return session
 
     session = asyncio.run(_main())
     for value in session.arms:
-        lines = [f"{value}:{chunks * CHUNK}" for chunks in _LINES[speech]]
-        if end == "cancel" and speech in _OPEN:
-            lines.pop()  # a cancel transcribes nothing more
+        lines = [f"{value}:{chunks * CHUNK}" for chunks in chunks_of_lines]
         side = session.side(value)
         assert [line[0].strip() for line in side] == lines
         labels = ("S1",) if diarization and value == THEM else ()

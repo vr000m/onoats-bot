@@ -454,7 +454,10 @@ def test_stt_service_source_names_the_input_whose_value_is_used(
     snap = effective.resolve_effective(env, legacy_socket=absent_legacy)
     with effective.swapped_environ(env):
         real = onoats_config.OnoatsConfig(raw=tomllib.loads(f"[stt]\n{line}\n"))
-        assert snap.stt_service.value == real.stt_service == expected_value
+        assert real.stt_service == expected_value
+    # What the recorder refuses is an error, and shown without its value.
+    known = expected_value in onoats_config.KNOWN_STT_SERVICES
+    assert snap.stt_service.value == (expected_value if known else "unknown")
     if env_value is not None:
         expected_source = "env:STT_SERVICE"
     elif from_config:
@@ -462,7 +465,7 @@ def test_stt_service_source_names_the_input_whose_value_is_used(
     else:
         expected_source = "default"
     assert snap.stt_service.source == expected_source
-    assert snap.errors == ()
+    assert [e["where"] for e in snap.errors] == ([] if known else ["stt.service"])
 
 
 @pytest.mark.parametrize(

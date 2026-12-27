@@ -33,7 +33,13 @@ from pathlib import Path
 
 from loguru import logger
 
-from onoats.config import ConfigTableError, load_dev_env
+from onoats.config import (
+    KNOWN_AUDIO_SOURCES,
+    ConfigError,
+    ConfigTableError,
+    load_dev_env,
+    require_known_audio_source,
+)
 
 # Load project-local development values before capturing RecorderSessionConfig.
 # onoats's consolidated config (config.toml + secrets.env) remains the source of
@@ -493,6 +499,9 @@ async def run_onoats_dual(
         session_config = runtime.RecorderSessionConfig.capture(
             config if config is not None else load_config()
         )
+        # Empty while it is not known to be a source: the status file shows it.
+        start_record.audio_source = ""
+        require_known_audio_source(session_config.audio_source)
         start_record.audio_source = session_config.audio_source
         if session_config.audio_source == "portaudio":
             # Before the STT check, which can download a model: a bare install
@@ -614,6 +623,7 @@ async def _record_dual(
     # The last two tuple elements are the source-appropriate input identifier
     # for the startup banner: a PortAudio device index in portaudio mode, a
     # resolved socket path in socket mode. Name them source-neutrally here.
+    require_known_audio_source(audio_source)
     if audio_source == "socket":
         mic_transport, system_transport, mic_input_label, system_input_label = (
             _build_socket_transports(
@@ -624,15 +634,11 @@ async def _record_dual(
                 ),
             )
         )
-    elif audio_source == "portaudio":
+    else:
         mic_transport, system_transport, mic_input_label, system_input_label = (
             # It asks for a device on a terminal, and waits for macOS: a stop must
             # not have to wait for either.
             await run_in_own_thread(_build_portaudio_transports, cfg)
-        )
-    else:
-        raise ValueError(
-            f"Unknown AUDIO_SOURCE {audio_source!r}: expected 'portaudio' or 'socket'"
         )
 
     # Zero SQLite: the recorder opens no database. It emits files only —
@@ -1031,7 +1037,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--source",
-        choices=("portaudio", "socket"),
+        choices=KNOWN_AUDIO_SOURCES,
         default=None,
         help=(
             "Capture backend: 'portaudio' (PortAudio/BlackHole devices, the "
@@ -1115,7 +1121,7 @@ def main(argv: list[str] | None = None, *, session_config=None, config=None) -> 
     except PortAudioMissingError as exc:
         print(_mask_log_text(str(exc)), file=sys.stderr)
         return 1
-    except (SttPreflightError, RecorderAlreadyRunningError, ConfigTableError) as exc:
+    except (SttPreflightError, RecorderAlreadyRunningError, ConfigError) as exc:
         print(_mask_log_text(f"\n{exc}\n"), file=sys.stderr)
         return 1
     return rc

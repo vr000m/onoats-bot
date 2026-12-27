@@ -66,7 +66,11 @@ from onoats._vendor.pid import (  # noqa: F401
 from onoats._vendor.pid import (
     read_pid_file as _read_pid_file,
 )
-from onoats.config import KNOWN_STT_SERVICES
+from onoats.config import (
+    KNOWN_STT_SERVICES,
+    ConfigError,
+    require_known_stt_service,
+)
 from onoats.stt import diarization_model as _diarization_model
 from onoats.stt import endpoint as _endpoint
 from onoats.stt import whisper_model
@@ -180,8 +184,9 @@ def resolve_heartbeat_sec(config: OnoatsConfig) -> float:
             if value != value or value in (float("inf"), float("-inf")):
                 raise ValueError("not finite")
         except (TypeError, ValueError, OverflowError):
+            # Never the value: a secret can be pasted there.
             logger.warning(
-                f"{name}={raw!r} is not a finite number; ignoring it "
+                f"{name} is not a finite number; ignoring it "
                 "and using the next heartbeat setting"
             )
             continue
@@ -231,11 +236,15 @@ class RecorderSessionConfig:
         # The app passes its data folder in ONOATS_DATA_DIR, so nothing else at its
         # Start reads [storage], and one that is no table would not be refused.
         config.table("storage")
+        # Before the banner and the status file, which name the service.
+        require_known_stt_service(config.stt_service)
         # Backend-specific validation belongs to the selected backend.  A stale
         # or malformed websocket-only setting must not abort a whisper or
         # Deepgram session that will never consume it.
+        # The one place a Start warns about a token sent in cleartext: both STT arms
+        # and the RSS probe reuse this endpoint, so none of them resolves it again.
         endpoint = MappingProxyType(
-            dict(_resolve_stt_ws_target(_ws_env(config), warn_on_cleartext=False))
+            dict(_resolve_stt_ws_target(_ws_env(config)))
             if config.stt_service == "websocket"
             else {}
         )
@@ -349,7 +358,7 @@ def _env_float(
     try:
         value = float(raw)
     except ValueError:
-        logger.warning(f"{env_name}={raw!r} is not a number; using {default}")
+        logger.warning(f"{env_name} is not a number; using {default}")
         return default
     if min_value is not None and value < min_value:
         logger.warning(f"{env_name}={value} is below minimum {min_value}; clamping")
@@ -582,12 +591,16 @@ def _resolve_stt_ws_target(
     """
     from stt_server.client import format_host_for_uri, is_cleartext_remote
 
-    selection = _endpoint.select_endpoint(
-        env,
-        legacy_socket=_LEGACY_STT_WS_SOCKET,
-        default_host=_DEFAULT_STT_WS_HOST,
-        default_port=_DEFAULT_STT_WS_PORT,
-    )
+    try:
+        selection = _endpoint.select_endpoint(
+            env,
+            legacy_socket=_LEGACY_STT_WS_SOCKET,
+            default_host=_DEFAULT_STT_WS_HOST,
+            default_port=_DEFAULT_STT_WS_PORT,
+        )
+    except ValueError:
+        # Only the port is parsed. The error quotes it, and it can be a pasted key.
+        raise ConfigError("STT_WS_PORT or [stt].ws_port must be a number") from None
     socket_path = selection.socket_path
     host = selection.host
     port = selection.port
@@ -2241,11 +2254,7 @@ async def _create_stt_service(
     vocabulary = _vocabulary_bias()
     # Enforce the canonical set, not just document it: a typo'd STT_SERVICE
     # used to silently fall through to the whisper branch — fail loud instead.
-    if service not in VALID_STT_SERVICES:
-        raise RuntimeError(
-            _mask_log_text(f"Unknown STT_SERVICE {service!r} — valid values: ")
-            + ", ".join(VALID_STT_SERVICES)
-        )
+    require_known_stt_service(service)
 
     # Per branch, as two writers can share one (the preflight's and the live one).
     retries: dict[str, asyncio.TimerHandle] = {}
@@ -2940,11 +2949,7 @@ async def _preflight_diarization(cfg) -> None:
             "ONOATS_DIARIZATION / [stt].diarization."
         )
     service = cfg.stt_service
-    if service not in VALID_STT_SERVICES:
-        _fail(
-            _mask_log_text(f"Unknown STT_SERVICE {service!r} — valid values: ")
-            + ", ".join(VALID_STT_SERVICES)
-        )
+    require_known_stt_service(service)
 
     def _class() -> type:
         return _stt_service_class(service, stamp_segment_samples=True)

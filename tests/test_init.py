@@ -284,6 +284,39 @@ def test_preflight_probes_the_configured_ws_host_and_port(monkeypatch):
     assert seen["target"] == "127.0.0.1:9865"
 
 
+@pytest.mark.parametrize("where", ["env", "file"])
+def test_init_does_not_show_an_unknown_service(monkeypatch, capsys, where):
+    """It can be a pasted key. The file keeps what it has."""
+    from onoats.config import config_toml_path
+
+    path = config_toml_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    file = "hf_planted" if where == "file" else "whisper"
+    path.write_text(f'[stt]\nservice = "{file}"\n')
+    if where == "env":
+        monkeypatch.setenv("STT_SERVICE", "hf_planted")
+    argv = ["--non-interactive", "--no-preflight", "--stt-model", "m"]
+    assert init_mod.main(argv) == 0
+    out, err = capsys.readouterr()
+    assert "ignoring --stt-model: the configured STT service is unknown." in out
+    assert f"STT backend: {'unknown' if where == 'file' else 'whisper'}\n" in out
+    assert "planted" not in out + err
+    assert _load_toml(path)["stt"]["service"] == file
+
+
+def test_preflight_reports_a_port_that_is_no_number_without_it(monkeypatch, capsys):
+    """It does not abort `onoats init`. The value can be a pasted key."""
+    import onoats.init as init_mod
+
+    for var in ("STT_WS_URI", "STT_WS_SOCKET", "STT_WS_HOST"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("STT_WS_PORT", "hf_SECRET")
+    init_mod._run_preflight({"service": "websocket"}, {})
+    out, err = capsys.readouterr()
+    assert "STT_WS_PORT or [stt].ws_port must be a number" in err
+    assert "SECRET" not in out + err
+
+
 def test_rerun_preserves_a_quoted_launch_at_login_value(_isolate_env, monkeypatch):
     """Round-3 finding 7 (superseded by the deep-review verbatim-preservation
     fix): a `launch_at_login = "false"` (a spelling `ConfigStore.readValue`
@@ -1027,7 +1060,39 @@ def test_rerun_drops_an_unrecognised_diarization_with_note(
     cfg = _load_toml(config_toml_path())
     assert "diarization" not in cfg["stt"]
     out = capsys.readouterr().out
-    assert "[stt].diarization" in out and "'maybe'" in out
+    assert "[stt].diarization" in out and "maybe" not in out
+
+
+@pytest.mark.parametrize(
+    ("line", "named"),
+    [
+        ('launchd_label = "hf_SECRET!"', "[stt].launchd_label"),
+        ('launchd_label = ["hf_SECRET"]', "[stt].launchd_label"),
+        ('diarization = "hf_SECRET"', "[stt].diarization"),
+        ('diarization_idle_remint_sec = "hf_SECRET"', "diarization_idle_remint_sec"),
+        (
+            'diarization_other_speaker_sec = "hf_SECRET"',
+            "diarization_other_speaker_sec",
+        ),
+        ('ws_host = "hf_SECRET"', "[stt].ws_host/ws_port"),
+        ('ws_host = "127.0.0.1"\nws_port = "hf_SECRET"', "[stt].ws_host/ws_port"),
+    ],
+)
+def test_rerun_names_a_dropped_setting_without_its_value(
+    _isolate_env, monkeypatch, capsys, line, named
+):
+    """It can be a pasted key, and the output is what people send with a question."""
+    from onoats.config import config_toml_path
+
+    path = config_toml_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f'[stt]\nservice = "whisper"\n{line}\n')
+    _force_tty(monkeypatch, value=False)
+    assert init_mod.main(["--no-preflight"]) == 0
+    out, err = capsys.readouterr()
+    assert any("note: ignoring" in n and named in n for n in out.splitlines()), out
+    assert "SECRET" not in out + err
+    assert "SECRET" not in path.read_text()
 
 
 def test_rerun_drops_a_blank_diarization_quietly(_isolate_env, monkeypatch, capsys):
@@ -1716,7 +1781,7 @@ def _source_the_recorder_opens(monkeypatch, tmp_path) -> str | None:
             asyncio.run(dual.run_onoats_dual(data_dir=tmp_path / "data"))
     if stopped.type is _Stop:
         return calls[-1]
-    assert "Unknown AUDIO_SOURCE" in str(stopped.value)
+    assert "AUDIO_SOURCE or [audio].source must be" in str(stopped.value)
     return None
 
 

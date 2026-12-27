@@ -158,6 +158,20 @@ record, because the broken setting is the one that names the folder. The command
 `cli._NO_DATA_DIR_COMMANDS` use no data folder, so a broken `[storage]` does not stop
 them. A broken `[categories]` with `--category` prints the invalid-category tag, which
 the app reads.
+A service or audio source that is not known is refused the same way, by
+`config.require_known_stt_service` (in `RecorderSessionConfig.capture`, for every
+entrypoint) and `require_known_audio_source` (in `dual`'s Start; `bot-single` reads no
+source and always records with PortAudio). Both come before the STT check, which can
+download, and before the capturer. They raise `ConfigError`, the base of
+`ConfigTableError`: its text never holds the value, which can be a pasted key, so the
+entrypoints print it and the status file stores it. The status file's `audio_source` is
+empty for an unknown source. What only reports the service (`onoats status --json`,
+`onoats init`) shows `config.shown_stt_service`: the name, or `unknown`. A warning in `config` or `runtime` that a setting is
+ignored, and a note of `onoats init` that a setting is not carried over, name the
+setting and never show text typed there; `audio_devices` still shows
+a device name it cannot find. `int()` quotes what it was given, so a port
+(`runtime._resolve_stt_ws_target`) or `INPUT_DEVICE` that is no number is a
+`ConfigError` too.
 Neither imports pipecat, `onoats.runtime`, `mlx` or `mlx_whisper` (MLX is
 detected with `find_spec`). On Apple Silicon without `mlx_whisper` both exit 1 with one
 line and touch no model, because the recorder refuses that Start

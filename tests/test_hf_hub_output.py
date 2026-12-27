@@ -18,6 +18,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 import types
 from importlib.util import find_spec
 from pathlib import Path
@@ -385,6 +386,9 @@ def test_a_download_left_by_a_real_ctrl_c_prints_nothing(tmp_path, kind, then):
     try:
         assert select.select([command.stdout], [], [], 60)[0], "it did not start"
         assert command.stdout.read(8) == b"fetching"
+        # A signal just before the main thread goes to sleep is seen only when it wakes:
+        # 5 of 500 were missed without this pause, none of 422 with 0.3 s.
+        time.sleep(0.5)
         command.send_signal(signal.SIGINT)
         out, err = command.communicate(timeout=20)
     finally:

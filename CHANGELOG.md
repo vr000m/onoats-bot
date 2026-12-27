@@ -115,9 +115,16 @@ Annotated tags exist from `v0.9.0` forward.
 - **A mistake such as `stt = "deepgram"` in `config.toml` is now one clear line, not a Python traceback.** Recording does not start until a wrong `stt`, `audio` or `storage` is fixed, and the menu bar shows the reason. `onoats init` replaces the wrong setting and says so.
   - `OnoatsConfig.table()` is the one reader of `[stt]`, `[audio]`, `[storage]`, `[speakers]` and `[categories]`. A wrong `categories` stops only a Start with `--category`, and a wrong `speakers` only `onoats convert`. The Start is refused instead of using the defaults, which would record with another service or into another folder.
   - `onoats diarizer`, `onoats deepgram-key` and `onoats devices` use no data folder, so a broken `[storage]` does not stop them. `onoats status --json` reports the categories in `ONOATS_CATEGORIES` also when `[categories]` is broken.
-- **A token or key pasted into the wrong setting no longer reaches the run log.** This covers an `HF_` setting that `huggingface_hub` prints when recording starts, and the speech-to-text model name.
+- **A token or key pasted into the wrong setting no longer reaches the run log.** This covers an `HF_` setting that `huggingface_hub` prints when recording starts, and the speech-to-text model name, service and audio source.
   - `hf_hub.load_hub()` holds the output back while the recorder first imports `huggingface_hub`, with Whisper and with speaker labels. A setting that stops that import refuses the Start with a line that points at the `HF_` settings.
   - The start banner, the status file and errors name a model only if it is a published one; any other is shown as `custom` or described without its name, as in "the model you configured" or "the configured Whisper model".
+  - An unknown `STT_SERVICE` or `AUDIO_SOURCE` refuses the Start with one line that lists the valid values and never repeats what was typed. It is checked before anything is downloaded and before the native capturer starts; an unknown audio source used to be refused only after the Whisper model was there.
+  - A setting that is ignored because it is not valid (the heartbeat, the shutdown timeouts, the speaker label settings, `launchd_label`) is named in the warning without its value.
+  - An `STT_WS_PORT` or `[stt].ws_port` that is not a number refuses the Start with one line, and so does such an `INPUT_DEVICE` with `onoats bot-single`. Both were a Python traceback that quoted the value. `onoats init` reports such a port and goes on. A `LOG_LEVEL` that `onoats bot-single` does not know gives a warning and INFO.
+  - `onoats status --json` reports a service it does not know as `unknown`, with the valid names in `errors`, and `onoats init` prints `unknown` too. Both used to repeat what was typed.
+  - `onoats init` names a `[stt]` setting that it does not carry over (`launchd_label`, the speaker label settings, `ws_host` and `ws_port`) without its value.
+- **The recorder warns again when your speech-to-text token goes to another computer unencrypted.** With `STT_WS_TOKEN` set and a server elsewhere that is reached through `ws://`, the run log says so at Start. This warning had been missing since 1.6.0.
+  - `RecorderSessionConfig.capture` resolves the endpoint for both STT services, and it had the warning turned off. It now gives it, once per Start.
 - **`onoats diarizer` stops cleanly with Ctrl+C and reads a checkout's `src/.env`.** Ctrl+C gives one line and exit 130, as `onoats model` does, also while the settings are read.
 
 ## [1.8.0] - 2026-12-17

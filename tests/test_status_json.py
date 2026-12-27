@@ -564,6 +564,26 @@ def test_endpoint_non_websocket_service_is_unresolved_with_reason(home):
     assert ep["source"] is None
 
 
+@pytest.mark.parametrize("where", ["env", "file"])
+def test_an_unknown_service_is_reported_without_its_value(home, where):
+    """It can be a pasted key. The reader still learns which setting is wrong."""
+    if where == "env":
+        env = _env(home, STT_SERVICE="hf_SECRET")
+        source = "env:STT_SERVICE"
+    else:
+        path = _config(home, '[stt]\nservice = "hf_SECRET"\n')
+        env = _env(home, XDG_CONFIG_HOME=str(home / ".config"))
+        source = f"config:{path}[stt.service]"
+    obj = _build(home, env)
+    assert obj["stt"]["service"] == {"value": "unknown", "source": source}
+    assert obj["stt"]["endpoint"]["reason"] == "stt.service is unknown"
+    reasons = [e["reason"] for e in obj["errors"] if e["where"] == "stt.service"]
+    assert reasons == [
+        'STT_SERVICE or [stt].service must be "whisper", "websocket" or "deepgram"'
+    ]
+    assert "secret" not in json.dumps(obj).lower()
+
+
 def test_endpoint_resolver_exception_becomes_unresolved(home):
     obj = _build(home, _env(home, **_WS, STT_WS_HOST="h", STT_WS_PORT="not-a-port"))
     ep = obj["stt"]["endpoint"]
