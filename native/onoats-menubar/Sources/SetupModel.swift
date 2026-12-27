@@ -19,6 +19,8 @@ final class SetupModel: ObservableObject {
         case runtime
         /// The key and the models, once `onoats` is installed.
         case finish
+        /// The last step of a first install; Settings opens it again.
+        case permissions
         case done
     }
 
@@ -72,8 +74,8 @@ final class SetupModel: ObservableObject {
 
     // MARK: Opening
 
-    /// The flow is under way, so opening the window again only shows it.
-    var isActive: Bool { page != .start && page != .done }
+    /// An install is being prepared or runs, so opening the window again only shows it.
+    var isActive: Bool { [.storage, .speech, .runtime].contains(page) }
 
     func open() {
         // `cliPath` was set, or another copy of the app installed the runtime.
@@ -81,7 +83,9 @@ final class SetupModel: ObservableObject {
         let isStale = (page == .storage || page == .speech) && needed != .firstInstall
         // Back on the first page the answers are still there.
         let hasAnswers = page == .start && preset == nil && choices != nil && needed == .firstInstall
-        if (!isActive && !hasAnswers) || isStale {
+        // What follows an install waits for nothing, so a new need goes first.
+        let isFollowing = [.finish, .permissions].contains(page) && needed == nil
+        if !(isActive || hasAnswers || isFollowing) || isStale {
             end(.cancelled)
             (preset, onEnd) = (nil, nil)
             if let needed {
@@ -89,6 +93,16 @@ final class SetupModel: ObservableObject {
             } else {
                 page = .done
             }
+        }
+        present()
+    }
+
+    /// The permissions step again, from Settings.
+    func openPermissions() {
+        if !isActive {
+            end(.cancelled)
+            (preset, onEnd) = (nil, nil)
+            page = .permissions
         }
         present()
     }
@@ -110,11 +124,13 @@ final class SetupModel: ObservableObject {
     /// The window was closed. A first install waits for "Continue Setup"; a pick in
     /// Settings would wait for ever, so its question counts as answered with no.
     func windowClosed() {
+        if page == .permissions { model.permissions.stop() }
         if preset != nil, page == .start || page == .runtime, !installer.isInstalling { cancel() }
     }
 
     private func begin(_ kind: RuntimeInstallRequest.Kind) {
         self.kind = kind
+        model.permissions.stop()
         attempt += 1
         page = .start
         if kind == .firstInstall {
@@ -195,12 +211,11 @@ final class SetupModel: ObservableObject {
         return (asksFolder ? [.storage] : []) + (asksSpeech ? [.speech] : [])
     }
 
-    var canContinue: Bool { installer.refusal == nil }
-
     /// Continue: from the start page over a check of the Mac to the questions, then to
     /// the consent question. Nothing is downloaded before that one is answered.
     func next() {
-        guard canContinue else { return }
+        // A recorder holds up only what leads to an install.
+        guard installer.refusal == nil || [.finish, .permissions].contains(page) else { return }
         switch page {
         case .start:
             if preset == nil, model.neededInstall != kind {
@@ -222,9 +237,15 @@ final class SetupModel: ObservableObject {
         case .runtime, .done:
             break
         case .finish:
+            page = afterFinish
+        case .permissions:
+            // Skip too: the capturer must not outlive the step.
+            model.permissions.stop()
             page = .done
         }
     }
+
+    private var afterFinish: Page { kind == .firstInstall ? .permissions : .done }
 
     private func move(after current: Page?) {
         let index = current.flatMap(questions.firstIndex).map { $0 + 1 } ?? 0
@@ -329,7 +350,7 @@ final class SetupModel: ObservableObject {
         offersModel = service == "whisper" && kind != .update
         if let key { live.handOver(key) }
         if labels { live.setSpeakerLabels(true) }
-        page = finishing.isEmpty && !offersModel ? .done : .finish
+        page = finishing.isEmpty && !offersModel ? afterFinish : .finish
     }
 
     // MARK: What the consent says

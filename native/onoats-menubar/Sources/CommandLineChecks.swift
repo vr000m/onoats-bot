@@ -208,6 +208,8 @@ final class CommandLineChecks: ObservableObject {
 /// the user chose is only refused while its version is not read yet.
 enum StartRefusal: Equatable {
     case installing
+    /// The permissions step has the microphone.
+    case testing
     case notInstalled
     case outdated
     case needsAddon(RuntimeAddon)
@@ -218,6 +220,7 @@ enum StartRefusal: Equatable {
     var message: String {
         switch self {
         case .installing: return "Onoats is being installed."
+        case .testing: return "Onoats is testing the microphone."
         case .notInstalled: return "Onoats is not set up yet."
         case .outdated: return "The app was updated. Update its runtime to record."
         case .needsAddon(.whisper): return "Local Whisper is not installed yet."

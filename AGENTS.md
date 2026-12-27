@@ -1167,6 +1167,18 @@ which would hand the abandoned task more turns — and the process hard-exits.
   for an answer: closing the window is a no (`windowClosed`), and a check of the Mac that
   ends after a cancel changes nothing (`attempt`). Pinned by the `testSetup…` tests
   and `testSettingsPickInstallsTheAddon` in `RecorderModelHarness.swift`.
+- **The permissions step runs the capturer, never the app's own capture.** The test
+  takes a recording's own path to the audio, so `PermissionsModel` spawns `onoats-capturer --levels`
+  (`LevelMode.swift`, outside the socket contract) as a `SessionProcess` child behind
+  `spawnAdmission`. A refused system tap reads 0, so only heard sound proves that side. In
+  that mode the signal handling comes before the microphone request, because a prompt
+  blocks the calls after it, and the mode's hard exit (1.5 s) comes before the app's
+  SIGKILL (2 s). Start is refused until the capturer is gone (`StartRefusal.testing`), and
+  a recorder that appears ends the test. The model forwards only `runningWillChange`: ten
+  readings a second must not redraw the panel. Never test the real mode in a harness, since
+  it raises prompts: `native/test_capturer_watchdog.sh` runs it with stub sides. Pinned by
+  `testPermissionsStepStateSpace`, `testPermissionsInTheApp` and
+  `test_level_only_mode_contract`.
 - **One mandatory release identity.** Staged installation and signed-app smoke
   consume the same immutable `ReleaseIdentity`: canonical bundle identifier,
   designated requirement, cdhash, app-tree hash, main-executable hash, canonical

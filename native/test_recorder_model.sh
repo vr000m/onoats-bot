@@ -26,7 +26,7 @@ cleanup_on_exit() {
 
 trap cleanup_on_exit EXIT
 cleanup_harness_defaults
-for source in AudioDevices.swift CommandLineChecks.swift ConfigStore.swift FirstRunView.swift LaunchState.swift LoginItemManager.swift MenuBarStatus.swift PanelChrome.swift RecorderModel.swift RecorderRecords.swift RecorderSystemOps.swift RuntimeInstaller.swift SessionProcess.swift SettingsPanelView.swift SetupModel.swift SttChoices.swift SttChoicesModel.swift SttChoicesView.swift SttLanguages.swift ToolbarModels.swift UiTelemetry.swift; do
+for source in AudioDevices.swift CommandLineChecks.swift ConfigStore.swift FirstRunView.swift LaunchState.swift LoginItemManager.swift MenuBarStatus.swift PanelChrome.swift PermissionsModel.swift PermissionsView.swift RecorderModel.swift RecorderRecords.swift RecorderSystemOps.swift RuntimeInstaller.swift SessionProcess.swift SettingsPanelView.swift SetupModel.swift SttChoices.swift SttChoicesModel.swift SttChoicesView.swift SttLanguages.swift ToolbarModels.swift UiTelemetry.swift; do
   cp "$ROOT/native/onoats-menubar/Sources/$source" "$BUILD_DIR/Sources/$source"
 done
 
@@ -42,6 +42,8 @@ swiftc -O -parse-as-library \
   "$BUILD_DIR/Sources/LoginItemManager.swift" \
   "$BUILD_DIR/Sources/MenuBarStatus.swift" \
   "$BUILD_DIR/Sources/PanelChrome.swift" \
+  "$BUILD_DIR/Sources/PermissionsModel.swift" \
+  "$BUILD_DIR/Sources/PermissionsView.swift" \
   "$BUILD_DIR/Sources/SettingsPanelView.swift" \
   "$BUILD_DIR/Sources/SessionProcess.swift" \
   "$BUILD_DIR/Sources/SetupModel.swift" \

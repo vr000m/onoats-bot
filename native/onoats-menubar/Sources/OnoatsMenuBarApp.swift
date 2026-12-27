@@ -65,7 +65,10 @@ struct ControlPanelRoot: View {
                     destination = .settings
                 }
             case .settings:
-                SettingsPanelView(model: model, launch: launch, appearance: $appearance) {
+                SettingsPanelView(
+                    model: model, launch: launch, appearance: $appearance,
+                    testPermissions: { setup.openPermissions() }
+                ) {
                     destination = .recording
                 }
             }

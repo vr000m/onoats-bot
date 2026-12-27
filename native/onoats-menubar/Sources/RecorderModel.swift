@@ -246,6 +246,7 @@ final class RecorderModel: ObservableObject {
     /// ones are here, so that asking again cannot retire it.
     private func startRefusal(waiting: Bool) -> StartRefusal? {
         if installer.isInstalling { return .installing }
+        if permissions.isRunning { return .testing }
         guard let cli else { return .notInstalled }
         if cli.kind == .managed {
             switch runtimeStatus {
@@ -273,7 +274,7 @@ final class RecorderModel: ObservableObject {
         case .outdated: return .update
         case .needsAddon: return .addon
         case .wrongVersion: return .reinstall
-        case .installing, .checking, .modelMissing, nil: return nil
+        case .installing, .testing, .checking, .modelMissing, nil: return nil
         }
     }
 
@@ -390,7 +391,8 @@ final class RecorderModel: ObservableObject {
         }
         checks.onSettled = { [weak self] in self?.reconsiderPendingStart() }
         // The views observe the model only.
-        checks.objectWillChange.merge(with: installer.objectWillChange)
+        checks.objectWillChange
+            .merge(with: installer.objectWillChange, permissions.runningWillChange)
             .sink { [weak self] in self?.objectWillChange.send() }
             .store(in: &forwarded)
         refresh()
@@ -1616,6 +1618,18 @@ final class RecorderModel: ObservableObject {
             }),
         admission: spawnAdmission, environment: installerEnvironment, hop: ops.mainActorHop,
         files: ops.runtimeRunner)
+
+    /// Runs the capturer's level-only mode for the permissions step.
+    private(set) lazy var permissions = PermissionsModel(
+        host: .init(
+            isRecorderFree: { [weak self] in self?.isRecorderFree },
+            isInstalling: { [weak self] in self?.installer.isInstalling == true },
+            capturerPath: { [unowned self] in self.capturerPath },
+            schedule: { [unowned self] in self.ops.schedule(after: $0, $1) },
+            playSound: { NSSound(named: "Ping")?.play() }),
+        admission: spawnAdmission,
+        runner: { [weak self] in self?.sttCommandRunner ?? SessionCommandRunner() },
+        hop: ops.mainActorHop)
 
     private(set) lazy var modelDownload = ModelDownload(
         commands: sttCommands, onEnd: { [weak self] in self?.checks.recheck() })

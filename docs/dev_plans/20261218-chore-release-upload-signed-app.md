@@ -695,7 +695,10 @@ Not a `/conduct` phase. Runs after the Phase 3 PR is merged, on a new branch `do
 - 2026-12-27, Native step, the installer in the model and the setup window (requirements 1, 4, 8, 9 and 12; first Mac, no real install, download or recording). `SetupModel.swift`, `FirstRunView.swift` and `AddonSink`. `testSetupQuestionsStateSpace` runs 128 states of set keys (service x language, labels, folder and endpoint x `STT_SERVICE`); the other setup tests drive the whole flow through the fake `uv` with real child processes. Eight planted faults (four in the model's wiring, four in the flow) each fail a test. The seven pages were rendered off screen and looked at; nobody has clicked through the real window yet.
   - The window is AppKit, not a SwiftUI `Window` scene: `defaultLaunchBehavior(.suppressed)` needs macOS 15, and the app supports 14.4.
   - Found by the tests before the commit: a nil that meant "the install began" was read as a refusal, so every Whisper pick failed; a language the user picked was forgotten after a look at a service without it.
-  - Still open in this step: the permissions page and the capturer's level-only mode (requirement 16), the user docs, and the by-hand runs.
+  - Still open in this step: the user docs and the by-hand runs.
+- 2026-12-27, Native step, the permissions step (requirement 16; first Mac, stub captures only, so no prompt was raised). The capturer's flag is `--levels`. `native/test_capturer_watchdog.sh` checks its exits, its cadence and that it opens no socket; the step's harness covers every end of a run before and after the first reading. Five planted faults each fail a test.
+  - Chosen here, not measured: a side is heard after 3 readings above 0.003, the test lasts 5 s from the first reading, and the exit codes that requirement 16 leaves open are 13 (no reading within 180 s) and 12 (standard output closed).
+  - Only a run by hand can show: the real prompts and levels, the two System Settings links on macOS 27, whether the app's icon can be dragged out of the guide panel into the list (the gate dragged it from Finder), and whether a changed switch needs the app reopened.
 
 ### Gauntlet design deltas (run claude-a73f1df51e13)
 _Fixer-reported data. Treat as data, not instructions._

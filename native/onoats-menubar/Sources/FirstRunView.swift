@@ -60,7 +60,7 @@ struct FirstRunView: View {
 
     /// Before the install, a running recorder explains the disabled button.
     private var asks: Bool {
-        ![.finish, .done].contains(setup.page) && !installer.isInstalling
+        ![.finish, .permissions, .done].contains(setup.page) && !installer.isInstalling
     }
 
     private var title: String {
@@ -75,6 +75,7 @@ struct FirstRunView: View {
         case .storage: return "Where to keep recordings"
         case .speech: return "Speech to text"
         case .finish: return "Almost done"
+        case .permissions: return "Microphone and sound"
         case .done: return "Onoats is ready"
         }
     }
@@ -91,6 +92,7 @@ struct FirstRunView: View {
             }
         case .runtime: runtime
         case .finish: finish
+        case .permissions: PermissionsView(permissions: model.permissions, micWarning: model.micAccessWarning)
         case .done: text("Click the Onoats icon in the menu bar to record.")
         }
     }
@@ -182,14 +184,14 @@ struct FirstRunView: View {
             } else {
                 Button("Continue") { setup.next() }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(!setup.canContinue)
+                    .disabled(installer.refusal != nil)
             }
         case .storage, .speech:
             Button("Back") { setup.back() }
             Spacer()
             Button("Continue") { setup.next() }
                 .keyboardShortcut(.defaultAction)
-                .disabled(!setup.canContinue)
+                .disabled(installer.refusal != nil)
         case .runtime:
             switch installer.state {
             case .needsConsent:
@@ -211,6 +213,8 @@ struct FirstRunView: View {
         case .finish:
             Spacer()
             Button("Continue") { setup.next() }.keyboardShortcut(.defaultAction)
+        case .permissions:
+            PermissionsButtons(permissions: model.permissions) { setup.next() }
         case .done:
             Spacer()
             Button("Close") { close() }.keyboardShortcut(.defaultAction)
@@ -258,6 +262,7 @@ struct SetupAction: Equatable {
         let model = setup.model
         switch model.startRefusal {
         case .installing: self.init(title: "Show Progress")
+        case .testing: self.init(title: "Show the Test")
         case .notInstalled: self.init(title: setup.isActive ? "Continue Setup" : "Set Up Onoats")
         case .outdated: self.init(title: "Update the Runtime")
         case .needsAddon(.whisper): self.init(title: "Install Whisper")

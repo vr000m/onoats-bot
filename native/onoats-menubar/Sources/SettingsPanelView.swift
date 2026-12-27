@@ -7,6 +7,8 @@ struct SettingsPanelView: View {
     @ObservedObject var model: RecorderModel
     @ObservedObject var launch: LaunchState
     @Binding var appearance: PanelAppearance
+    /// Opens the permissions step in the setup window.
+    var testPermissions: (() -> Void)? = nil
     let goBack: () -> Void
 
     private enum Destination { case settings, diagnostics }
@@ -88,6 +90,10 @@ struct SettingsPanelView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 caption("Microphone changes set the macOS system default input")
+                if let testPermissions {
+                    Button("Test Microphone and Mac Sound…", action: testPermissions)
+                        .disabled(model.permissions.refusal != nil)
+                }
             }
 
             GroupBox("Speech to text") {

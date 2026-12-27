@@ -266,6 +266,61 @@ def test_tap_preflight_precedes_sockets_and_announces_permission_wait():
     )
 
 
+def test_level_only_mode_contract():
+    """The app reads what `onoats-capturer --levels` writes: the flag, the line, the two
+    words, the limits and the exit codes. The two Swift programs share no source."""
+    capturer = REPO / "native" / "onoats-capturer" / "Sources"
+    mode = (capturer / "LevelMode.swift").read_text(encoding="utf-8")
+    main = (capturer / "main.swift").read_text(encoding="utf-8")
+    app = (
+        REPO / "native" / "onoats-menubar" / "Sources" / "PermissionsModel.swift"
+    ).read_text(encoding="utf-8")
+
+    assert 'static let flag = "--levels"' in mode
+    assert 'static let flag = "--levels"' in app
+    assert (
+        'return "LEVEL \\(field(mic, micLevel)) \\(field(system, systemLevel))\\n"'
+        in mode
+    )
+    assert 'fields[0] == "LEVEL"' in app and "fields.count == 3" in app
+    assert 'String(format: "%.4f", min(max(level, 0), 1))' in mode
+    assert "(0...1).contains(level)" in app
+    for word in ("refused", "failed"):
+        assert f'case .{word}: return "{word}"' in mode
+        assert f'field == "{word}"' in app
+    # Only the microphone can be refused.
+    block = main[main.index("if cliArgs.contains(LevelMode.flag)") :]
+    block = block[: block.index("guard let micSocketPath, let systemSocketPath")]
+    mic, system = block.split("startSystem: {")
+    assert "return .refused" in mic and ".refused" not in system
+    assert 'emitEvent("waiting-for-permission"' in system
+    assert system.index("emitEvent(") < system.index("capture.start()")
+    for absent in ("makeListeningSocket", "nonce", "FrameWriter("):
+        assert absent not in block
+
+    assert "static let intervalSec = 0.1\n" in mode
+    assert "static let limitBeforeFirstLineSec = 180.0\n" in mode
+    assert "static let limitAfterFirstLineSec = 30.0\n" in mode
+    seconds = re.search(r"testSeconds: TimeInterval = (\d+)\n", app)
+    assert seconds and int(seconds[1]) < 30
+    # The signal handling comes before the first call that a prompt can block.
+    run = mode[mode.index("func run(") :]
+    assert (
+        run.index("makeSignalSource")
+        < run.index("startMic(micMeter)")
+        < run.index("startSystem(systemMeter)")
+    )
+    assert "finish(ExitCode.ok, " in run
+    assert 'finish(ExitCode.socketFailed, "standard output is closed")' in run
+    # The app kills the group after 2 s; the mode's own hard exit comes first.
+    choices = (
+        REPO / "native" / "onoats-menubar" / "Sources" / "SttChoices.swift"
+    ).read_text(encoding="utf-8")
+    grace = re.search(r"child\.terminate\(grace: ([\d.]+)\)", choices)
+    hard_exit = re.search(r"hardExitAfterSeconds: ([\d.]+)", block)
+    assert grace and hard_exit and float(hard_exit[1]) < float(grace[1])
+
+
 def test_capturer_exit_codes_are_all_accounted_for():
     """Every non-ok ExitCode in Support.swift must be either mapped to a
     specific exit_reason in cli._CAPTURER_RC_REASONS or deliberately listed

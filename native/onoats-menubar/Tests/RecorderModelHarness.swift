@@ -196,7 +196,6 @@ private final class FakeProcess: ProcessHandle {
 
 private struct FakeSpawnError: Error {}
 
-@MainActor
 private func checkResult(_ output: String, status: Int32 = 0) -> SessionResult {
     SessionResult(
         status: status, outputTail: Data("a warning\n".utf8), outputTruncated: false,
@@ -1793,7 +1792,9 @@ private func testSetupFirstInstall(_ root: URL) throws {
     try require(live.labelsState == .saved
                 && ConfigStore.readValue(section: "stt", key: "diarization") == "true", "\(live.labelsState)")
     setup.next()
-    try require(setup.page == .done, "\(setup.page)")
+    try require(setup.page == .permissions, "\(setup.page)")
+    setup.next()
+    try require(setup.page == .done && !model.permissions.isRunning, "\(setup.page)")
 }
 
 /// Settings picks Whisper on a runtime without it: what each way out leaves behind.
@@ -1805,7 +1806,7 @@ private func testSettingsPickInstallsTheAddon(_ root: URL) throws {
     let (setup, model) = (world.setup, world.model)
     try world.next(to: .runtime)
     model.installer.consent()
-    pumpMain { setup.page == .done }
+    pumpMain { setup.page == .permissions }
     try require(model.runtimeStatus.installed?.addons == [], "\(model.runtimeStatus)")
     let live = model.sttChoices
     func service() -> String? { ConfigStore.readValue(section: "stt", key: "service") }
@@ -1857,6 +1858,257 @@ private func testSettingsPickInstallsTheAddon(_ root: URL) throws {
     live.pickService("websocket")
     pick()
     try require(service() == "whisper" && world.shown() == shown, "an install that nothing needs")
+}
+
+/// `LEVEL` lines and other text.
+private func testLevelReadings() throws {
+    for (line, mic, system) in [
+        ("LEVEL 0.0000 1.0000", .level(0), .level(1)), ("LEVEL refused 0.2500", .refused, .level(0.25)),
+        ("LEVEL 0.2500 failed", .level(0.25), .failed), ("LEVEL failed failed", .failed, .failed),
+        ("LEVEL refused failed", .refused, .failed),
+    ] as [(String, LevelReading.Side, LevelReading.Side)] {
+        let reading = LevelReading(line)
+        try require(reading?.mic == mic && reading?.system == system, "\(line): \(String(describing: reading))")
+    }
+    for line in [
+        "", "LEVEL", "LEVEL 0.1", "LEVEL 0.1 ", "LEVEL  0.1 0.1", "LEVEL 0.1 0.1 0.1", " LEVEL 0.1 0.1", "level 0.1 0.1",
+        "LEVEL 1.0001 0.1", "LEVEL -0.1 0.1", "LEVEL nan 0.1", "LEVEL inf 0.1", "LEVEL 1e-1 0.1", "LEVEL 0x0 0.1",
+        "LEVEL 0,1 0.1", "LEVEL . 0.1", "LEVEL 0.1 refused", "LEVEL Refused 0.1", "LEVEL ٠ 0.1", "LEVEL 0.1 0.1\r",
+    ] {
+        try require(LevelReading(line) == nil, "\(line.debugDescription) was read")
+    }
+}
+
+/// A capturer that a test feeds by hand.
+private final class FakeCapturer: SttCommandRunning, SttRunningCommand, @unchecked Sendable {
+    private let ended = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var cancels = 0
+    private var handler: (@Sendable (String) -> Void)?
+    let fails: Bool
+    /// The capturer ends when it is told to, as the real one does.
+    let obeys: Bool
+    init(fails: Bool = false, obeys: Bool = true) { (self.fails, self.obeys) = (fails, obeys) }
+
+    var spec: SessionSpec?
+    var isStarted: Bool { lock.withLock { handler != nil } }
+    var cancelCount: Int { lock.withLock { cancels } }
+    func start(_ spec: SessionSpec) throws -> any SttRunningCommand {
+        if fails { throw SessionSpawnError.failed("spawn", 2) }
+        guard case .lines(let handler) = spec.output else { throw HarnessFailure(description: "no lines") }
+        lock.withLock { (self.spec, self.handler) = (spec, handler) }
+        return self
+    }
+    func say(_ line: String) { lock.withLock { handler }?(line) }
+    func exit() { ended.signal() }
+    func wait() -> SessionResult {
+        ended.wait()
+        return checkResult("")
+    }
+    func cancel() {
+        lock.withLock { cancels += 1 }
+        if obeys { exit() }
+    }
+}
+
+/// How a run ends x when: what the step shows, and that the capturer is told to end.
+@MainActor
+private func testPermissionsStepStateSpace() throws {
+    final class Handle: PollHandle {
+        var isCancelled = false
+        func cancel() { isCancelled = true }
+    }
+    @MainActor final class World {
+        var free: Bool? = true
+        var installing = false
+        var sounds = 0
+        var timers: [(TimeInterval, @MainActor () -> Void, Handle)] = []
+        var capturer = FakeCapturer()
+        let gate = AdmissionGate()
+        lazy var model = PermissionsModel(
+            host: .init(
+                isRecorderFree: { self.free }, isInstalling: { self.installing }, capturerPath: { "/capturer" },
+                schedule: { interval, action in
+                    let handle = Handle()
+                    self.timers.append((interval, action, handle))
+                    return handle
+                },
+                playSound: { self.sounds += 1 }),
+            admission: gate, runner: { self.capturer })
+        func begin() throws {
+            model.start()
+            pumpMain { self.capturer.isStarted }
+            try require(model.isRunning && model.phase == .waiting, "\(model.phase)")
+        }
+        func say(_ line: String, _ count: Int = 1) {
+            for _ in 0..<count { capturer.say(line) }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        func end() throws {
+            pumpMain { !self.model.isRunning }
+            try require(!model.isRunning, "still running")
+        }
+    }
+
+    // What refuses it.
+    for (free, installing, allowed) in [(true, false, true), (true, true, false), (false, false, false), (nil, false, false)] as [(Bool?, Bool, Bool)] {
+        let world = World()
+        (world.free, world.installing) = (free, installing)
+        try require((world.model.refusal == nil) == allowed, "\(String(describing: free)) \(installing)")
+        world.model.start()
+        try require(world.model.isRunning == allowed, "\(String(describing: free)) \(installing): started")
+        if allowed {
+            pumpMain { world.capturer.isStarted }
+            world.model.stop()
+            try world.end()
+        }
+    }
+
+    // Both sides of each constant.
+    let count = PermissionsModel.heardReadings
+    for (line, readings, verdict) in [
+        ("LEVEL 0.0030 0.0030", count + 5, .silent), ("LEVEL 0.0031 0.0031", count - 1, .silent),
+        ("LEVEL 0.0031 0.0031", count, .heard),
+    ] as [(String, Int, PermissionsModel.Side.Verdict)] {
+        let world = World()
+        try world.begin()
+        try require(world.timers.isEmpty && world.sounds == 0, "timed before the first reading")
+        world.say("noise")
+        try require(world.model.phase == .waiting, "text counted as a reading")
+        world.say(line, readings)
+        try require(world.model.phase == .testing && world.sounds == 1 && world.timers.count == 1, "\(world.model.phase)")
+        try require(world.capturer.spec?.arguments == ["--levels"], "\(String(describing: world.capturer.spec))")
+        try require(Set(world.capturer.spec!.environment.keys) == ["HOME", "PATH", "LANG"], "the environment")
+        world.timers[0].1()
+        try world.end()
+        try require(world.model.phase == .done && world.model.mic.verdict == verdict
+                    && world.model.system.verdict == verdict && world.capturer.cancelCount == 1, "\(line) x \(readings)")
+        try require(world.model.passed == (verdict == .heard) && world.model.misses == (verdict == .heard ? 0 : 1), "\(world.model.misses)")
+    }
+
+    // One side with a problem leaves the other alone. A second miss is counted, a pass ends the row.
+    let world = World()
+    for (line, mic, system, misses) in [
+        ("LEVEL refused 0.5", .refused, .heard, 1), ("LEVEL 0.5 failed", .heard, .failed, 2), ("LEVEL 0.5 0.5", .heard, .heard, 0),
+    ] as [(String, PermissionsModel.Side.Verdict, PermissionsModel.Side.Verdict, Int)] {
+        world.capturer = FakeCapturer()
+        try world.begin()
+        world.say(line, count)
+        world.timers.last!.1()
+        try world.end()
+        try require(world.model.mic.verdict == mic && world.model.system.verdict == system
+                    && world.model.misses == misses, "\(line): \(world.model.mic) \(world.model.system)")
+    }
+
+    // Every other end, before and after the first reading.
+    enum End: CaseIterable { case exits, stop, recorder }
+    for end in End.allCases {
+        for hasReading in [false, true] {
+            let label = "\(end), \(hasReading ? "with" : "without") a reading"
+            let world = World()
+            world.capturer = FakeCapturer(obeys: false)
+            try world.begin()
+            if hasReading { world.say("LEVEL 0.5 0.5", count) }
+            switch end {
+            case .exits: break
+            case .stop: world.model.stop()
+            case .recorder:
+                world.free = false
+                world.say("LEVEL 0.5 0.5")
+            }
+            if end != .exits {
+                try require(world.capturer.cancelCount == 1 && world.model.phase == .ask, "\(label): \(world.model.phase)")
+                // It has not ended yet: Start stays refused, and late lines count for nothing.
+                try require(world.model.isRunning, "\(label): over before the capturer ended")
+                world.model.stop()
+                world.model.start()
+                world.say("LEVEL 0.5 0.5")
+                try require(world.model.phase == .ask && world.capturer.cancelCount == 1, "\(label): \(world.model.phase)")
+            }
+            world.capturer.exit()
+            try world.end()
+            switch (end, hasReading) {
+            case (.exits, true): try require(world.model.phase == .done, "\(label): \(world.model.phase)")
+            case (.exits, false):
+                guard case .failed = world.model.phase else { throw HarnessFailure(description: "\(label): \(world.model.phase)") }
+            default: try require(world.model.phase == .ask && world.model.misses == 0, "\(label): \(world.model.phase)")
+            }
+            try require(world.timers.allSatisfy { $0.2.isCancelled }, "\(label): a timer is left")
+            // A timer that fires anyway belongs to no later run.
+            let old = world.timers
+            world.free = true
+            world.capturer = FakeCapturer()
+            try world.begin()
+            for timer in old { timer.1() }
+            try require(world.capturer.cancelCount == 0, "\(label): an old timer ended the next run")
+            world.model.stop()
+            try world.end()
+        }
+    }
+
+    // It cannot start.
+    let broken = World()
+    broken.capturer = FakeCapturer(fails: true)
+    broken.model.start()
+    try broken.end()
+    guard case .failed = broken.model.phase else { throw HarnessFailure(description: "\(broken.model.phase)") }
+    let quitting = World()
+    quitting.gate.close()
+    quitting.model.start()
+    try require(quitting.model.phase == .failed("The app is quitting.") && !quitting.model.isRunning, "\(quitting.model.phase)")
+}
+
+/// The step in the app, with a real child that has a helper: Start is refused while it
+/// runs, and a closed window, Skip and Quit each end the whole group.
+@MainActor
+private func testPermissionsInTheApp(_ root: URL) throws {
+    defer { cleanupSuite("onoats.harness.setup") }
+    defer { try? writeSttConfig(nil) }
+    struct Shell: SttCommandRunning {
+        let pids: URL
+        func start(_ spec: SessionSpec) throws -> any SttRunningCommand {
+            var spec = spec
+            spec.executable = URL(fileURLWithPath: "/bin/sh")
+            spec.arguments = ["-c", "sleep 60 & echo $$ $! > \"$0\"; while :; do echo LEVEL 0.5 0.5; sleep 0.1; done", pids.path]
+            return try SessionCommandRunner().start(spec)
+        }
+    }
+    let ready = InstalledRuntime(name: RuntimeDirectoryName("1.9.0-0000beef")!, addons: [])
+    for end in ["closed", "skip", "quit"] {
+        let world = try SetupWorld(root, "permissions", config: "[stt]\nservice = \"websocket\"\n", runtime: .ready(ready))
+        let (model, setup) = (world.model, world.setup)
+        let pids = world.home.appendingPathComponent("pids")
+        model.sttCommandRunner = Shell(pids: pids)
+        try require(model.canStart, "\(end): \(String(describing: model.startRefusal))")
+        setup.openPermissions()
+        try require(setup.page == .permissions && world.shown() == 1, "\(end): \(setup.page)")
+        model.permissions.start()
+        pumpMain { model.permissions.phase == .testing }
+        try require(model.permissions.phase == .testing, "\(end): \(model.permissions.phase)")
+        try require(model.startRefusal == .testing && !model.canStart, "\(end): Start is offered")
+        model.start()
+        try require(world.ops.requests.isEmpty && !model.startDeferred, "\(end): a click during the test")
+        let group = try String(contentsOf: pids, encoding: .utf8).split(whereSeparator: \.isWhitespace).map { pid_t($0)! }
+        try require(group.count == 2 && group.allSatisfy { kill($0, 0) == 0 }, "\(end): \(group)")
+        switch end {
+        case "closed": setup.windowClosed()
+        case "skip": setup.next()
+        default: model.quitApp()
+        }
+        pumpMain { !model.permissions.isRunning && group.allSatisfy { kill($0, 0) != 0 } }
+        try require(group.allSatisfy { kill($0, 0) != 0 } && SessionRegistry.shared.isEmpty, "\(end): a process is left")
+        if end != "quit" {
+            try require(model.canStart, "\(end): \(String(describing: model.startRefusal))")
+            try require(setup.page == (end == "skip" ? .done : .permissions), "\(end): \(setup.page)")
+            setup.open()
+            try require(setup.page == (end == "skip" ? .done : .permissions), "\(end), opened again: \(setup.page)")
+            // A new need goes before a step that waits for nothing.
+            world.ops.runtime = .needsAddon(.whisper, ready)
+            model.refresh()
+            setup.open()
+            try require(setup.kind == .addon && setup.page != .permissions, "\(end): \(setup.page)")
+        }
+    }
 }
 
 /// The suggested folder: the CLI's own only when it holds sessions.
@@ -5465,6 +5717,9 @@ struct RecorderModelHarness {
         try testSetupFirstInstall(root)
         try testSettingsPickInstallsTheAddon(root)
         try testSuggestedFolder(root)
+        try testLevelReadings()
+        try testPermissionsStepStateSpace()
+        try testPermissionsInTheApp(root)
         try testDeepgramKeyNotice(root)
         try testExternalControlsWithoutACommandLine(root)
         try testPerRunLogsPruningAndOwnedRouting(home)
