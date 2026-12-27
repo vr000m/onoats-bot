@@ -111,7 +111,7 @@ Annotated tags exist from `v0.9.0` forward.
 - **`onoats init` no longer crashes on a device number saved in `config.toml`.** It keeps the number. A `devices` entry that is not a table now counts as no device, in `onoats init` and in the recorder.
 - **Running `onoats init` again keeps your audio source.** It used to drop the `[audio]` section, so a setup that recorded with the native capturer went back to PortAudio.
   - `source`, `mic_socket`, `system_socket` and `capturer_nonce` are written back from the file, never from the environment. An empty value counts as unset and is left out. A value that is not text is dropped with a note.
-  - When the next recording uses the native capturer and `ONOATS_CAPTURER_BIN` is not set, the last line of `onoats init` points to the Onoats app instead of `onoats bot`, which could not start.
+  - When the next recording uses the native capturer and `ONOATS_CAPTURER_BIN` does not name a program that can be started, the last line of `onoats init` points to the Onoats app instead of `onoats bot`, which could not start.
 - **A mistake such as `stt = "deepgram"` in `config.toml` is now one clear line, not a Python traceback.** Recording does not start until it is fixed, and the menu bar shows the reason. `onoats init` replaces the wrong setting and says so.
   - `OnoatsConfig.table()` is the one reader of `[stt]`, `[audio]`, `[storage]`, `[speakers]` and `[categories]`. The Start is refused instead of using the defaults, which would record with another service or into another folder.
   - `onoats diarizer`, `onoats deepgram-key` and `onoats devices` use no data folder, so a broken `[storage]` does not stop them. `onoats status --json` reports the categories in `ONOATS_CATEGORIES` also when `[categories]` is broken.

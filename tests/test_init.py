@@ -1685,13 +1685,32 @@ def test_with_pyaudio_a_saved_index_that_exists_is_written_as_an_index(
     assert _load_toml(config)["devices"] == written
 
 
-@pytest.mark.parametrize("capturer", [None, " ", "/x/onoats-capturer"])
+@pytest.mark.parametrize(
+    ("capturer", "starts"),
+    [
+        (None, False),
+        (" ", False),
+        ("{tmp}/gone", False),
+        ("gone", False),
+        ("{tmp}", False),
+        ("{tmp}/not-executable", False),
+        ("not-executable", False),
+        ("{tmp}/onoats-capturer", True),
+        (" {tmp}/onoats-capturer ", True),
+        ("onoats-capturer", True),
+    ],
+)
 @pytest.mark.parametrize("env", [None, "portaudio", "socket"])
 @pytest.mark.parametrize("saved", [None, "portaudio", "socket"])
 @pytest.mark.parametrize("has_pyaudio", [True, False])
 def test_the_next_step_names_a_recorder_that_can_start(
-    monkeypatch, capsys, has_pyaudio, saved, env, capturer
+    monkeypatch, capsys, tmp_path, has_pyaudio, saved, env, capturer, starts
 ):
+    for name, mode in (("onoats-capturer", 0o755), ("not-executable", 0o644)):
+        (tmp_path / name).write_text("#!/bin/sh\n")
+        (tmp_path / name).chmod(mode)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    capturer = capturer and capturer.format(tmp=tmp_path)
     monkeypatch.setattr(
         "onoats.config.audio_devices.portaudio_available", lambda: has_pyaudio
     )
@@ -1706,9 +1725,10 @@ def test_the_next_step_names_a_recorder_that_can_start(
     assert init_mod.main(["--non-interactive", "--no-preflight"]) == 0
     line = capsys.readouterr().out.strip().splitlines()[-1]
     if (env or saved) == "socket":
-        missing = None if capturer == "/x/onoats-capturer" else "ONOATS_CAPTURER_BIN"
+        missing = None if starts else "ONOATS_CAPTURER_BIN"
     else:
         missing = None if has_pyaudio else "PyAudio"
+    assert str(tmp_path) not in line
     assert ("`onoats bot` to record" in line) is (missing is None)
     assert ("Onoats app" in line) is (missing is not None)
     for name in ("PyAudio", "ONOATS_CAPTURER_BIN"):

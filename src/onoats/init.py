@@ -34,6 +34,7 @@ import argparse
 import io
 import os
 import re
+import shutil
 import sys
 import tempfile
 import tomllib
@@ -1192,8 +1193,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Data dir: {data_dir}  (recordings + queue; a worker here drains it)")
     # What the next Start reads: AUDIO_SOURCE, else the file just written.
     if OnoatsConfig(raw={"audio": audio}).audio_source == "socket":
-        has_capturer = bool(os.environ.get("ONOATS_CAPTURER_BIN", "").strip())
-        missing = "" if has_capturer else "ONOATS_CAPTURER_BIN for socket audio"
+        # As the supervisor starts it: a path, or a name on PATH.
+        capturer = shutil.which(os.environ.get("ONOATS_CAPTURER_BIN", "").strip())
+        missing = "" if capturer else "ONOATS_CAPTURER_BIN to name the native capturer"
     else:
         missing = "" if has_portaudio else "PyAudio here"
     if missing:
