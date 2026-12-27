@@ -433,6 +433,29 @@ def _without_broken_sections(existing: OnoatsConfig) -> OnoatsConfig:
     return replace(existing, raw=raw)
 
 
+#: What the recorder reads from ``[audio]``. Never prompted for, so carried over.
+_AUDIO_KEYS = ("source", "mic_socket", "system_socket", "capturer_nonce")
+
+
+def _saved_audio(existing: OnoatsConfig) -> dict[str, str]:
+    """``[audio]`` of the config FILE, to write back; never the environment's.
+
+    A name that is no audio source is kept: the recorder refuses it by name, and
+    without it the next Start would record from another source.
+    """
+    saved = {}
+    for key in _AUDIO_KEYS:
+        value = existing.table("audio").get(key)
+        if isinstance(value, str) and value.strip():
+            saved[key] = value
+        elif value is not None and not isinstance(value, str):
+            print(
+                f"  note: [audio].{key} is not text, so it is not carried into the "
+                "regenerated config.toml."
+            )
+    return saved
+
+
 def _saved_device(existing, key: str) -> str | int | None:
     """The device in the config FILE, to write back where nothing can check it.
 
@@ -468,6 +491,7 @@ def _render_config_toml(
     categories: list[str],
     tuning: dict,
     data_dir: str | None = None,
+    audio: dict[str, str] | None = None,
     app_raw_block: str | None = None,
 ) -> str:
     lines: list[str] = [
@@ -478,6 +502,10 @@ def _render_config_toml(
     if data_dir:
         lines.append("[storage]")
         lines.append(f'data_dir = "{_toml_escape(data_dir)}"')
+        lines.append("")
+    if audio:
+        lines.append("[audio]")
+        lines.extend(f'{key} = "{_toml_escape(audio[key])}"' for key in audio)
         lines.append("")
     lines.append("[devices]")
     lines.append(_device_line("mic", mic))
@@ -1138,6 +1166,7 @@ def main(argv: list[str] | None = None) -> int:
     dict_path = _seed_dictionary(args.import_dictionary)
 
     # ---- 7. write config.toml + secrets.env ----
+    audio = _saved_audio(existing)
     content = _render_config_toml(
         mic=mic,
         system=system,
@@ -1146,6 +1175,7 @@ def main(argv: list[str] | None = None) -> int:
         categories=categories,
         tuning=tuning,
         data_dir=data_dir,
+        audio=audio,
         app_raw_block=app_raw_block,
     )
     _write_config_toml(config_path, content)
@@ -1159,8 +1189,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Speakers: me={me!r} them={them!r}")
     if data_dir:
         print(f"Data dir: {data_dir}  (recordings + queue; a worker here drains it)")
-    # The file just written names no audio source, so only AUDIO_SOURCE can change it.
-    if has_portaudio or OnoatsConfig(raw={}).audio_source == "socket":
+    # What the next Start reads: AUDIO_SOURCE, else the file just written.
+    if has_portaudio or OnoatsConfig(raw={"audio": audio}).audio_source == "socket":
         record = "`onoats bot` to record"
     else:
         record = "record with the Onoats app (`onoats bot` needs PyAudio here)"
