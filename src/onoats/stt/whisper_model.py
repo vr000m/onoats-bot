@@ -59,7 +59,11 @@ CPU_REPO_IDS: dict[str, str] = {
 def published_or(name: str, otherwise: str) -> str:
     """``name`` if it is a published Whisper name or its repo id, else ``otherwise``.
 
-    For text that is shown: any other name can be a secret in the wrong setting.
+    For text that is shown: any other name can be a secret in the wrong setting. The
+    match is exact, as the loaders' (``resolve_mlx_repo``, ``resolve_cpu_repo``) is, so
+    text never names a model that the recorder would not load. ``config.stt_model_owner``
+    ignores case on purpose (the language menu, and its Swift mirror, must not hand
+    a miscased Whisper name to Deepgram).
     """
     tables = (MLX_REPO_IDS, CPU_REPO_IDS)
     return name if any(name in (*t, *t.values()) for t in tables) else otherwise

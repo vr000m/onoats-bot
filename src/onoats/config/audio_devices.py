@@ -207,8 +207,11 @@ def validate_audio_device(device_query, label, need_input=False):
         else:
             device_index = _find_device_by_name(pa, query, need_input=need_input)
             if device_index is None:
+                # Never the text: no device matched it, so it can be a secret pasted
+                # into the wrong setting.
                 logger.warning(
-                    f"{label}={query!r} not found at {PIPELINE_SAMPLE_RATE}Hz, using system default"
+                    f"{label} names no device that works at {PIPELINE_SAMPLE_RATE}Hz, "
+                    "using system default"
                 )
                 return None
 
@@ -312,6 +315,16 @@ def select_input_device(input_device_env=None, *, source="from env"):
         pa.terminate()
 
 
+def _config_error(message: str) -> Exception:
+    """A ``ConfigError``: ``onoats bot`` ends in one line on it, not in a traceback.
+
+    Imported late: ``onoats.config`` is this module's package.
+    """
+    from onoats.config import ConfigError
+
+    return ConfigError(message)
+
+
 def select_dual_input_devices(
     mic_input_env=None,
     system_input_env=None,
@@ -382,7 +395,7 @@ def select_dual_input_devices(
         if mic_dev is None:
             mic_dev = int(pa.get_default_input_device_info()["index"])
         if system_dev is None:
-            raise RuntimeError(
+            raise _config_error(
                 "No system loopback input selected. Set SYSTEM_INPUT_DEVICE or run "
                 "`onoats bot` in an interactive terminal to choose one."
             )
@@ -393,7 +406,7 @@ def select_dual_input_devices(
         ]:
             if not _device_supports_sample_rate(pa, dev_idx, need_input=True):
                 dev_name = pa.get_device_info_by_index(dev_idx)["name"]
-                raise RuntimeError(
+                raise _config_error(
                     f"Audio {label} device [{dev_idx}] {dev_name} does not support "
                     f"{PIPELINE_SAMPLE_RATE}Hz. Set MIC_INPUT_DEVICE/SYSTEM_INPUT_DEVICE "
                     f"to compatible devices."
@@ -844,7 +857,7 @@ def _pick_dual_input_devices(
 def _ensure_distinct_dual_inputs(mic_dev: int, system_dev: int, pa) -> None:
     if mic_dev == system_dev:
         name = pa.get_device_info_by_index(mic_dev)["name"]
-        raise RuntimeError(
+        raise _config_error(
             "MIC_INPUT_DEVICE and SYSTEM_INPUT_DEVICE resolved to the same input "
             f"device [{mic_dev}] {name}. Choose separate devices for bot-dual."
         )

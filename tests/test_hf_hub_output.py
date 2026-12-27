@@ -292,7 +292,7 @@ def cell(moment, kind):
     whisper_download.model_folder = call
 
     streams = sys.stdout, sys.stderr = io.StringIO(), io.StringIO()
-    run = diarizer_cmd.main if argv[0] == "diarizer" else cli._cmd_model
+    run = diarizer_cmd.main if argv[0] == "diarizer" else cli._model_main
     code = run(argv[1:])
     calls = list(_event_loop._own_threads)
     returned.set()

@@ -1914,6 +1914,19 @@ def _cmd_model(rest: list[str]) -> int:
     (tests/test_onoats_imports.py). The model is the one the recorder would load,
     except that an install where ``mlx_whisper`` is present but broken counts as MLX.
     """
+    from onoats._event_loop import exit_code_of
+
+    # Ctrl+C leaves a call from run_in_own_thread running, and Python would wait for
+    # it (as for `onoats diarizer`); this ends the process with the code it has.
+    return exit_code_of(lambda: _model_main(rest))
+
+
+def _model_main(rest: list[str]) -> int:
+    """The command itself, without the process-end rule of :func:`_cmd_model`.
+
+    Tests that leave a call running on purpose drive this, as they drive
+    ``diarizer_cmd.main`` for `onoats diarizer`.
+    """
     args = _model_parser().parse_args(rest)
     stderr = sys.stderr  # quiet_hub can still hold it back after Ctrl+C
     try:
