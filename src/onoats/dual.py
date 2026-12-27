@@ -33,7 +33,7 @@ from pathlib import Path
 
 from loguru import logger
 
-from onoats.config import load_dev_env
+from onoats.config import ConfigTableError, load_dev_env
 
 # Load project-local development values before capturing RecorderSessionConfig.
 # onoats's consolidated config (config.toml + secrets.env) remains the source of
@@ -1090,7 +1090,7 @@ def _apply_recorder_args(args: argparse.Namespace) -> int | None:
 
         try:
             args.category = validate_category(args.category)
-        except InvalidCategoryError as exc:
+        except (InvalidCategoryError, ConfigTableError) as exc:
             print(INVALID_CATEGORY_ERROR_TAG, file=sys.stderr)
             print(f"Error: {exc}", file=sys.stderr)
             return 1
@@ -1115,7 +1115,7 @@ def main(argv: list[str] | None = None, *, session_config=None, config=None) -> 
     except PortAudioMissingError as exc:
         print(_mask_log_text(str(exc)), file=sys.stderr)
         return 1
-    except (SttPreflightError, RecorderAlreadyRunningError) as exc:
+    except (SttPreflightError, RecorderAlreadyRunningError, ConfigTableError) as exc:
         print(_mask_log_text(f"\n{exc}\n"), file=sys.stderr)
         return 1
     return rc

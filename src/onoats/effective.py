@@ -436,7 +436,7 @@ def resolve_effective(
                     # ``or None`` mirrors the ``or _DEFAULTS`` in
                     # ``OnoatsConfig.stt_service``: a falsy value (false, 0) is
                     # not used, so it must not be reported as the source.
-                    raw.get("stt", {}).get("service") or None,
+                    cfg.table("stt").get("service") or None,
                     path,
                     "stt",
                     "service",
@@ -449,7 +449,8 @@ def resolve_effective(
         try:
             cats = sorted(cfg.category_set)
             env_cats = os.environ.get("ONOATS_CATEGORIES", "").strip()
-            file_cats = raw.get("categories", {}).get("set")
+            # As in ``category_set``: with the variable set, the file is not read.
+            file_cats = None if env_cats else cfg.table("categories").get("set")
             if env_cats and any(c.strip() for c in env_cats.split(",")):
                 src = "env:ONOATS_CATEGORIES"
             elif env_cats:
@@ -480,7 +481,7 @@ def resolve_effective(
         ):
             try:
                 value = getattr(cfg, f"stt_ws_{name}")
-                file_value = raw.get("stt", {}).get(f"ws_{name}")
+                file_value = cfg.table("stt").get(f"ws_{name}")
                 source = _cfg_source(env_name, file_value, path, "stt", f"ws_{name}")
                 ws_values[name] = value
                 ws[name] = Resolved(None if value in (None, "") else str(value), source)

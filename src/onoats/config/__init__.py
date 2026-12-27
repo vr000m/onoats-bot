@@ -32,6 +32,7 @@ The ``[speakers]`` labels are consumed ONLY at render time by the converter
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import re
@@ -219,6 +220,24 @@ def load_dev_env() -> None:
     load_dotenv(_DEV_ENV_PATH, override=False, interpolate=False)
 
 
+def load_dev_env_for_command() -> None:
+    """:func:`load_dev_env` for a command whose failure is one line.
+
+    Raises ``ValueError`` with that line's reason if the file cannot be read.
+    """
+    # python-dotenv skips a line it cannot parse, for the recorder too, and logs that.
+    # Here it would be a second line beside the command's own.
+    dotenv_log = logging.getLogger("dotenv.main")
+    was_disabled, dotenv_log.disabled = dotenv_log.disabled, True
+    try:
+        load_dev_env()
+    except (OSError, ValueError) as exc:
+        # The type only: the text can quote the file.
+        raise ValueError(f"src/.env cannot be read ({type(exc).__name__})") from None
+    finally:
+        dotenv_log.disabled = was_disabled
+
+
 # ---------------------------------------------------------------------------
 # Built-in defaults
 # ---------------------------------------------------------------------------
@@ -338,12 +357,36 @@ def _diarization_sec(
     return None
 
 
+#: The sections that :meth:`OnoatsConfig.table` reads, and refuses if they are no table.
+TABLE_SECTIONS = ("storage", "audio", "stt", "speakers", "categories")
+
+
+class ConfigTableError(ValueError):
+    """A section of config.toml is not a table. The text is fixed but for its name."""
+
+
 @dataclass(frozen=True)
 class OnoatsConfig:
     """Resolved configuration, env-overridden over config.toml over defaults."""
 
     raw: dict[str, Any] = field(default_factory=dict)
     secrets: dict[str, str] = field(default_factory=dict)
+
+    def table(self, name: str) -> dict[str, Any]:
+        """The section ``name`` of config.toml; empty if there is none.
+
+        ``stt = "deepgram"`` is not a section. The defaults would then record with
+        another service, from another source or into another folder than the user
+        wrote, so that raises :class:`ConfigTableError`. ``[devices]`` and
+        ``[tuning]`` do not come through here: what is wrong there reads as unset.
+        A name that is not in :data:`TABLE_SECTIONS` is a ``KeyError``.
+        """
+        if name not in TABLE_SECTIONS:
+            raise KeyError(name)
+        value = self.raw.get(name, {})
+        if not isinstance(value, dict):
+            raise ConfigTableError(f"{name} in config.toml is not a [{name}] table")
+        return value
 
     # ---- devices ----
     def file_device(self, key: str) -> Any:
@@ -381,7 +424,7 @@ class OnoatsConfig:
         """
         return (
             str(
-                _env_or("AUDIO_SOURCE", self.raw.get("audio", {}).get("source"))
+                _env_or("AUDIO_SOURCE", self.table("audio").get("source"))
                 or _DEFAULTS["audio"]["source"]
             )
             .lower()
@@ -395,7 +438,7 @@ class OnoatsConfig:
         env ``ONOATS_MIC_SOCKET`` > config.toml ``[audio].mic_socket``. ``None``
         when neither set — socket mode then refuses to start without a path.
         """
-        return _env_or("ONOATS_MIC_SOCKET", self.raw.get("audio", {}).get("mic_socket"))
+        return _env_or("ONOATS_MIC_SOCKET", self.table("audio").get("mic_socket"))
 
     @property
     def system_socket(self) -> str | None:
@@ -404,9 +447,7 @@ class OnoatsConfig:
         env ``ONOATS_SYSTEM_SOCKET`` > config.toml ``[audio].system_socket``.
         ``None`` when neither set — socket mode then refuses to start.
         """
-        return _env_or(
-            "ONOATS_SYSTEM_SOCKET", self.raw.get("audio", {}).get("system_socket")
-        )
+        return _env_or("ONOATS_SYSTEM_SOCKET", self.table("audio").get("system_socket"))
 
     @property
     def capturer_nonce(self) -> str | None:
@@ -419,7 +460,7 @@ class OnoatsConfig:
         handshakes with a missing or stale nonce is rejected.
         """
         return _env_or(
-            "ONOATS_CAPTURER_NONCE", self.raw.get("audio", {}).get("capturer_nonce")
+            "ONOATS_CAPTURER_NONCE", self.table("audio").get("capturer_nonce")
         )
 
     # ---- storage ----
@@ -431,14 +472,14 @@ class OnoatsConfig:
         Setting this lets onoats write its queue into another tree (e.g.
         ``~/koda-data``) so a downstream worker drains the same ``sessions/``.
         """
-        return _env_or("ONOATS_DATA_DIR", self.raw.get("storage", {}).get("data_dir"))
+        return _env_or("ONOATS_DATA_DIR", self.table("storage").get("data_dir"))
 
     # ---- stt ----
     @property
     def stt_service(self) -> str:
         return (
             str(
-                _env_or("STT_SERVICE", self.raw.get("stt", {}).get("service"))
+                _env_or("STT_SERVICE", self.table("stt").get("service"))
                 or _DEFAULTS["stt"]["service"]
             )
             .lower()
@@ -457,7 +498,7 @@ class OnoatsConfig:
         service = self.stt_service
         if service not in STT_MODEL_SERVICES:
             return ""
-        model = _env_or("STT_MODEL", file_stt_model(self.raw.get("stt", {}), service))
+        model = _env_or("STT_MODEL", file_stt_model(self.table("stt"), service))
         if not model and service == "deepgram":
             return DEEPGRAM_DEFAULT_MODEL
         return str(model or "").strip()
@@ -482,7 +523,7 @@ class OnoatsConfig:
         val = str(
             _env_or(
                 "STT_LANGUAGE",
-                _env_or("STT_WS_LANGUAGE", self.raw.get("stt", {}).get("language")),
+                _env_or("STT_WS_LANGUAGE", self.table("stt").get("language")),
             )
             or ""
         ).strip()
@@ -493,19 +534,19 @@ class OnoatsConfig:
     # (loopback TCP, or STT_WS_DEFAULT_SOCKET).
     @property
     def stt_ws_socket(self) -> str | None:
-        return _env_or("STT_WS_SOCKET", self.raw.get("stt", {}).get("ws_socket"))
+        return _env_or("STT_WS_SOCKET", self.table("stt").get("ws_socket"))
 
     @property
     def stt_ws_host(self) -> str | None:
-        return _env_or("STT_WS_HOST", self.raw.get("stt", {}).get("ws_host"))
+        return _env_or("STT_WS_HOST", self.table("stt").get("ws_host"))
 
     @property
     def stt_ws_port(self) -> str | None:
-        return _env_or("STT_WS_PORT", self.raw.get("stt", {}).get("ws_port"))
+        return _env_or("STT_WS_PORT", self.table("stt").get("ws_port"))
 
     @property
     def stt_ws_uri(self) -> str | None:
-        return _env_or("STT_WS_URI", self.raw.get("stt", {}).get("ws_uri"))
+        return _env_or("STT_WS_URI", self.table("stt").get("ws_uri"))
 
     @property
     def stt_launchd_label(self) -> str | None:
@@ -535,7 +576,7 @@ class OnoatsConfig:
             # config.toml named. Presence, not truthiness, is the question an
             # explicit override asks.
             return normalize_launchd_label(os.environ["STT_LAUNCHD_LABEL"])
-        val = _env_or("STT_LAUNCHD_LABEL", self.raw.get("stt", {}).get("launchd_label"))
+        val = _env_or("STT_LAUNCHD_LABEL", self.table("stt").get("launchd_label"))
         if val is not None and not isinstance(val, str):
             # A typed config.toml value (bool `true`, int `42`, ...) must not
             # be coerced into a string via `str(val)` — that would turn e.g.
@@ -566,7 +607,7 @@ class OnoatsConfig:
         to ``False`` (the flag gates a heavyweight optional feature; guessing
         "on" from garbage would fail loud at startup for a typo).
         """
-        val = _env_or("ONOATS_DIARIZATION", self.raw.get("stt", {}).get("diarization"))
+        val = _env_or("ONOATS_DIARIZATION", self.table("stt").get("diarization"))
         try:
             return bool(parse_diarization_value(val))  # absent (None) is off
         except ValueError:
@@ -601,7 +642,7 @@ class OnoatsConfig:
             parse_idle_remint_sec,
             _env_or(
                 "ONOATS_DIARIZATION_IDLE_REMINT_SEC",
-                self.raw.get("stt", {}).get("diarization_idle_remint_sec"),
+                self.table("stt").get("diarization_idle_remint_sec"),
             ),
             _env_or("ONOATS_DIARIZATION_IDLE_REMINT_SEC_DEFAULT", None),
         )
@@ -620,7 +661,7 @@ class OnoatsConfig:
             parse_other_speaker_sec,
             _env_or(
                 "ONOATS_DIARIZATION_OTHER_SPEAKER_SEC",
-                self.raw.get("stt", {}).get("diarization_other_speaker_sec"),
+                self.table("stt").get("diarization_other_speaker_sec"),
             ),
             _env_or("ONOATS_DIARIZATION_OTHER_SPEAKER_SEC_DEFAULT", None),
         )
@@ -629,14 +670,14 @@ class OnoatsConfig:
     @property
     def speaker_label_me(self) -> str:
         return str(
-            _env_or("ONOATS_SPEAKER_ME", self.raw.get("speakers", {}).get("me"))
+            _env_or("ONOATS_SPEAKER_ME", self.table("speakers").get("me"))
             or _DEFAULTS["speakers"]["me"]
         )
 
     @property
     def speaker_label_them(self) -> str:
         return str(
-            _env_or("ONOATS_SPEAKER_THEM", self.raw.get("speakers", {}).get("them"))
+            _env_or("ONOATS_SPEAKER_THEM", self.table("speakers").get("them"))
             or _DEFAULTS["speakers"]["them"]
         )
 
@@ -655,7 +696,7 @@ class OnoatsConfig:
         if env:
             cats = [c.strip().lower() for c in env.split(",") if c.strip()]
         else:
-            raw = self.raw.get("categories", {}).get("set")
+            raw = self.table("categories").get("set")
             cats = (
                 [str(c).strip().lower() for c in raw if str(c).strip()]
                 if isinstance(raw, list)

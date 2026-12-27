@@ -494,6 +494,15 @@ def test_status_and_status_json_share_one_liveness_verdict(
     assert calls == [_isolate_env, _isolate_env]
 
 
+# Every command but ``status``, by whether it reads or writes a data folder.
+_DATA_DIR = {"bot", "bot-single", "flush", "stop", "convert"}
+_NO_DATA_DIR = {"init", "devices", "deepgram-key", "diarizer", "model"}
+
+
+def test_every_command_is_listed_as_using_a_data_folder_or_not():
+    assert _DATA_DIR | _NO_DATA_DIR | {"status"} == set(cli._HANDLERS)
+
+
 @pytest.mark.parametrize(
     ("command", "rest", "is_json"),
     [
@@ -508,22 +517,20 @@ def test_status_and_status_json_share_one_liveness_verdict(
         ("status", ["--data-dir"], False),
         ("status", ["--json", "--bogus"], False),
         ("status", ["-h", "--json"], False),
-        ("bot", ["--json"], False),
-        ("flush", ["--json"], False),
-        ("init", ["--json"], False),
+        *((command, ["--json"], False) for command in sorted(_DATA_DIR | _NO_DATA_DIR)),
     ],
 )
 def test_config_data_dir_apply_is_skipped_only_for_status_json(
     monkeypatch, capsys, command, rest, is_json
 ):
-    """Old rule: every command but ``init`` applies config.toml's data_dir first.
-    New rule: the same, except a well-formed ``status --json`` invocation."""
+    """Every command that uses a data folder applies config.toml's data_dir first,
+    except a well-formed ``status --json``."""
     applied = []
     monkeypatch.setattr(cli, "_apply_config_data_dir", lambda: applied.append(1))
     monkeypatch.setattr(cli, "_HANDLERS", dict.fromkeys(cli._HANDLERS, lambda r: 0))
     assert cli._is_status_json(command, rest) is is_json
     assert cli.main([command, *rest]) == 0
-    assert bool(applied) is (command != "init" and not is_json)
+    assert bool(applied) is (command in {*_DATA_DIR, "status"} and not is_json)
     assert capsys.readouterr() == ("", "")
 
 

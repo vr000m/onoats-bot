@@ -124,7 +124,7 @@ def _cmd_bot(rest: list[str]) -> int:
     The branch is read here (and only here) so the PortAudio path never imports
     or touches the supervisor / socket machinery.
     """
-    from onoats.config import load_config
+    from onoats.config import ConfigTableError, load_config
     from onoats.dual import _parse_args
 
     # Resolve --help and argument errors via the bot's own parser BEFORE
@@ -146,7 +146,13 @@ def _cmd_bot(rest: list[str]) -> int:
         os.environ["AUDIO_SOURCE"] = args.source
 
     config = load_config()
-    if config.audio_source == "socket":
+    try:
+        source = config.audio_source
+    except ConfigTableError:
+        # dual's Start refuses it too, but with the lock held, so that the status file
+        # gets the reason and the menu bar can show it.
+        source = None
+    if source == "socket":
         # The supervisor must capture the immutable recorder snapshot only after
         # it has minted and exported this generation's socket paths + nonce.
         return _run_socket_supervisor(rest, config=config)
@@ -569,6 +575,7 @@ def _run_socket_supervisor(rest: list[str], *, config=None) -> int:
     from loguru import logger
 
     from onoats._event_loop import run_bounded_event_loop
+    from onoats.config import ConfigTableError
     from onoats.runtime import (
         RecorderAlreadyRunningError,
         SttPreflightError,
@@ -579,7 +586,11 @@ def _run_socket_supervisor(rest: list[str], *, config=None) -> int:
     async def _run_handled() -> int:
         try:
             return await _supervise_socket_session(rest, config=config)
-        except (SttPreflightError, RecorderAlreadyRunningError) as exc:
+        except (
+            SttPreflightError,
+            RecorderAlreadyRunningError,
+            ConfigTableError,
+        ) as exc:
             # Mirror dual.main: actionable hint, not a traceback.
             print(_mask_log_text(f"\n{exc}\n"), file=sys.stderr)
             return 1
@@ -1877,23 +1888,13 @@ def _model_config():
     with the defaults: the answer, and the download, would be for a model that the user
     did not choose.
     """
-    import logging
     import tomllib
 
-    from onoats.config import OnoatsConfig, config_toml_path, load_dev_env
+    from onoats.config import OnoatsConfig, config_toml_path, load_dev_env_for_command
     from onoats.effective import read_bounded_text
 
-    # python-dotenv skips a line it cannot parse, for the recorder too, and logs that.
-    # Here it would be a second line beside the command's own.
-    dotenv_log = logging.getLogger("dotenv.main")
-    was_disabled, dotenv_log.disabled = dotenv_log.disabled, True
+    load_dev_env_for_command()
     # The type of an error only: its text can quote the file.
-    try:
-        load_dev_env()
-    except (OSError, ValueError) as exc:
-        raise ValueError(f"src/.env cannot be read ({type(exc).__name__})") from None
-    finally:
-        dotenv_log.disabled = was_disabled
     try:
         text, reason = read_bounded_text(str(config_toml_path()))
         raw = tomllib.loads(text or "")
@@ -1901,9 +1902,9 @@ def _model_config():
         raise ValueError(f"config.toml cannot be read ({type(exc).__name__})") from None
     if reason is not None:
         raise ValueError(f"config.toml is {reason}")
-    if not isinstance(raw.get("stt", {}), dict):
-        raise ValueError("stt in config.toml is not a [stt] table")
-    return OnoatsConfig(raw=raw)
+    cfg = OnoatsConfig(raw=raw)
+    cfg.table("stt")  # raises here, not at the first setting that is read
+    return cfg
 
 
 def _cmd_model(rest: list[str]) -> int:
@@ -1914,10 +1915,11 @@ def _cmd_model(rest: list[str]) -> int:
     except that an install where ``mlx_whisper`` is present but broken counts as MLX.
     """
     args = _model_parser().parse_args(rest)
+    stderr = sys.stderr  # quiet_hub can still hold it back after Ctrl+C
     try:
         return _run_model(args)
     except KeyboardInterrupt:
-        print(f"onoats model: {args.action} stopped", file=sys.stderr)
+        print(f"onoats model: {args.action} stopped", file=stderr, flush=True)
         return 130
 
 
@@ -2055,8 +2057,10 @@ def _model_download(whisper_download, model: str, mlx: bool, note: str) -> int:
 def _cmd_diarizer(argv: list[str]) -> int:
     # Lazy: the status path imports no mlx and no onoats.runtime.
     from onoats import diarizer_cmd
+    from onoats._event_loop import exit_code_of
 
-    return diarizer_cmd.main(argv)
+    # Ctrl+C leaves the download running in its thread.
+    return exit_code_of(lambda: diarizer_cmd.main(argv))
 
 
 _HANDLERS = {
@@ -2072,6 +2076,12 @@ _HANDLERS = {
     "diarizer": _cmd_diarizer,
     "model": _cmd_model,
 }
+
+
+# These use no data folder, so [storage] of config.toml does not concern them.
+_NO_DATA_DIR_COMMANDS = frozenset(
+    {"init", "devices", "deepgram-key", "diarizer", "model"}
+)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -2137,21 +2147,32 @@ def main(argv: list[str] | None = None) -> int:
         # some lines that do nothing here, such as `--version bot` and `--vers`.
         parser.parse_args(raw)
         parser.error("expected a command first, or --version on its own")
-    # Honor config.toml [storage].data_dir for every command (env still wins).
-    # `init` writes config to XDG_CONFIG_HOME, unaffected by the data dir.
-    # `model` uses no data dir and reads the config itself (`_model_config`).
+    # Honor config.toml [storage].data_dir for every command that uses a data folder
+    # (env still wins).
     # `status --json` resolves the data root itself from _PRE_APPLY_ENV and must
     # print one JSON object whatever the config holds; the apply would raise on
     # invalid UTF-8 or an unknown ~user, and block on a FIFO.
     global _PRE_APPLY_ENV
     _PRE_APPLY_ENV = dict(os.environ)
-    if command not in ("init", "model") and not _is_status_json(command, rest):
-        _apply_config_data_dir()
+
+    def run() -> int:
+        from onoats.config import ConfigTableError
+
+        try:
+            if command not in _NO_DATA_DIR_COMMANDS and not _is_status_json(
+                command, rest
+            ):
+                _apply_config_data_dir()
+            return handler(rest)
+        except ConfigTableError as exc:
+            print(f"onoats {command}: {exc}", file=sys.stderr)
+            return 1
+
     if command in ("bot", "bot-single"):
         from onoats._event_loop import exit_code_of
 
-        return exit_code_of(lambda: handler(rest))
-    return handler(rest)
+        return exit_code_of(run)
+    return run()
 
 
 if __name__ == "__main__":

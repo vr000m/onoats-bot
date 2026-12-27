@@ -26,7 +26,7 @@ def _cache(monkeypatch, cached: dict[str, str]) -> list[tuple[str, str]]:
     return probed
 
 
-def test_leaf_module_imports_no_onoats_or_mlx():
+def test_leaf_module_imports_no_mlx_and_one_onoats_leaf():
     src = Path(dm.__file__).read_text()
     for node in ast.walk(ast.parse(src)):
         names: list[str] = []
@@ -36,7 +36,7 @@ def test_leaf_module_imports_no_onoats_or_mlx():
             assert not node.level, "relative import in a leaf module"
             names = [node.module or ""]
         for n in names:
-            assert not n.startswith("onoats"), n
+            assert not n.startswith("onoats") or n == "onoats.stt.hf_hub", n
             assert "mlx" not in n, n
 
 
@@ -48,7 +48,10 @@ def test_import_pulls_nothing_heavy():
         "assert not bad, bad"
     )
     r = subprocess.run(
-        [sys.executable, "-I", "-c", code], capture_output=True, text=True
+        [sys.executable, "-I", "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=60,
     )
     assert r.returncode == 0, r.stderr
 

@@ -69,9 +69,13 @@ non-obvious parts; the code and `docs/` cover the rest.
   raises `PortAudioMissingError` (printed as one line at each entrypoint; the status
   file stores its fixed `STATUS_TEXT`, never the import error's text), and each
   entrypoint's `start()` calls it BEFORE `check_stt`, which can download a model.
-  `onoats init` skips its device step with one line when `portaudio_available()` is
-  false and still writes the config, with device names unvalidated: a flag's name, else
-  the file's, never one that only `MIC_INPUT_DEVICE` or `SYSTEM_INPUT_DEVICE` gives. Two
+  `onoats init` writes the file's `[audio]` text back exactly (`init._saved_audio`), never
+  the environment's: an empty `capturer_nonce` is a nonce the capturer must send. Its last
+  line suggests `onoats bot` only if that can open the next Start's audio source;
+  `init._next_step` owns that and names what each source needs, so add a new source
+  there. It skips its device step with one line when `portaudio_available()` is false
+  and still writes the config, with device names unvalidated: a flag's name, else the
+  file's, never one that only `MIC_INPUT_DEVICE` or `SYSTEM_INPUT_DEVICE` gives. Two
   equal saved names leave Them unset; equal names are an error only if `--mic` or
   `--system` gave one. A saved index is written back as a number, unchecked and never
   compared; a saved value of any other type is dropped with a note. `uv sync`, `uv tool install` and `make install-cli` remove the
@@ -129,11 +133,31 @@ service exits 2, empty stdout). `status --json` is one line with exactly the key
 `whisper_download.model_folder` and `ensure_whisper_model`, so the recorder's start
 check, the status and the download share one file-set check and one download
 environment (`whisper_download._download_env`, with `HF_HUB_DISABLE_XET=1` unless the
-caller set it). They load a checkout's `src/.env` first, as `dual` and `__main__` do at
-import (`config.load_dev_env`, its one owner). Unlike the recorder, which warns and uses
-the defaults, they exit 1 with one line on a `config.toml` that cannot be read or whose
-`stt` is not a table (`cli._model_config`, through `effective.read_bounded_text`, as
-`status --json` reads it). Only a file that does not exist means no config.
+caller set it). They and `onoats diarizer` load a checkout's `src/.env` first, as `dual`
+and `__main__` do at import (`config.load_dev_env`, its one owner; a command calls it
+through `load_dev_env_for_command`, so a file that cannot be read is one line). Unlike
+the recorder, which warns and uses the defaults, they exit 1 with one line on a
+`config.toml` that cannot be read (`cli._model_config`, through
+`effective.read_bounded_text`, as `status --json` reads it). Only a file that does not
+exist means no config.
+A section that is not a table (`stt = "deepgram"`) stops what reads it, in one line. The
+recorder refuses the Start for `[stt]`, `[audio]` and `[storage]`, and for `[categories]`
+only with `--category`. `[speakers]` stops only `onoats convert`; any other command stops
+only for a section it reads. Two that do read them go on: `onoats init` replaces the
+section, with a note, and `onoats status --json` lists in `errors` what it could not read
+(its contract page has the entries).
+Read the five through `OnoatsConfig.table()`, never through `raw.get`, because the
+defaults would record with another service, source or folder. `[devices]` and `[tuning]`
+read as unset instead. `config.TABLE_SECTIONS` is the one list of the five; `table()`
+raises `KeyError` for any other name.
+For `[stt]` and `[audio]` the refusal comes from `RecorderSessionConfig.capture`, with the
+lock held, so the status file has the reason: `cli._cmd_bot` leaves a broken `[audio]` to
+it. For `[storage]` that is so only when the caller passes the folder in
+`ONOATS_DATA_DIR`, as the app does. Without it `cli.main` refuses first and writes no
+record, because the broken setting is the one that names the folder. The commands in
+`cli._NO_DATA_DIR_COMMANDS` use no data folder, so a broken `[storage]` does not stop
+them. A broken `[categories]` with `--category` prints the invalid-category tag, which
+the app reads.
 Neither imports pipecat, `onoats.runtime`, `mlx` or `mlx_whisper` (MLX is
 detected with `find_spec`). On Apple Silicon without `mlx_whisper` both exit 1 with one
 line and touch no model, because the recorder refuses that Start
@@ -145,7 +169,10 @@ writes one stderr line and no progress line. Nothing that `huggingface_hub` prin
 raises is shown, only the type of its error, and `onoats diarizer` follows the same rule
 (`stt/hf_hub.py`). A folder in the working directory with the
 model's name (on MLX the repo id) is what the recorder loads, so that exits 2 too.
-Ctrl+C is one line and exit 130, also while the settings are read. The model name table lives in the leaf
+Ctrl+C is one line and exit 130, also while the settings are read; the same holds for
+`onoats diarizer`. The recorder's log, banner, status file and errors show a model name
+only if it is published (`runtime._shown_model`, `whisper_model.published_or` and
+`described`), because a key can be pasted there. The model name table lives in the leaf
 `stt/whisper_model.py` (see "Leaf modules"); the dependency groups `runtime-base`,
 `runtime-diarization` and `runtime-whisper` in `pyproject.toml` are the package
 sets of the app's managed runtime and are not part of the wheel.
@@ -434,8 +461,10 @@ Load-bearing invariants (pinned by `tests/test_cli.py`):
   every host name lookup, through the loop's `getaddrinfo`) runs through
   `_event_loop.run_in_own_thread`, and every process that may record ends through
   `_event_loop.exit_code_of`: the `onoats` command for `bot` and `bot-single`, and the
-  two `if __name__ == "__main__"` blocks. If such a call is still running it waits
-  `OWN_CALL_GRACE_SECONDS`, flushes the logs and ends the process with the code it
+  two `if __name__ == "__main__"` blocks. `onoats diarizer` does both too, for its
+  download: huggingface_hub fetches in threads that Python waits for, so Ctrl+C would
+  otherwise take effect only once the file is complete. If such a call is still running
+  the process waits `OWN_CALL_GRACE_SECONDS`, flushes the logs and ends the process with the code it
   already had; stop signals are ignored in that time. Do not use a plain daemon thread instead: a daemon in MLX aborted the
   interpreter's own shutdown (rc 134) in 1 of 45 stops. Nor a non-daemon one: Python
   waits for it, and the app gives up on Quit after 15 s. Two calls of onoats's own stay in
@@ -1578,10 +1607,10 @@ neither import each other (`runtime.py`, the startup/preflight path, and
 `stt/websocket_stt_service.py`, the live-session reconnect path) both need
 the same small piece of logic. Rather than one importing it from the other
 (inverting the dependency direction) or duplicating it, the logic moves into
-a small **leaf module** — one with no imports from `onoats` itself (stdlib,
-and third-party only) — that both sides import from as a shared meeting
-point with no cycle. Check a leaf module's own docstring before assuming
-its scope; this list is a pointer, not the contract itself.
+a small **leaf module** — one that imports nothing from `onoats` but other
+leaves — that both sides import from as a shared meeting point with no
+cycle. Check a leaf module's own docstring before assuming its scope; this
+list is a pointer, not the contract itself.
 
 - `src/onoats/stt/endpoint.py` — STT websocket endpoint selection
   (`select_endpoint`, `layer_ws_env`, `endpoint_kind`) over a caller-supplied env,
@@ -1642,7 +1671,7 @@ its scope; this list is a pointer, not the contract itself.
   weight-file tuple and non-downloading HF-cache probes (`weights_cached()`
   for `runtime`'s startup preflight, `cached_snapshot_dir()` for the
   feeder's loader), so both check the same files; `huggingface_hub` is
-  imported lazily inside the functions. Also `one_row_per_frame()`, the one
+  imported lazily inside the functions, through the leaf `hf_hub`. Also `one_row_per_frame()`, the one
   frame-rate predicate (`output_subsampling_factor` exactly `int` 1 AND
   `processor_config.hop_length` exactly `int` 160 = `ROW_HOP_SAMPLES`, pinned
   equal to the timeline's `FRAME_SAMPLES`) shared by the worker's load-time
@@ -1660,9 +1689,15 @@ its scope; this list is a pointer, not the contract itself.
 - `src/onoats/stt/hf_hub.py` — `quiet_hub()` and `failure_text()`: what `onoats model`
   and `onoats diarizer` show of `huggingface_hub`, which is at most the type of its
   error. Its text can hold the value of any `HF_` setting, and it prints and logs such
-  text itself, so both streams are held back around its import and the call. Not for the
-  recorder, whose own output that would hide. Its one `onoats` import is the leaf
-  `_redact`. Pinned by `tests/test_hf_hub_output.py`.
+  text itself, so both streams are held back around its import and the call. After Ctrl+C
+  `quiet_hub()` holds them until a call that was left in its own thread has returned, so a
+  command prints its stop line on the stderr it had before. `load_hub()`
+  holds them back for the import only: the recorder's checks call it before each first use
+  (`diarization_model`, `whisper_download`, `runtime._whisper_packages_missing`), because
+  its own output must not be hidden. Never import `huggingface_hub` in the recorder
+  without it, nor a package that needs it after `load_hub()` failed: the second import
+  prints the setting. Its `onoats` imports are the leaves
+  `_event_loop` and `_redact`. Pinned by `tests/test_hf_hub_output.py`.
 - `src/onoats/stt/whisper_download.py` — `model_folder()`: where the complete Whisper
   model is on this computer. `ensure_whisper_model()`: its download in a child process with a deny-by-default
   environment and its own process group, which ends itself if its parent dies without
@@ -1676,8 +1711,8 @@ its scope; this list is a pointer, not the contract itself.
   the parent applies it once the model is here and has a second child download that
   repository only. A failed download is not looked at again: the check for a complete
   model does not cover the optional `preprocessor_config.json`, without which a
-  large-v3 model loads but cannot transcribe. Its one `onoats`
-  import is the leaf `_event_loop`.
+  large-v3 model loads but cannot transcribe. Its `onoats` imports are the leaves
+  `_event_loop`, `hf_hub` and `whisper_model`.
 - `src/onoats/stt/whisper_mlx.py` — `serialize_mlx_whisper()`, the one
   process-wide lock around `mlx_whisper.transcribe`. The recorder's mic and
   system services share one MLX model, and two decodes at once crash the
@@ -1940,3 +1975,7 @@ should NOT re-flag go here, one per line:
 - **[Documentation] analysis-error**: "PyAudio has no prebuilt wheel for macOS or Linux" (`docs/installation.md`, the PortAudio decision record) is right: for 0.2.14, the locked version, PyPI lists Windows wheels and a source archive only. (2026-12-26)
 - **[Logic] won't-fix**: `onoats model status --json` exits 1 with one line and no JSON when mlx-whisper is missing on Apple Silicon. The plan fixes the four keys, and the app reads output it cannot parse as unknown. (2026-12-26)
 - **[Logic] won't-fix**: `onoats model` exits 1 on a `config.toml` it cannot read, although the recorder warns and uses the defaults. With a broken file it cannot know the chosen model, and would report or download the wrong one. (2026-12-26)
+- **[Logic] won't-fix**: a `[storage]` that is not a table leaves no Start failure record when `ONOATS_DATA_DIR` is not set (a Start from a terminal). The broken setting is the one that names the folder, so there is no folder to write the record to. The terminal shows the reason, and the app always passes the folder. (2026-12-26)
+- **[Logic] won't-fix**: the refusal of a section that is not a table is printed with a blank line before and after it. Every other Start refusal has the same shape. (2026-12-26)
+- **[Logic] won't-fix**: the last line of `onoats init` can suggest `onoats bot` when `AUDIO_SOURCE` in a checkout's `src/.env` selects a source that cannot be opened, because `init` does not read that file and the recorder does. Owner decision: only a source checkout has the file, and `onoats bot` then refuses with a line that names what is missing. (2026-12-26)
+- **[Logic] won't-fix**: `onoats diarizer` waits for a FIFO at `src/.env` whose writer never closes it, as `onoats model` and the recorder do. Password managers serve the file that way, and Ctrl+C ends the wait with one line. (2026-12-26)

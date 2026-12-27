@@ -1,7 +1,7 @@
 """Single owner of the diarization model's identity and local-cache probing.
 
-Leaf module: no ``onoats`` imports, and ``huggingface_hub`` is imported lazily
-inside the functions, so importing this pulls in nothing heavy. Shared by the
+Leaf module: its one ``onoats`` import is the leaf ``hf_hub``, and
+``huggingface_hub`` is imported lazily inside the functions, so importing this pulls in nothing heavy. Shared by the
 startup preflight (``runtime._preflight_diarization``) and the worker's loader
 (``diarization_feeder.load_mlx_diarizer``) so the two cannot disagree on which
 repo is the model or which files make its cache complete. Also owns
@@ -18,6 +18,8 @@ raises ``IncompleteSnapshotError`` on a fully cached repo.
 from __future__ import annotations
 
 import importlib.util
+
+from onoats.stt.hf_hub import load_hub
 
 REPO_ID = "mlx-community/Nemotron-3-Diarization"
 #: The files ``mlx_audio``'s loader reads (Phase 0); all must be cached.
@@ -64,6 +66,7 @@ def one_row_per_frame(config: object) -> bool:
 
 def _cached_paths(repo_id: str) -> list[str] | None:
     """Cached path of every weight file in order; ``None`` at the first miss."""
+    load_hub()
     from huggingface_hub import try_to_load_from_cache
 
     paths: list[str] = []

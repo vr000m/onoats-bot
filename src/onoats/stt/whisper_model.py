@@ -56,6 +56,21 @@ CPU_REPO_IDS: dict[str, str] = {
 }
 
 
+def published_or(name: str, otherwise: str) -> str:
+    """``name`` if it is a published Whisper name or its repo id, else ``otherwise``.
+
+    For text that is shown: any other name can be a secret in the wrong setting.
+    """
+    tables = (MLX_REPO_IDS, CPU_REPO_IDS)
+    return name if any(name in (*t, *t.values()) for t in tables) else otherwise
+
+
+def described(name: str) -> str:
+    """The model ``name`` as a phrase in a sentence, by :func:`published_or`'s rule."""
+    known = published_or(name, "")
+    return f"the Whisper model {known}" if known else "the configured Whisper model"
+
+
 def resolve_cpu_repo(name: str | None) -> str | None:
     """The repo id faster-whisper downloads for ``name``, or None if it is not a size name.
 

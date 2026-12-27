@@ -23,6 +23,18 @@ The main configuration contains:
 - `[tuning]`: recorder timing and buffering values; and
 - `[app]`: native app settings such as `launch_at_login`.
 
+`[stt]`, `[audio]`, `[storage]`, `[speakers]` and `[categories]` must be tables. A
+setting such as `stt = "deepgram"` in place of `[stt]` stops what reads it with one line:
+
+- `[stt]`, `[audio]` or `[storage]`: recording does not start;
+- `[categories]`: recording with `--category` does not start;
+- `[speakers]`: `onoats convert` stops; and
+- any other command stops only if it reads that section.
+
+`onoats init` replaces such a setting. `onoats status --json` goes on, and lists in
+`errors` what it could not read.
+`[devices]` and `[tuning]` that are not tables count as unset.
+
 ### `secrets.env`
 
 This file has mode `0600` and stores STT credentials only:
@@ -371,8 +383,11 @@ Select a source in `config.toml`:
 source = "socket"                        # "portaudio" | "socket"
 mic_socket = "~/onoats/mic.sock"         # or ONOATS_MIC_SOCKET
 system_socket = "~/onoats/system.sock"   # or ONOATS_SYSTEM_SOCKET
-capturer_nonce = ""                      # usually supervisor-managed
+# capturer_nonce = "..."                 # or ONOATS_CAPTURER_NONCE
 ~~~
+
+Leave `capturer_nonce` out unless your capturer sends one: the capturer must then send
+exactly this value, even an empty one. Rerunning `onoats init` keeps these values.
 
 Or use `AUDIO_SOURCE` and `onoats bot --source socket`. The CLI flag has
 the highest precedence.

@@ -109,6 +109,16 @@ Annotated tags exist from `v0.9.0` forward.
 - **Choosing a speech-to-text service or data folder in the menu bar no longer breaks a hand-edited `config.toml`.** This happened when the file used dotted keys such as `stt.language = "de"`, or had a comment after a `[stt]` or `[storage]` header.
 - **Rerunning `onoats init` can no longer write a `config.toml` that does not load.** This happened when a section header after `[app]` had a comment on its line.
 - **`onoats init` no longer crashes on a device number saved in `config.toml`.** It keeps the number. A `devices` entry that is not a table now counts as no device, in `onoats init` and in the recorder.
+- **Running `onoats init` again keeps your audio source.** It used to drop the `[audio]` section, so a setup that recorded with the native capturer went back to PortAudio.
+  - `source`, `mic_socket`, `system_socket` and `capturer_nonce` are written back from the file, never from the environment. Text is kept exactly as it is, also when it is empty. A value that is not text is dropped with a note.
+  - The last line of `onoats init` suggests `onoats bot` only if it can open the audio source of the next recording. Otherwise it points to the Onoats app and says what `onoats bot` needs: PyAudio, a native capturer that can be started, or a source that is `"portaudio"` or `"socket"`.
+- **A mistake such as `stt = "deepgram"` in `config.toml` is now one clear line, not a Python traceback.** Recording does not start until a wrong `stt`, `audio` or `storage` is fixed, and the menu bar shows the reason. `onoats init` replaces the wrong setting and says so.
+  - `OnoatsConfig.table()` is the one reader of `[stt]`, `[audio]`, `[storage]`, `[speakers]` and `[categories]`. A wrong `categories` stops only a Start with `--category`, and a wrong `speakers` only `onoats convert`. The Start is refused instead of using the defaults, which would record with another service or into another folder.
+  - `onoats diarizer`, `onoats deepgram-key` and `onoats devices` use no data folder, so a broken `[storage]` does not stop them. `onoats status --json` reports the categories in `ONOATS_CATEGORIES` also when `[categories]` is broken.
+- **A token or key pasted into the wrong setting no longer reaches the run log.** This covers an `HF_` setting that `huggingface_hub` prints when recording starts, and the speech-to-text model name.
+  - `hf_hub.load_hub()` holds the output back while the recorder first imports `huggingface_hub`, with Whisper and with speaker labels. A setting that stops that import refuses the Start with a line that points at the `HF_` settings.
+  - The start banner, the status file and errors name a model only if it is a published one; any other is shown as `custom` or described without its name, as in "the model you configured" or "the configured Whisper model".
+- **`onoats diarizer` stops cleanly with Ctrl+C and reads a checkout's `src/.env`.** Ctrl+C gives one line and exit 130, as `onoats model` does, also while the settings are read.
 
 ## [1.8.0] - 2026-12-17
 

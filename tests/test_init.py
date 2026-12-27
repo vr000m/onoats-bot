@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import itertools
+import json
+import re
 import stat
 import tomllib
 
 import pytest
+
+from onoats import config as _onoats_config
 
 from onoats import init as init_mod
 
@@ -1682,19 +1687,202 @@ def test_with_pyaudio_a_saved_index_that_exists_is_written_as_an_index(
     assert _load_toml(config)["devices"] == written
 
 
-@pytest.mark.parametrize("source", [None, "portaudio", "socket"])
-@pytest.mark.parametrize("has_pyaudio", [True, False])
-def test_the_next_step_names_a_recorder_that_can_start(
-    monkeypatch, capsys, has_pyaudio, source
+_CAPTURERS = [
+    (None, False),
+    (" ", False),
+    ("{tmp}/gone", False),
+    ("gone", False),
+    ("{tmp}", False),
+    ("{tmp}/not-executable", False),
+    ("not-executable", False),
+    ("{tmp}/onoats-capturer", True),
+    (" {tmp}/onoats-capturer ", True),
+    ("onoats-capturer", True),
+]
+
+
+def _source_the_recorder_opens(monkeypatch, tmp_path) -> str | None:
+    """What a Start with the file just written opens; None if it refuses the source.
+
+    The recorder's own code, up to where it would open the source, which is a stub.
+    """
+    from test_dual_socket_source import _dual_spies, _Stop
+
+    with monkeypatch.context() as patch:
+        dual, calls = _dual_spies(patch, tmp_path, preflight_raises=False)
+        patch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+        patch.delenv("ONOATS_DIARIZATION", raising=False)
+        with pytest.raises((_Stop, ValueError)) as stopped:
+            asyncio.run(dual.run_onoats_dual(data_dir=tmp_path / "data"))
+    if stopped.type is _Stop:
+        return calls[-1]
+    assert "Unknown AUDIO_SOURCE" in str(stopped.value)
+    return None
+
+
+@pytest.mark.parametrize("env", [None, " ", "PortAudio", " SOCKET ", "SECRET"])
+@pytest.mark.parametrize(
+    "saved",
+    [None, "", " ", "portaudio", "socket", " Socket\t", "SECRET", 7, False, ["socket"]],
+)
+def test_the_next_step_names_a_recorder_that_can_open_the_audio_source(
+    monkeypatch, capsys, tmp_path, saved, env
 ):
-    monkeypatch.setattr(
-        "onoats.config.audio_devices.portaudio_available", lambda: has_pyaudio
-    )
+    """The source in the file x in AUDIO_SOURCE x PyAudio x the capturer."""
+    for name, mode in (("onoats-capturer", 0o755), ("not-executable", 0o644)):
+        (tmp_path / name).write_text("#!/bin/sh\n")
+        (tmp_path / name).chmod(mode)
+    path = _onoats_config.config_toml_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if saved is not None:
+        path.write_text(f"[audio]\nsource = {json.dumps(saved)}\n")
     monkeypatch.delenv("AUDIO_SOURCE", raising=False)
-    if source:
-        monkeypatch.setenv("AUDIO_SOURCE", source)
+    if env is not None:
+        monkeypatch.setenv("AUDIO_SOURCE", env)
+
+    lines = {}
+    for has_pyaudio, (capturer, starts) in itertools.product([True, False], _CAPTURERS):
+        with monkeypatch.context() as patch:
+            patch.setenv("PATH", str(tmp_path))
+            patch.setattr(
+                "onoats.config.audio_devices.portaudio_available", lambda: has_pyaudio
+            )
+            patch.delenv("ONOATS_CAPTURER_BIN", raising=False)
+            if capturer is not None:
+                patch.setenv("ONOATS_CAPTURER_BIN", capturer.format(tmp=tmp_path))
+            assert init_mod.main(["--non-interactive", "--no-preflight"]) == 0
+        out = capsys.readouterr().out
+        assert "SECRET" not in out
+        lines[has_pyaudio, capturer, starts] = out.strip().splitlines()[-1]
+
+    source = _source_the_recorder_opens(monkeypatch, tmp_path)
+    for (has_pyaudio, capturer, starts), line in lines.items():
+        missing = {
+            "portaudio": None if has_pyaudio else "PyAudio",
+            "socket": None if starts else "ONOATS_CAPTURER_BIN",
+            None: "AUDIO_SOURCE or [audio].source",
+        }[source]
+        cell = (source, has_pyaudio, capturer)
+        assert str(tmp_path) not in line, cell
+        assert ("`onoats bot` to record" in line) is (missing is None), cell
+        assert ("record with the Onoats app" in line) is (missing is not None), cell
+        assert missing is None or f"`onoats bot` needs {missing}" in line, cell
+
+
+def test_the_next_step_knows_every_source_of_the_recorder(monkeypatch, capsys):
+    from onoats.dual import _parse_args
+
+    monkeypatch.setenv("AUDIO_SOURCE", "no-such-source")
     assert init_mod.main(["--non-interactive", "--no-preflight"]) == 0
     line = capsys.readouterr().out.strip().splitlines()[-1]
-    can_start = has_pyaudio or source == "socket"
-    assert ("`onoats bot` to record" in line) is can_start
-    assert ("Onoats app" in line) is not can_start
+    with pytest.raises(SystemExit):
+        _parse_args(["--source", "no-such-source"])
+    choices = capsys.readouterr().err.rpartition("choose from")[2]
+    known = re.findall(r"\w+", choices)
+    assert known and re.findall(r'"(\w+)"', line) == known
+
+
+@pytest.mark.parametrize("written", ["[audio]\n{}", "audio = {{ {} }}\n", "dotted"])
+@pytest.mark.parametrize("env", [None, "portaudio"])
+def test_a_rerun_keeps_the_audio_section(monkeypatch, capsys, written, env):
+    saved = {
+        "source": "socket",
+        "mic_socket": '/tmp/a b"c.sock',
+        "system_socket": "/tmp/s.sock",
+        "capturer_nonce": "n",
+    }
+    pairs = [f"{key} = {json.dumps(value)}" for key, value in saved.items()]
+    if written == "dotted":
+        text = "".join(f"audio.{pair}\n" for pair in pairs)
+    elif written.startswith("["):
+        text = written.format("\n".join(pairs) + "\n")
+    else:
+        text = written.format(", ".join(pairs))
+    path = _onoats_config.config_toml_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    monkeypatch.delenv("AUDIO_SOURCE", raising=False)
+    if env:
+        monkeypatch.setenv("AUDIO_SOURCE", env)
+    for _ in range(2):
+        assert init_mod.main(["--non-interactive", "--no-preflight"]) == 0
+        assert _load_toml(path)["audio"] == saved
+
+
+def test_init_writes_no_audio_section_of_its_own(monkeypatch):
+    """AUDIO_SOURCE goes before the file at every Start, so it is not written there."""
+    monkeypatch.setenv("AUDIO_SOURCE", "socket")
+    assert init_mod.main(["--non-interactive", "--no-preflight"]) == 0
+    assert "audio" not in _load_toml(_onoats_config.config_toml_path())
+
+
+@pytest.mark.parametrize("key", init_mod._AUDIO_KEYS)
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        " ",
+        "\t",
+        "socket",
+        " Socket ",
+        "~/a b",
+        'q"\\',
+        "a\nb\r\n",
+        "\x7f",
+        "é",
+        None,
+    ]
+    + [7, 0, 1.5, True, False, ["n"], {"a": "n"}],
+)
+def test_the_recorder_reads_the_same_audio_values_after_a_rerun(
+    monkeypatch, capsys, key, value
+):
+    """`capturer_nonce = ""` too: the capturer must then send exactly that."""
+    for name in ("AUDIO_SOURCE", "ONOATS_MIC_SOCKET", "ONOATS_SYSTEM_SOCKET"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("ONOATS_CAPTURER_NONCE", raising=False)
+
+    def read():
+        config = _onoats_config.load_config()
+        settings = ("audio_source", "mic_socket", "system_socket", "capturer_nonce")
+        return {name: getattr(config, name) for name in settings}
+
+    path = _onoats_config.config_toml_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    unset = read()
+    # JSON's strings, numbers, booleans and lists are TOML's, but for a raw DEL.
+    if isinstance(value, dict):
+        path.write_text(f'[audio.{key}]\na = "n"\n')
+    elif value is not None:
+        written = json.dumps(value).replace("\x7f", "\\u007f")
+        path.write_text(f"[audio]\n{key} = {written}\n")
+    before = read()
+    is_text = value is None or isinstance(value, str)
+    for rerun in range(2):
+        assert init_mod.main(["--non-interactive", "--no-preflight"]) == 0
+        assert read() == (before if is_text else unset)
+        noted = f"[audio].{key} is not text" in capsys.readouterr().out
+        assert noted is (not is_text and rerun == 0)
+
+
+@pytest.mark.parametrize(
+    "section", ["storage", "audio", "stt", "speakers", "categories"]
+)
+@pytest.mark.parametrize("value", ['"SECRET"', "7", "[1]", "[{a = 1}]"])
+def test_a_section_that_is_not_a_table_is_replaced_with_a_note(
+    monkeypatch, capsys, section, value
+):
+    # The saved name is then written back as it is.
+    monkeypatch.setattr(
+        "onoats.config.audio_devices.portaudio_available", lambda: False
+    )
+    path = _onoats_config.config_toml_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f'{section} = {value}\n[devices]\nmic = "Kept"\n')
+    assert init_mod.main(["--non-interactive", "--no-preflight"]) == 0
+    written = _load_toml(path)
+    assert isinstance(written.get(section, {}), dict)
+    assert written["devices"]["mic"] == "Kept"
+    out = capsys.readouterr().out
+    assert f"note: {section} in config.toml is not a [{section}] table" in out
+    assert "SECRET" not in out

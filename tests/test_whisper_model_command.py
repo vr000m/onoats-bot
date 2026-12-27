@@ -1006,17 +1006,22 @@ def test_a_dev_env_line_that_does_not_parse_adds_no_line(
 
 
 @pytest.mark.parametrize("action", ["status", "download"])
-def test_ctrl_c_while_the_settings_are_read_is_one_line(home, action):
+@pytest.mark.parametrize(
+    ("command_name", "prefix"), [("model", "onoats model"), ("diarizer", "diarizer")]
+)
+def test_ctrl_c_while_the_settings_are_read_is_one_line(
+    home, command_name, prefix, action
+):
     """A program that serves src/.env can keep the command waiting."""
     fifo = home / "dev.env"
     os.mkfifo(fifo)
     code = (
         "import sys; from pathlib import Path; import onoats.config\n"
         "onoats.config._DEV_ENV_PATH = Path(sys.argv[1])\n"
-        "from onoats import cli; sys.exit(cli.main(['model', sys.argv[2]]))"
+        "from onoats import cli; sys.exit(cli.main(sys.argv[2:]))"
     )
     command = subprocess.Popen(
-        [sys.executable, "-c", code, str(fifo), action],
+        [sys.executable, "-c", code, str(fifo), command_name, action],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -1031,6 +1036,8 @@ def test_ctrl_c_while_the_settings_are_read_is_one_line(home, action):
             except OSError:
                 time.sleep(0.02)
         assert writer is not None, "the command did not open src/.env"
+        # Between its open and its read Python only notes a signal, and then waits.
+        time.sleep(0.5)
         command.send_signal(signal.SIGINT)
         out, err = command.communicate(timeout=30)
     finally:
@@ -1040,7 +1047,7 @@ def test_ctrl_c_while_the_settings_are_read_is_one_line(home, action):
     assert (command.returncode, out, err) == (
         130,
         "",
-        f"onoats model: {action} stopped\n",
+        f"{prefix}: {action} stopped\n",
     )
 
 

@@ -8,6 +8,9 @@ cancelled or failed download reads as not cached, because the app writes
 from __future__ import annotations
 
 import json
+import os
+import select
+import signal
 import subprocess
 import sys
 
@@ -130,17 +133,37 @@ def test_a_download_that_leaves_the_model_partial_fails(monkeypatch, capsys):
     assert "not complete" in capsys.readouterr().err
 
 
-def test_a_cancelled_download_leaves_no_complete_file(monkeypatch):
-    """A KeyboardInterrupt (the app's Cancel) is not caught, and the cache stays a miss."""
+def test_a_cancelled_download_leaves_no_complete_file(monkeypatch, capsys):
+    """Ctrl+C is one line and exit 130, and the cache stays a miss."""
     _cache(monkeypatch, {})
 
     def interrupted(*a, **k):
         raise KeyboardInterrupt
 
     monkeypatch.setattr("huggingface_hub.snapshot_download", interrupted)
-    with pytest.raises(KeyboardInterrupt):
-        diarizer_cmd.main(["download"])
+    assert diarizer_cmd.main(["download"]) == 130
+    assert capsys.readouterr() == ("", "diarizer: download stopped\n")
     assert dm.weights_cached() is False
+
+
+@pytest.mark.parametrize("while_", ["the settings are read", "it works"])
+@pytest.mark.parametrize("action", [["status"], ["status", "--json"], ["download"]])
+def test_ctrl_c_at_any_time_is_one_line(monkeypatch, tmp_path, capsys, action, while_):
+    def interrupted(*_a):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("onoats.config._DEV_ENV_PATH", tmp_path / "none")
+    if while_ == "it works":
+        monkeypatch.setattr(dm, "weights_cached", interrupted)
+        monkeypatch.setattr(dm, "download", interrupted)
+    else:
+        monkeypatch.setattr("onoats.config.load_dev_env", interrupted)
+    try:
+        rc = cli.main(["diarizer", *action])
+    except KeyboardInterrupt:  # it would end pytest
+        pytest.fail("the interrupt got out of the command")
+    assert rc == 130
+    assert capsys.readouterr() == ("", f"diarizer: {action[0]} stopped\n")
 
 
 def test_the_download_hint_names_the_command_and_the_loader_uses_it(monkeypatch):
@@ -164,7 +187,8 @@ def test_an_unknown_action_is_a_usage_error_not_a_crash():
 
 def test_the_status_path_imports_no_mlx_pipecat_or_runtime():
     code = (
-        "import sys, onoats.cli;"
+        "import sys, onoats.cli, onoats.config;"
+        "onoats.config._DEV_ENV_PATH = '/nonexistent';"
         "from onoats import diarizer_cmd;"
         "diarizer_cmd.main(['status', '--json']);"
         "bad = [m for m in sys.modules if m.split('.')[0] in "
@@ -173,6 +197,81 @@ def test_the_status_path_imports_no_mlx_pipecat_or_runtime():
         "assert 'onoats.runtime' not in sys.modules"
     )
     result = subprocess.run(
-        [sys.executable, "-c", code], capture_output=True, text=True
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=60
     )
     assert result.returncode == 0, result.stderr
+
+
+# Like the real one, it fetches in a pool, whose threads Python waits for at its exit.
+_SLOW_DOWNLOAD = """
+import os, sys, time
+from concurrent.futures import ThreadPoolExecutor
+import huggingface_hub
+import onoats.config
+
+onoats.config._DEV_ENV_PATH = "/nonexistent"
+
+def fetch(_file):
+    os.write(1, b"fetching")
+    time.sleep(60)
+
+def snapshot_download(_repo_id):
+    with ThreadPoolExecutor() as pool:
+        list(pool.map(fetch, ["model.safetensors"]))
+
+huggingface_hub.snapshot_download = snapshot_download
+from onoats import cli
+sys.exit(cli.main(["diarizer", "download"]))
+"""
+
+
+def test_ctrl_c_ends_a_download_that_is_still_fetching(tmp_path):
+    command = subprocess.Popen(
+        [sys.executable, "-c", _SLOW_DOWNLOAD],
+        env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        assert select.select([command.stdout], [], [], 60)[0], "it did not start"
+        assert command.stdout.read(8) == b"fetching"
+        command.send_signal(signal.SIGINT)
+        out, err = command.communicate(timeout=20)
+    finally:
+        command.kill()
+        command.wait()
+    assert (command.returncode, out) == (130, b"")
+    assert err == b"diarizer: download stopped\n"
+
+
+@pytest.mark.parametrize("action", [["status"], ["status", "--json"], ["download"]])
+def test_a_checkouts_env_file_is_read_before_the_cache(
+    monkeypatch, tmp_path, capsys, action
+):
+    """It can name another cache, and the recorder reads it."""
+    env = tmp_path / ".env"
+    env.write_text("ONOATS_TEST_CACHE=/elsewhere\nnot a line\n")
+    monkeypatch.setattr("onoats.config._DEV_ENV_PATH", env)
+    monkeypatch.setenv("ONOATS_TEST_CACHE", "x")  # so that teardown removes it
+    monkeypatch.delenv("ONOATS_TEST_CACHE")
+    seen = []
+
+    def cached(*_a):
+        seen.append(os.environ.get("ONOATS_TEST_CACHE"))
+        return True
+
+    monkeypatch.setattr(dm, "weights_cached", cached)
+    monkeypatch.setattr(dm, "download", cached)
+    assert diarizer_cmd.main(action) == 0
+    assert set(seen) == {"/elsewhere"}
+    assert capsys.readouterr().err == ""
+
+
+def test_an_env_file_that_cannot_be_read_is_one_line(monkeypatch, tmp_path, capsys):
+    env = tmp_path / ".env"
+    env.write_bytes(b"HF_TOKEN=\xff\xfe")
+    monkeypatch.setattr("onoats.config._DEV_ENV_PATH", env)
+    assert diarizer_cmd.main(["status", "--json"]) == 1
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert err == "diarizer: src/.env cannot be read (UnicodeDecodeError)\n"

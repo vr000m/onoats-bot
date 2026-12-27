@@ -100,7 +100,7 @@ async def _check_against(monkeypatch, answer, check=None):
     ("answer", "says"),
     [
         (401, "rejected the API key"),
-        (403, "does not allow model 'nova-3"),
+        (403, "does not allow the model nova-3"),
         (400, "HTTP 400"),
     ],
 )
@@ -110,6 +110,30 @@ def test_a_permanent_deepgram_refusal_stops_the_start(monkeypatch, answer, says)
     assert KEY not in str(info.value)
     # A chained connection error would put the request, key included, in a traceback.
     assert info.value.__cause__ is None and info.value.__suppress_context__
+
+
+@pytest.mark.parametrize(
+    ("model", "phrase"),
+    [
+        ("nova-3-medical", "the model nova-3-medical"),
+        ("SECRET-model", "the model you configured"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("answer", "says"),
+    [
+        (403, "Deepgram does not allow {} with this API key. Check"),
+        (400, "Check {}, the language and the dictionary."),
+    ],
+)
+def test_a_refusal_names_only_a_published_model(
+    monkeypatch, answer, says, model, phrase
+):
+    monkeypatch.setenv("STT_MODEL", model)
+    with pytest.raises(runtime.SttStartCheckError) as info:
+        asyncio.run(_check_against(monkeypatch, answer))
+    assert says.format(phrase) in str(info.value)
+    assert "SECRET" not in str(info.value)
 
 
 @pytest.mark.parametrize("answer", [None, 402, 429, 503])
@@ -326,10 +350,12 @@ def test_a_key_pasted_as_the_whisper_model_is_never_shown(
     }[entry]
     assert run([]) == 1
     if fails != "packages":
-        assert "Downloading the Whisper model org/[REDACTED] before" in notes[0]
+        assert "Downloading the configured Whisper model before" in notes[0]
     held = status.status_path(data_dir).read_text()
     printed = capsys.readouterr()
-    assert "[REDACTED]" in held and "[REDACTED]" in printed.err
+    # The download's own texts leave the name out; the others only have it masked.
+    instead = "configured Whisper model" if fails == "download" else "[REDACTED]"
+    assert instead in held and instead in printed.err
     shown = [*notes, held, printed.out, printed.err, *warnings]
     assert not [text for text in shown if KEY in text]
 
@@ -474,10 +500,39 @@ def test_a_broken_whisper_package_stops_the_start(monkeypatch, needs_whisper):
     def broken(name, *args):
         raise OSError("dlopen failed")
 
+    monkeypatch.setattr(runtime, "load_hub", lambda: None)
     monkeypatch.setattr(runtime.importlib, "import_module", broken)
     monkeypatch.setattr(runtime.importlib.util, "find_spec", lambda name: object())
     with pytest.raises(runtime.SttStartCheckError, match="cannot be loaded .OSError"):
         asyncio.run(runtime.check_stt_at_start(_config("whisper")))
+
+
+def test_a_missing_huggingface_hub_gets_the_install_advice(monkeypatch, needs_whisper):
+    """No ``HF_`` setting is to blame for a package that is missing or broken."""
+    monkeypatch.setitem(sys.modules, "huggingface_hub", None)
+    monkeypatch.setattr(runtime.importlib.util, "find_spec", lambda name: object())
+    with pytest.raises(runtime.SttStartCheckError) as info:
+        asyncio.run(runtime.check_stt_at_start(_config("whisper")))
+    said = str(info.value)
+    assert "cannot be loaded (ModuleNotFoundError)" in said
+    assert "uv tool install" in said and "HF_" not in said
+
+
+def test_the_packages_are_not_imported_after_huggingface_hub_failed(
+    monkeypatch, needs_whisper
+):
+    """They would import it again, and it prints the setting when that fails."""
+
+    def fails():
+        raise runtime.HubUnavailableError(ValueError("SECRET"))
+
+    imported = []
+    monkeypatch.setattr(runtime, "load_hub", fails)
+    monkeypatch.setattr(runtime.importlib, "import_module", imported.append)
+    monkeypatch.setattr(runtime.importlib.util, "find_spec", lambda name: object())
+    said = runtime._whisper_packages_missing()
+    assert imported == []
+    assert "check the HF_ settings" in said and "SECRET" not in said
 
 
 # --- Whisper model download --------------------------------------------------
@@ -545,6 +600,12 @@ def test_a_failed_download_says_what_to_do_and_never_quotes_the_error(
     assert says in said and "SECRET" not in said
     failed = says in ("internet connection", "disk space", "ended unexpectedly")
     assert ("internet connection" in said) == failed
+
+
+@pytest.mark.parametrize("kind", ["InvalidURL", "OSError"])
+def test_a_failed_download_takes_the_phrase_for_the_model_as_it_is(monkeypatch, kind):
+    monkeypatch.setattr(whisper_download, "described", lambda _model: "model X")
+    assert " model X, " in whisper_download._download_failure("org/model", kind)
 
 
 def test_a_model_that_is_still_incomplete_after_the_download_is_refused(monkeypatch):
@@ -840,6 +901,8 @@ def test_a_model_is_here_only_with_all_the_files_it_needs(
         for name in have:
             (folder / name).write_text("")
         hub = types.ModuleType("huggingface_hub")
+        hub.hf_hub_download = hub.snapshot_download = None
+        hub.try_to_load_from_cache = None
         hub.try_to_load_from_cache = lambda repo, name, folder=folder: (
             str(folder / name) if (folder / name).exists() else None
         )
@@ -882,6 +945,8 @@ def test_a_cpu_model_without_a_tokenizer_needs_the_one_faster_whisper_takes(
     assert whisper_download.english_only(str(tmp_path)) == (not multilingual)
 
     hub = types.ModuleType("huggingface_hub")
+    hub.hf_hub_download = hub.snapshot_download = None
+    hub.try_to_load_from_cache = None
     hub.try_to_load_from_cache = lambda repo, name: (
         "/cache/tokenizer.json" if (repo, name) == (cached, "tokenizer.json") else None
     )
@@ -974,6 +1039,8 @@ def test_only_a_tokenizer_that_the_model_needs_is_downloaded(
     faster = types.ModuleType("faster_whisper")
     faster.download_model = download_model
     hub = types.ModuleType("huggingface_hub")
+    hub.hf_hub_download = hub.snapshot_download = None
+    hub.try_to_load_from_cache = None
     hub.try_to_load_from_cache = lambda repo, name: (
         str(path) if (path := cache / repo.replace("/", "--")).exists() else None
     )
@@ -1019,6 +1086,8 @@ def test_the_downloads_ask_for_what_they_are_given(monkeypatch):
     faster = types.ModuleType("faster_whisper")
     faster.download_model = lambda *args: asked.append(args)
     hub = types.ModuleType("huggingface_hub")
+    hub.hf_hub_download = hub.snapshot_download = None
+    hub.try_to_load_from_cache = None
     hub.hf_hub_download = lambda *args: asked.append(args)
     hub.snapshot_download = lambda *, repo_id: asked.append((repo_id,))
     monkeypatch.setitem(sys.modules, "faster_whisper", faster)
@@ -1295,3 +1364,190 @@ def test_a_late_load_does_not_overwrite_a_lines_outcome(
 @pytest.mark.parametrize("service", ["whisper", "websocket"])
 def test_the_panel_starts_at_starting(service):
     assert runtime._initial_stt_state(service) == "starting"
+
+
+@pytest.mark.parametrize("section", ["stt", "audio", "storage"])
+@pytest.mark.parametrize("source", ["socket", "portaudio"])
+@pytest.mark.parametrize("entry", ["bot", "supervisor", "dual", "single"])
+def test_a_section_that_is_not_a_table_refuses_the_start_in_one_line(
+    monkeypatch, tmp_path, capsys, entry, source, section
+):
+    """``bot`` with ``socket`` is how the app starts it, with its own data folder."""
+    from onoats import __main__ as single
+    from onoats import dual
+
+    data_dir = tmp_path / "data"
+    config = tmp_path / "config" / "onoats" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text(f'{section} = "SECRET"\n')
+    monkeypatch.setenv("ONOATS_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("AUDIO_SOURCE", source)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("ONOATS_CAPTURER_BIN", "/usr/bin/true")
+    monkeypatch.delenv("STT_SERVICE", raising=False)
+    monkeypatch.setattr("onoats.config.audio_devices.require_portaudio", lambda: None)
+    run = {
+        "bot": lambda rest: cli.main(["bot", *rest]),
+        "supervisor": cli._run_socket_supervisor,
+        "dual": dual.main,
+        "single": single.main,
+    }[entry]
+    assert run([]) == 1
+    err = capsys.readouterr().err
+    text = f"{section} in config.toml is not a [{section}] table"
+    assert text in err.splitlines()
+    assert "Traceback" not in err and "SECRET" not in err
+    record = status.read_status(data_dir)
+    assert not record.running and record.last_error == text
+
+
+@pytest.mark.parametrize(
+    ("section", "command"),
+    [
+        ("storage", "bot"),
+        ("storage", "bot-single"),
+        ("storage", "status"),
+        ("storage", "stop"),
+        ("audio", "bot"),
+        ("audio", "bot-single"),
+        ("speakers", "convert"),
+    ],
+)
+def test_a_section_that_is_not_a_table_is_never_a_traceback(
+    monkeypatch, tmp_path, capsys, command, section
+):
+    config = tmp_path / "onoats" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text(f'{section} = "SECRET"\n')
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.delenv("ONOATS_DATA_DIR", raising=False)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setattr("onoats.config.audio_devices.require_portaudio", lambda: None)
+    assert cli.main([command]) == 1
+    err = capsys.readouterr().err
+    assert f"{section} in config.toml is not a [{section}] table" in err
+    assert "Traceback" not in err and "SECRET" not in err
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["deepgram-key", "status"],
+        ["devices"],
+        ["diarizer", "status", "--json"],
+        ["init", "--non-interactive", "--no-preflight"],
+        ["model", "status", "--json"],
+    ],
+    ids=lambda argv: argv[0],
+)
+def test_a_broken_storage_section_stops_no_command_without_a_data_folder(
+    monkeypatch, tmp_path, capsys, argv
+):
+    from onoats.config.audio_devices import PortAudioMissingError
+    from onoats.stt import diarization_model
+
+    config = tmp_path / "onoats" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text('storage = "SECRET"\n')
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.delenv("ONOATS_DATA_DIR", raising=False)
+    monkeypatch.setattr("onoats.config._DEV_ENV_PATH", tmp_path / "none")
+    monkeypatch.setattr(diarization_model, "weights_cached", lambda: False)
+    monkeypatch.setattr(whisper_download, "model_folder", lambda *a, **k: None)
+    monkeypatch.setattr("onoats.stt.whisper_model.mlx_required", lambda: False)
+
+    def no_portaudio():
+        raise PortAudioMissingError("no PortAudio here")
+
+    # `devices` would list the devices of this machine; its own error is enough.
+    monkeypatch.setattr("onoats.config.audio_devices.require_portaudio", no_portaudio)
+    rc = cli.main(argv)
+    out, err = capsys.readouterr()
+    assert "storage in config.toml" not in err and "SECRET" not in out + err
+    if argv == ["devices"]:
+        assert (rc, err) == (1, "onoats devices: no PortAudio here\n")
+    else:
+        assert rc == 0 and out
+
+
+@pytest.mark.parametrize("entry", ["bot", "supervisor", "dual", "single", "convert"])
+def test_a_module_entrypoint_shows_a_broken_section_in_one_line(
+    monkeypatch, tmp_path, capsys, entry
+):
+    from onoats import __main__ as single
+    from onoats import convert, dual
+
+    section = "speakers" if entry == "convert" else "categories"
+    config = tmp_path / "onoats" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text(f'{section} = "SECRET"\n')
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("ONOATS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("AUDIO_SOURCE", "socket")
+    monkeypatch.delenv("ONOATS_CATEGORIES", raising=False)
+    run = {
+        "bot": lambda rest: cli.main(["bot", *rest]),
+        "supervisor": cli._run_socket_supervisor,
+        "dual": dual.main,
+        "single": single.main,
+        "convert": convert.main,
+    }[entry]
+    argv = ["--once"] if entry == "convert" else ["--category", "seminars"]
+    assert run(argv) == 1
+    err = capsys.readouterr().err
+    assert f"{section} in config.toml is not a [{section}] table" in err
+    assert "Traceback" not in err and "SECRET" not in err
+    # The app reads this tag, and then points at [categories].
+    assert ("ONOATS-ERROR invalid-category" in err) == (entry != "convert")
+
+
+@pytest.mark.parametrize(
+    ("service", "model", "shown"),
+    [
+        ("whisper", "", "default"),
+        ("whisper", "large-v3", "large-v3"),
+        ("whisper", "org/SECRET", "custom"),
+        ("whisper", "hf_SECRET", "custom"),
+        ("deepgram", "nova-3-medical", "nova-3-medical"),
+        ("deepgram", "SECRET", "custom"),
+    ],
+)
+def test_the_banner_shows_a_published_model_name_only(
+    monkeypatch, service, model, shown
+):
+    monkeypatch.delenv("STT_MODEL", raising=False)
+    monkeypatch.delenv("STT_SERVICE", raising=False)
+    config = _config(service, **{service: {"model": model}})
+    label = runtime.RecorderSessionConfig.capture(config).display_label
+    assert label == f"{service} / model={shown}"
+
+
+@pytest.mark.parametrize("stamped", [False, True])
+@pytest.mark.parametrize(
+    ("model", "shown"), [("nova-3-medical", "nova-3-medical"), ("SECRET", "custom")]
+)
+def test_the_log_names_a_published_deepgram_model_only(
+    monkeypatch, tmp_path, model, shown, stamped
+):
+    monkeypatch.delenv("STT_MODEL", raising=False)
+    monkeypatch.delenv("STT_SERVICE", raising=False)
+    monkeypatch.setenv("DEEPGRAM_API_KEY", KEY)
+    lines = []
+    sink = runtime.logger.add(lines.append, level="DEBUG", format="{message}")
+    try:
+        asyncio.run(
+            runtime._create_stt_service(
+                config=_config("deepgram", deepgram={"model": model}),
+                stamp_segment_samples=stamped,
+            )
+        )
+    finally:
+        runtime.logger.remove(sink)
+    assert [line for line in lines if f"STT: deepgram (model={shown}," in line]
+    assert not [line for line in lines if "SECRET" in line]
+
+
+@pytest.mark.parametrize("kind", ["OSError", "ValueError"])
+def test_a_failed_download_names_a_published_model_only(kind):
+    assert "SECRET" not in whisper_download._download_failure("org/SECRET", kind)
+    assert "large-v3" in whisper_download._download_failure("large-v3", kind)

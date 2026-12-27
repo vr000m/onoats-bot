@@ -79,8 +79,10 @@ from onoats.stt.deepgram_models import (
     DEEPGRAM_ANY_LANGUAGE,
     UnsupportedPipecatError,
     deepgram_model_languages,
+    is_published_deepgram_model,
     pipecat_connects_to_deepgram,
 )
+from onoats.stt.hf_hub import HubUnavailableError, failure_text, load_hub
 
 # termios/tty/fcntl are Unix-only — guard for Windows compatibility
 if sys.platform != "win32":
@@ -226,6 +228,9 @@ class RecorderSessionConfig:
         # follows logs settings and puts them in the status file.
         _keep_deepgram_key_out_of_logs(config)
         _keep_proxy_passwords_out_of_logs()
+        # The app passes its data folder in ONOATS_DATA_DIR, so nothing else at its
+        # Start reads [storage], and one that is no table would not be refused.
+        config.table("storage")
         # Backend-specific validation belongs to the selected backend.  A stale
         # or malformed websocket-only setting must not abort a whisper or
         # Deepgram session that will never consume it.
@@ -660,7 +665,18 @@ def _stt_banner_for_config(cfg: OnoatsConfig) -> str:
             _resolve_stt_ws_target(_ws_env(cfg), warn_on_cleartext=False)
         )
         return f"websocket (server={target}, model pinned by server)"
-    return f"{cfg.stt_service} / model={cfg.stt_model or 'default'}"
+    model = _shown_model(cfg.stt_model, "custom") if cfg.stt_model else "default"
+    return f"{cfg.stt_service} / model={model}"
+
+
+def _shown_model(name: str, otherwise: str) -> str:
+    """A model name for the log, the status file or an error: only a published one.
+
+    Any other can be a secret pasted into the wrong setting.
+    """
+    if is_published_deepgram_model(name):
+        return name
+    return whisper_model.published_or(name, otherwise)
 
 
 def stt_banner(config: OnoatsConfig | RecorderSessionConfig | None = None) -> str:
@@ -1646,6 +1662,7 @@ def _deepgram_settings(model: str, language: str | None, vocabulary: list[str]) 
     """
     settings: dict = {"model": model, "language": "en"}
     effective_model = model.lower()
+    shown = _shown_model(model, "with a custom name")
     listed = deepgram_model_languages(model)
 
     if language:
@@ -1658,14 +1675,14 @@ def _deepgram_settings(model: str, language: str | None, vocabulary: list[str]) 
             # Not the value: it can be a secret pasted into the wrong setting.
             logger.warning(
                 "STT: the configured language is not a language code that Deepgram "
-                f"lists for model {model!r}; using English. Set STT_LANGUAGE or "
+                f"lists for the model {shown}; using English. Set STT_LANGUAGE or "
                 "[stt].language to one it lists."
             )
     elif listed and "multi" in listed:
         settings["language"] = "multi"
     else:
         logger.warning(
-            f"STT: Deepgram model {model!r} cannot detect the language; using "
+            f"STT: the Deepgram model {shown} cannot detect the language; using "
             "English. Set [stt].language, or use a nova-3 model."
         )
 
@@ -2014,17 +2031,19 @@ async def check_stt_at_start(
         if status is None:
             return
         # Fixed text: the connection error can quote the request.
+        name = _shown_model(cfg.stt_model, "")
+        model = f"the model {name}" if name else "the model you configured"
         if status == 401:
             cause = "Deepgram rejected the API key. Check DEEPGRAM_API_KEY"
         elif status == 403:
             cause = (
-                f"Deepgram does not allow model {cfg.stt_model!r} with this API key. "
+                f"Deepgram does not allow {model} with this API key. "
                 "Check the model name and the key's access"
             )
         else:
             cause = (
-                f"Deepgram rejected the request (HTTP {status}). Check the model "
-                f"({cfg.stt_model!r}), the language and the dictionary"
+                f"Deepgram rejected the request (HTTP {status}). Check "
+                f"{model}, the language and the dictionary"
             )
         message = f"{cause}."
     elif cfg.stt_service == "whisper":
@@ -2061,13 +2080,23 @@ def _whisper_packages_missing() -> str | None:
         absent.append("mlx-whisper")
     kind = None
     try:
-        importlib.import_module("pipecat.services.whisper.stt")
-        if not _mlx_available():
-            # pipecat 1.3 imports it only to load the model, and then goes on
-            # without a model if it cannot.
-            importlib.import_module("faster_whisper")
-    except Exception as exc:  # a package that is there but broken, too
-        kind = type(exc).__name__
+        # First: these packages import it, and what it prints can hold a token.
+        load_hub()
+    except HubUnavailableError as exc:
+        # They are not imported after that: they would import it again, and it would
+        # print the token then.
+        if exc.by_setting and not absent:
+            return f"{exc}."
+        kind = exc.kind
+    else:
+        try:
+            importlib.import_module("pipecat.services.whisper.stt")
+            if not _mlx_available():
+                # pipecat 1.3 imports it only to load the model, and then goes on
+                # without a model if it cannot.
+                importlib.import_module("faster_whisper")
+        except Exception as exc:  # a package that is there but broken, too
+            kind = type(exc).__name__
     if kind is None:
         return None
     if not absent:
@@ -2090,7 +2119,7 @@ async def _whisper_model_missing(
 
     def _downloading() -> None:
         note = _mask_log_text(
-            f"Downloading the Whisper model {model} before recording starts. "
+            f"Downloading {whisper_model.described(model)} before recording starts. "
             "This happens once and can take several minutes"
         )
         logger.info(note)
@@ -2369,7 +2398,7 @@ async def _create_stt_service(
         api_key, dg_settings = _deepgram_options(cfg, language, vocabulary)
         bias = dg_settings.get("keyterm") or dg_settings.get("keywords") or []
         logger.info(
-            f"STT: deepgram (model={model_name}, "
+            f"STT: deepgram (model={_shown_model(model_name, 'custom')}, "
             f"language={dg_settings['language']}, "
             f"vocabulary_bias={len(bias)} term(s))"
         )
@@ -2490,7 +2519,10 @@ async def _create_stt_service(
                 on_connection_event=_on_whisper_event,
             )
         )
-    logger.info(f"STT: whisper-cpu (model={model}, language={language or 'auto'})")
+    logger.info(
+        f"STT: whisper-cpu (model={_shown_model(model, 'custom')}, "
+        f"language={language or 'auto'})"
+    )
 
     # device/compute_type are WhisperSTTService constructor kwargs, NOT
     # Settings fields — passing device into Settings raises TypeError.
@@ -2975,7 +3007,14 @@ async def _preflight_diarization(cfg) -> None:
             "diarization is enabled but the 'mlx_audio' package is not "
             f"installed. {install_advice('macos', 'diarization')}"
         )
-    if not _diarization_weights_cached(DIARIZATION_REPO_ID):
+    try:
+        cached = _diarization_weights_cached(DIARIZATION_REPO_ID)
+    except Exception as exc:  # its text can hold a token pasted into an HF_ setting
+        _fail(
+            "diarization is enabled but its model could not be looked for: "
+            f"{failure_text(exc)}."
+        )
+    if not cached:
         _fail(
             f"diarization is enabled but the model weights ({DIARIZATION_REPO_ID}) "
             f"are not downloaded; run: {_DIARIZATION_DOWNLOAD_HINT}"
