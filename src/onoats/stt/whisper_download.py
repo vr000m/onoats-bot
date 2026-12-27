@@ -314,13 +314,13 @@ def _download_failure(model: str, kind: str) -> str:
         )
     if kind in _BAD_ADDRESS:
         return (
-            f"T{described(model)[1:]} could not be downloaded, because the proxy "
-            "or Hugging Face address cannot be used. Check HTTPS_PROXY, "
-            "HTTP_PROXY, ALL_PROXY and HF_ENDPOINT."
+            f"Could not download {described(model)}, because the proxy or Hugging "
+            "Face address cannot be used. Check HTTPS_PROXY, HTTP_PROXY, ALL_PROXY "
+            "and HF_ENDPOINT."
         )
     return (
-        f"T{described(model)[1:]} is not complete on this computer and could not be "
-        f"downloaded ({kind}). Check the internet connection and the free disk space, "
+        f"This computer does not have all of {described(model)}, and the download "
+        f"failed ({kind}). Check the internet connection and the free disk space, "
         "and start again."
     )
 

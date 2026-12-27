@@ -8,6 +8,7 @@ of this computer.
 
 from __future__ import annotations
 
+import contextlib
 import http.server
 import json
 import os
@@ -15,10 +16,13 @@ import re
 import subprocess
 import sys
 import threading
+import types
 from importlib.util import find_spec
 from pathlib import Path
 
 import pytest
+
+from onoats.stt import hf_hub
 
 TOKEN = "hf_PLANTEDTOKEN"
 
@@ -210,6 +214,56 @@ def test_a_normal_run_still_prints_its_answer(tmp_path):
     )
     result = _run(tmp_path, ["diarizer", "download"], first=first)
     assert (result.returncode, result.stdout, result.stderr) == (0, "cached\n", "")
+
+
+@pytest.mark.parametrize("before", ["never", "imported", "failed"])
+@pytest.mark.parametrize("now", ["same", "another", "none", "absent"])
+def test_load_hub_holds_the_streams_back_only_while_it_imports(
+    monkeypatch, capsys, before, now
+):
+    """What the last call did x what is in ``sys.modules`` at this one."""
+
+    class Hub(types.ModuleType):
+        """Prints when a part of it is imported, as the real one does."""
+
+        def __getattr__(self, name):
+            if name.startswith("__"):
+                raise AttributeError(name)
+            print(TOKEN)
+            streams.append(sys.stdout)
+            return None
+
+    streams: list[object] = []
+    monkeypatch.setattr(hf_hub, "_loaded", None)
+    first = Hub("huggingface_hub")
+    if before != "never":
+        in_place = first if before == "imported" else None
+        monkeypatch.setitem(sys.modules, "huggingface_hub", in_place)
+        with contextlib.suppress(hf_hub.HubUnavailableError):
+            hf_hub.load_hub()
+    if now == "absent":
+        monkeypatch.delitem(sys.modules, "huggingface_hub", raising=False)
+        monkeypatch.setattr(sys, "meta_path", [])  # so that it is not found either
+    else:
+        entry = {"same": first, "another": Hub("huggingface_hub"), "none": None}[now]
+        monkeypatch.setitem(sys.modules, "huggingface_hub", entry)
+    streams.clear()
+    swaps = []
+    held_back = hf_hub._held_back
+    monkeypatch.setattr(hf_hub, "_held_back", lambda: swaps.append(1) or held_back())
+
+    outcome = (
+        pytest.raises(hf_hub.HubUnavailableError)
+        if now in ("none", "absent")
+        else contextlib.nullcontext()
+    )
+    with outcome:
+        hf_hub.load_hub()
+    skipped = (before, now) == ("imported", "same")
+    assert bool(swaps) is not skipped
+    assert bool(streams) is (now in ("same", "another") and not skipped)
+    assert sys.stdout not in streams
+    assert capsys.readouterr() == ("", "")
 
 
 # Each check that a Start makes, in an order in which nothing imported the library yet.

@@ -112,6 +112,30 @@ def test_a_permanent_deepgram_refusal_stops_the_start(monkeypatch, answer, says)
     assert info.value.__cause__ is None and info.value.__suppress_context__
 
 
+@pytest.mark.parametrize(
+    ("model", "phrase"),
+    [
+        ("nova-3-medical", "the model nova-3-medical"),
+        ("SECRET-model", "the model you configured"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("answer", "says"),
+    [
+        (403, "Deepgram does not allow {} with this API key. Check"),
+        (400, "Check {}, the language and the dictionary."),
+    ],
+)
+def test_a_refusal_names_only_a_published_model(
+    monkeypatch, answer, says, model, phrase
+):
+    monkeypatch.setenv("STT_MODEL", model)
+    with pytest.raises(runtime.SttStartCheckError) as info:
+        asyncio.run(_check_against(monkeypatch, answer))
+    assert says.format(phrase) in str(info.value)
+    assert "SECRET" not in str(info.value)
+
+
 @pytest.mark.parametrize("answer", [None, 402, 429, 503])
 def test_deepgram_trouble_that_can_pass_does_not_stop_the_start(monkeypatch, answer):
     assert asyncio.run(_check_against(monkeypatch, answer))
@@ -576,6 +600,12 @@ def test_a_failed_download_says_what_to_do_and_never_quotes_the_error(
     assert says in said and "SECRET" not in said
     failed = says in ("internet connection", "disk space", "ended unexpectedly")
     assert ("internet connection" in said) == failed
+
+
+@pytest.mark.parametrize("kind", ["InvalidURL", "OSError"])
+def test_a_failed_download_takes_the_phrase_for_the_model_as_it_is(monkeypatch, kind):
+    monkeypatch.setattr(whisper_download, "described", lambda _model: "model X")
+    assert " model X, " in whisper_download._download_failure("org/model", kind)
 
 
 def test_a_model_that_is_still_incomplete_after_the_download_is_refused(monkeypatch):

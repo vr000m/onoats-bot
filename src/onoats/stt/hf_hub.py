@@ -14,9 +14,15 @@ from __future__ import annotations
 
 import contextlib
 import io
+import sys
 from collections.abc import Iterator
+from types import ModuleType
 
 from onoats._redact import one_line_error
+
+
+# The module that load_hub() imported, not a flag: another one can take its place.
+_loaded: ModuleType | None = None
 
 
 class HubUnavailableError(RuntimeError):
@@ -48,10 +54,14 @@ def load_hub() -> None:
     """Import huggingface_hub with stdout and stderr held back.
 
     The library's log handler keeps the stderr that it finds then, so what it logs later
-    is not shown either.
+    is not shown either. Once it is imported, a call leaves the streams alone: they
+    belong to the whole process, and another thread can be printing.
 
     Raises :class:`HubUnavailableError`.
     """
+    global _loaded
+    if _loaded is not None and sys.modules.get("huggingface_hub") is _loaded:
+        return
     with _held_back():
         try:
             # By name: the package itself imports these parts only when asked.
@@ -62,6 +72,7 @@ def load_hub() -> None:
             )
         except Exception as exc:
             raise HubUnavailableError(exc) from None
+    _loaded = sys.modules.get("huggingface_hub")
 
 
 @contextlib.contextmanager

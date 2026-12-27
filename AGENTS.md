@@ -141,12 +141,16 @@ A section that is not a table (`stt = "deepgram"`) refuses the Start and every c
 that reads it, in one line: read `[stt]`, `[audio]`, `[storage]`, `[speakers]` and
 `[categories]` through `OnoatsConfig.table()`, never through `raw.get`, because the
 defaults would record with another service, source or folder. `[devices]` and `[tuning]`
-read as unset instead. `onoats init` replaces such a section, with a note. For `[stt]`,
-`[audio]` and `[storage]` the refusal comes from `RecorderSessionConfig.capture`, with the
+read as unset instead. `config.TABLE_SECTIONS` is the one list of the five; `table()`
+raises `KeyError` for any other name. `onoats init` replaces such a section, with a note.
+For `[stt]` and `[audio]` the refusal comes from `RecorderSessionConfig.capture`, with the
 lock held, so the status file has the reason: `cli._cmd_bot` leaves a broken `[audio]` to
-it, and it reads `[storage]` because the app passes its folder in `ONOATS_DATA_DIR`. A
-broken `[categories]` with `--category` prints the invalid-category tag, which the app
-reads.
+it. For `[storage]` that is so only when the caller passes the folder in
+`ONOATS_DATA_DIR`, as the app does. Without it `cli.main` refuses first and writes no
+record, because the broken setting is the one that names the folder. The commands in
+`cli._NO_DATA_DIR_COMMANDS` use no data folder, so a broken `[storage]` does not stop
+them. A broken `[categories]` with `--category` prints the invalid-category tag, which
+the app reads.
 Neither imports pipecat, `onoats.runtime`, `mlx` or `mlx_whisper` (MLX is
 detected with `find_spec`). On Apple Silicon without `mlx_whisper` both exit 1 with one
 line and touch no model, because the recorder refuses that Start
@@ -1962,3 +1966,5 @@ should NOT re-flag go here, one per line:
 - **[Documentation] analysis-error**: "PyAudio has no prebuilt wheel for macOS or Linux" (`docs/installation.md`, the PortAudio decision record) is right: for 0.2.14, the locked version, PyPI lists Windows wheels and a source archive only. (2026-12-26)
 - **[Logic] won't-fix**: `onoats model status --json` exits 1 with one line and no JSON when mlx-whisper is missing on Apple Silicon. The plan fixes the four keys, and the app reads output it cannot parse as unknown. (2026-12-26)
 - **[Logic] won't-fix**: `onoats model` exits 1 on a `config.toml` it cannot read, although the recorder warns and uses the defaults. With a broken file it cannot know the chosen model, and would report or download the wrong one. (2026-12-26)
+- **[Logic] won't-fix**: a `[storage]` that is not a table leaves no Start failure record when `ONOATS_DATA_DIR` is not set (a Start from a terminal). The broken setting is the one that names the folder, so there is no folder to write the record to. The terminal shows the reason, and the app always passes the folder. (2026-12-26)
+- **[Logic] won't-fix**: the refusal of a section that is not a table is printed with a blank line before and after it. Every other Start refusal has the same shape. (2026-12-26)

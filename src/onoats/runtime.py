@@ -2031,17 +2031,18 @@ async def check_stt_at_start(
         if status is None:
             return
         # Fixed text: the connection error can quote the request.
-        model = _shown_model(cfg.stt_model, "with the configured name")
+        name = _shown_model(cfg.stt_model, "")
+        model = f"the model {name}" if name else "the model you configured"
         if status == 401:
             cause = "Deepgram rejected the API key. Check DEEPGRAM_API_KEY"
         elif status == 403:
             cause = (
-                f"Deepgram does not allow the model {model} with this API key. "
+                f"Deepgram does not allow {model} with this API key. "
                 "Check the model name and the key's access"
             )
         else:
             cause = (
-                f"Deepgram rejected the request (HTTP {status}). Check the model "
+                f"Deepgram rejected the request (HTTP {status}). Check "
                 f"{model}, the language and the dictionary"
             )
         message = f"{cause}."
