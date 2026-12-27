@@ -46,6 +46,7 @@ from onoats._install_advice import install_advice
 from onoats.config import (
     ConfigError,
     ConfigTableError,
+    KNOWN_STT_SERVICES,
     OnoatsConfig,
     _DEFAULTS,
     _read_secrets,
@@ -60,6 +61,7 @@ from onoats.config import (
     parse_idle_remint_sec,
     parse_other_speaker_sec,
     secrets_env_path,
+    shown_stt_service,
 )
 
 # --- STT backend identifiers written into config.toml [stt].service ---------
@@ -993,8 +995,12 @@ def main(argv: list[str] | None = None) -> int:
                 stt[runs] = {"model": args.stt_model}
             else:
                 print(
-                    f"  note: ignoring --stt-model: the {runs} server picks "
-                    "its own model."
+                    "  note: ignoring --stt-model: "
+                    + (
+                        f"the {runs} server picks its own model."
+                        if runs in KNOWN_STT_SERVICES
+                        else "the configured STT service is unknown."
+                    )
                 )
         ws_socket = args.ws_socket or existing_stt.get("ws_socket")
         if ws_socket:
@@ -1219,7 +1225,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"\nWrote {config_path}")
     print(f"Wrote {secrets_path} (0600)")
     print(f"Dictionary: {dict_path}")
-    print(f"STT backend: {stt.get('service')}")
+    print(f"STT backend: {shown_stt_service(stt.get('service'))}")
     print(f"Categories: {', '.join(categories)}")
     print(f"Speakers: me={me!r} them={them!r}")
     if data_dir:

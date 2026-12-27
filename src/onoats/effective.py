@@ -430,7 +430,7 @@ def resolve_effective(
         service = Resolved(_config._DEFAULTS["stt"]["service"], "default")
         try:
             service = Resolved(
-                cfg.stt_service,
+                _config.shown_stt_service(cfg.stt_service),
                 _cfg_source(
                     "STT_SERVICE",
                     # ``or None`` mirrors the ``or _DEFAULTS`` in
@@ -442,6 +442,7 @@ def resolve_effective(
                     "service",
                 ),
             )
+            _config.require_known_stt_service(cfg.stt_service)
         except Exception as exc:
             note("stt.service", exc)
 

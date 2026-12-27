@@ -284,6 +284,26 @@ def test_preflight_probes_the_configured_ws_host_and_port(monkeypatch):
     assert seen["target"] == "127.0.0.1:9865"
 
 
+@pytest.mark.parametrize("where", ["env", "file"])
+def test_init_does_not_show_an_unknown_service(monkeypatch, capsys, where):
+    """It can be a pasted key. The file keeps what it has."""
+    from onoats.config import config_toml_path
+
+    path = config_toml_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    file = "hf_planted" if where == "file" else "whisper"
+    path.write_text(f'[stt]\nservice = "{file}"\n')
+    if where == "env":
+        monkeypatch.setenv("STT_SERVICE", "hf_planted")
+    argv = ["--non-interactive", "--no-preflight", "--stt-model", "m"]
+    assert init_mod.main(argv) == 0
+    out, err = capsys.readouterr()
+    assert "ignoring --stt-model: the configured STT service is unknown." in out
+    assert f"STT backend: {'unknown' if where == 'file' else 'whisper'}\n" in out
+    assert "planted" not in out + err
+    assert _load_toml(path)["stt"]["service"] == file
+
+
 def test_preflight_reports_a_port_that_is_no_number_without_it(monkeypatch, capsys):
     """It does not abort `onoats init`. The value can be a pasted key."""
     import onoats.init as init_mod

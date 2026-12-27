@@ -382,6 +382,11 @@ def require_known_stt_service(value: str) -> None:
     require_known("STT_SERVICE or [stt].service", value, KNOWN_STT_SERVICES)
 
 
+def shown_stt_service(value: str) -> str:
+    """The service as it may be shown: a name that is not known can be a pasted key."""
+    return value if value in KNOWN_STT_SERVICES else "unknown"
+
+
 def require_known_audio_source(value: str) -> None:
     require_known("AUDIO_SOURCE or [audio].source", value, KNOWN_AUDIO_SOURCES)
 

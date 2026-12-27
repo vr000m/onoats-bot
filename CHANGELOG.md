@@ -121,6 +121,7 @@ Annotated tags exist from `v0.9.0` forward.
   - An unknown `STT_SERVICE` or `AUDIO_SOURCE` refuses the Start with one line that lists the valid values and never repeats what was typed. It is checked before anything is downloaded and before the native capturer starts; an unknown audio source used to be refused only after the Whisper model was there.
   - A setting that is ignored because it is not valid (the heartbeat, the shutdown timeouts, the speaker label settings, `launchd_label`) is named in the warning without its value.
   - An `STT_WS_PORT` or `[stt].ws_port` that is not a number refuses the Start with one line, and so does such an `INPUT_DEVICE` with `onoats bot-single`. Both were a Python traceback that quoted the value. `onoats init` reports such a port and goes on. A `LOG_LEVEL` that `onoats bot-single` does not know gives a warning and INFO.
+  - `onoats status --json` reports a service it does not know as `unknown`, with the valid names in `errors`, and `onoats init` prints `unknown` too. Both used to repeat what was typed.
 - **`onoats diarizer` stops cleanly with Ctrl+C and reads a checkout's `src/.env`.** Ctrl+C gives one line and exit 130, as `onoats model` does, also while the settings are read.
 
 ## [1.8.0] - 2026-12-17

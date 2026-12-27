@@ -104,7 +104,9 @@ status file's `STATUS_SCHEMA_VERSION` (`src/onoats/status.py`) and starts at `1`
   `--app-view`.
 - **`stt.service.value` is always present and never `null`.** If config cannot be
   loaded it is the built-in default (`whisper`, source `default`) and the failure is
-  listed in `errors`. It is never derived from or affected by `stt.endpoint`: an
+  listed in `errors`. A service that onoats does not know is `unknown`, never the text
+  that was typed, because a key can be pasted there; `source` still says where it came
+  from, and `errors` lists `stt.service` with the valid names. It is never derived from or affected by `stt.endpoint`: an
   unresolved endpoint, or its reason text, never removes or changes it.
 - **`stt.endpoint`** has one fixed key set (`kind`, `path`, `host`, `port`,
   `display_uri`, `source`, `reason`). `kind` is `uds`, `tcp`, `uri` or `unresolved`;
@@ -214,7 +216,7 @@ informative; `path` is an absolute string, `timestamp` is `{iso, epoch}`.
 | `category_set.source` | string | |
 | `stt` | object | |
 | `stt.service` | object | |
-| `stt.service.value` | string | never null |
+| `stt.service.value` | string | never null; `unknown` for a service onoats does not know |
 | `stt.service.source` | string | |
 | `stt.endpoint` | object | fixed key set |
 | `stt.endpoint.kind` | uds\|tcp\|uri\|unresolved | |
@@ -290,7 +292,7 @@ unknown value as a generic error. `errors[*].reason` is free text.
 | `data_root.cli` | the CLI data-root rule failed, or (under `--app-view`) a caller config error decided `data_root.cli` |
 | `config` | the config file is missing, unreadable or invalid |
 | `config_path` | the config path could not be resolved |
-| `stt.service` | the STT service setting could not be read |
+| `stt.service` | the STT service setting could not be read, or names no service onoats knows |
 | `stt.ws_socket` | `STT_WS_SOCKET` / `[stt].ws_socket` could not be read |
 | `stt.ws_host` | `STT_WS_HOST` / `[stt].ws_host` could not be read |
 | `stt.ws_port` | `STT_WS_PORT` / `[stt].ws_port` could not be read |
