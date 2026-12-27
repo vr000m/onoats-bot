@@ -104,8 +104,9 @@ def validate_launchd_label(value: str | None) -> str | None:
         return None
     if _LAUNCHD_LABEL_RE.fullmatch(value):
         return value
+    # Never the value, here and in every warning below: a secret can be pasted there.
     logger.warning(
-        f"STT: ignoring malformed launchd label {value!r} — expected "
+        "STT: ignoring malformed STT_LAUNCHD_LABEL or [stt].launchd_label — expected "
         "[A-Za-z0-9][A-Za-z0-9._-]{0,127}; self-healing kickstart disabled"
     )
     return None
@@ -353,7 +354,7 @@ def _diarization_sec(
     if text not in _warned_diarization_values:
         _warned_diarization_values.add(text)
         logger.warning(
-            f"STT: ignoring invalid {key} {val!r}{origin} "
+            f"STT: ignoring invalid {key}{origin} "
             "(expected a positive number of seconds); using the default"
         )
     return None
@@ -609,7 +610,7 @@ class OnoatsConfig:
             # value the user never intended as a label. Env vars are always
             # strings already, so this branch only fires for config.toml.
             logger.warning(
-                f"STT: ignoring non-string [stt].launchd_label {val!r} "
+                "STT: ignoring non-string [stt].launchd_label "
                 "(expected a TOML string); self-healing kickstart disabled"
             )
             val = None
@@ -642,7 +643,7 @@ class OnoatsConfig:
         if text not in _warned_diarization_values:
             _warned_diarization_values.add(text)
             logger.warning(
-                f"STT: ignoring unrecognised diarization value {val!r} "
+                "STT: ignoring unrecognised diarization value "
                 "(expected true/false); diarization disabled"
             )
         return False

@@ -284,6 +284,19 @@ def test_preflight_probes_the_configured_ws_host_and_port(monkeypatch):
     assert seen["target"] == "127.0.0.1:9865"
 
 
+def test_preflight_reports_a_port_that_is_no_number_without_it(monkeypatch, capsys):
+    """It does not abort `onoats init`. The value can be a pasted key."""
+    import onoats.init as init_mod
+
+    for var in ("STT_WS_URI", "STT_WS_SOCKET", "STT_WS_HOST"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("STT_WS_PORT", "hf_SECRET")
+    init_mod._run_preflight({"service": "websocket"}, {})
+    out, err = capsys.readouterr()
+    assert "STT_WS_PORT or [stt].ws_port must be a number" in err
+    assert "SECRET" not in out + err
+
+
 def test_rerun_preserves_a_quoted_launch_at_login_value(_isolate_env, monkeypatch):
     """Round-3 finding 7 (superseded by the deep-review verbatim-preservation
     fix): a `launch_at_login = "false"` (a spelling `ConfigStore.readValue`

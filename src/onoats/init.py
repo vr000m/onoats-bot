@@ -44,6 +44,7 @@ from pathlib import Path
 
 from onoats._install_advice import install_advice
 from onoats.config import (
+    ConfigError,
     ConfigTableError,
     OnoatsConfig,
     _DEFAULTS,
@@ -276,7 +277,11 @@ def _run_preflight(stt: dict, secrets: dict) -> None:
     if stt.get("ws_host") and stt.get("ws_port"):
         env["STT_WS_HOST"] = stt["ws_host"]
         env["STT_WS_PORT"] = str(stt["ws_port"])
-    kwargs = _resolve_stt_ws_target(env)
+    try:
+        kwargs = _resolve_stt_ws_target(env)
+    except ConfigError as exc:
+        print(f"  preflight: FAILED — {exc}", file=sys.stderr)
+        return
     target = _display_target(kwargs)
     print(f"  preflight: probing stt_server at {target} …")
     try:

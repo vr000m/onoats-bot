@@ -50,7 +50,11 @@ load_dev_env()
 # ---------------------------------------------------------------------------
 
 logger.remove()
-logger.add(sys.stderr, level=os.getenv("LOG_LEVEL", "INFO"))
+try:
+    logger.add(sys.stderr, level=os.getenv("LOG_LEVEL", "INFO"))
+except ValueError:  # its text quotes the value, which can be a pasted key
+    logger.add(sys.stderr, level="INFO")
+    logger.warning("LOG_LEVEL is not a log level; using INFO")
 
 # ---------------------------------------------------------------------------
 # Runtime helpers live in onoats/runtime.py so dual.py does not have to reach
@@ -89,8 +93,17 @@ from onoats.runtime import (  # noqa: E402
     wait_or_force,
 )
 
-_input_dev_env = os.getenv("INPUT_DEVICE", "").strip()
-INPUT_DEVICE: int | None = int(_input_dev_env) if _input_dev_env else None
+
+def _input_device() -> int | None:
+    """The device index in ``INPUT_DEVICE``, if it is set."""
+    value = os.getenv("INPUT_DEVICE", "").strip()
+    try:
+        return int(value) if value else None
+    except ValueError:
+        # The error quotes the value, which can be a pasted key.
+        raise ConfigError(
+            "INPUT_DEVICE must be a device index from `onoats devices`"
+        ) from None
 
 
 # ---------------------------------------------------------------------------
@@ -156,8 +169,9 @@ async def run_onoats(
 
     async def start(start_record) -> int:
         session_config = RecorderSessionConfig.capture(_load_config())
-        # Before the STT check, which can download a model: a bare install that
-        # cannot capture must be refused first.
+        # Before the STT check, which can download a model: what cannot capture
+        # must be refused first.
+        _input_device()
         require_portaudio()
         # Single-input mode has no "them" arm, so the diarization flag cannot do
         # anything here. A warning, not a fail-loud: nothing capture-side is
@@ -218,7 +232,7 @@ async def _record_single(
     # In a thread: it asks for a device on a terminal, and waits for macOS, and a
     # stop must not have to wait for either.
     input_dev = await run_in_own_thread(
-        select_input_device, input_device_env=INPUT_DEVICE, source="from env"
+        select_input_device, input_device_env=_input_device(), source="from env"
     )
 
     # ----------------------------------------------------------------

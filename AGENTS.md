@@ -165,7 +165,11 @@ source and always records with PortAudio). Both come before the STT check, which
 download, and before the capturer. They raise `ConfigError`, the base of
 `ConfigTableError`: its text never holds the value, which can be a pasted key, so the
 entrypoints print it and the status file stores it. The status file's `audio_source` is
-empty for an unknown source.
+empty for an unknown source. A warning in `config` or `runtime` that a setting is
+ignored names the setting and never shows text typed there; `audio_devices` still shows
+a device name it cannot find. `int()` quotes what it was given, so a port
+(`runtime._resolve_stt_ws_target`) or `INPUT_DEVICE` that is no number is a
+`ConfigError` too.
 Neither imports pipecat, `onoats.runtime`, `mlx` or `mlx_whisper` (MLX is
 detected with `find_spec`). On Apple Silicon without `mlx_whisper` both exit 1 with one
 line and touch no model, because the recorder refuses that Start

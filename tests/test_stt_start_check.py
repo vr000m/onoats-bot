@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
 import sys
 import time
 import types
@@ -1475,6 +1476,147 @@ def test_an_unknown_service_or_source_refuses_the_start_without_its_value(
     # The service is checked first, when the source is not read yet.
     known = "socket" if (entry, source) == ("bot", "socket") else "portaudio"
     assert record.audio_source == ("" if text == _SOURCES else known)
+
+
+_IGNORED = [
+    ("ONOATS_AUDIO_HEARTBEAT_SEC", "tuning", "audio_heartbeat_sec"),
+    ("ONOATS_DIARIZATION", "stt", "diarization"),
+    ("ONOATS_DIARIZATION_IDLE_REMINT_SEC", "stt", "diarization_idle_remint_sec"),
+    ("ONOATS_DIARIZATION_OTHER_SPEAKER_SEC", "stt", "diarization_other_speaker_sec"),
+    ("STT_LAUNCHD_LABEL", "stt", "launchd_label"),
+]
+
+
+@pytest.mark.parametrize(
+    ("env", "table", "key", "value", "where"),
+    # With "!" it is no launchd label either.
+    [
+        (*setting, "hf_SECRET!", where)
+        for setting in _IGNORED
+        for where in ("env", "file")
+    ]
+    # Only the file can hold another type.
+    + [("STT_LAUNCHD_LABEL", "stt", "launchd_label", ["hf_SECRET"], "file")],
+)
+def test_an_ignored_setting_is_logged_without_its_value(
+    monkeypatch, env, table, key, value, where
+):
+    """The Start goes on with the default. The value can be a pasted key."""
+    from loguru import logger
+
+    import onoats.config as config_module
+
+    monkeypatch.setattr(config_module, "_warned_diarization_values", set())
+    raw = {}
+    monkeypatch.delenv(env, raising=False)
+    if where == "file":
+        raw = {table: {key: value}}
+    else:
+        monkeypatch.setenv(env, value)
+    logged = []
+    sink = logger.add(logged.append, level="TRACE")
+    try:
+        runtime.RecorderSessionConfig.capture(OnoatsConfig(raw=raw))
+    finally:
+        logger.remove(sink)
+    shown = "".join(logged)
+    assert "WARNING" in shown
+    assert key in shown or env in shown
+    assert "secret" not in shown.lower()
+
+
+_PORT = "STT_WS_PORT or [stt].ws_port must be a number"
+_INDEX = "INPUT_DEVICE must be a device index from `onoats devices`"
+
+
+@pytest.mark.parametrize(
+    ("entry", "source", "env", "stt", "text"),
+    [
+        (entry, source, env, stt, _PORT)
+        for entry, source in (
+            ("bot", "portaudio"),
+            ("bot", "socket"),
+            ("bot-single", "portaudio"),
+        )
+        for env, stt in (
+            ({"STT_WS_PORT": "hf_SECRET"}, {}),
+            ({}, {"ws_port": '"hf_SECRET"'}),
+            ({}, {"ws_port": '["hf_SECRET"]'}),
+        )
+    ]
+    + [("bot-single", "portaudio", {"INPUT_DEVICE": "hf_SECRET"}, {}, _INDEX)],
+)
+def test_a_number_that_is_not_one_refuses_the_start_without_its_value(
+    monkeypatch, tmp_path, capsys, entry, source, env, stt, text
+):
+    from loguru import logger
+
+    from onoats import __main__ as single
+    from onoats import dual
+
+    async def too_late(*_args, **_kwargs):
+        pytest.fail("the Start went on")
+
+    data_dir = tmp_path / "data"
+    config = tmp_path / "config" / "onoats" / "config.toml"
+    config.parent.mkdir(parents=True)
+    keys = {"service": '"websocket"', "ws_host": '"127.0.0.1"', **stt}
+    config.write_text("[stt]\n" + "".join(f"{k} = {v}\n" for k, v in keys.items()))
+    monkeypatch.setenv("ONOATS_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("ONOATS_CAPTURER_BIN", "/usr/bin/true")
+    monkeypatch.setenv("AUDIO_SOURCE", source)
+    for name in ("STT_SERVICE", "STT_WS_URI", "STT_WS_SOCKET", "STT_WS_HOST"):
+        monkeypatch.delenv(name, raising=False)
+    for name in ("STT_WS_PORT", "INPUT_DEVICE"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr("onoats.config.audio_devices.require_portaudio", lambda: None)
+    monkeypatch.setattr(runtime, "check_stt_at_start", too_late)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", too_late)
+    monkeypatch.setattr(dual, "_record_dual", too_late)
+    monkeypatch.setattr(single, "_record_single", too_late)
+    logged = []
+    sink = logger.add(logged.append, level="TRACE")
+    try:
+        assert cli.main([entry]) == 1
+    finally:
+        logger.remove(sink)
+    out, err = capsys.readouterr()
+    assert text in err.splitlines()
+    written = (data_dir / ".active" / status.STATUS_FILENAME).read_text()
+    shown = out + err + "".join(logged) + written
+    assert "SECRET" not in shown and "Traceback" not in shown
+    assert status.read_status(data_dir).last_error == text
+
+
+def test_an_unknown_log_level_is_reported_without_its_value(tmp_path):
+    """It is read when the module is imported, so in a process of its own."""
+    done = subprocess.run(
+        [sys.executable, "-c", "import onoats.__main__"],
+        env={**os.environ, "LOG_LEVEL": "hf_SECRET", "HOME": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert done.returncode == 0, done.stderr
+    assert "LOG_LEVEL is not a log level; using INFO" in done.stderr
+    assert "SECRET" not in done.stdout + done.stderr
+
+
+def test_an_ignored_timeout_is_logged_without_its_value(monkeypatch):
+    from loguru import logger
+
+    monkeypatch.setenv("SHUTDOWN_DRAIN_TIMEOUT_SEC", "hf_SECRET")
+    logged = []
+    sink = logger.add(logged.append, level="TRACE")
+    try:
+        assert runtime._env_float("SHUTDOWN_DRAIN_TIMEOUT_SEC", 8.0) == 8.0
+    finally:
+        logger.remove(sink)
+    shown = "".join(logged)
+    assert "SHUTDOWN_DRAIN_TIMEOUT_SEC" in shown and "SECRET" not in shown
 
 
 @pytest.mark.parametrize(
