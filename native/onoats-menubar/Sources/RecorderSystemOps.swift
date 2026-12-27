@@ -161,6 +161,10 @@ protocol SystemOps: AnyObject {
     func processIsAlive(_ pid: Int32) -> Bool
     func commandLine(_ pid: Int32) -> CommandLineProbe
     func runtimeStatus(appVersion: String, service: String) -> RuntimeStatus
+    /// One short check of the CLI (`CommandLineChecks`), its standard output alone.
+    func runCheck(
+        _ arguments: [String], timeout: TimeInterval, through commands: () -> SttCommands,
+        completion: @escaping SttCommands.Completion)
     /// Every read is bounded and no-follow; there is deliberately no unbounded
     /// read requirement, so a conformer cannot silently regress to one.
     func readData(at url: URL, maxBytes: Int) -> Data?
@@ -309,6 +313,13 @@ private final class NativePollHandle: PollHandle {
 
 @MainActor
 final class NativeSystemOps: SystemOps {
+    func runCheck(
+        _ arguments: [String], timeout: TimeInterval, through commands: () -> SttCommands,
+        completion: @escaping SttCommands.Completion
+    ) {
+        commands().run(arguments, output: .separate, timeout: timeout, completion: completion)
+    }
+
     func spawn(
         _ request: ProcessRequest,
         onExit: @escaping @MainActor (ProcessHandle) -> Void

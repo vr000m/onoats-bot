@@ -61,6 +61,12 @@ enum RuntimeVersion {
         }
     }
 
+    /// Both must be valid versions.
+    static func isAtLeast(_ minimum: String, _ text: String) -> Bool {
+        guard isValid(minimum), isValid(text) else { return false }
+        return text.compare(minimum, options: .numeric) != .orderedAscending
+    }
+
     /// The version in the output of `onoats --version`: one line, `onoats X.Y.Z`, and
     /// nothing else. A cut-off output is refused.
     static func parse(_ result: SessionResult) -> String? {

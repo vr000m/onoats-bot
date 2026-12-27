@@ -29,6 +29,7 @@ struct SettingsPanelView: View {
         .onAppear {
             focus = .back
             model.refreshAudioDevices()
+            model.recheckCommandLine()
             launch.refreshLoginItem()
         }
         .background {
@@ -91,6 +92,10 @@ struct SettingsPanelView: View {
 
             GroupBox("Speech to text") {
                 SttChoicesView(choices: model.sttChoices, cliAvailable: model.cliAvailable)
+                if model.checks.modelApplies {
+                    Divider()
+                    WhisperModelView(checks: model.checks, download: model.modelDownload)
+                }
                 appliesNextStart
                 Divider()
                 Button("Open config.toml", systemImage: "arrow.up.right") { model.openConfig() }

@@ -607,6 +607,70 @@ private func testLanguageMenus() throws {
     }
 }
 
+/// `onoats model`: what its environment holds, and the Download button's states.
+@MainActor
+private func testModelCommands() throws {
+    let stage = Stage()
+    let runner = FakeCommandRunner()
+    let commands = SttCommands(
+        runner: runner, cliPath: { "/fake/onoats" }, home: "/fake/home",
+        environment: [
+            "HF_HOME": "/cache/root", "XDG_CACHE_HOME": "/cache/xdg", "HF_HUB_DISABLE_XET": "0",
+            "HF_TOKEN": "ignore", "HF_ENDPOINT": "ignore", "DEEPGRAM_API_KEY": "ignore",
+            "SSL_CERT_FILE": "ignore", "STT_WS_TOKEN": "ignore", "DYLD_INSERT_LIBRARIES": "ignore",
+            "STT_SERVICE": "whisper", "STT_MODEL": "small", "XDG_CONFIG_HOME": "/settings",
+            "ONOATS_DATA_DIR": "/data", "https_proxy": "http://p:1",
+        ],
+        background: stage.runner, hop: stage.hop)
+    var ends = 0
+    let download = ModelDownload(
+        commands: commands, now: { Date(timeIntervalSince1970: 5) }, onEnd: { ends += 1 })
+    for arguments in [["model", "status", "--json"], ["model", "download"]] {
+        try check(commands.spec(arguments)?.environment == [
+            "HOME": "/fake/home", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8",
+            "HF_HOME": "/cache/root", "XDG_CACHE_HOME": "/cache/xdg", "HF_HUB_DISABLE_XET": "1",
+            "STT_SERVICE": "whisper", "STT_MODEL": "small", "XDG_CONFIG_HOME": "/settings",
+            "ONOATS_DATA_DIR": "/data", "https_proxy": "http://p:1",
+        ], "\(arguments): \(commands.spec(arguments)?.environment ?? [:])")
+    }
+
+    for (answer, state) in [
+        (result(0, "done\n"), CommitState.saved),
+        (result(1, "Could not download the model (TimeoutError).\n"),
+         .failed("Could not download the model (TimeoutError).")),
+        (result(2), .cliTooOld),
+    ] {
+        runner.script = { _ in answer }
+        let before = ends
+        download.start()
+        try check(download.state == .saving && download.startedAt == Date(timeIntervalSince1970: 5), "running")
+        download.start()
+        try stage.settle()
+        try check(download.state == state && download.startedAt == nil && ends == before + 1, "\(download.state)")
+    }
+    try check(runner.calls.map(\.arguments) == Array(repeating: ["model", "download"], count: 3), "one command each")
+
+    // Cancel ends the command, whether it came before or after the start.
+    runner.script = { _ in nil }
+    for early in [true, false] {
+        let before = runner.calls.count
+        download.start()
+        if !early { try stage.settleWhile { runner.calls.count == before } }
+        download.cancel()
+        try stage.settle()
+        try check(download.state == .failed("Download cancelled."), "cancel, early \(early): \(download.state)")
+    }
+    try check(ends == 5, "every end is reported: \(ends)")
+    download.cancel()
+
+    // A download that finished before the Cancel arrived is a finished one.
+    runner.script = { _ in result(0) }
+    download.start()
+    download.cancel()
+    try stage.settle()
+    try check(download.state == .saved, "a finished download was called cancelled")
+}
+
 @MainActor
 private func testSpeakerLabelsSequence() throws {
     let stage = Stage()
@@ -1261,6 +1325,7 @@ func runSttChoicesHarness() throws {
     try testKeyMutationSerializesAndInvalidatesStatus()
     try testLanguageMenus()
     try testSpeakerLabelsSequence()
+    try testModelCommands()
     try testEachChoiceWritesOnlyItsOwnKey()
     try testSessionProcessOutputModes()
     try testSessionProcessRealSpawns()

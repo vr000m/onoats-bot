@@ -26,14 +26,16 @@ cleanup_on_exit() {
 
 trap cleanup_on_exit EXIT
 cleanup_harness_defaults
-for source in AudioDevices.swift ConfigStore.swift LaunchState.swift LoginItemManager.swift MenuBarStatus.swift PanelChrome.swift RecorderModel.swift RecorderRecords.swift RecorderSystemOps.swift RuntimeInstaller.swift SessionProcess.swift SettingsPanelView.swift SttChoices.swift SttChoicesModel.swift SttChoicesView.swift SttLanguages.swift ToolbarModels.swift UiTelemetry.swift; do
+for source in AudioDevices.swift CommandLineChecks.swift ConfigStore.swift LaunchState.swift LoginItemManager.swift MenuBarStatus.swift PanelChrome.swift RecorderModel.swift RecorderRecords.swift RecorderSystemOps.swift RuntimeInstaller.swift SessionProcess.swift SettingsPanelView.swift SttChoices.swift SttChoicesModel.swift SttChoicesView.swift SttLanguages.swift ToolbarModels.swift UiTelemetry.swift; do
   cp "$ROOT/native/onoats-menubar/Sources/$source" "$BUILD_DIR/Sources/$source"
 done
 
-swiftc -parse-as-library \
+# Optimised, because the interleavings take several times as long without it.
+swiftc -O -parse-as-library \
   -module-cache-path "$BUILD_DIR/module-cache" \
   -framework SwiftUI -framework AppKit -framework CoreAudio \
   "$BUILD_DIR/Sources/AudioDevices.swift" \
+  "$BUILD_DIR/Sources/CommandLineChecks.swift" \
   "$BUILD_DIR/Sources/ConfigStore.swift" \
   "$BUILD_DIR/Sources/LaunchState.swift" \
   "$BUILD_DIR/Sources/LoginItemManager.swift" \
@@ -56,7 +58,7 @@ swiftc -parse-as-library \
   -o "$BUILD_DIR/recorder-model-harness"
 
 # The interleavings take minutes in one process, so several share them.
-MIC_PARTS="${ONOATS_HARNESS_PARTS:-6}"
+MIC_PARTS="${ONOATS_HARNESS_PARTS:-10}"
 run_part() { # name, part
   local home="$BUILD_DIR/home/$1"
   mkdir -p "$home"
@@ -77,7 +79,7 @@ if [ "$status" -ne 0 ]; then
   echo "RecorderModelHarness: a part failed" >&2
   exit 1
 fi
-awk '/mic-pick/ { total += $2 } END { print "RecorderModelHarness: " total " interleavings in all" }' \
+awk '/mic-pick|CLI checks/ { total += $2 } END { print "RecorderModelHarness: " total " interleavings in all" }' \
   "$BUILD_DIR"/mic-*.out
 
 cleanup_harness_defaults

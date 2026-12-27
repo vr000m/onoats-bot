@@ -955,7 +955,8 @@ which would hand the abandoned task more turns — and the process hard-exits.
   (at most two), the deadline firing (its callback queued, so a cancelled one
   can still arrive), Quit, main-queue deliveries, the poll adopting a CLI
   recorder, Stop Recording on it and that recorder exiting, our recorder exiting
-  and a Flush helper exiting: 311,702 sequences, shared by six processes, in about a minute
+  and a Flush helper exiting: 311,702 sequences, and 375,725 more that also step the
+  checks of the CLI (`CommandLineChecks`, below), shared by ten processes, in about two minutes
   (`ONOATS_INTERLEAVING_DEPTH` runs it deeper). After every step it checks the
   monitor's record against an outcome derived from the trace alone (not from
   `PickRecord`'s rule) and the Start against the contract's own account of it: a
@@ -1122,6 +1123,20 @@ which would hand the abandoned task more turns — and the process hard-exits.
   the order for `status --json`, and both sides run one table of directory names
   (`Tests/runtime-directory-names.json`). Pinned by `testCommandLineResolutionStateSpace`,
   `tests/test_app_view.py` and `tests/test_release_install_script.py`.
+- **`CommandLineChecks` owns what the app asks its CLI before Start.** `--version`
+  always, `model status --json` when the service is Whisper, the add-on is there and the
+  version is at least 1.9.0. Each answer is keyed (CLI path and kind; for the model also
+  service, model name and config path), only the latest ask may answer, and one that Quit
+  stopped is no answer. `RecorderModel.startRefusal(waiting:)` is the one gate, read at
+  the click and again before the spawn. A click needs a settled version. A waiting Start
+  keeps the last answers while a check runs again or another CLI is asked, is retired by
+  an answer that refuses it, and is retired when the service or model changes. The app's
+  own runtime is refused on a wrong or unreadable version and on a model known to be
+  missing; an unknown model status never refuses, and an explicit CLI only gets a notice
+  (`startNotices`). "Deepgram has no key" is a notice too, from `SttChoicesModel`. The
+  checks run through `SystemOps.runCheck`, which the harness answers. Pinned by
+  `testStartChecksStateSpace`, `testStartCheckLifecycle`, `testDeepgramKeyNotice` and the
+  second half of `testMicPickAndStartInterleavings`.
 - **The runtime installer's file rules live in one place.** `RuntimeStore`
   (`RuntimeInstaller.swift`) is the only code that changes
   `~/Library/Application Support/Onoats/runtime`, off the main actor and with

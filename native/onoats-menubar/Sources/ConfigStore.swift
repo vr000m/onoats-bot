@@ -169,6 +169,9 @@ enum ConfigStore {
         guard case .text(let text) = readConfigText() else {
             return .absent
         }
+        return readValuePresence(path: wanted, in: text)
+    }
+    private static func readValuePresence(path wanted: [String], in text: String) -> ReadResult {
         var current: [String] = []
         for rawLine in text.components(separatedBy: "\n") {
             // .whitespacesAndNewlines (NOT .whitespaces, which excludes \r):
@@ -223,6 +226,14 @@ enum ConfigStore {
         readValue(path: [section, key])
     }
 
+    /// `readValue(path:)` over one read of the file, for several values that belong together.
+    static func snapshot() -> ([String]) -> String? {
+        guard case .text(let text) = readConfigText() else { return { _ in nil } }
+        return { path in
+            guard case .value(let value) = readValuePresence(path: path, in: text) else { return nil }
+            return value
+        }
+    }
     static func readValue(path: [String]) -> String? {
         switch readValuePresence(path: path) {
         case .value(let v): return v

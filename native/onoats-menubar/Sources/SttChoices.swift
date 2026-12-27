@@ -220,6 +220,7 @@ enum AdmittedCommand {
 /// How the app runs `onoats` subcommands for Settings.
 @MainActor
 final class SttCommands {
+    typealias Completion = @Sendable @MainActor (Result<SessionResult, Error>) -> Void
     static let keyCommandTimeout: TimeInterval = 45
     static let statusTimeout: TimeInterval = 20
     /// Exit codes of `onoats deepgram-key set`.
@@ -273,9 +274,9 @@ final class SttCommands {
         return "whisper"
     }
 
-    /// Keep the key helper's environment small. Only diarizer commands need
+    /// Keep the key helper's environment small. Only the model commands need
     /// the Hugging Face cache variables, so a download lands where the recorder looks,
-    /// and the Xet override.
+    /// and the Xet override. `model` also gets what chooses the recorder's model.
     private func environment(for command: String?) -> [String: String] {
         var env = [
             "HOME": source["HOME"] ?? home,
@@ -284,7 +285,7 @@ final class SttCommands {
         for name in Self.proxyNames {
             if let value = source[name], !value.contains("\0") { env[name] = value }
         }
-        if command == "diarizer" {
+        if command == "diarizer" || command == "model" {
             for name in Self.cacheNames {
                 if let value = source[name], !value.contains("\0") {
                     // Model helpers run from HOME, while the recorder inherits
@@ -299,35 +300,45 @@ final class SttCommands {
             // The spike found hf_xet rejects a custom root certificate and
             // stalls; huggingface_hub's own hosts work (plan, requirement 6).
             env["HF_HUB_DISABLE_XET"] = "1"
-        } else {
+        }
+        if command == "model" {
+            for (name, value) in source where !value.contains("\0")
+                && (name == "STT_SERVICE" || name == "STT_MODEL" || name.hasPrefix("ONOATS_")) {
+                env[name] = value
+            }
+        }
+        if command != "diarizer" {
             env["XDG_CONFIG_HOME"] = ConfigStore.configBase(environment: source, home: home).path
         }
         return env
     }
 
     /// nil when the app has no `onoats` to run.
-    func spec(_ arguments: [String], input: Data? = nil) -> SessionSpec? {
+    func spec(
+        _ arguments: [String], input: Data? = nil, output: SessionOutput = .merged
+    ) -> SessionSpec? {
         guard let path = cliPath() else { return nil }
         return SessionSpec(
             executable: URL(fileURLWithPath: path), arguments: arguments,
             environment: environment(for: arguments.first),
             workingDirectory: URL(fileURLWithPath: home),
-            standardInput: input, inheritedDescriptors: [], maxOutputBytes: 4096)
+            standardInput: input, inheritedDescriptors: [], maxOutputBytes: 4096, output: output)
     }
 
     /// Run one command off the main actor and hand its result to the main actor.
     /// `onStart` receives a Cancel for the running command.
     @discardableResult
     func run(
-        _ arguments: [String], input: Data? = nil, timeout: TimeInterval?,
+        _ arguments: [String], input: Data? = nil, output: SessionOutput = .merged,
+        timeout: TimeInterval?,
         onStart: (@Sendable (SttRunningCommand) -> Void)? = nil,
-        completion: @escaping @Sendable @MainActor (Result<SessionResult, Error>) -> Void
+        completion: @escaping Completion
     ) -> Bool {
         guard let generation = admission.openGeneration else {
             completion(.failure(SttAppQuitting()))
             return false
         }
-        guard let spec = spec(arguments, input: input) else {
+        guard let spec = spec(arguments, input: input, output: output) else {
             completion(.failure(SttNoCommandLine()))
             return false
         }

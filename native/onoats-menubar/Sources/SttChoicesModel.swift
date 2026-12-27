@@ -40,6 +40,8 @@ final class SttChoicesModel: ObservableObject {
     @Published private(set) var serviceState: CommitState = .idle
     /// Called after a service pick is saved, so the app's own state follows.
     var onServiceSaved: (@MainActor () -> Void)?
+    /// Called when `keySaved` or `keyFromEnvironment` may have changed.
+    var onKeyStatus: (@MainActor () -> Void)?
 
     // WebSocket model
     @Published private(set) var toolbar: ToolbarListState = .idle
@@ -275,6 +277,7 @@ final class SttChoicesModel: ObservableObject {
             } else if tooOld {
                 self.keyCommandTooOld = true
             }
+            self.onKeyStatus?()
         }
     }
 
@@ -328,6 +331,7 @@ final class SttChoicesModel: ObservableObject {
             case .notChecked, .saving, .idle:
                 break
             }
+            self.onKeyStatus?()
         }
     }
 

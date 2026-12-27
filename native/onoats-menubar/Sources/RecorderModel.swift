@@ -1,6 +1,7 @@
 // Recorder state for the menu bar. PID identity is the sole liveness
 // authority; lifecycle status and UI telemetry only decorate that verdict.
 import AppKit
+import Combine
 import CoreAudio
 import Foundation
 import SwiftUI
@@ -74,6 +75,10 @@ final class RecorderModel: ObservableObject {
     /// spawn and every check before it uses this one record.
     @Published private(set) var cli: OnoatsCLI?
     @Published private(set) var runtimeStatus: RuntimeStatus = .notInstalled
+    /// The service and model the recorder would use, from the last refresh.
+    private var sttSelection: SttSelection?
+    /// Whether Deepgram has a key, nil when that is not known.
+    @Published private var deepgramKeySaved: Bool?
     @Published var seminarMode = false
     @Published var dataDirDisplay = ""
     @Published private(set) var activeDataDir: URL? {
@@ -122,6 +127,7 @@ final class RecorderModel: ObservableObject {
     private let defaults: UserDefaults
     private let dataDirResolver: @Sendable () -> URL
     private let appVersion: String
+    private var forwarded: Set<AnyCancellable> = []
     private var proc: ProcessHandle? {
         didSet { invalidateBackgroundRefresh() }
     }
@@ -233,12 +239,53 @@ final class RecorderModel: ObservableObject {
     var cliAvailable: Bool {
         cli.map { ops.isExecutable(at: URL(fileURLWithPath: $0.path)) } ?? false
     }
-    /// The app's own runtime must fit the app and the service before a user's Start. A
-    /// CLI that the user chose is theirs to keep up to date.
-    private var runtimeAllowsStart: Bool {
-        guard cli?.kind == .managed else { return true }
-        if case .ready = runtimeStatus { return true }
-        return false
+    /// Why the app itself does not offer Start, beyond the recorder's own state. The app's
+    /// own runtime must fit the app and the service; a CLI that the user chose is theirs
+    /// to keep up to date. A Start that already waits keeps the last answers until newer
+    /// ones are here, so that asking again cannot retire it.
+    private func startRefusal(waiting: Bool) -> StartRefusal? {
+        guard let cli else { return .notInstalled }
+        if cli.kind == .managed {
+            switch runtimeStatus {
+            case .notInstalled: return .notInstalled
+            case .outdated: return .outdated
+            case .needsAddon(let addon, _): return .needsAddon(addon)
+            case .ready: break
+            }
+        }
+        let known = waiting
+            ? checks.lastVersion : checks.installedVersion.map { (cli: cli, version: $0) }
+        guard let known else { return .checking }
+        if known.cli.kind == .managed, known.version != .found(appVersion) {
+            return .wrongVersion(known.version)
+        }
+        if cli.kind == .managed, checks.modelStatus == .missing { return .modelMissing }
+        return nil
+    }
+    var startRefusal: StartRefusal? { startRefusal(waiting: false) }
+
+    /// What the panel says about a CLI that Start does not depend on.
+    var startNotices: [String] {
+        var notices: [String] = []
+        if let cli, cli.kind == .explicit, cliAvailable {
+            switch checks.installedVersion {
+            case .found(let version)? where version != appVersion:
+                notices.append("The onoats at \(cli.path) is version \(version); this app is \(appVersion).")
+            case .unreadable?:
+                notices.append("The onoats at \(cli.path) did not report its version. It may be too old for this app.")
+            default: break
+            }
+            if checks.modelStatus == .missing {
+                notices.append("The Whisper model is not downloaded. The next recording downloads it before it starts.")
+            }
+        }
+        if deepgramKeyMissing { notices.append("Deepgram has no key. Add one in Settings.") }
+        return notices
+    }
+
+    /// The recorder's own check decides at Start; this only says it early.
+    var deepgramKeyMissing: Bool {
+        cli != nil && sttSelection?.service == "deepgram" && deepgramKeySaved == false
     }
     var capturerPath: String { Bundle.main.bundlePath + "/Contents/MacOS/onoats-capturer" }
     var dataDir: URL { nextDataDir }
@@ -313,6 +360,10 @@ final class RecorderModel: ObservableObject {
             audioMonitor = monitor
             monitor.start()
         }
+        checks.onSettled = { [weak self] in self?.reconsiderPendingStart() }
+        // The views observe the model only.
+        checks.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
+            .store(in: &forwarded)
         refresh()
         if startPolling {
             statusPoll = ops.schedule(every: 1.0) { [weak self] in self?.refreshInBackground() }
@@ -482,6 +533,7 @@ final class RecorderModel: ObservableObject {
     /// Everything the lifecycle poll reads from disk and the process table.
     fileprivate struct RefreshFacts {
         let sttService: String
+        let selection: SttSelection
         let cli: OnoatsCLI?
         let runtime: RuntimeStatus
         let configured: URL
@@ -499,11 +551,10 @@ final class RecorderModel: ObservableObject {
         resolveDataDir: @Sendable () -> URL, activeDataDir: URL?, prior: IdentityVerdict?,
         explicitCLI: String?, appVersion: String, reader: some RefreshReading
     ) -> RefreshFacts {
-        let stt = ConfigStore.readValue(section: "stt", key: "service") ?? "whisper"
-        let runtime = reader.runtime(
-            appVersion: appVersion,
-            service: SttCommands.effectiveService(
-                file: stt, environment: ProcessInfo.processInfo.environment))
+        let config = ConfigStore.snapshot()
+        let stt = config(["stt", "service"]) ?? "whisper"
+        let selection = SttSelection.current(read: config)
+        let runtime = reader.runtime(appVersion: appVersion, service: selection.service)
         let cli = OnoatsCLI.resolve(
             explicit: explicitCLI, runtime: runtime, home: NSHomeDirectory())
         let configured = resolveDataDir()
@@ -520,7 +571,7 @@ final class RecorderModel: ObservableObject {
                 prior: prior, reader: reader)
         }
         return RefreshFacts(
-            sttService: stt, cli: cli, runtime: runtime, configured: configured, directory: directory,
+            sttService: stt, selection: selection, cli: cli, runtime: runtime, configured: configured, directory: directory,
             status: status, pid: pid, alive: alive, verdict: verdict)
     }
 
@@ -596,7 +647,7 @@ final class RecorderModel: ObservableObject {
     private func applyRefresh(_ facts: RefreshFacts) {
         sttService = facts.sttService
         if runtimeStatus != facts.runtime { runtimeStatus = facts.runtime }
-        if cli != facts.cli { cli = facts.cli }
+        applyCommandLine(facts)
         let configured = facts.configured
         let directory = facts.directory
         refreshDirectoryDisplays(configured: configured)
@@ -685,6 +736,34 @@ final class RecorderModel: ObservableObject {
         }
     }
 
+    /// Which CLI, service and model the next Start would use, and the checks they need.
+    private func applyCommandLine(_ facts: RefreshFacts) {
+        let previous = (cli: cli, selection: sttSelection)
+        if cli != facts.cli { cli = facts.cli }
+        sttSelection = facts.selection
+        // The waiting click was made for another service or model.
+        if let old = previous.selection, old != facts.selection { retirePendingStart() }
+        checks.update(
+            cli: cli, selection: facts.selection,
+            addonInstalled: cli?.kind == .explicit
+                || runtimeStatus.installed?.addons.contains(.whisper) == true)
+        if previous.cli != cli || previous.selection?.service != facts.selection.service {
+            deepgramKeySaved = nil
+            readDeepgramKeyStatus()
+        }
+    }
+
+    private func readDeepgramKeyStatus() {
+        guard cli != nil, sttSelection?.service == "deepgram" else { return }
+        sttChoices.refreshKeyStatus()
+    }
+
+    /// Settings opened, or an install or a download ended.
+    func recheckCommandLine() {
+        checks.recheck()
+        readDeepgramKeyStatus()
+    }
+
     /// Four-hertz display poll. This method deliberately never assigns state.
     func refreshTelemetry() {
         guard let authority = controlAuthority,
@@ -732,11 +811,11 @@ final class RecorderModel: ObservableObject {
     /// A user Start may spawn: also refused while Quit waits for its helpers,
     /// which never asked a new recorder to stop, and while the menu shows a
     /// recorder (the panel offers Start only when it shows none).
-    private var userStartAllowed: Bool {
-        canSpawnRecorder && runtimeAllowsStart && !automaticRecoveryActive
+    private func userStartAllowed(waiting: Bool) -> Bool {
+        canSpawnRecorder && startRefusal(waiting: waiting) == nil && !automaticRecoveryActive
             && quitRequestedAt == nil && !state.showsRecorder
     }
-    var canStart: Bool { userStartAllowed && pendingStart == nil }
+    var canStart: Bool { userStartAllowed(waiting: false) && pendingStart == nil }
 
     func start() {
         guard canStart else { return }
@@ -788,6 +867,12 @@ final class RecorderModel: ObservableObject {
         advancePendingStart()
     }
 
+    /// A check of the CLI answered while a Start waits for the microphone. If the answer
+    /// refuses it, the click is spent and the panel says why.
+    private func reconsiderPendingStart() {
+        if pendingStart != nil, !userStartAllowed(waiting: true) { retirePendingStart() }
+    }
+
     /// The one decision point for a Start: on the click, a wake and the
     /// deadline. It reads no recorder record or process, so it decides from
     /// what the model shows (kept by the 1 s poll): a
@@ -798,7 +883,7 @@ final class RecorderModel: ObservableObject {
     /// old device while the picker shows the new one.
     private func advancePendingStart() {
         guard let pending = pendingStart else { return }
-        guard userStartAllowed else {
+        guard userStartAllowed(waiting: true) else {
             retirePendingStart()
             return
         }
@@ -1448,8 +1533,24 @@ final class RecorderModel: ObservableObject {
             commands: sttCommands, background: ops.backgroundRunner, hop: ops.mainActorHop)
         // A saved service shows in the panel's STT row at once.
         choices.onServiceSaved = { [weak self] in self?.refresh() }
+        choices.onKeyStatus = { [weak self, weak choices] in
+            guard let choices else { return }
+            self?.deepgramKeySaved = choices.keyFromEnvironment ? true : choices.keySaved
+        }
         return choices
     }()
+
+    /// `--version` and the model status of the CLI the app runs.
+    private(set) lazy var checks: CommandLineChecks = {
+        let ops = ops
+        return CommandLineChecks { [unowned self] arguments, timeout, completion in
+            ops.runCheck(
+                arguments, timeout: timeout, through: { self.sttCommands }, completion: completion)
+        }
+    }()
+
+    private(set) lazy var modelDownload = ModelDownload(
+        commands: sttCommands, onEnd: { [weak self] in self?.checks.recheck() })
 
     func chooseDataDir() {
         let panel = NSOpenPanel()

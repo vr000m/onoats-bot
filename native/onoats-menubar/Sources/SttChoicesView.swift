@@ -264,3 +264,45 @@ struct SttChoicesView: View {
         }
     }
 }
+
+/// Whether the Whisper model is on this Mac, with its download. The next download of a
+/// cancelled one starts over.
+struct WhisperModelView: View {
+    @ObservedObject var checks: CommandLineChecks
+    @ObservedObject var download: ModelDownload
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 8) {
+                Text(status)
+                Spacer(minLength: 0)
+                if !download.state.isBusy, checks.modelStatus == .missing {
+                    Button("Download") { download.start() }
+                }
+            }
+            .frame(minHeight: 21)
+            if let started = download.startedAt {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    TimelineView(.periodic(from: started, by: 1)) { context in
+                        Text("Downloading… \(max(0, Int(context.date.timeIntervalSince(started)))) s")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Button("Cancel") { download.cancel() }.buttonStyle(.link)
+                }
+            } else if case .failed(let reason) = download.state, checks.modelStatus != .downloaded {
+                Text(reason).font(.caption).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var status: String {
+        switch checks.modelStatus {
+        case .downloaded?: return "Model: downloaded"
+        case .missing?: return "Model: not downloaded"
+        case .unknown?: return "Model: could not be checked"
+        case nil: return "Model: checking…"
+        }
+    }
+}

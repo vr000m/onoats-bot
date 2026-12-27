@@ -276,8 +276,9 @@ struct RecordingPanelView: View {
                 .keyboardShortcut(.defaultAction)
                 .disabled(!model.canStart)
                 .disabled(launch.isQuitPending)
-                .help(!model.cliAvailable ? "CLI unavailable; see Settings, Diagnostics"
-                      : model.canStart ? "Start recording" : "Finishing previous recording")
+                .help(model.startRefusal?.message
+                      ?? (!model.cliAvailable ? "CLI unavailable; see Settings, Diagnostics"
+                          : model.canStart ? "Start recording" : "Finishing previous recording"))
         case .running(let ours):
             HStack(spacing: 10) {
                 Button("Flush") { model.flush() }
@@ -342,6 +343,12 @@ struct RecordingPanelView: View {
         if case .running(ours: false) = model.displayState, !model.cliAvailable {
             values.append("This app cannot stop this recording. Stop it where you started it.")
         }
+        if !isActive {
+            if let refusal = model.startRefusal, refusal != .checking {
+                values.append(refusal.message)
+            }
+            values += model.startNotices
+        }
         if model.schemaDrift { values.append("Status file schema drift — update onoats / this app") }
         if let note = model.flushNote, !note.isEmpty { values.append(note) }
         if let hint = launch.loginItemHint, !hint.isEmpty { values.append(hint) }
@@ -353,10 +360,22 @@ struct RecordingPanelView: View {
         return values
     }
 
+    /// The panel shows a recorder instead of the Start button.
+    private var isActive: Bool {
+        switch model.displayState {
+        case .stopped, .failed: return false
+        case .starting, .running, .stopping: return true
+        }
+    }
+
     private var statusTitle: String {
         switch model.displayState {
         case .stopped:
-            return model.cliAvailable ? "Ready to record" : "Recorder unavailable"
+            switch model.startRefusal {
+            case .checking?: return "Checking…"
+            case .some: return "Not ready to record"
+            case nil: return model.cliAvailable ? "Ready to record" : "Recorder unavailable"
+            }
         case .starting: return model.automaticRecoveryActive ? "Recovering…" : "Starting…"
         case .running: return model.stopRequested ? "Stopping (draining)…" : "Recording"
         case .stopping: return "Stopping (draining)…"

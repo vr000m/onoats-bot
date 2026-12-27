@@ -197,6 +197,17 @@ private final class FakeProcess: ProcessHandle {
 private struct FakeSpawnError: Error {}
 
 @MainActor
+private func checkResult(_ output: String, status: Int32 = 0) -> SessionResult {
+    SessionResult(
+        status: status, outputTail: Data("a warning\n".utf8), outputTruncated: false,
+        wasSignaled: false, timedOut: false, standardOutput: Data(output.utf8))
+}
+
+private func modelJSON(cached: Bool) -> String {
+    #"{"schema": 1, "service": "whisper", "repo_id": "mlx-community/x", "cached": \#(cached)}"# + "\n"
+}
+
+@MainActor
 private final class FakeSystemOps: SystemOps {
     var nowValue = Date(timeIntervalSince1970: 1_700_000_000)
     var files: [String: Data] = [:]
@@ -207,6 +218,29 @@ private final class FakeSystemOps: SystemOps {
     /// What the app's own runtime folder holds, and the arguments of the last read.
     var runtime = RuntimeStatus.notInstalled
     var runtimeArguments: [String] = []
+    /// What `onoats` answers to a check, by its arguments. A held check answers when the
+    /// test says so (`answerCheck`).
+    var checkAnswers: ([String]) -> SessionResult = { arguments in
+        checkResult(arguments == ["--version"] ? "onoats 1.9.0\n" : modelJSON(cached: true))
+    }
+    var holdChecks = false
+    private(set) var checks: [[String]] = []
+    private(set) var heldChecks: [(arguments: [String], completion: SttCommands.Completion)] = []
+    func runCheck(
+        _ arguments: [String], timeout: TimeInterval, through commands: () -> SttCommands,
+        completion: @escaping SttCommands.Completion
+    ) {
+        checks.append(arguments)
+        if holdChecks {
+            heldChecks.append((arguments, completion))
+        } else {
+            completion(.success(checkAnswers(arguments)))
+        }
+    }
+    func answerCheck(_ index: Int = 0, _ result: Result<SessionResult, Error>? = nil) {
+        let held = heldChecks.remove(at: index)
+        held.completion(result ?? .success(checkAnswers(held.arguments)))
+    }
     var nextPid: Int32 = 900
     var requests: [ProcessRequest] = []
     var processes: [FakeProcess] = []
@@ -1181,6 +1215,205 @@ private func testCommandLineResolutionStateSpace(_ root: URL) throws {
     pumpMain { model.cliPath == "/opt/onoats" }
     try require(model.cli == OnoatsCLI(path: "/opt/onoats", kind: .explicit), "an explicit path did not win")
     cleanupSuite(suite)
+}
+
+@MainActor
+private func writeSttConfig(_ text: String?) throws {
+    let url = ConfigStore.configURL
+    try? FileManager.default.removeItem(at: url)
+    guard let text else { return }
+    try FileManager.default.createDirectory(
+        at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data("[stt]\n\(text)\n".utf8).write(to: url)
+}
+
+/// Kind of CLI x service x answer to `--version` x answer to `model status`: which commands
+/// run, whether Start is offered, and what the panel says.
+@MainActor
+private func testStartChecksStateSpace(_ root: URL) throws {
+    let suite = "onoats.harness.start-checks"
+    defer { cleanupSuite(suite) }
+    defer { try? writeSttConfig(nil) }
+    var late = checkResult("onoats 1.9.0\n")
+    late.timedOut = true
+    var cut = checkResult("onoats 1.9.0\n")
+    cut.standardOutputTruncated = true
+    let versions: [(SessionResult, InstalledVersion)] = [
+        (checkResult("onoats 1.9.0\n"), .found("1.9.0")), (checkResult("onoats 1.10.0\n"), .found("1.10.0")),
+        (checkResult("onoats 1.8.0\n"), .found("1.8.0")), (checkResult("Onoats 1.9.0\n"), .unreadable),
+        (checkResult("onoats 1.9.0\nmore\n"), .unreadable), (checkResult(""), .unreadable),
+        (checkResult("onoats 1.9.0\n", status: 2), .unreadable), (late, .unreadable), (cut, .unreadable),
+    ]
+    var slow = checkResult(modelJSON(cached: false))
+    slow.timedOut = true
+    let missing = modelJSON(cached: false)
+    let models: [(SessionResult, WhisperModelStatus)] = [
+        (checkResult(modelJSON(cached: true)), .downloaded), (checkResult(missing), .missing),
+        (checkResult("no JSON\n"), .unknown), (checkResult(missing, status: 1), .unknown), (slow, .unknown),
+        (checkResult(missing.replacingOccurrences(of: "\"schema\": 1", with: "\"schema\": 2")), .unknown),
+        (checkResult(missing.replacingOccurrences(of: "whisper", with: "deepgram")), .unknown),
+        (checkResult("a line\n" + missing), .unknown), (checkResult(""), .unknown),
+    ]
+    let runtime = RuntimeStatus.ready(InstalledRuntime(
+        name: RuntimeDirectoryName(version: "1.9.0", id: "0123abcd"), addons: [.whisper]))
+    for managed in [true, false] {
+        for service in ["whisper", "websocket"] {
+            try writeSttConfig("service = \"\(service)\"")
+            for (versionOutput, version) in versions {
+                for (modelOutput, status) in models {
+                    let ops = FakeSystemOps()
+                    ops.runtime = runtime
+                    ops.checkAnswers = { $0 == ["--version"] ? versionOutput : modelOutput }
+                    let defaults = UserDefaults(suiteName: suite)!
+                    defaults.removePersistentDomain(forName: suite)
+                    if !managed { defaults.set("/opt/onoats", forKey: OnoatsCLI.defaultsKey) }
+                    let directory = root.appendingPathComponent("start-checks")
+                    let model = RecorderModel(
+                        systemOps: ops, userDefaults: defaults, resolveDataDir: { directory },
+                        appVersion: "1.9.0", startPolling: false)
+                    let cell = "managed \(managed), \(service), \(version), \(status)"
+                    let asksModel = service == "whisper"
+                        && (version == .found("1.9.0") || version == .found("1.10.0"))
+                    try require(
+                        ops.checks == [["--version"]] + (asksModel ? [["model", "status", "--json"]] : []),
+                        "\(cell): ran \(ops.checks)")
+                    var refusal: StartRefusal?
+                    var notices = 0
+                    if managed {
+                        if version != .found("1.9.0") {
+                            refusal = .wrongVersion(version)
+                        } else if asksModel, status == .missing {
+                            refusal = .modelMissing
+                        }
+                    } else {
+                        if version != .found("1.9.0") { notices += 1 }
+                        if asksModel, status == .missing { notices += 1 }
+                    }
+                    try require(model.startRefusal == refusal, "\(cell): \(String(describing: model.startRefusal))")
+                    try require(model.startNotices.count == notices, "\(cell): \(model.startNotices)")
+                    try require(model.canStart == (refusal == nil), "\(cell): canStart \(model.canStart)")
+                    model.start()
+                    try require(ops.requests.count == (refusal == nil ? 1 : 0), "\(cell): spawned")
+                    model.refresh()
+                    try require(ops.checks.count == (asksModel ? 2 : 1), "\(cell): the poll asked again")
+                }
+            }
+        }
+    }
+}
+
+/// When a check runs, what counts meanwhile, and which answer is dropped.
+@MainActor
+private func testStartCheckLifecycle(_ root: URL) throws {
+    let suite = "onoats.harness.start-checks"
+    defer { cleanupSuite(suite) }
+    defer { try? writeSttConfig(nil) }
+    try writeSttConfig(nil)
+    let ready = InstalledRuntime(
+        name: RuntimeDirectoryName(version: "1.9.0", id: "0123abcd"), addons: [.whisper])
+    let ops = FakeSystemOps()
+    ops.runtime = .ready(ready)
+    ops.holdChecks = true
+    let defaults = UserDefaults(suiteName: suite)!
+    defaults.removePersistentDomain(forName: suite)
+    let directory = root.appendingPathComponent("start-check-lifecycle")
+    let model = RecorderModel(
+        systemOps: ops, userDefaults: defaults, resolveDataDir: { directory },
+        appVersion: "1.9.0", startPolling: false)
+    // Before the first version answer a click does nothing, and polls do not ask again.
+    model.start()
+    model.refresh()
+    try require(ops.requests.isEmpty && !model.startDeferred && model.startRefusal == .checking, "a click before the first answer")
+    try require(ops.checks == [["--version"]], "\(ops.checks)")
+    // A command that Quit stopped is no answer: the next poll asks again.
+    ops.answerCheck(0, .failure(SttAppQuitting()))
+    try require(model.startRefusal == .checking && ops.heldChecks.isEmpty, "a refused command counted as an answer")
+    model.refresh()
+    try require(ops.heldChecks.count == 1, "the poll did not ask again")
+    // A first model answer that is not here yet does not stop a Start.
+    ops.answerCheck()
+    try require(model.canStart && ops.heldChecks.map(\.arguments) == [["model", "status", "--json"]], "\(ops.heldChecks.map(\.arguments))")
+    ops.answerCheck(0, .success(checkResult(modelJSON(cached: false))))
+    try require(model.startRefusal == .modelMissing, "a missing model")
+    // Asked again: the old answers count until the new ones are here, and a replaced ask is dropped.
+    model.recheckCommandLine()
+    model.recheckCommandLine()
+    try require(model.startRefusal == .modelMissing && ops.heldChecks.count == 4, "\(ops.heldChecks.map(\.arguments))")
+    ops.answerCheck(1, .success(checkResult(modelJSON(cached: true))))
+    try require(model.startRefusal == .modelMissing, "a replaced ask answered")
+    ops.answerCheck(2, .success(checkResult(modelJSON(cached: true))))
+    try require(model.startRefusal == nil && model.checks.modelStatus == .downloaded, "the new answer")
+    ops.answerCheck(0, .success(checkResult("broken\n")))
+    try require(model.startRefusal == nil, "a replaced version ask answered")
+    ops.answerCheck(0, .success(checkResult("broken\n")))
+    try require(model.startRefusal == .wrongVersion(.unreadable) && model.checks.modelStatus == nil, "a broken runtime")
+    // Another CLI: Start waits for its version; the model is asked for only after that.
+    defaults.set("/opt/onoats", forKey: OnoatsCLI.defaultsKey)
+    model.refresh()
+    try require(model.startRefusal == .checking && ops.heldChecks.map(\.arguments) == [["--version"]], "another CLI")
+    ops.answerCheck()
+    try require(model.canStart && ops.heldChecks.count == 1, "the other CLI's version")
+    ops.answerCheck()
+    // Another model or service: the answer for the old one no longer counts.
+    try writeSttConfig("model = \"small\"")
+    model.refresh()
+    try require(model.canStart && model.checks.modelStatus == nil && ops.heldChecks.count == 1, "another model")
+    try writeSttConfig("service = \"websocket\"")
+    model.refresh()
+    ops.answerCheck()
+    try require(model.checks.modelStatus == nil && !model.checks.modelApplies, "a late answer for a service no longer used")
+    // Without the add-on the model is not asked for.
+    try writeSttConfig(nil)
+    defaults.removePersistentDomain(forName: suite)
+    ops.runtime = .needsAddon(.whisper, InstalledRuntime(name: ready.name, addons: []))
+    model.refresh()
+    ops.answerCheck()
+    try require(model.startRefusal == .needsAddon(.whisper) && ops.heldChecks.isEmpty, "a missing add-on")
+    ops.runtime = .ready(ready)
+    model.refresh()
+    try require(model.canStart && ops.heldChecks.count == 1, "the add-on was installed")
+    ops.runtime = .outdated(ready)
+    model.refresh()
+    try require(model.startRefusal == .outdated && !model.canStart, "an app update")
+}
+
+/// "Deepgram has no key" shows only for a settled `none`.
+@MainActor
+private func testDeepgramKeyNotice(_ root: URL) throws {
+    let suite = "onoats.harness.deepgram-notice"
+    defer { cleanupSuite(suite) }
+    defer { try? writeSttConfig(nil) }
+    final class Script: SttCommandRunning, @unchecked Sendable {
+        let output: String
+        let status: Int32
+        init(_ output: String, _ status: Int32) { (self.output, self.status) = (output, status) }
+        final class Done: SttRunningCommand, @unchecked Sendable {
+            let result: SessionResult
+            init(_ result: SessionResult) { self.result = result }
+            func wait() -> SessionResult { result }
+            func cancel() {}
+        }
+        func start(_ spec: SessionSpec) throws -> any SttRunningCommand {
+            Done(SessionResult(
+                status: status, outputTail: Data(output.utf8), outputTruncated: false,
+                wasSignaled: false, timedOut: false))
+        }
+    }
+    for (output, status, missing) in [("none\n", Int32(0), true), ("saved\n", 0, false), ("?\n", 0, false), ("none\n", 1, false)] {
+        for service in ["deepgram", "websocket"] {
+            try writeSttConfig("service = \"websocket\"")
+            let ops = FakeSystemOps()
+            let model = makeModel(
+                ops, suite: suite, directory: DirectoryChoice(root.appendingPathComponent(suite)))
+            model.sttCommandRunner = Script(output, status)
+            try writeSttConfig("service = \"\(service)\"")
+            model.refresh()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            let expected = missing && service == "deepgram"
+            try require(model.deepgramKeyMissing == expected && model.canStart,
+                        "\(service), \(output), \(status): \(model.startNotices)")
+        }
+    }
 }
 
 /// With no CLI the app cannot run `stop` or `flush` for a recorder it did not start.
@@ -3369,6 +3602,8 @@ private enum InterleavingStep: Equatable, CustomStringConvertible {
     case pick(AudioObjectID), setReturns(accepted: Bool), read(AudioObjectID, overlapped: Bool)
     case deviceChange, start, fireDeadline, quit, deliver, adopt, stopRecording, externalExits
     case exit, helperExits
+    // The checks of the CLI (`CheckSpec`).
+    case recheck, otherModel, otherCLI, answer(Int, good: Bool)
     var description: String {
         switch self {
         case .pick(let id): return "pick(\(id))"
@@ -3384,7 +3619,38 @@ private enum InterleavingStep: Equatable, CustomStringConvertible {
         case .externalExits: return "external-exits"
         case .exit: return "exit"
         case .helperExits: return "helper-exits"
+        case .recheck: return "recheck"
+        case .otherModel: return "other-model"
+        case .otherCLI: return "other-cli"
+        case .answer(let index, let good): return "answer(\(index), \(good ? "good" : "bad"))"
         }
+    }
+}
+
+/// The contract's account of the checks of the app's own runtime: the last answers and the
+/// asks that are open, in order. `current` is false for an ask that a later one replaced.
+private struct CheckSpec {
+    struct Ask { let isVersion: Bool; var current = true }
+    var asks: [Ask] = []
+    var versionFits = true
+    /// nil: not known, which never refuses.
+    var modelHere: Bool? = true
+    /// The user configured a CLI of their own: only its first version answer matters.
+    var explicit = false
+    var versionKnown = true
+    var refusal: StartRefusal? { versionKnown ? waitingRefusal : .checking }
+    /// A waiting Start keeps the last answers while the new CLI is asked.
+    var waitingRefusal: StartRefusal? {
+        if explicit { return nil }
+        if !versionFits { return .wrongVersion(.found("1.9.1")) }
+        return modelHere == false ? .modelMissing : nil
+    }
+    mutating func drop(version: Bool) {
+        for i in asks.indices where asks[i].isVersion == version { asks[i].current = false }
+    }
+    mutating func ask(version: Bool) {
+        drop(version: version)
+        asks.append(Ask(isVersion: version))
     }
 }
 
@@ -3453,6 +3719,10 @@ private final class InterleavingWorld {
     /// Quit finished: the app is gone and the sequence ends.
     var terminated: Bool { ops.applicationTerminations > 0 }
     private(set) var trace: [InterleavingStep] = []
+    /// Not nil when the sequences also step the checks of a managed runtime.
+    private var spec: CheckSpec?
+    private var rechecks = 0, otherModels = 0
+    private let defaults: UserDefaults
 
     /// The latest pick's outcome from the trace alone, not from the monitor's
     /// record or its update rule: sets run in pick order, so the k-th set to
@@ -3502,7 +3772,17 @@ private final class InterleavingWorld {
         ops.oneShotActions.filter { $0.0 == model.micChangeWait && !$0.1.cancelled }
     }
 
-    init(directory: URL, defaults: UserDefaults, maxPicks: Int = 2, maxStarts: Int = 2) throws {
+    init(
+        directory: URL, defaults: UserDefaults, maxPicks: Int = 2, maxStarts: Int = 2,
+        checks: Bool = false
+    ) throws {
+        self.defaults = defaults
+        if checks {
+            spec = CheckSpec()
+            ops.runtime = .ready(InstalledRuntime(
+                name: RuntimeDirectoryName(version: "1.9.0", id: "0123abcd"), addons: [.whisper]))
+            try? FileManager.default.removeItem(at: ConfigStore.configURL)
+        }
         self.directory = directory
         self.maxPicks = maxPicks
         self.maxStarts = maxStarts
@@ -3511,7 +3791,7 @@ private final class InterleavingWorld {
         let (runner, system) = (runner, system)
         model = RecorderModel(
             systemOps: ops, userDefaults: defaults, resolveDataDir: { directory },
-            startPolling: false,
+            appVersion: "1.9.0", startPolling: false,
             makeAudioMonitor: { publish in
                 let monitor = AudioDeviceMonitor(
                     read: { system.read() }, observeSystem: false,
@@ -3535,11 +3815,26 @@ private final class InterleavingWorld {
         model.refresh()
         try require(model.audioDevicesLoaded && model.canStart && ops.processes.count == 1,
                     "interleaving setup failed")
+        ops.holdChecks = true
     }
 
     var enabled: [InterleavingStep] {
         guard !terminated else { return [] }
         var out: [InterleavingStep] = []
+        if let spec {
+            // The mic's own answers are explored without the checks; here two reads do.
+            if picks < maxPicks { out.append(.pick(Self.usb)) }
+            switch blocks.first {
+            case .set?: out += [.setReturns(accepted: true), .setReturns(accepted: false)]
+            case .read?: out += [.read(Self.usb, overlapped: false), .read(ChosenSystem.old.id, overlapped: false)]
+            case nil: break
+            }
+            if rechecks < 2 { out.append(.recheck) }
+            if otherModels < 1 { out.append(.otherModel) }
+            if !spec.explicit { out.append(.otherCLI) }
+            for index in spec.asks.indices { out += [.answer(index, good: true), .answer(index, good: false)] }
+            return out + lifecycleSteps
+        }
         if picks < maxPicks { out += [.pick(Self.usb), .pick(Self.headset)] }
         switch blocks.first {
         case .set?: out += [.setReturns(accepted: true), .setReturns(accepted: false)]
@@ -3549,6 +3844,11 @@ private final class InterleavingWorld {
         case nil: break
         }
         out.append(.deviceChange)
+        return out + lifecycleSteps
+    }
+
+    private var lifecycleSteps: [InterleavingStep] {
+        var out: [InterleavingStep] = []
         if starts < maxStarts { out.append(.start) }
         if !deadlines.isEmpty { out.append(.fireDeadline) }
         if !quit { out.append(.quit) }
@@ -3649,6 +3949,47 @@ private final class InterleavingWorld {
             ops.finish(recorder!, status: 0)
         case .helperExits:
             ops.finish(helper!, status: 0)
+        case .recheck:
+            rechecks += 1
+            model.recheckCommandLine()
+            spec?.ask(version: true)
+            if spec?.versionKnown == true { spec?.ask(version: false) }
+        case .otherCLI:
+            defaults.set("/opt/onoats", forKey: OnoatsCLI.defaultsKey)
+            model.refresh()
+            spec?.explicit = true
+            spec?.versionKnown = false
+            spec?.modelHere = nil
+            spec?.drop(version: false)
+            spec?.ask(version: true)
+        case .otherModel:
+            otherModels += 1
+            try FileManager.default.createDirectory(
+                at: ConfigStore.configURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("[stt]\nmodel = \"small\"\n".utf8).write(to: ConfigStore.configURL)
+            model.refresh()
+            spec?.modelHere = nil
+            if spec?.versionKnown == true { spec?.ask(version: false) }
+        case .answer(let index, let good):
+            let ask = spec!.asks.remove(at: index)
+            guard ops.heldChecks.indices.contains(index),
+                  (ops.heldChecks[index].arguments == ["--version"]) == ask.isVersion
+            else { throw fail("the open checks are \(ops.heldChecks.map(\.arguments))") }
+            ops.answerCheck(index, .success(checkResult(
+                ask.isVersion ? "onoats 1.9.\(good ? 0 : 1)\n" : modelJSON(cached: good))))
+            if ask.current {
+                if ask.isVersion {
+                    // The model is asked for once the new CLI said what it is.
+                    if spec?.versionKnown == false { spec?.ask(version: false) }
+                    spec?.versionKnown = true
+                    spec?.versionFits = good
+                } else {
+                    spec?.modelHere = good
+                }
+            }
+        }
+        if let spec, spec.asks.count != ops.heldChecks.count {
+            throw fail("\(ops.heldChecks.count) checks are open, not \(spec.asks.count)")
         }
         if main.tags.contains(.untagged) { throw fail("\(step) queued unexpected main-actor work") }
         try check(step, before, delivered)
@@ -3692,6 +4033,11 @@ private final class InterleavingWorld {
         case (.quit, _), (.adopt, _):
             // The model now shows a recorder (or quits): the click is spent.
             if waiting != 0 { expect = .retires }
+        case (.otherModel, _):
+            // The waiting click was made for another model.
+            if waiting != 0 { expect = .retires }
+        case (.answer, _):
+            if waiting != 0, spec?.waitingRefusal != nil { expect = .retires }
         case (.deliver, .wake(let s)?) where s == waiting && s != 0:
             expect = micReady ? .spawn : .waits
         case (.deliver, .deadline(let s)?) where s == waiting && s != 0:
@@ -3780,6 +4126,20 @@ private final class InterleavingWorld {
             owners[ObjectIdentifier(entry.1)] = (entry.1, waiting)
         }
 
+        // The checks refuse exactly what the spec refuses, and a refused Start is not offered.
+        if let spec {
+            guard model.startRefusal == spec.refusal else {
+                throw fail("refusal \(String(describing: model.startRefusal)), "
+                           + "spec \(String(describing: spec.refusal))")
+            }
+            if spec.refusal != nil && model.canStart || spec.waitingRefusal != nil && spawned == 1 {
+                throw fail("a refused Start was offered or recorded")
+            }
+            if spawned == 1, spec.explicit, ops.requests.last?.executable.path != "/opt/onoats" {
+                throw fail("a Start ran the CLI that was configured before")
+            }
+        }
+
         // The model agrees with the spec on whether a Start waits.
         let deferred = model.startDeferred
         guard deferred == (waiting != 0) else {
@@ -3866,13 +4226,17 @@ private struct HarnessPart {
 
 @MainActor
 private func makeInterleavingWorld(
-    _ root: URL, defaults: UserDefaults? = nil, maxPicks: Int = 2
+    _ root: URL, defaults: UserDefaults? = nil, maxPicks: Int = 2, checks: Bool = false
 ) throws -> InterleavingWorld {
     let defaults = defaults ?? UserDefaults(suiteName: interleavingSuite)!
-    defaults.set("/fake/onoats", forKey: "cliPath")
+    if checks {
+        defaults.removeObject(forKey: "cliPath")
+    } else {
+        defaults.set("/fake/onoats", forKey: "cliPath")
+    }
     return try InterleavingWorld(
         directory: root.appendingPathComponent("mic-interleavings"), defaults: defaults,
-        maxPicks: maxPicks)
+        maxPicks: maxPicks, checks: checks)
 }
 
 /// Every interleaving, up to `depth` steps after each seed, of mic picks (up
@@ -3889,9 +4253,14 @@ private func makeInterleavingWorld(
 /// holds the invariants after every step. One of `part.count` processes takes every
 /// `part.count`-th branch below the second step; a sequence that ends sooner is the
 /// first one's.
+///
+/// With `checks` the app runs its own runtime, and the steps are one mic pick with fewer
+/// answers, the same Start, Quit and recorder events, and the checks of the CLI: asked again
+/// (up to twice), another model and another CLI configured (once each), and each open check answered well or
+/// badly, in any order.
 @MainActor
 private func testMicPickAndStartInterleavings(
-    _ root: URL, depth: Int, part: (index: Int, count: Int)
+    _ root: URL, depth: Int, part: (index: Int, count: Int), checks: Bool = false
 ) throws -> Int {
     let defaults = UserDefaults(suiteName: interleavingSuite)!
     defaults.removePersistentDomain(forName: interleavingSuite)
@@ -3913,7 +4282,8 @@ private func testMicPickAndStartInterleavings(
             defer { branches += 1 }
             guard branches % part.count == part.index else { return }
         }
-        let world = try makeInterleavingWorld(root, defaults: defaults)
+        let world = try makeInterleavingWorld(
+            root, defaults: defaults, maxPicks: checks ? 1 : 2, checks: checks)
         for step in seed + suffix { try world.perform(step) }
         let next = world.enabled
         if suffix.count == depth || next.isEmpty {
@@ -4600,6 +4970,11 @@ struct RecorderModelHarness {
             cleanupSuite(interleavingSuite)
             print("RecorderModelHarness: \(sequences) mic-pick/Start interleavings to depth "
                   + "\(interleavingDepth) in \(Int(Date().timeIntervalSince(began))) s")
+            let checksBegan = Date()
+            let checked = try testMicPickAndStartInterleavings(
+                root, depth: interleavingDepth, part: part, checks: true)
+            print("RecorderModelHarness: \(checked) of them with CLI checks to depth "
+                  + "\(interleavingDepth) in \(Int(Date().timeIntervalSince(checksBegan))) s")
         }
         guard HarnessPart.current.others else { return }
         try testMenuBarStatus()
@@ -4622,6 +4997,9 @@ struct RecorderModelHarness {
         try testOwnedSeminarBadgeSurvivesTelemetryLoss(root)
         try testMissingCliDisablesStart(root)
         try testCommandLineResolutionStateSpace(root)
+        try testStartChecksStateSpace(root)
+        try testStartCheckLifecycle(root)
+        try testDeepgramKeyNotice(root)
         try testExternalControlsWithoutACommandLine(root)
         try testPerRunLogsPruningAndOwnedRouting(home)
         try testRunLogOwnerOutlivesOverlappingFlush(home)
