@@ -1685,22 +1685,34 @@ def test_with_pyaudio_a_saved_index_that_exists_is_written_as_an_index(
     assert _load_toml(config)["devices"] == written
 
 
-@pytest.mark.parametrize("source", [None, "portaudio", "socket"])
+@pytest.mark.parametrize("capturer", [None, " ", "/x/onoats-capturer"])
+@pytest.mark.parametrize("env", [None, "portaudio", "socket"])
+@pytest.mark.parametrize("saved", [None, "portaudio", "socket"])
 @pytest.mark.parametrize("has_pyaudio", [True, False])
 def test_the_next_step_names_a_recorder_that_can_start(
-    monkeypatch, capsys, has_pyaudio, source
+    monkeypatch, capsys, has_pyaudio, saved, env, capturer
 ):
     monkeypatch.setattr(
         "onoats.config.audio_devices.portaudio_available", lambda: has_pyaudio
     )
-    monkeypatch.delenv("AUDIO_SOURCE", raising=False)
-    if source:
-        monkeypatch.setenv("AUDIO_SOURCE", source)
+    for name, value in (("AUDIO_SOURCE", env), ("ONOATS_CAPTURER_BIN", capturer)):
+        monkeypatch.delenv(name, raising=False)
+        if value is not None:
+            monkeypatch.setenv(name, value)
+    if saved:
+        path = _onoats_config.config_toml_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f'[audio]\nsource = "{saved}"\n')
     assert init_mod.main(["--non-interactive", "--no-preflight"]) == 0
     line = capsys.readouterr().out.strip().splitlines()[-1]
-    can_start = has_pyaudio or source == "socket"
-    assert ("`onoats bot` to record" in line) is can_start
-    assert ("Onoats app" in line) is not can_start
+    if (env or saved) == "socket":
+        missing = None if capturer == "/x/onoats-capturer" else "ONOATS_CAPTURER_BIN"
+    else:
+        missing = None if has_pyaudio else "PyAudio"
+    assert ("`onoats bot` to record" in line) is (missing is None)
+    assert ("Onoats app" in line) is (missing is not None)
+    for name in ("PyAudio", "ONOATS_CAPTURER_BIN"):
+        assert (f"`onoats bot` needs {name}" in line) is (name == missing)
 
 
 @pytest.mark.parametrize("written", ["[audio]\n{}", "audio = {{ {} }}\n", "dotted"])
@@ -1737,6 +1749,15 @@ def test_init_writes_no_audio_section_of_its_own(monkeypatch):
     assert "audio" not in _load_toml(_onoats_config.config_toml_path())
 
 
+def test_an_empty_audio_value_is_unset_and_left_out(monkeypatch, capsys):
+    path = _onoats_config.config_toml_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('[audio]\nsource = "socket"\ncapturer_nonce = ""\n')
+    assert init_mod.main(["--non-interactive", "--no-preflight"]) == 0
+    assert _load_toml(path)["audio"] == {"source": "socket"}
+    assert "[audio]" not in capsys.readouterr().out
+
+
 def test_an_audio_value_that_is_not_text_is_dropped_with_a_note(monkeypatch, capsys):
     path = _onoats_config.config_toml_path()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1744,18 +1765,6 @@ def test_an_audio_value_that_is_not_text_is_dropped_with_a_note(monkeypatch, cap
     assert init_mod.main(["--non-interactive", "--no-preflight"]) == 0
     assert _load_toml(path)["audio"] == {"source": "socket"}
     assert "[audio].mic_socket is not text" in capsys.readouterr().out
-
-
-def test_without_pyaudio_a_saved_socket_source_can_record(monkeypatch, capsys):
-    monkeypatch.setattr(
-        "onoats.config.audio_devices.portaudio_available", lambda: False
-    )
-    monkeypatch.delenv("AUDIO_SOURCE", raising=False)
-    path = _onoats_config.config_toml_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text('[audio]\nsource = "socket"\n')
-    assert init_mod.main(["--non-interactive", "--no-preflight"]) == 0
-    assert "`onoats bot` to record" in capsys.readouterr().out.splitlines()[-1]
 
 
 @pytest.mark.parametrize(

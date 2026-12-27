@@ -517,3 +517,39 @@ def test_devices_that_is_no_table_reads_as_unset(monkeypatch, devices):
     assert (cfg.mic_device_source, cfg.system_device_source) == ("default", "default")
     monkeypatch.setenv("MIC_INPUT_DEVICE", "Env Mic")
     assert (cfg.mic_device, cfg.mic_device_source) == ("Env Mic", "from env")
+
+
+def test_the_table_sections_and_the_audio_keys_are_what_the_settings_read(monkeypatch):
+    """`onoats init` writes these back, so one that is missing is lost at a rerun."""
+    from onoats.config import TABLE_SECTIONS
+    from onoats.init import _AUDIO_KEYS
+
+    monkeypatch.delenv("ONOATS_CATEGORIES", raising=False)
+    read = {}
+
+    class Section(dict):
+        def __init__(self, name):
+            self.keys_read = read.setdefault(name, set())
+
+        def get(self, key, default=None):
+            self.keys_read.add(key)
+            return default
+
+    class Raw(dict):
+        def get(self, name, default=None):
+            return Section(name)
+
+    config = OnoatsConfig(raw=Raw())
+    for name, member in vars(OnoatsConfig).items():
+        if isinstance(member, property):
+            getattr(config, name)
+    # [devices] and [tuning] have readers of their own, which read a non-table as unset.
+    assert set(read) - {"devices", "tuning"} == set(TABLE_SECTIONS)
+    assert read["audio"] == set(_AUDIO_KEYS)
+
+
+@pytest.mark.parametrize("name", ["devices", "tuning", "app", "sst"])
+@pytest.mark.parametrize("raw", [{}, {"devices": {}, "tuning": 7, "app": {}}])
+def test_table_takes_only_a_listed_section(raw, name):
+    with pytest.raises(KeyError):
+        OnoatsConfig(raw=raw).table(name)

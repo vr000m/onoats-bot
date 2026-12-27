@@ -357,6 +357,10 @@ def _diarization_sec(
     return None
 
 
+#: The sections that :meth:`OnoatsConfig.table` reads, and refuses if they are no table.
+TABLE_SECTIONS = ("storage", "audio", "stt", "speakers", "categories")
+
+
 class ConfigTableError(ValueError):
     """A section of config.toml is not a table. The text is fixed but for its name."""
 
@@ -375,7 +379,10 @@ class OnoatsConfig:
         another service, from another source or into another folder than the user
         wrote, so that raises :class:`ConfigTableError`. ``[devices]`` and
         ``[tuning]`` do not come through here: what is wrong there reads as unset.
+        A name that is not in :data:`TABLE_SECTIONS` is a ``KeyError``.
         """
+        if name not in TABLE_SECTIONS:
+            raise KeyError(name)
         value = self.raw.get(name, {})
         if not isinstance(value, dict):
             raise ConfigTableError(f"{name} in config.toml is not a [{name}] table")

@@ -465,6 +465,55 @@ def test_stt_service_source_names_the_input_whose_value_is_used(
     assert snap.errors == ()
 
 
+@pytest.mark.parametrize("env_cats", [None, " ", " , ", "Seminars"])
+@pytest.mark.parametrize(
+    "section",
+    ["", "categories = 'x'\n", "categories = 7\n", "[[categories]]\nset = ['a']\n"]
+    + ["[categories]\nset = 'a'\n", "[categories]\nset = ['a']\n"],
+)
+def test_the_category_set_and_its_source_follow_the_recorders_rule(
+    clean_env, absent_legacy, section, env_cats
+):
+    """[categories] absent, no table, or a table x ONOATS_CATEGORIES."""
+    path = _write_config(clean_env, section)
+    env = {} if env_cats is None else {"ONOATS_CATEGORIES": env_cats}
+    snap = _resolve(clean_env, absent_legacy, **env)
+    errors = [e for e in snap.errors if e["where"] == "category_set"]
+
+    default = ("uncategorized",)
+    from_file = not (env_cats or "").strip()
+    if from_file and section.startswith(("categories", "[[")):
+        assert snap.category_set == effective.Resolved(default, "default")
+        assert [e["reason"] for e in errors] == [
+            "categories in config.toml is not a [categories] table"
+        ]
+        return
+    assert errors == []
+    if env_cats == "Seminars":
+        want = effective.Resolved(("seminars", *default), "env:ONOATS_CATEGORIES")
+    elif from_file and section.endswith("['a']\n"):
+        source = f"config:{path}[categories.set]"
+        want = effective.Resolved(("a", *default), source)
+    else:
+        want = effective.Resolved(default, "default")
+    assert snap.category_set == want
+
+
+@pytest.mark.parametrize("value", ["'SECRET'", "7", "[1]"])
+@pytest.mark.parametrize("section", onoats_config.TABLE_SECTIONS)
+def test_a_section_that_is_no_table_is_named_in_the_errors(
+    clean_env, absent_legacy, section, value
+):
+    _write_config(clean_env, f"{section} = {value}\n")
+    snap = _resolve(clean_env, absent_legacy)
+    reported = {"storage", "stt", "categories"}  # the others are not in the report
+    assert {e["reason"] for e in snap.errors} == (
+        {f"{section} in config.toml is not a [{section}] table"}
+        if section in reported
+        else set()
+    )
+
+
 def test_config_path_default_source_uses_home(clean_env, absent_legacy):
     snap = _resolve(clean_env, absent_legacy)
     assert snap.config_path == effective.Resolved(

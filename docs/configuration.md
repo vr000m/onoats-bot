@@ -23,6 +23,10 @@ The main configuration contains:
 - `[tuning]`: recorder timing and buffering values; and
 - `[app]`: native app settings such as `launch_at_login`.
 
+`[stt]`, `[audio]`, `[storage]`, `[speakers]` and `[categories]` must be tables: a
+setting such as `stt = "deepgram"` in place of `[stt]` stops the recorder and every
+command that reads it with one line, and `onoats init` replaces it.
+
 ### `secrets.env`
 
 This file has mode `0600` and stores STT credentials only:
@@ -374,7 +378,8 @@ system_socket = "~/onoats/system.sock"   # or ONOATS_SYSTEM_SOCKET
 capturer_nonce = ""                      # usually supervisor-managed
 ~~~
 
-Rerunning `onoats init` keeps these values.
+Rerunning `onoats init` keeps these values. An empty one, such as the
+`capturer_nonce` above, means unset and is left out.
 
 Or use `AUDIO_SOURCE` and `onoats bot --source socket`. The CLI flag has
 the highest precedence.

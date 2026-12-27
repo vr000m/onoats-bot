@@ -49,6 +49,7 @@ from onoats.config import (
     _read_secrets,
     DEEPGRAM_DEFAULT_MODEL,
     STT_MODEL_SERVICES,
+    TABLE_SECTIONS,
     config_toml_path,
     file_stt_model,
     load_config,
@@ -424,7 +425,7 @@ def _without_broken_sections(existing: OnoatsConfig) -> OnoatsConfig:
     The recorder refuses such a file. This command writes a valid one in its place.
     """
     raw = dict(existing.raw)
-    for name in ("storage", "audio", "stt", "speakers", "categories"):
+    for name in TABLE_SECTIONS:
         try:
             existing.table(name)
         except ConfigTableError as exc:
@@ -1190,10 +1191,15 @@ def main(argv: list[str] | None = None) -> int:
     if data_dir:
         print(f"Data dir: {data_dir}  (recordings + queue; a worker here drains it)")
     # What the next Start reads: AUDIO_SOURCE, else the file just written.
-    if has_portaudio or OnoatsConfig(raw={"audio": audio}).audio_source == "socket":
-        record = "`onoats bot` to record"
+    if OnoatsConfig(raw={"audio": audio}).audio_source == "socket":
+        has_capturer = bool(os.environ.get("ONOATS_CAPTURER_BIN", "").strip())
+        missing = "" if has_capturer else "ONOATS_CAPTURER_BIN for socket audio"
     else:
-        record = "record with the Onoats app (`onoats bot` needs PyAudio here)"
+        missing = "" if has_portaudio else "PyAudio here"
+    if missing:
+        record = f"record with the Onoats app (`onoats bot` needs {missing})"
+    else:
+        record = "`onoats bot` to record"
     print(f"\nNext: {record}, `onoats convert` to render transcripts.")
     return 0
 
