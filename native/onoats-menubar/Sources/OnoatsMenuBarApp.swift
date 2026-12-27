@@ -6,12 +6,33 @@ import SwiftUI
 
 @main
 struct OnoatsMenuBarApp: App {
-    @StateObject private var model = RecorderModel()
+    @StateObject private var model: RecorderModel
     @StateObject private var launch = LaunchState()
+    @StateObject private var setup: SetupModel
+
+    init() {
+        let model = RecorderModel()
+        _model = StateObject(wrappedValue: model)
+        _setup = StateObject(wrappedValue: Self.makeSetup(model))
+    }
+
+    private static func makeSetup(_ model: RecorderModel) -> SetupModel {
+        let window = SetupWindow()
+        weak var setup: SetupModel?
+        // On the next turn, because the first call comes from inside `SetupModel.init`,
+        // before the app has finished launching.
+        let made = SetupModel(model: model) {
+            DispatchQueue.main.async {
+                if let setup { window.show(setup) }
+            }
+        }
+        setup = made
+        return made
+    }
 
     var body: some Scene {
         MenuBarExtra {
-            ControlPanelRoot(model: model, launch: launch)
+            ControlPanelRoot(model: model, launch: launch, setup: setup)
         } label: {
             let status = MenuBarStatus(
                 state: model.displayState, stopRequested: model.stopRequested,
@@ -31,6 +52,7 @@ private enum PanelDestination {
 struct ControlPanelRoot: View {
     @ObservedObject var model: RecorderModel
     @ObservedObject var launch: LaunchState
+    @ObservedObject var setup: SetupModel
     @AppStorage("panelAppearance") private var appearance = PanelAppearance.system
     @Environment(\.dismiss) private var dismiss
     @State private var destination: PanelDestination = .recording
@@ -39,7 +61,7 @@ struct ControlPanelRoot: View {
         Group {
             switch destination {
             case .recording:
-                RecordingPanelView(model: model, launch: launch) {
+                RecordingPanelView(model: model, launch: launch, setup: setup) {
                     destination = .settings
                 }
             case .settings:

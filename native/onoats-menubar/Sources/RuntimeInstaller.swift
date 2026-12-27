@@ -767,6 +767,14 @@ final class RuntimeInstaller: ObservableObject {
         }
     }
 
+    /// Put a failure away. What the disk says shows again.
+    func dismissFailure() {
+        switch overlay {
+        case .failed, .unsupported: (overlay, retryAction) = (nil, nil)
+        default: break
+        }
+    }
+
     private func end(_ outcome: RuntimeInstallOutcome) {
         let handler = onEnd
         if case .failed = outcome {} else { onEnd = nil }
@@ -1045,5 +1053,50 @@ final class RuntimeInstaller: ObservableObject {
                 }
             }
         }
+    }
+}
+
+// MARK: Settings' sink
+
+/// Settings: a service that needs an add-on the app's runtime lacks is saved by the install
+/// of that add-on, after its version check. Every other choice goes on to `next`.
+@MainActor
+final class AddonSink: SttCommitSink {
+    typealias End = @MainActor (RuntimeInstallOutcome) -> Void
+    private let next: any SttCommitSink
+    private let request: @MainActor (_ service: String) -> RuntimeInstallRequest?
+    /// Returns why the install cannot begin, or nil.
+    private let install: @MainActor (RuntimeInstallRequest, @escaping End) -> String?
+
+    init(
+        next: any SttCommitSink,
+        request: @escaping @MainActor (_ service: String) -> RuntimeInstallRequest?,
+        install: @escaping @MainActor (RuntimeInstallRequest, @escaping End) -> String?
+    ) {
+        self.next = next
+        self.request = request
+        self.install = install
+    }
+
+    @discardableResult
+    func commit(
+        _ choice: SttChoice, completion: @escaping @MainActor (CommitState) -> Void
+    ) -> SttCommitHandle? {
+        guard case .service(let service) = choice, var wanted = request(service) else {
+            return next.commit(choice, completion: completion)
+        }
+        wanted.config = [RuntimeConfigChange(
+            edits: [ConfigEdit(section: "stt", key: "service", value: service)],
+            replacesExisting: true)]
+        completion(.saving)
+        let refusal = install(wanted) { outcome in
+            switch outcome {
+            case .published: completion(.saved)
+            case .cancelled: completion(.idle)
+            case .failed(let reason): completion(.failed(reason))
+            }
+        }
+        if let refusal { completion(.failed(refusal)) }
+        return nil
     }
 }

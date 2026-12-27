@@ -76,7 +76,7 @@ final class RecorderModel: ObservableObject {
     @Published private(set) var cli: OnoatsCLI?
     @Published private(set) var runtimeStatus: RuntimeStatus = .notInstalled
     /// The service and model the recorder would use, from the last refresh.
-    private var sttSelection: SttSelection?
+    private(set) var sttSelection: SttSelection?
     /// Whether Deepgram has a key, nil when that is not known.
     @Published private var deepgramKeySaved: Bool?
     @Published var seminarMode = false
@@ -265,6 +265,30 @@ final class RecorderModel: ObservableObject {
         return nil
     }
     var startRefusal: StartRefusal? { startRefusal(waiting: false) }
+
+    /// The install that would let Start work, if that is what it needs.
+    var neededInstall: RuntimeInstallRequest.Kind? {
+        switch startRefusal {
+        case .notInstalled: return .firstInstall
+        case .outdated: return .update
+        case .needsAddon: return .addon
+        case .wrongVersion: return .reinstall
+        case .installing, .checking, .modelMissing, nil: return nil
+        }
+    }
+
+    /// Show the setup window with this install, for a choice in Settings. Returns why it
+    /// cannot begin, or nil. Set by `SetupModel`.
+    var runInstall: (@MainActor (RuntimeInstallRequest, @escaping AddonSink.End) -> String?)?
+
+    /// What a pick of `service` in Settings has to install first. A CLI that the user chose
+    /// has no add-ons to manage.
+    private func addonRequest(for service: String) -> RuntimeInstallRequest? {
+        guard cli?.kind == .managed, let installed = runtimeStatus.installed,
+              let addon = RuntimeAddon.needed(by: service), !installed.addons.contains(addon)
+        else { return nil }
+        return RuntimeInstallRequest(kind: .addon, service: service, installed: installed)
+    }
 
     /// What the panel says about a CLI that Start does not depend on.
     var startNotices: [String] {
@@ -1541,7 +1565,13 @@ final class RecorderModel: ObservableObject {
 
     private(set) lazy var sttChoices: SttChoicesModel = {
         let choices = SttChoicesModel(
-            sink: CommandSink(writer: WriteNowSink(), commands: sttCommands),
+            sink: AddonSink(
+                next: CommandSink(writer: WriteNowSink(), commands: sttCommands),
+                request: { [weak self] in self?.addonRequest(for: $0) },
+                install: { [weak self] request, onEnd in
+                    guard let run = self?.runInstall else { return "The setup window is not available." }
+                    return run(request, onEnd)
+                }),
             commands: sttCommands, background: ops.backgroundRunner, hop: ops.mainActorHop)
         // A saved service shows in the panel's STT row at once.
         choices.onServiceSaved = { [weak self] in self?.refresh() }
@@ -1590,15 +1620,19 @@ final class RecorderModel: ObservableObject {
     private(set) lazy var modelDownload = ModelDownload(
         commands: sttCommands, onEnd: { [weak self] in self?.checks.recheck() })
 
-    func chooseDataDir() {
+    static func askForDataDir(startingAt directory: URL) -> URL? {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.canCreateDirectories = true
-        panel.directoryURL = nextDataDir
+        panel.directoryURL = directory
         panel.message = "Choose the onoats data directory (config.toml [storage].data_dir)"
         NSApp.activate(ignoringOtherApps: true)
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+
+    func chooseDataDir() {
+        guard let url = Self.askForDataDir(startingAt: nextDataDir) else { return }
         do {
             try ConfigStore.writeValue(section: "storage", key: "data_dir", value: url.path)
         } catch {

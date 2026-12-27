@@ -6,6 +6,7 @@ import SwiftUI
 struct RecordingPanelView: View {
     @ObservedObject var model: RecorderModel
     @ObservedObject var launch: LaunchState
+    @ObservedObject var setup: SetupModel
     let showSettings: () -> Void
 
     private enum FocusTarget: Hashable {
@@ -22,6 +23,7 @@ struct RecordingPanelView: View {
             Divider()
             statusSection
             warningSection
+            setupButton
             directoryDisclosure
             controls
         }
@@ -229,6 +231,18 @@ struct RecordingPanelView: View {
             .padding(9)
             .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
             .accessibilityElement(children: .contain)
+        }
+    }
+
+    @ViewBuilder
+    private var setupButton: some View {
+        if !isActive, let action = SetupAction(setup) {
+            Button(action.title) {
+                if action.opensSettings { showSettings() } else { setup.open() }
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .frame(maxWidth: .infinity)
         }
     }
 

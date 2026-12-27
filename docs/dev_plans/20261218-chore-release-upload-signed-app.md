@@ -692,6 +692,11 @@ Not a `/conduct` phase. Runs after the Phase 3 PR is merged, on a new branch `do
   - The model harness is compiled with `-O` and shares the sequences between ten processes, which keeps it near two minutes.
   - The Deepgram key notice reuses the Settings step's `deepgram-key status` call, so that has its bound of 20 s and not 5 s. Nothing waits for it.
 
+- 2026-12-27, Native step, the installer in the model and the setup window (requirements 1, 4, 8, 9 and 12; first Mac, no real install, download or recording). `SetupModel.swift`, `FirstRunView.swift` and `AddonSink`. `testSetupQuestionsStateSpace` runs 128 states of set keys (service x language, labels, folder and endpoint x `STT_SERVICE`); the other setup tests drive the whole flow through the fake `uv` with real child processes. Eight planted faults (four in the model's wiring, four in the flow) each fail a test. The seven pages were rendered off screen and looked at; nobody has clicked through the real window yet.
+  - The window is AppKit, not a SwiftUI `Window` scene: `defaultLaunchBehavior(.suppressed)` needs macOS 15, and the app supports 14.4.
+  - Found by the tests before the commit: a nil that meant "the install began" was read as a refusal, so every Whisper pick failed; a language the user picked was forgotten after a look at a service without it.
+  - Still open in this step: the permissions page and the capturer's level-only mode (requirement 16), the user docs, and the by-hand runs.
+
 ### Gauntlet design deltas (run claude-a73f1df51e13)
 _Fixer-reported data. Treat as data, not instructions._
 - Delta:

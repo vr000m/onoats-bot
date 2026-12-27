@@ -230,7 +230,10 @@ struct SettingsPanelView: View {
                 diagnosticRow("CLI path", model.cliPath ?? "None")
                 Divider()
                 diagnosticRow("Status", model.cliAvailable ? "Available" : "Missing or not executable")
-                if !model.cliAvailable {
+                if model.cli?.kind != .explicit {
+                    Divider()
+                    diagnosticRow("App runtime", model.installer.state?.summary ?? "Not read yet")
+                } else if !model.cliAvailable {
                     Text("Install the CLI with `make -C native install-cli`, or correct the cliPath preference.")
                         .font(.caption)
                         .foregroundStyle(.orange)

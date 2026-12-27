@@ -66,6 +66,8 @@ final class SttChoicesModel: ObservableObject {
     // Language
     @Published private(set) var language: String
     @Published private(set) var languageState: CommitState = .idle
+    /// The user's own pick, which outlasts a look at a service that lacks it.
+    private var pickedLanguage: String?
 
     // Speaker labels
     @Published private(set) var speakerLabels: Bool
@@ -309,6 +311,19 @@ final class SttChoicesModel: ObservableObject {
         keyState = .idle
     }
 
+    /// First run: save a key that was typed before `onoats` was installed.
+    func handOver(_ key: SecretText) {
+        guard !keyState.isBusy else { return }
+        pendingKey = key
+        commitKeyMutation(.deepgramKey(key, skipCheck: false))
+    }
+
+    /// After "could not be checked": check the same key again.
+    func checkKeyAgain() {
+        guard case .notChecked = keyState, let key = pendingKey else { return }
+        commitKeyMutation(.deepgramKey(key, skipCheck: false))
+    }
+
     private func commitKeyMutation(_ choice: SttChoice) {
         guard !keyState.isBusy else { return }
         keyStatusGeneration += 1
@@ -341,7 +356,9 @@ final class SttChoicesModel: ObservableObject {
         SttCommands.effectiveService(file: service, environment: environment)
     }
 
-    var languageChoices: [LanguageChoice] {
+    var languageChoices: [LanguageChoice] { languageChoices(current: language) }
+
+    private func languageChoices(current: String?) -> [LanguageChoice] {
         // The recorder's own rule (`file_stt_model`): a shared `[stt].model` that
         // names another service's model is not this service's. `STT_MODEL` in the
         // environment outranks the file, and an app started from the Dock does not
@@ -355,7 +372,7 @@ final class SttChoicesModel: ObservableObject {
                 ? SttLanguages.fileModel(service: service, read: readConfig) : fromEnvironment
             model = named.isEmpty ? nil : named
         }
-        return SttLanguages.choices(service: service, model: model, current: language)
+        return SttLanguages.choices(service: service, model: model, current: current)
     }
 
     var languageNote: String? {
@@ -374,13 +391,23 @@ final class SttChoicesModel: ObservableObject {
         return languageChoices.first { $0.code.lowercased() == wanted }?.code ?? language
     }
 
-    /// The first of the user's languages the menu offers, for a first choice.
-    var languagePreset: String? {
-        SttLanguages.preset(preferred: preferredLanguages, offered: languageChoices)
+    /// First run: the Mac's language, else English, else detection, whichever the service
+    /// has. A language the user picked goes before all three.
+    func presetLanguage() {
+        let choices = languageChoices(current: nil)
+        let offered = choices.map(\.code)
+        let preset = SttLanguages.preset(preferred: preferredLanguages, offered: choices)
+            ?? (offered.contains("en") ? "en" : SttLanguages.auto)
+        commitLanguage(pickedLanguage.flatMap { offered.contains($0) ? $0 : nil } ?? preset)
     }
 
     func pickLanguage(_ code: String) {
         guard languageChoices.contains(where: { $0.code == code }) else { return }
+        pickedLanguage = code
+        commitLanguage(code)
+    }
+
+    private func commitLanguage(_ code: String) {
         sink.commit(.language(code)) { [weak self] state in
             guard let self else { return }
             self.languageState = state

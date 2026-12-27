@@ -1061,8 +1061,9 @@ which would hand the abandoned task more turns — and the process hard-exits.
   sends each typed choice (service, WebSocket model, language, speaker labels, the
   Deepgram key) to an `SttCommitSink`: `WriteNowSink` (writes `config.toml` through
   `ConfigStore` at once), `CommandSink` (the Deepgram key and the diarizer download
-  run `onoats` subcommands; every other choice goes to the writer) or `HoldSink`
-  (first run keeps it in memory). Each view shows saving, saved, held, failed (reason),
+  run `onoats` subcommands; every other choice goes to the writer) `HoldSink`
+  (first run keeps it in memory) or `AddonSink` (in front of them in Settings: a pick of
+  Whisper on a runtime without it is saved by the install). Each view shows saving, saved, held, failed (reason),
   or "saved but not checked". A toolbar pick writes `[stt].ws_host` and `[stt].ws_port`
   only, in one `ConfigStore.writeValues` commit, so a failure leaves neither; the app shows a note for `ws_socket`, `ws_uri`, `STT_WS_*` and `launchd_label`
   and edits none of them. `SttLanguages.swift` holds the Deepgram and Whisper language
@@ -1153,6 +1154,19 @@ which would hand the abandoned task more turns — and the process hard-exits.
   `native/test_runtime_installer.sh` (by hand, about 30 s, a fake `uv`, no network),
   which also stops the installer before each change it makes to the disk, and by
   `testInstallerInTheModel`. Both use the fake `uv` in `Tests/FakeUV.swift`.
+- **`SetupModel` is the setup flow, and it outlives its window.** `SetupWindow` is an
+  AppKit window, because a SwiftUI `Window` scene opens at every launch before macOS 15. It
+  opens by itself only for `StartRefusal.notInstalled`; `RecorderModel.neededInstall` maps
+  each other refusal to its install, and the panel's button (`SetupAction`) opens it. A
+  first install asks for a value only if its key is absent from `config.toml` (an empty
+  value counts as set) and not decided by the environment; the Deepgram key field always
+  shows for `deepgram`. Answers stay in a `HoldSink` until the installer writes them, and
+  the key and the models follow the install through Settings' own `SttChoicesModel`. A
+  Whisper pick in Settings goes through `AddonSink` to `RecorderModel.runInstall`, which
+  returns a refusal or nil for "it began", so never put `??` behind it. Such a pick waits
+  for an answer: closing the window is a no (`windowClosed`), and a check of the Mac that
+  ends after a cancel changes nothing (`attempt`). Pinned by the `testSetup…` tests
+  and `testSettingsPickInstallsTheAddon` in `RecorderModelHarness.swift`.
 - **One mandatory release identity.** Staged installation and signed-app smoke
   consume the same immutable `ReleaseIdentity`: canonical bundle identifier,
   designated requirement, cdhash, app-tree hash, main-executable hash, canonical

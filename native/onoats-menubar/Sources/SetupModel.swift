@@ -1,0 +1,371 @@
+// The setup flow behind the window in `FirstRunView.swift`: a first install with its
+// choices, an update, an add-on and a reinstall. This object outlives the window, so
+// closing it loses neither the answers nor a running install.
+//
+// Nothing is written before the install is verified. The choices live in a `HoldSink`;
+// `RuntimeInstaller` writes them just before it publishes the runtime. The Deepgram key
+// and the speaker-label model need an installed `onoats`, so they follow the install,
+// through the same model that Settings uses.
+import Combine
+import Foundation
+
+@MainActor
+final class SetupModel: ObservableObject {
+    enum Page: Equatable {
+        /// What will happen, and Continue. Also where a refusal or a failed check shows.
+        case start
+        case storage, speech
+        /// The question, the progress and a failure: `RuntimeInstaller.state` says which.
+        case runtime
+        /// The key and the models, once `onoats` is installed.
+        case finish
+        case done
+    }
+
+    let model: RecorderModel
+    @Published private(set) var page = Page.start
+    @Published private(set) var kind = RuntimeInstallRequest.Kind.firstInstall
+    /// The choices of a first install, nil once they were written.
+    @Published private(set) var choices: SttChoicesModel?
+    @Published private(set) var parts: SttChoiceParts = []
+    @Published var folder: URL
+    @Published private(set) var asksFolder = false
+    /// What the last page shows.
+    @Published private(set) var finishing: SttChoiceParts = []
+    @Published private(set) var offersModel = false
+
+    private var hold = HoldSink()
+    /// Set when Settings asked for the install. Back and Continue keep both; Settings
+    /// hears every end, so a cancelled install can still be followed by a finished one.
+    private var preset: RuntimeInstallRequest?
+    private var onEnd: (@MainActor (RuntimeInstallOutcome) -> Void)?
+    /// A check of the Mac that ends after a cancel must not move the flow on.
+    private var attempt = 0
+    private let environment: [String: String]
+    private let home: URL
+    private let preferredLanguages: [String]
+    private let present: @MainActor () -> Void
+
+    private var installer: RuntimeInstaller { model.installer }
+
+    init(
+        model: RecorderModel,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        home: URL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true),
+        preferredLanguages: [String] = Locale.preferredLanguages,
+        present: @escaping @MainActor () -> Void
+    ) {
+        self.model = model
+        self.environment = environment
+        self.home = home
+        self.preferredLanguages = preferredLanguages
+        self.present = present
+        folder = Self.suggestedFolder(home: home)
+        model.runInstall = { [weak self] request, onEnd in
+            // Not `??`: nil from `install` means that it began.
+            guard let self else { return SttCommands.spawnFailure(SttAppQuitting()) }
+            return self.install(request, onEnd: onEnd)
+        }
+        // By itself only on a Mac without a runtime. An update waits for a click.
+        if model.neededInstall == .firstInstall { open() }
+    }
+
+    // MARK: Opening
+
+    /// The flow is under way, so opening the window again only shows it.
+    var isActive: Bool { page != .start && page != .done }
+
+    func open() {
+        // `cliPath` was set, or another copy of the app installed the runtime.
+        let needed = model.neededInstall
+        let isStale = (page == .storage || page == .speech) && needed != .firstInstall
+        // Back on the first page the answers are still there.
+        let hasAnswers = page == .start && preset == nil && choices != nil && needed == .firstInstall
+        if (!isActive && !hasAnswers) || isStale {
+            end(.cancelled)
+            (preset, onEnd) = (nil, nil)
+            if let needed {
+                begin(needed)
+            } else {
+                page = .done
+            }
+        }
+        present()
+    }
+
+    /// An install that Settings asked for. Returns why it cannot begin, or nil.
+    private func install(
+        _ request: RuntimeInstallRequest, onEnd: @escaping @MainActor (RuntimeInstallOutcome) -> Void
+    ) -> String? {
+        if isActive { return "Finish the setup that is open first." }
+        if let refusal = installer.refusal { return refusal }
+        end(.cancelled)
+        preset = request
+        self.onEnd = onEnd
+        begin(request.kind)
+        present()
+        return nil
+    }
+
+    /// The window was closed. A first install waits for "Continue Setup"; a pick in
+    /// Settings would wait for ever, so its question counts as answered with no.
+    func windowClosed() {
+        if preset != nil, page == .start || page == .runtime, !installer.isInstalling { cancel() }
+    }
+
+    private func begin(_ kind: RuntimeInstallRequest.Kind) {
+        self.kind = kind
+        attempt += 1
+        page = .start
+        if kind == .firstInstall {
+            prepareChoices()
+        } else {
+            next()
+        }
+    }
+
+    // MARK: Choices of a first install
+
+    private func isSet(_ path: String...) -> Bool {
+        if case .absent = ConfigStore.readValuePresence(path: path) { return false }
+        return true
+    }
+    private func isInEnvironment(_ name: String) -> Bool { !(environment[name] ?? "").isEmpty }
+
+    /// Each choice is offered only when its own key is unset. The key field is the
+    /// exception: only the CLI can say whether a key exists, and an empty field keeps it.
+    private func prepareChoices() {
+        hold = HoldSink()
+        var parts: SttChoiceParts = [.key]
+        if !isSet("stt", "service"), !isInEnvironment("STT_SERVICE") { parts.insert(.service) }
+        if !["ws_host", "ws_port", "ws_uri", "ws_socket"].contains(where: { isSet("stt", $0) }),
+            !["STT_WS_URI", "STT_WS_SOCKET", "STT_WS_HOST", "STT_WS_PORT"].contains(where: isInEnvironment) {
+            parts.insert(.endpoint)
+        }
+        if !isSet("stt", "language") { parts.insert(.language) }
+        if !isSet("stt", "diarization") { parts.insert(.labels) }
+        self.parts = parts
+        asksFolder = !isSet("storage", "data_dir")
+        folder = Self.suggestedFolder(home: home)
+        let choices = SttChoicesModel(
+            sink: hold, commands: model.sttCommands, environment: environment,
+            preferredLanguages: preferredLanguages)
+        if parts.contains(.language) {
+            choices.presetLanguage()
+            choices.onServiceSaved = { [weak choices] in choices?.presetLanguage() }
+        }
+        self.choices = choices
+    }
+
+    /// A folder that shows in Finder, unless the CLI's own default already holds sessions.
+    static func suggestedFolder(home: URL) -> URL {
+        let existing = home.appendingPathComponent(".local/share/onoats", isDirectory: true)
+        let holdsSessions = ["sessions", "transcripts"].contains { name in
+            let files = FileManager.default.enumerator(
+                at: existing.appendingPathComponent(name), includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles])
+            return files?.contains { ["jsonl", "md"].contains(($0 as? URL)?.pathExtension) } == true
+        }
+        return holdsSessions ? existing : home.appendingPathComponent("onoats-transcripts", isDirectory: true)
+    }
+
+    /// The service the recorder will use.
+    var service: String {
+        guard kind == .firstInstall, let choices else {
+            return model.sttSelection?.service ?? "whisper"
+        }
+        return choices.effectiveService
+    }
+
+    private var asksSpeech: Bool {
+        !parts.isDisjoint(with: [.service, .language, .labels]) || service == "deepgram"
+            || (service == "websocket" && parts.contains(.endpoint))
+    }
+
+    /// Speaker labels are on, or will be after this install.
+    var usesLabels: Bool {
+        if kind == .firstInstall, parts.contains(.labels) { return choices?.speakerLabels == true }
+        return SttChoicesModel.isTrue(ConfigStore.readValue(section: "stt", key: "diarization"))
+    }
+
+    // MARK: Moving on
+
+    private var questions: [Page] {
+        guard kind == .firstInstall else { return [] }
+        return (asksFolder ? [.storage] : []) + (asksSpeech ? [.speech] : [])
+    }
+
+    var canContinue: Bool { installer.refusal == nil }
+
+    /// Continue: from the start page over a check of the Mac to the questions, then to
+    /// the consent question. Nothing is downloaded before that one is answered.
+    func next() {
+        guard canContinue else { return }
+        switch page {
+        case .start:
+            if preset == nil, model.neededInstall != kind {
+                // Settings or another copy of the app changed what is needed.
+                if let needed = model.neededInstall { begin(needed) } else { page = .done }
+                return
+            }
+            attempt += 1
+            let attempt = attempt
+            installer.preflight { [weak self] in
+                guard let self, self.page == .start, self.attempt == attempt else { return }
+                self.move(after: nil)
+            }
+        case .storage:
+            move(after: .storage)
+        case .speech:
+            guard finishSpeechChoices() else { return }
+            move(after: .speech)
+        case .runtime, .done:
+            break
+        case .finish:
+            page = .done
+        }
+    }
+
+    private func move(after current: Page?) {
+        let index = current.flatMap(questions.firstIndex).map { $0 + 1 } ?? 0
+        if questions.indices.contains(index) {
+            page = questions[index]
+        } else {
+            page = .runtime
+            installer.askConsent(request) { [weak self] in self?.ended($0) }
+        }
+    }
+
+    func back() {
+        guard let index = questions.firstIndex(of: page) else { return }
+        page = index == 0 ? .start : questions[index - 1]
+    }
+
+    /// Text that was typed but not saved counts too. False: the page shows an error.
+    private func finishSpeechChoices() -> Bool {
+        guard let choices else { return true }
+        if service == "deepgram", !choices.keyField.isEmpty { choices.saveKey() }
+        // The address fields show only when no toolbar answers.
+        if service == "websocket", parts.contains(.endpoint), case .unavailable = choices.toolbar,
+            !(choices.manualHost.isEmpty && choices.manualPort.isEmpty) {
+            choices.saveManualAddress()
+            return choices.manualError == nil
+        }
+        return true
+    }
+
+    /// Leave the question, stop the install, or put a failure away.
+    func cancel() {
+        attempt += 1
+        if installer.canCancel { return installer.cancel() }
+        guard !installer.isInstalling else { return }
+        installer.dismissFailure()
+        returnToQuestions()
+        end(.cancelled)
+    }
+
+    private func returnToQuestions() {
+        guard page == .runtime || page == .start else { return }
+        page = questions.last ?? .start
+    }
+
+    // MARK: The install
+
+    private var request: RuntimeInstallRequest {
+        preset ?? RuntimeInstallRequest(
+            kind: kind, service: service, installed: model.runtimeStatus.installed, config: heldConfig)
+    }
+
+    private var heldConfig: [RuntimeConfigChange] {
+        guard kind == .firstInstall, let choices else { return [] }
+        var changes: [RuntimeConfigChange] = []
+        func add(_ edits: ConfigEdit...) { changes.append(RuntimeConfigChange(edits: edits)) }
+        if asksFolder { add(ConfigEdit(section: "storage", key: "data_dir", value: folder.path)) }
+        // Whisper is written too, although it is what an unset key means.
+        if parts.contains(.service) { add(ConfigEdit(section: "stt", key: "service", value: choices.service)) }
+        for choice in hold.held {
+            switch choice {
+            case .webSocketModel(let host, let port) where service == "websocket":
+                add(ConfigEdit(section: "stt", key: "ws_host", value: host),
+                    ConfigEdit(section: "stt", key: "ws_port", value: String(port)))
+            case .language(let code):
+                add(ConfigEdit(section: "stt", key: "language", value: code))
+            default:
+                break
+            }
+        }
+        return changes
+    }
+
+    private func ended(_ outcome: RuntimeInstallOutcome) {
+        switch outcome {
+        case .cancelled: returnToQuestions()
+        case .failed: break  // `RuntimeInstaller.state` says why, with a Retry
+        case .published: finishInstall()
+        }
+        end(outcome)
+    }
+
+    private func end(_ outcome: RuntimeInstallOutcome) {
+        let handler = onEnd
+        if case .published = outcome { (onEnd, preset) = (nil, nil) }
+        handler?(outcome)
+    }
+
+    /// The new `onoats` is in use, so what needs its commands can follow. None of this can
+    /// undo the install.
+    private func finishInstall() {
+        let service = service
+        let labels = kind == .firstInstall && parts.contains(.labels) && choices?.speakerLabels == true
+        var key: SecretText?
+        for case .deepgramKey(let typed, _) in hold.held where service == "deepgram" { key = typed }
+        hold.discard()
+        choices = nil
+        let live = model.sttChoices
+        live.refresh()
+        finishing = []
+        if kind == .firstInstall, service == "deepgram" { finishing.insert(.key) }
+        if labels { finishing.insert(.labels) }
+        offersModel = service == "whisper" && kind != .update
+        if let key { live.handOver(key) }
+        if labels { live.setSpeakerLabels(true) }
+        page = finishing.isEmpty && !offersModel ? .done : .finish
+    }
+
+    // MARK: What the consent says
+
+    static let deepgramHost = "api.deepgram.com"
+
+    /// Every host and size that the install and the choices bring with them.
+    var consent: [String] {
+        let request = request
+        var lines = [
+            "Onoats installs its recorder on this Mac, in ~/\(RuntimeStore.rootRelative). It takes "
+                + "\(request.installSize), and up to 1.1 GB more for downloads that a later install uses again.",
+            "The downloads come from \(RuntimeInstaller.consentHosts.joined(separator: ", ")). "
+                + "These hosts can redirect to others.",
+        ]
+        var models: [String] = []
+        if request.service == "whisper" { models.append("Whisper, about 1.6 GB") }
+        if usesLabels { models.append("speaker labels, 199 MB") }
+        if !models.isEmpty {
+            lines.append(
+                "After the install, the models come from Hugging Face "
+                    + "(\(RuntimeInstaller.modelHosts.joined(separator: ", "))) into its usual folder: "
+                    + models.joined(separator: "; ") + ".")
+        }
+        if request.service == "whisper" {
+            lines.append("Whisper runs on this Mac. Your audio is not sent anywhere.")
+        }
+        if request.service == "deepgram" {
+            lines.append("Your Deepgram key is checked with, and your audio is sent to, \(Self.deepgramHost).")
+        }
+        return lines
+    }
+}
+
+extension RuntimeInstallRequest {
+    /// The new version directory and the interpreter, as the spike measured them. The
+    /// pre-tag run measures them again.
+    var installSize: String { addons.contains(.whisper) ? "about 1.2 GB" : "about 0.6 GB" }
+}

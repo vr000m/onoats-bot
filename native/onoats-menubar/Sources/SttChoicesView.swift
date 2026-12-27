@@ -4,23 +4,40 @@
 // through its commit sink: the view writes nothing itself.
 import SwiftUI
 
+/// The choices a view offers. Setup leaves out what `config.toml` already says.
+struct SttChoiceParts: OptionSet {
+    let rawValue: Int
+    static let service = SttChoiceParts(rawValue: 1)
+    static let endpoint = SttChoiceParts(rawValue: 2)
+    static let key = SttChoiceParts(rawValue: 4)
+    static let language = SttChoiceParts(rawValue: 8)
+    static let labels = SttChoiceParts(rawValue: 16)
+    static let all: SttChoiceParts = [.service, .endpoint, .key, .language, .labels]
+}
+
 struct SttChoicesView: View {
     @ObservedObject var choices: SttChoicesModel
+    var parts = SttChoiceParts.all
     /// True when the installed `onoats` can run the commands of this step.
     var cliAvailable: Bool = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
-            servicePicker
-            switch choices.service {
-            case "websocket": webSocketModel
-            case "deepgram": deepgramKey
+            if parts.contains(.service) { servicePicker }
+            // Without the picker, what the recorder will use counts.
+            switch parts.contains(.service) ? choices.service : choices.effectiveService {
+            case "websocket" where parts.contains(.endpoint): webSocketModel
+            case "deepgram" where parts.contains(.key): deepgramKey
             default: EmptyView()
             }
-            Divider()
-            languageMenu
-            Divider()
-            speakerLabels
+            if parts.contains(.language) {
+                if !parts.isDisjoint(with: [.service, .endpoint, .key]) { Divider() }
+                languageMenu
+            }
+            if parts.contains(.labels) {
+                if parts != .labels { Divider() }
+                speakerLabels
+            }
         }
         .onAppear { choices.refresh() }
     }
@@ -39,8 +56,13 @@ struct SttChoicesView: View {
                 }
                 .pickerStyle(.menu)
                 .labelsHidden()
+                .disabled(choices.serviceState.isBusy)
             }
-            stateLine(choices.serviceState)
+            if choices.serviceState == .saving {
+                caption("Whisper needs an extra install (about 0.6 GB). Go on in the setup window.")
+            } else {
+                stateLine(choices.serviceState)
+            }
         }
     }
 
@@ -140,8 +162,7 @@ struct SttChoicesView: View {
                 if choices.keySaved == true {
                     row("API key") {
                         HStack(spacing: 8) {
-                            Text(choices.keyState == .savedNotChecked
-                                ? "Key saved but not checked" : "Key saved")
+                            Text(savedKeyText)
                                 .foregroundStyle(.secondary)
                             Button("Remove") { choices.removeKey() }.buttonStyle(.link)
                                 .disabled(choices.keyState.isBusy)
@@ -160,11 +181,20 @@ struct SttChoicesView: View {
                 stateLine(choices.keyState)
                 if case .notChecked = choices.keyState {
                     HStack(spacing: 8) {
-                        Button("Save without checking") { choices.saveKeyWithoutCheck() }
-                        Button("Discard") { choices.discardPendingKey() }
+                        Button("Save anyway") { choices.saveKeyWithoutCheck() }
+                        Button("Try again") { choices.checkKeyAgain() }
+                        Button("Skip") { choices.discardPendingKey() }
                     }
                 }
             }
+        }
+    }
+
+    private var savedKeyText: String {
+        switch choices.keyState {
+        case .savedNotChecked: return "Key saved but not checked"
+        case .held: return "Key entered"
+        default: return "Key saved"
         }
     }
 
@@ -250,9 +280,8 @@ struct SttChoicesView: View {
     @ViewBuilder
     private func stateLine(_ state: CommitState) -> some View {
         switch state {
-        case .idle, .saving: EmptyView()
+        case .idle, .saving, .held: EmptyView()
         case .saved: caption("Saved")
-        case .held: caption("Kept for the install")
         case .savedNotChecked: caption("Saved but not checked")
         case .rejected(let text), .notChecked(let text), .failed(let text):
             Text(text).font(.caption).foregroundStyle(.orange)
