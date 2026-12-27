@@ -31,24 +31,17 @@ import sys
 from collections.abc import Awaitable
 from pathlib import Path
 
-from dotenv import load_dotenv
 from loguru import logger
+
+from onoats.config import load_dev_env
 
 # Load project-local development values before capturing RecorderSessionConfig.
 # onoats's consolidated config (config.toml + secrets.env) remains the source of
 # truth and environment values still override it.
-load_dotenv(
-    os.path.join(os.path.dirname(__file__), "..", ".env"),
-    override=False,
-    # Match the `dotenv_values` readers in `onoats.config`: a `$VAR`
-    # or `${VAR}` inside a value is a literal, not an interpolation.
-    # `.env` is dev-only (`secrets.env` is the real boundary), but one
-    # reader silently rewriting values another reader passes through is
-    # a divergence worth not having.
-    interpolate=False,
-)
+load_dev_env()
 
 from onoats._event_loop import run_in_own_thread  # noqa: E402
+from onoats.config.audio_devices import PortAudioMissingError  # noqa: E402
 from onoats.runtime import (  # noqa: E402
     BOT_NAME,
     PIPELINE_SAMPLE_RATE,
@@ -334,6 +327,10 @@ def _build_portaudio_transports(cfg):
     ``mic_dev`` / ``system_dev`` are the resolved device indices (logged in the
     startup banner).
     """
+    from onoats.config.audio_devices import require_portaudio
+
+    require_portaudio()
+
     from pipecat.transports.local.audio import (
         LocalAudioTransport,
         LocalAudioTransportParams,
@@ -497,6 +494,12 @@ async def run_onoats_dual(
             config if config is not None else load_config()
         )
         start_record.audio_source = session_config.audio_source
+        if session_config.audio_source == "portaudio":
+            # Before the STT check, which can download a model: a bare install
+            # that cannot capture must be refused first.
+            from onoats.config.audio_devices import require_portaudio
+
+            require_portaudio()
         if session_config.diarization:
             await runtime._preflight_diarization(session_config)
         await start_record.check_stt(session_config)
@@ -1109,6 +1112,9 @@ def main(argv: list[str] | None = None, *, session_config=None, config=None) -> 
                 config=config,
             )
         )
+    except PortAudioMissingError as exc:
+        print(_mask_log_text(str(exc)), file=sys.stderr)
+        return 1
     except (SttPreflightError, RecorderAlreadyRunningError) as exc:
         print(_mask_log_text(f"\n{exc}\n"), file=sys.stderr)
         return 1

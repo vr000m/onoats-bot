@@ -42,6 +42,9 @@ App-rule helpers (mirror ``RecorderModel.resolveDataDir`` / ``ConfigStore``):
 a note when the config could not be used), ``read_app_config_value(text, section,
 key) -> str | None`` (the Swift line parser), ``normalize_path(raw, home=None)``
 (expanduser + abspath; symlinks not resolved).
+
+``read_bounded_text(path)``: the one strict reader of config.toml, also used by
+``onoats model``.
 """
 
 from __future__ import annotations
@@ -230,13 +233,15 @@ def read_app_config_value(text: str, section: str, key: str) -> str | None:
     return None
 
 
-def _read_bounded_text(path: str) -> tuple[str | None, str | None]:
+def read_bounded_text(path: str) -> tuple[str | None, str | None]:
     """Bounded no-block read of a regular file (symlinks followed, like the app).
 
     Returns ``(text, None)``, ``(None, None)`` when absent, or ``(None, reason)``.
     """
+    # Windows has neither flag.
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        fd = os.open(path, flags)
     except FileNotFoundError:
         return None, None
     except OSError as exc:
@@ -273,7 +278,7 @@ def app_data_root(
     """
     home = app_home() if home is None else home
     config = app_config_path(home, environment=environment).value
-    text, note = _read_bounded_text(config)
+    text, note = read_bounded_text(config)
     if text is not None:
         value = read_app_config_value(text, "storage", "data_dir")
         if value:
@@ -410,7 +415,7 @@ def resolve_effective(
         # turns invalid UTF-8 into a reason: ``tomllib.load`` raises
         # ``UnicodeDecodeError`` (a ``ValueError``, not an ``OSError``), which
         # would escape this never-raises function as a traceback.
-        text, read_reason = _read_bounded_text(path) if path_known else (None, None)
+        text, read_reason = read_bounded_text(path) if path_known else (None, None)
         if read_reason:
             note(WHERE_CONFIG, read_reason)
         elif text is not None:

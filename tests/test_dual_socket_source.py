@@ -680,6 +680,7 @@ def _diar_dual_env(monkeypatch, tmp_path, *, flag):
         return _f
 
     monkeypatch.setattr(dual_mod, "_build_portaudio_transports", _boom("portaudio"))
+    monkeypatch.setattr("onoats.config.audio_devices.require_portaudio", lambda: None)
     monkeypatch.setattr(dual_mod, "_build_socket_transports", _boom("socket"))
     return dual_mod, runtime, order
 
@@ -719,11 +720,13 @@ def test_single_input_logs_ignored_warning_once(monkeypatch, tmp_path):
     monkeypatch.setenv("ONOATS_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("ONOATS_DIARIZATION", "1")
     monkeypatch.setattr(main_mod, "_acquire_instance_lock", lambda d: None)
+    monkeypatch.setattr("onoats.config.audio_devices.require_portaudio", lambda: None)
     records: list[str] = []
     sink = logger.add(lambda m: records.append(str(m)), level="WARNING")
     try:
         # Stop right after the flag check: the next import-heavy step is the
         # native deps; force a controlled failure there.
+        monkeypatch.setitem(sys.modules, "pipecat.transports.local.audio", None)
         import onoats.config as cfgmod
 
         orig = cfgmod.load_config
@@ -734,15 +737,7 @@ def test_single_input_logs_ignored_warning_once(monkeypatch, tmp_path):
             return orig()
 
         monkeypatch.setattr(cfgmod, "load_config", _load)
-        from pipecat.audio.vad import silero
-
-        monkeypatch.setattr(
-            silero,
-            "SileroVADAnalyzer",
-            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("stop")),
-            raising=False,
-        )
-        with pytest.raises(Exception):
+        with pytest.raises(ImportError):
             asyncio.run(main_mod.run_onoats())
     finally:
         logger.remove(sink)
@@ -946,6 +941,7 @@ def _dual_spies(monkeypatch, tmp_path, *, preflight_raises: bool):
     monkeypatch.setattr(runtime, "_preflight_diarization", _preflight)
     monkeypatch.setattr(dual_mod, "_build_socket_transports", _builder("socket"))
     monkeypatch.setattr(dual_mod, "_build_portaudio_transports", _builder("portaudio"))
+    monkeypatch.setattr(audio_devices, "require_portaudio", lambda: None)
     monkeypatch.setattr(
         audio_devices, "select_dual_input_devices", _builder("select_devices")
     )
@@ -1106,6 +1102,9 @@ def test_session_snapshot_lock_order_whole_backend_state_space(
     if source == "portaudio":
         monkeypatch.setattr(
             "onoats.config.audio_devices.select_dual_input_devices", stop
+        )
+        monkeypatch.setattr(
+            "onoats.config.audio_devices.require_portaudio", lambda: None
         )
 
     kwargs = {"session_config": snapshot} if supplied else {"config": raw_config}
@@ -1646,6 +1645,7 @@ def test_each_arm_gets_its_class_and_only_them_stamps(
         "_build_portaudio_transports",
         lambda cfg: (object(), object(), "mic", "sys"),
     )
+    monkeypatch.setattr("onoats.config.audio_devices.require_portaudio", lambda: None)
     monkeypatch.setattr(silero, "SileroVADAnalyzer", lambda *a, **k: object())
     monkeypatch.setattr(vadp, "RecorderVADProcessor", lambda *a, **k: object())
     real_create = runtime._create_stt_service

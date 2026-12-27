@@ -86,8 +86,9 @@ drops the bare binary's signature — re-run `setup-cli` after updates.
 `install-cli` (and so `install`, `setup`, `setup-cli`) installs the `macos`
 extra by default. `uv tool install` replaces the environment's extras, so a
 plain `make install` removes any other extra you added, such as
-`diarization`. Pass the full set to keep it:
-`make -C native install EXTRAS=macos,diarization`.
+`diarization` or `portaudio` (PyAudio, for `onoats devices` and PortAudio
+capture). Pass the full set to keep it:
+`make -C native install EXTRAS=macos,portaudio,diarization`.
 
 What each kind of change needs:
 

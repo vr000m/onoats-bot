@@ -47,6 +47,9 @@ def data_dir(monkeypatch):
     for name in ("STT_MODEL", "STT_LANGUAGE", "STT_WS_LANGUAGE", "ONOATS_DIARIZATION"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(runtime, "_vocabulary_bias", list)
+    # Audio is faked here. The real check would import pyaudio into the process
+    # and leave it in sys.modules for the socket-mode tests that assert it never is.
+    monkeypatch.setattr("onoats.config.audio_devices.require_portaudio", lambda: None)
     (root / "data").mkdir()
     yield root / "data"
     shutil.rmtree(root, ignore_errors=True)
@@ -56,10 +59,10 @@ def _run(monkeypatch, script, *, on_publish=None, analyzer=None):
     """Run the recorder; ``script()`` runs once it has tried to write its record,
     and the recorder stops when the script returns. With ``analyzer`` the recorder's
     own VAD runs on it, and the script gets the audio input to push frames from."""
-    import pipecat.audio.vad.silero as silero
-    import onoats.processors.recorder_vad as vad
+    from pipecat.audio.vad import silero
     from pipecat.processors.frame_processor import FrameProcessor
 
+    import onoats.processors.recorder_vad as vad
     from onoats import __main__ as single
     from onoats.config import audio_devices
 

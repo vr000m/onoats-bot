@@ -95,7 +95,7 @@ def weights_cached(repo_id: str = REPO_ID) -> bool:
 def download(repo_id: str = REPO_ID) -> None:
     """Download the model into the local Hugging Face cache (the one network call).
 
-    Raises whatever ``huggingface_hub`` raises; the caller redacts it for display.
+    Raises whatever ``huggingface_hub`` raises; the caller shows only its type.
     A cancelled or failed download leaves no complete file, which
     :func:`weights_cached` reads as not cached: it counts only finished snapshot
     files, never an ``.incomplete`` blob.

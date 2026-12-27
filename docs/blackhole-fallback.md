@@ -15,9 +15,12 @@ target** for it — this path must not require the native toolchain (`make`,
 `swiftc`, `codesign`). The whole install is:
 
 ```bash
-uv tool install onoats         # from PyPI (v1.1.0+; 'onoats[macos]' on Apple
-                               # Silicon adds Whisper-MLX). From a checkout:
-                               # uv tool install --editable .
+brew install portaudio         # macOS; on Debian or Ubuntu:
+                               # sudo apt-get install -y portaudio19-dev
+uv tool install 'onoats[portaudio]'   # from PyPI. With Whisper-MLX, on Apple Silicon:
+                               # uv tool install 'onoats[portaudio,macos]'
+                               # From a checkout:
+                               # uv tool install --editable '.[portaudio]'
 onoats init                    # guided setup → config.toml + 0600 secrets.env
 ```
 

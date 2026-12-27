@@ -805,6 +805,7 @@ def _run_dual_until_stt(monkeypatch, tmp_path, *, flag):
         "_build_portaudio_transports",
         lambda cfg: (object(), object(), "mic", "sys"),
     )
+    monkeypatch.setattr("onoats.config.audio_devices.require_portaudio", lambda: None)
 
     async def _noop_recovery(**kw):
         return None
@@ -1162,7 +1163,9 @@ def test_whisper_model_names_match_the_installed_backends():
     from onoats.config import _WHISPER_MODEL_NAMES
 
     utils = pytest.importorskip("faster_whisper.utils")
-    installed = set(utils.available_models()) | set(runtime._MLX_MODEL_MAP)
+    from onoats.stt import whisper_model
+
+    installed = set(utils.available_models()) | set(whisper_model.MLX_REPO_IDS)
     assert _WHISPER_MODEL_NAMES == installed - {"base"}
 
 
@@ -1600,7 +1603,6 @@ def test_a_deepgram_key_pasted_elsewhere_is_never_shown(monkeypatch, service):
     monkeypatch.setenv("ONOATS_DIARIZATION", _DG_KEY)
     monkeypatch.setattr("onoats.config._warned_diarization_values", set())
     monkeypatch.setattr(runtime, "_mlx_available", lambda: True)
-    monkeypatch.setitem(runtime._MLX_MODEL_MAP, _DG_KEY, "not in this pipecat")
     out: list[str] = []
     sink = logger.add(lambda m: out.append(str(m)), level=0)
     try:
@@ -1610,7 +1612,7 @@ def test_a_deepgram_key_pasted_elsewhere_is_never_shown(monkeypatch, service):
         out.append(runtime.stt_banner(OnoatsConfig(raw={})))
         if service == "whisper":
             runtime._whisper_model(snapshot)
-            assert any("Unknown MLX model name" in text for text in out)
+            assert any("model name is unknown" in text for text in out)
     finally:
         logger.remove(sink)
     assert not [text for text in out if _DG_KEY in text]

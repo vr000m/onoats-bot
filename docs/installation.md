@@ -8,7 +8,7 @@ Choose the path that matches the platform and interface you want:
 |---|---|---|
 | Menu bar + native capture (recommended) | `make -C native setup` | Apple Silicon, macOS 14.4+ |
 | CLI + native capture | `make -C native setup-cli` | Apple Silicon, macOS 14.4+ |
-| CLI + PortAudio | `uv tool install onoats` | Linux, Windows, Intel Mac, and older macOS |
+| CLI + PortAudio | `uv tool install 'onoats[portaudio]'` | Linux, Windows, Intel Mac, and older macOS |
 
 The CLI is published on PyPI. The native macOS menu-bar app and capturer are
 built from source and are not distributed through PyPI.
@@ -64,7 +64,10 @@ make -C native install EXTRAS=macos,diarization
 ~~~
 
 `install-cli` replaces the managed tool environment, so omitting a previously
-selected extra removes it.
+selected extra removes it. The native installation has no PyAudio; add `portaudio`
+to `EXTRAS` if you also use `onoats devices` or record through PortAudio. Do not use
+`uv tool install 'onoats[portaudio]'` for that: it replaces the CLI of your checkout
+with the PyPI release.
 
 The setup and install targets reuse the signing identity and preserve an
 existing configuration. See the [native build and release guide](../native/README.md)
@@ -97,11 +100,17 @@ permission to that terminal app.
 This is the cross-platform path and needs no Swift compiler, signing
 certificate, or native app.
 
-Linux needs the PortAudio development headers:
+PyAudio has no prebuilt wheels for Linux or macOS, so install PortAudio first:
 
 ~~~bash
-sudo apt-get install -y portaudio19-dev
-uv tool install onoats
+sudo apt-get install -y portaudio19-dev   # Debian or Ubuntu
+brew install portaudio                    # macOS
+~~~
+
+Then install the CLI:
+
+~~~bash
+uv tool install 'onoats[portaudio]'
 onoats init
 ~~~
 
@@ -110,9 +119,17 @@ From a development checkout:
 ~~~bash
 git clone https://github.com/vr000m/onoats-bot.git
 cd onoats-bot
-uv tool install --editable .
+uv tool install --editable '.[portaudio]'
 onoats init
 ~~~
+
+A plain `uv tool install onoats` installs no PyAudio, so it needs no PortAudio.
+The default audio source is `portaudio`, and without PyAudio the recorder then
+stops with an error that names `onoats[portaudio]`. To record with a plain
+install, use the native capture path: the menu-bar app, or
+`AUDIO_SOURCE=socket` with the native capturer. Neither a reinstall
+nor `uv sync` keeps an extra you leave out, so repeat any you already use, for
+example `uv tool install --reinstall 'onoats[portaudio,macos]'`.
 
 PortAudio can capture a microphone directly. Capturing system audio needs a
 loopback device and routing; follow the [BlackHole fallback guide](blackhole-fallback.md)
@@ -122,6 +139,7 @@ on macOS.
 
 | Extra | Purpose | Platform |
 |---|---|---|
+| `portaudio` | PyAudio capture (needs the system PortAudio library) | Any |
 | `macos` | Whisper-MLX and Kokoro | Apple Silicon |
 | `diarization` | them-channel speaker diarization | Apple Silicon |
 
@@ -132,21 +150,57 @@ uv tool install 'onoats[macos]'
 uv tool install 'onoats[macos,diarization]'
 ~~~
 
+Each command removes the extras it does not name, so add any other you use, such as
+`portaudio`.
+
 Or synchronise them in a checkout:
 
 ~~~bash
-uv sync --extra macos
-uv sync --extra macos --extra diarization
+uv sync --extra portaudio
+uv sync --extra portaudio --extra macos
+uv sync --extra portaudio --extra macos --extra diarization
 ~~~
 
-The baseline package is MLX-free. It supports Deepgram and
+A development checkout needs `--extra portaudio` to run the whole test suite,
+because some tests import the real PortAudio transport. On Apple Silicon it needs
+`macos` and `diarization` too:
+
+~~~bash
+# Linux, Windows or an Intel Mac
+ONOATS_REQUIRE_PORTAUDIO=1 uv run --extra portaudio pytest
+
+# Apple Silicon
+ONOATS_REQUIRE_PORTAUDIO=1 \
+uv run --locked --extra portaudio --extra macos --extra diarization pytest
+~~~
+
+With `ONOATS_REQUIRE_PORTAUDIO=1` a missing PyAudio fails those tests instead of
+skipping them; without it they skip.
+
+The baseline package is MLX-free and PyAudio-free. It supports Deepgram and
 `pipecat-local-stt-server` over TCP without Apple-specific dependencies.
+
+## Version and the Whisper model
+
+`onoats --version` prints `onoats X.Y.Z` and exits.
+
+With the Whisper service (the default when `[stt].service` is unset), the model
+is a Hugging Face download. `onoats model status` says whether it is in the local
+cache (add `--json` for one line, `{"schema":1,"service":"whisper","repo_id":...,
+"cached":...}`) and `onoats model download` fetches it. The recorder downloads a
+missing model at Start anyway; these commands let you do it first. Any other
+service exits 2: only Whisper has a local model. On Apple Silicon, Whisper needs
+the `macos` extra; without it both commands exit 1 and say so, because the recorder
+would not start either. On other platforms both commands accept only
+faster-whisper's size names, such as `base` or `large-v3`; any other model setting,
+a local model folder included, also exits 2. If `config.toml` cannot be read, or its
+`stt` is not a table, both exit 1 instead of answering for the default model.
 
 ## Platform support
 
 | Capability | Linux / Windows / Intel Mac | Apple Silicon Mac |
 |---|---|---|
-| PortAudio capture | ✅ baseline | ✅ baseline |
+| PortAudio capture | ✅ `portaudio` extra | ✅ `portaudio` extra |
 | Deepgram | ✅ baseline | ✅ baseline |
 | Local STT over TCP | ✅ baseline | ✅ baseline |
 | Local Whisper-MLX | — | ✅ `macos` extra |

@@ -623,6 +623,15 @@ def test_cleanup_uses_bounded_descriptor_read_and_nofollow(tmp_path, monkeypatch
     assert observed_flags[-1] & os.O_NOFOLLOW
 
 
+def test_cleanup_needs_no_open_flag_that_windows_lacks(tmp_path, monkeypatch):
+    publisher = UITelemetryPublisher(tmp_path, _state())
+    assert publisher.write_once(now=1000.0)
+    for name in ("O_CLOEXEC", "O_NOFOLLOW", "O_NONBLOCK"):
+        monkeypatch.delattr(os, name)
+    assert cleanup_snapshot(tmp_path, pid=4321, start_epoch=900.25)
+    assert not _path(tmp_path).exists()
+
+
 def test_publisher_cleanup_delegates_to_one_cleanup_primitive(tmp_path, monkeypatch):
     state = _state()
     publisher = UITelemetryPublisher(tmp_path, state)

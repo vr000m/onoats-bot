@@ -37,6 +37,7 @@ def test_top_level_help_no_command(capsys):
         "convert",
         "devices",
         "status",
+        "model",
     ):
         assert sub in out
 
@@ -45,6 +46,88 @@ def test_top_level_help_flag(capsys):
     rc = cli.main(["--help"])
     assert rc == 0
     assert "usage" in capsys.readouterr().out.lower()
+
+
+def _version_output(capsys, argv):
+    try:
+        rc = cli.main(argv)
+    except SystemExit as exc:
+        rc = exc.code or 0
+    return rc, capsys.readouterr()
+
+
+def test_version_is_one_line_in_the_format_the_app_parses(capsys):
+    """The app accepts only ``^onoats [0-9]+\\.[0-9]+\\.[0-9]+$`` on one line."""
+    import re
+
+    rc, captured = _version_output(capsys, ["--version"])
+    assert rc == 0
+    assert re.fullmatch(r"onoats [0-9]+\.[0-9]+\.[0-9]+\n", captured.out), captured.out
+    assert captured.err == ""
+
+
+def test_version_is_the_installed_distribution_version(capsys):
+    from importlib.metadata import version
+
+    _rc, captured = _version_output(capsys, ["--version"])
+    assert captured.out == f"onoats {version('onoats')}\n"
+
+
+def test_version_needs_no_config_or_data_dir(capsys, tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "does" / "not" / "exist"))
+    rc, captured = _version_output(capsys, ["--version"])
+    assert rc == 0 and captured.out.startswith("onoats ")
+    assert not (tmp_path / "data").exists()
+
+
+@pytest.mark.parametrize(
+    ("argv", "says"),
+    [
+        (["--version", "status"], "--version on its own"),
+        (["--version", "model", "status"], "unrecognized arguments"),
+        (["--version", "--version"], "--version on its own"),
+        (["--vers"], "--version on its own"),
+        (["--v"], "--version on its own"),
+        (["--", "status"], "expected a command first"),
+        (["--version", "nonsense"], "invalid choice"),
+        (["--version", "--nonsense"], "unrecognized arguments"),
+        (["--version=1"], "ignored explicit argument"),
+        (["--versions"], "unrecognized arguments"),
+        (["status", "--version"], "unrecognized arguments"),
+        (["stop", "--vers"], "unrecognized arguments"),
+        (["model", "status", "--version"], "unrecognized arguments"),
+        # --help wins, as argparse has it everywhere.
+        (["--version", "--help"], None),
+        (["--version", "-h"], None),
+        (["--help", "--version"], None),
+        (["--version", "model", "--help"], None),
+    ],
+    ids=lambda value: " ".join(value) if isinstance(value, list) else "",
+)
+def test_only_version_on_its_own_prints_the_version(capsys, argv, says):
+    """Every other line with it is an error that says something, never a silent one,
+    or the help that it asks for."""
+    rc, captured = _version_output(capsys, argv)
+    if says is None:
+        assert rc == 0 and captured.err == ""
+        assert captured.out.startswith("usage: onoats")
+        return
+    assert rc == 2
+    assert captured.out == ""
+    assert "usage: onoats" in captured.err and says in captured.err
+
+
+def test_model_is_a_routed_command_with_two_actions(capsys):
+    assert "model" in cli._HANDLERS
+    rc, captured = _version_output(capsys, ["model", "--help"])
+    assert rc == 0
+    assert "status" in captured.out and "download" in captured.out
+
+
+def test_model_without_a_known_action_errors():
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["model", "nonsense"])
+    assert exc.value.code != 0
 
 
 def test_unknown_command_errors():

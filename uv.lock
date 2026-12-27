@@ -2281,7 +2281,7 @@ dependencies = [
     { name = "aiohttp" },
     { name = "loguru" },
     { name = "numpy" },
-    { name = "pipecat-ai", extra = ["google", "local", "runner", "webrtc", "whisper"] },
+    { name = "pipecat-ai", extra = ["google", "runner", "webrtc", "whisper"] },
     { name = "pipecat-local-stt-server" },
     { name = "python-dotenv" },
     { name = "websockets" },
@@ -2297,11 +2297,32 @@ macos = [
     { name = "mlx" },
     { name = "mlx-whisper" },
 ]
+portaudio = [
+    { name = "pipecat-ai", extra = ["local"] },
+]
 
 [package.dev-dependencies]
 dev = [
     { name = "pytest" },
     { name = "ruff" },
+]
+runtime-base = [
+    { name = "aiohttp" },
+    { name = "loguru" },
+    { name = "numpy" },
+    { name = "pipecat-ai" },
+    { name = "pipecat-local-stt-server" },
+    { name = "python-dotenv" },
+    { name = "websockets" },
+]
+runtime-diarization = [
+    { name = "mlx" },
+    { name = "mlx-audio" },
+]
+runtime-whisper = [
+    { name = "mlx" },
+    { name = "mlx-whisper" },
+    { name = "pipecat-ai", extra = ["whisper"] },
 ]
 
 [package.metadata]
@@ -2314,17 +2335,36 @@ requires-dist = [
     { name = "mlx-audio", marker = "extra == 'diarization'", specifier = ">=0.5.8,<0.6" },
     { name = "mlx-whisper", marker = "extra == 'macos'", specifier = ">=0.4.0" },
     { name = "numpy", specifier = ">=1.26.4,<3" },
-    { name = "pipecat-ai", extras = ["deepgram", "google", "local", "runner", "silero", "soundfile", "webrtc", "whisper"], specifier = ">=1.19.0,<2.0.0" },
+    { name = "pipecat-ai", extras = ["deepgram", "google", "runner", "silero", "soundfile", "webrtc", "whisper"], specifier = ">=1.19.0,<2.0.0" },
+    { name = "pipecat-ai", extras = ["local"], marker = "extra == 'portaudio'", specifier = ">=1.19.0,<2.0.0" },
     { name = "pipecat-local-stt-server", specifier = ">=0.7.0,<0.8" },
     { name = "python-dotenv", specifier = ">=1.2.1" },
     { name = "websockets", specifier = ">=13.0" },
 ]
-provides-extras = ["macos", "diarization"]
+provides-extras = ["macos", "diarization", "portaudio"]
 
 [package.metadata.requires-dev]
 dev = [
     { name = "pytest", specifier = ">=8" },
     { name = "ruff", specifier = ">=0.15,<0.16" },
+]
+runtime-base = [
+    { name = "aiohttp", specifier = ">=3.14.4,<4" },
+    { name = "loguru", specifier = ">=0.7.0" },
+    { name = "numpy", specifier = ">=1.26.4,<3" },
+    { name = "pipecat-ai", extras = ["silero"], specifier = ">=1.19.0,<2.0.0" },
+    { name = "pipecat-local-stt-server", specifier = ">=0.7.0,<0.8" },
+    { name = "python-dotenv", specifier = ">=1.2.1" },
+    { name = "websockets", specifier = ">=13.0" },
+]
+runtime-diarization = [
+    { name = "mlx", specifier = ">=0.32.1" },
+    { name = "mlx-audio", specifier = ">=0.5.8,<0.6" },
+]
+runtime-whisper = [
+    { name = "mlx", specifier = ">=0.32.1" },
+    { name = "mlx-whisper", specifier = ">=0.4.0" },
+    { name = "pipecat-ai", extras = ["whisper"], specifier = ">=1.19.0,<2.0.0" },
 ]
 
 [[package]]

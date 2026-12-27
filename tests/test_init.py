@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import stat
 import tomllib
 
@@ -24,6 +25,8 @@ def _isolate_env(tmp_path, monkeypatch):
         "DEEPGRAM_API_KEY",
     ):
         monkeypatch.delenv(var, raising=False)
+    # The devices are faked here, so whether this machine has PyAudio does not matter.
+    monkeypatch.setattr("onoats.config.audio_devices.portaudio_available", lambda: True)
     return tmp_path
 
 
@@ -1481,3 +1484,217 @@ def test_secrets_env_write_goes_through_a_symlink(tmp_path):
     import stat
 
     assert stat.S_IMODE(real.stat().st_mode) == 0o600
+
+
+# ---------------------------------------------------------------------------
+# Two equal device names, with and without PyAudio
+# ---------------------------------------------------------------------------
+
+
+_NAMES = (None, "A", "B")
+
+
+@pytest.mark.parametrize("tty", [False, True])
+@pytest.mark.parametrize("mic_flag", _NAMES)
+@pytest.mark.parametrize("system_flag", _NAMES)
+def test_without_pyaudio_init_writes_a_flags_name_or_keeps_the_files(
+    tmp_path, monkeypatch, capsys, tty, mic_flag, system_flag
+):
+    """Where each name comes from (flag, environment, file) x equal or not. The
+    environment gives none: it goes before the file at every Start anyway. An error
+    blames the flags, so one must have been given."""
+    monkeypatch.setattr(
+        "onoats.config.audio_devices.portaudio_available", lambda: False
+    )
+    _force_tty(monkeypatch, tty)  # any flag makes init scripted, at a terminal too
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "")
+    config = tmp_path / "config" / "onoats" / "config.toml"
+    config.parent.mkdir(parents=True)
+    flags = {"mic": mic_flag, "system": system_flag}
+    argv = [p for arm, name in flags.items() if name for p in (f"--{arm}", name)]
+
+    for mic_env, system_env, mic_file, system_file in itertools.product(
+        _NAMES, repeat=4
+    ):
+        cell = (mic_env, system_env, mic_file, system_file)
+        for variable, name in (
+            ("MIC_INPUT_DEVICE", mic_env),
+            ("SYSTEM_INPUT_DEVICE", system_env),
+        ):
+            if name:
+                monkeypatch.setenv(variable, name)
+            else:
+                monkeypatch.delenv(variable, raising=False)
+        old = "[devices]\n" + "".join(
+            f'{arm} = "{name}"\n'
+            for arm, name in (("mic", mic_file), ("system", system_file))
+            if name
+        )
+        config.write_text(old)
+        rc = init_mod.main([*argv, "--no-preflight"])
+        said = capsys.readouterr()
+
+        mic, system = mic_flag or mic_file, system_flag or system_file
+        equal = mic is not None and mic == system
+        if equal and argv:
+            assert rc == 1 and config.read_text() == old, cell
+            assert "--mic and --system are the same device" in said.err, cell
+            continue
+        assert rc == 0, (cell, said.err)
+        assert "--mic" not in said.out + said.err, cell
+        assert ("Them is left unset" in said.out) is equal, cell
+        devices = _load_toml(config).get("devices", {})
+        assert (devices.get("mic") or None) == mic, cell
+        assert (devices.get("system") or None) == (None if equal else system), cell
+
+
+@pytest.mark.parametrize("flags", [(), ("--mic", "Same", "--system", "Same")])
+def test_with_pyaudio_two_equal_names_that_exist_are_still_refused(
+    tmp_path, monkeypatch, capsys, flags
+):
+    monkeypatch.setattr(init_mod, "_resolve_device_by_name", lambda name: name)
+    config = tmp_path / "config" / "onoats" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text('[devices]\nmic = "Same"\nsystem = "Same"\n')
+    assert init_mod.main(["--stt", "whisper", *flags, "--no-preflight"]) == 1
+    assert "same device" in capsys.readouterr().err
+
+
+# TOML text of a saved device, and whether init writes it back; other types name none.
+_SAVED = {
+    "absent": (None, False),
+    "a name": ('"Same"', True),
+    "another name": ('"Other"', True),
+    "numeric text": ('"5"', True),
+    "blank text": ('"  "', True),
+    "empty text": ('""', False),
+    "zero": ("0", True),
+    "an index": ("5", True),
+    "a large index": ("999", True),
+    "a negative index": ("-1", True),
+    "a hex index": ("0x10", True),
+    "a float": ("5.0", False),
+    "not a number": ("nan", False),
+    "true": ("true", False),
+    "false": ("false", False),
+    "a date": ("2026-12-26", False),
+    "an empty list": ("[]", False),
+    "a list": ('["Same"]', False),
+    "an empty table": ("{}", False),
+    "a table": ('{ name = "Same" }', False),
+}
+
+
+@pytest.mark.parametrize("system_flag", [None, "Same", "5"])
+@pytest.mark.parametrize("mic_flag", [None, "Same", "5"])
+@pytest.mark.parametrize("guided", [True, False])
+def test_without_pyaudio_a_saved_device_of_any_type_gives_a_valid_config(
+    tmp_path, monkeypatch, capsys, guided, mic_flag, system_flag
+):
+    """Saved mic x saved system x flags x guided or not. A name or an index is written
+    back as it is, with its type; two devices are equal only as two real names."""
+    monkeypatch.setattr(
+        "onoats.config.audio_devices.portaudio_available", lambda: False
+    )
+    for variable in ("MIC_INPUT_DEVICE", "SYSTEM_INPUT_DEVICE"):
+        monkeypatch.delenv(variable, raising=False)
+    _force_tty(monkeypatch, guided)
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "")
+    config = tmp_path / "config" / "onoats" / "config.toml"
+    config.parent.mkdir(parents=True)
+    argv = ["--no-preflight"]
+    argv += ["--mic", mic_flag] if mic_flag else []
+    argv += ["--system", system_flag] if system_flag else []
+
+    def expected(flag, kind):
+        text, kept = _SAVED[kind]
+        return flag or (tomllib.loads(f"x = {text}")["x"] if kept else None)
+
+    for mic_kind, system_kind in itertools.product(_SAVED, repeat=2):
+        cell = (mic_kind, system_kind)
+        old = "[devices]\n"
+        for arm, kind in (("mic", mic_kind), ("system", system_kind)):
+            if _SAVED[kind][0] is not None:
+                old += f"{arm} = {_SAVED[kind][0]}\n"
+        config.write_text(old)
+        rc = init_mod.main(argv)
+        said = capsys.readouterr()
+
+        mic, system = expected(mic_flag, mic_kind), expected(system_flag, system_kind)
+        equal = isinstance(mic, str) and bool(mic.strip()) and mic == system
+        if equal and (mic_flag or system_flag):
+            assert rc == 1 and config.read_text() == old, cell
+            continue
+        assert rc == 0, (cell, said.err)
+        devices = _load_toml(config)["devices"]
+        want = {"mic": mic, "system": None if equal else system}
+        assert devices == {k: v for k, v in want.items() if v is not None}, cell
+        assert {k: type(v) for k, v in devices.items()} == {
+            k: type(v) for k, v in want.items() if v is not None
+        }, cell
+        for arm, flag, kind in (
+            ("mic", mic_flag, mic_kind),
+            ("system", system_flag, system_kind),
+        ):
+            text, kept = _SAVED[kind]
+            dropped = not (flag or kept or text in (None, '""'))
+            assert (f"[devices].{arm} is neither" in said.out) is dropped, cell
+
+
+@pytest.mark.parametrize("guided", [True, False])
+@pytest.mark.parametrize("flags", [(), ("--mic", "A"), ("--mic", "A", "--system", "B")])
+@pytest.mark.parametrize("has_pyaudio", [True, False])
+@pytest.mark.parametrize(
+    "devices",
+    ['devices = "x"', "devices = 5", "devices = true", 'devices = ["x"]']
+    + ['[[devices]]\nmic = "x"'],
+)
+def test_devices_that_is_no_table_names_no_device(
+    tmp_path, monkeypatch, devices, has_pyaudio, flags, guided
+):
+    monkeypatch.setattr(
+        "onoats.config.audio_devices.portaudio_available", lambda: has_pyaudio
+    )
+    monkeypatch.setattr(init_mod, "_resolve_device_by_name", lambda name: name)
+    _patch_devices(monkeypatch, [])
+    _force_tty(monkeypatch, guided)
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "")
+    config = tmp_path / "config" / "onoats" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text(devices + "\n")
+    assert init_mod.main([*flags, "--no-preflight"]) == 0
+    named = dict(zip([f.removeprefix("--") for f in flags[::2]], flags[1::2]))
+    assert _load_toml(config)["devices"] == named
+
+
+@pytest.mark.parametrize(
+    ("saved", "written"),
+    [("5", {"mic": 5}), ("0", {}), ("true", {}), ('"Mic"', {"mic": "Mic"})],
+)
+def test_with_pyaudio_a_saved_index_that_exists_is_written_as_an_index(
+    tmp_path, monkeypatch, saved, written
+):
+    monkeypatch.setattr(init_mod, "_resolve_device_by_name", lambda name: name)
+    config = tmp_path / "config" / "onoats" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text(f"[devices]\nmic = {saved}\n")
+    assert init_mod.main(["--non-interactive", "--no-preflight"]) == 0
+    assert _load_toml(config)["devices"] == written
+
+
+@pytest.mark.parametrize("source", [None, "portaudio", "socket"])
+@pytest.mark.parametrize("has_pyaudio", [True, False])
+def test_the_next_step_names_a_recorder_that_can_start(
+    monkeypatch, capsys, has_pyaudio, source
+):
+    monkeypatch.setattr(
+        "onoats.config.audio_devices.portaudio_available", lambda: has_pyaudio
+    )
+    monkeypatch.delenv("AUDIO_SOURCE", raising=False)
+    if source:
+        monkeypatch.setenv("AUDIO_SOURCE", source)
+    assert init_mod.main(["--non-interactive", "--no-preflight"]) == 0
+    line = capsys.readouterr().out.strip().splitlines()[-1]
+    can_start = has_pyaudio or source == "socket"
+    assert ("`onoats bot` to record" in line) is can_start
+    assert ("Onoats app" in line) is not can_start

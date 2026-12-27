@@ -233,10 +233,10 @@ make -C native setup</pre>
         </div>
         <div>
           <h3>Any platform, CLI only</h3>
-<pre>uv tool install onoats
+<pre>uv tool install 'onoats[portaudio]'
 onoats init
 onoats bot</pre>
-          <p class="note">On Linux, install the PortAudio headers first (<code>portaudio19-dev</code>). See the <a href="https://github.com/vr000m/onoats-bot/blob/main/docs/installation.md">installation guide</a> for loopback setup and extras.</p>
+          <p class="note">The <code>portaudio</code> extra builds PyAudio, so install PortAudio first (<code>brew install portaudio</code> on macOS, <code>portaudio19-dev</code> on Debian or Ubuntu). See the <a href="https://github.com/vr000m/onoats-bot/blob/main/docs/installation.md">installation guide</a> for loopback setup and extras.</p>
         </div>
       </div>
     </div>

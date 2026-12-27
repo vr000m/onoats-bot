@@ -2,28 +2,32 @@
 
 Shaped like ``onoats model``. ``status`` is a non-downloading probe of the model's
 file set and imports neither ``mlx`` nor ``onoats.runtime``; ``download`` fetches it
-into the Hugging Face cache and fails with a redacted one-line error. A cancelled or
-failed download reads as not cached, so the app writes ``[stt].diarization = true``
-only after ``status`` says cached. ``status --json`` also says whether the
-``diarization`` extra (``mlx_audio``) is installed, so the app does not download
-a model that this install cannot use.
+into the Hugging Face cache. A failure is one line with at most the type of the error
+(``stt/hf_hub.py``). A cancelled or failed download reads as not cached, so the app
+writes ``[stt].diarization = true`` only after ``status`` says cached.
+``status --json`` also says whether the ``diarization`` extra (``mlx_audio``) is
+installed, so the app does not download a model that this install cannot use.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import re
 import sys
 
 from onoats.stt import diarization_model
+from onoats.stt.hf_hub import failure_text, quiet_hub
 
 SCHEMA = 1
-_MAX_ERROR_CHARS = 300
 
 
 def _status(args: argparse.Namespace) -> int:
-    cached = diarization_model.weights_cached()
+    try:
+        with quiet_hub():
+            cached = diarization_model.weights_cached()
+    except Exception as exc:  # noqa: BLE001 - every failure is one line
+        print(f"diarizer: status failed ({failure_text(exc)})", file=sys.stderr)
+        return 1
     if args.json:
         print(
             json.dumps(
@@ -41,22 +45,15 @@ def _status(args: argparse.Namespace) -> int:
     return 0
 
 
-def _one_line_error(exc: BaseException) -> str:
-    from onoats._redact import safe_exc_text
-
-    text = re.sub(r"\s+", " ", safe_exc_text(exc)).strip()
-    if len(text) > _MAX_ERROR_CHARS:
-        text = text[: _MAX_ERROR_CHARS - 1] + "…"
-    return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
-
-
 def _download(_args: argparse.Namespace) -> int:
     try:
-        diarization_model.download()
-    except Exception as exc:  # noqa: BLE001 - every failure is one redacted line
-        print(f"diarizer: download failed ({_one_line_error(exc)})", file=sys.stderr)
+        with quiet_hub():
+            diarization_model.download()
+            cached = diarization_model.weights_cached()
+    except Exception as exc:  # noqa: BLE001 - every failure is one line
+        print(f"diarizer: download failed ({failure_text(exc)})", file=sys.stderr)
         return 1
-    if not diarization_model.weights_cached():
+    if not cached:
         print(
             "diarizer: the download finished but the model is still not complete",
             file=sys.stderr,

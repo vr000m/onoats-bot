@@ -42,6 +42,7 @@ from pathlib import Path
 from loguru import logger
 
 from onoats import runtime, status
+from onoats.config.audio_devices import PortAudioMissingError
 
 _STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM)
 _CLEAN_REASON = "graceful"
@@ -163,6 +164,9 @@ class StartRecord:
             self.settle(1, exit_reason="stt-check-failed", error=str(exc))
         elif isinstance(exc, runtime.SttPreflightError):
             self.settle(1, error=str(exc))
+        elif isinstance(exc, PortAudioMissingError):
+            # Fixed text: the import error's own text is a library's.
+            self.settle(1, error=PortAudioMissingError.STATUS_TEXT)
         else:
             # The type only: the text of a library's error can quote a URL with
             # a password in it.

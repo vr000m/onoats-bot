@@ -42,10 +42,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from dotenv import dotenv_values
+from dotenv import dotenv_values, load_dotenv
 from loguru import logger
 
 from onoats.stt.deepgram_models import is_published_deepgram_model
+from onoats.stt.whisper_model import CPU_REPO_IDS, MLX_REPO_IDS
 
 # ---------------------------------------------------------------------------
 # Secret validators / helpers (vendored from koda shared/config.py)
@@ -200,6 +201,24 @@ def secrets_env_path() -> Path:
     return _config_home() / "secrets.env"
 
 
+#: ``src/.env`` of a development checkout. An installed package has none.
+_DEV_ENV_PATH = Path(__file__).parents[2] / ".env"
+
+
+def load_dev_env() -> None:
+    """Put the values of a checkout's ``src/.env`` in the environment, if it has one.
+
+    The recorder does this when ``onoats.dual`` or ``onoats.__main__`` is imported. A
+    command that answers for the recorder does it too, before it reads the config. A
+    variable that is already set wins.
+    """
+    # Match the `dotenv_values` readers below: a `$VAR` or `${VAR}` inside a value is
+    # a literal, not an interpolation. `.env` is dev-only (`secrets.env` is the real
+    # boundary), but one reader silently rewriting values another reader passes
+    # through is a divergence worth not having.
+    load_dotenv(_DEV_ENV_PATH, override=False, interpolate=False)
+
+
 # ---------------------------------------------------------------------------
 # Built-in defaults
 # ---------------------------------------------------------------------------
@@ -246,6 +265,8 @@ def _source_of(env_name: str, file_value: Any) -> str:
 
 #: The services that pick their own model. The websocket server pins its own.
 STT_MODEL_SERVICES = ("deepgram", "whisper")
+#: Every value of `[stt].service` the recorder accepts.
+KNOWN_STT_SERVICES = ("whisper", "websocket", "deepgram")
 
 #: Sent explicitly so a pipecat update cannot change the model.
 DEEPGRAM_DEFAULT_MODEL = "nova-3-general"
@@ -253,13 +274,7 @@ DEEPGRAM_DEFAULT_MODEL = "nova-3-general"
 # Whisper's published names, exactly: a local directory or a custom Deepgram model
 # can have any other name, ``nova-3-ct2`` and ``large-v3-support`` included. ``base``
 # is left out because both services have it.
-_WHISPER_MODEL_NAMES = frozenset(
-    (
-        "tiny tiny.en base.en small small.en medium medium.en large large-v1 large-v2 "
-        "large-v3 large-v3-turbo large-v3-turbo-q4 turbo distil-small.en "
-        "distil-medium.en distil-large-v2 distil-large-v3 distil-large-v3.5"
-    ).split()
-)
+_WHISPER_MODEL_NAMES = frozenset({*CPU_REPO_IDS, *MLX_REPO_IDS}) - {"base"}
 
 
 def stt_model_owner(name: str) -> str | None:
@@ -331,25 +346,28 @@ class OnoatsConfig:
     secrets: dict[str, str] = field(default_factory=dict)
 
     # ---- devices ----
+    def file_device(self, key: str) -> Any:
+        """``[devices].<key>`` as written, of any type; None if there is no such table."""
+        devices = self.raw.get("devices")
+        return devices.get(key) if isinstance(devices, dict) else None
+
     @property
     def mic_device(self) -> str | None:
-        return _env_or("MIC_INPUT_DEVICE", self.raw.get("devices", {}).get("mic"))
+        return _env_or("MIC_INPUT_DEVICE", self.file_device("mic"))
 
     @property
     def system_device(self) -> str | None:
-        return _env_or("SYSTEM_INPUT_DEVICE", self.raw.get("devices", {}).get("system"))
+        return _env_or("SYSTEM_INPUT_DEVICE", self.file_device("system"))
 
     @property
     def mic_device_source(self) -> str:
         """Where ``mic_device`` resolved from: "from env" / "from config" / "default"."""
-        return _source_of("MIC_INPUT_DEVICE", self.raw.get("devices", {}).get("mic"))
+        return _source_of("MIC_INPUT_DEVICE", self.file_device("mic"))
 
     @property
     def system_device_source(self) -> str:
         """Where ``system_device`` resolved from: "from env" / "from config" / "default"."""
-        return _source_of(
-            "SYSTEM_INPUT_DEVICE", self.raw.get("devices", {}).get("system")
-        )
+        return _source_of("SYSTEM_INPUT_DEVICE", self.file_device("system"))
 
     # ---- audio source ----
     @property

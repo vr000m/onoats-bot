@@ -288,13 +288,10 @@ def test_real_whisper_segments_carry_their_own_spans_and_labels():
     pcm = _fixture_pcm()  # first: it skips without importing anything
     _require_stack()
     pytest.importorskip("mlx_whisper")
-    from onoats import runtime
+    from onoats.stt import whisper_model
     from onoats.stt.whisper_download import model_folder
 
-    model = runtime._MLX_MODEL_MAP["large-v3-turbo"]
-    from pipecat.services.whisper.stt import MLXModel
-
-    folder = model_folder(getattr(MLXModel, model.upper()).value, mlx=True)
+    folder = model_folder(whisper_model.MLX_REPO_IDS["large-v3-turbo"], mlx=True)
     if folder is None:
         pytest.skip("the MLX Whisper model is not in the local HF cache")
 

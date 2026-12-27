@@ -19,7 +19,7 @@
 #   make test-capturer-watchdog  run the native heartbeat + hard-exit harness
 #   make install-cli  uv tool install --editable the repo → ~/.local/bin/onoats
 #                     (idempotent; re-run after dependency changes = the update;
-#                      EXTRAS=macos,diarization keeps the diarization extra)
+#                      EXTRAS=macos,portaudio,diarization keeps all three extras)
 #   make install  sign + install-cli + copy Onoats.app → ~/Applications
 #                 (update = `git pull && make install`. TCC grants survive:
 #                  they key on the DR — bundle id + cert — not path or cdhash.)
@@ -184,8 +184,8 @@ cert:
 
 # EXTRAS is the comma-separated extras list for the tool env. `uv tool install`
 # REPLACES the env's extras, so an install that omits one you already have
-# (e.g. diarization) uninstalls it: pass the full set, e.g.
-#   make -C native install EXTRAS=macos,diarization
+# (e.g. portaudio or diarization) uninstalls it: pass the full set, e.g.
+#   make -C native install EXTRAS=macos,portaudio,diarization
 install-cli:
 	uv tool install --editable '$(REPO)[$(EXTRAS)]'
 	@echo "✓ CLI shim: $$HOME/.local/bin/onoats (editable — Python edits apply"
