@@ -1308,6 +1308,64 @@ def test_the_panel_starts_at_starting(service):
     assert runtime._initial_stt_state(service) == "starting"
 
 
+@pytest.mark.parametrize("entry", ["supervisor", "dual", "single"])
+def test_an_stt_that_is_not_a_table_refuses_the_start_in_one_line(
+    monkeypatch, tmp_path, capsys, entry
+):
+    from onoats import __main__ as single
+    from onoats import dual
+
+    data_dir = tmp_path / "data"
+    config = tmp_path / "config" / "onoats" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text('stt = "SECRET"\n')
+    monkeypatch.setenv("ONOATS_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("ONOATS_CAPTURER_BIN", "/usr/bin/true")
+    monkeypatch.delenv("STT_SERVICE", raising=False)
+    monkeypatch.setattr("onoats.config.audio_devices.require_portaudio", lambda: None)
+    run = {
+        "supervisor": cli._run_socket_supervisor,
+        "dual": dual.main,
+        "single": single.main,
+    }[entry]
+    assert run([]) == 1
+    err = capsys.readouterr().err
+    text = "stt in config.toml is not a [stt] table"
+    assert text in err.splitlines()
+    assert "Traceback" not in err and "SECRET" not in err
+    record = status.read_status(data_dir)
+    assert not record.running and record.last_error == text
+
+
+@pytest.mark.parametrize(
+    ("section", "command"),
+    [
+        ("storage", "bot"),
+        ("storage", "bot-single"),
+        ("storage", "status"),
+        ("storage", "stop"),
+        ("audio", "bot"),
+        ("audio", "bot-single"),
+        ("speakers", "convert"),
+    ],
+)
+def test_a_section_that_is_not_a_table_is_never_a_traceback(
+    monkeypatch, tmp_path, capsys, command, section
+):
+    config = tmp_path / "onoats" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text(f'{section} = "SECRET"\n')
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.delenv("ONOATS_DATA_DIR", raising=False)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setattr("onoats.config.audio_devices.require_portaudio", lambda: None)
+    assert cli.main([command]) == 1
+    err = capsys.readouterr().err
+    assert f"{section} in config.toml is not a [{section}] table" in err
+    assert "Traceback" not in err and "SECRET" not in err
+
+
 @pytest.mark.parametrize(
     ("service", "model", "shown"),
     [

@@ -8,6 +8,8 @@ import tomllib
 
 import pytest
 
+from onoats import config as _onoats_config
+
 from onoats import init as init_mod
 
 
@@ -1698,3 +1700,26 @@ def test_the_next_step_names_a_recorder_that_can_start(
     can_start = has_pyaudio or source == "socket"
     assert ("`onoats bot` to record" in line) is can_start
     assert ("Onoats app" in line) is not can_start
+
+
+@pytest.mark.parametrize(
+    "section", ["storage", "audio", "stt", "speakers", "categories"]
+)
+@pytest.mark.parametrize("value", ['"SECRET"', "7", "[1]", "[{a = 1}]"])
+def test_a_section_that_is_not_a_table_is_replaced_with_a_note(
+    monkeypatch, capsys, section, value
+):
+    # The saved name is then written back as it is.
+    monkeypatch.setattr(
+        "onoats.config.audio_devices.portaudio_available", lambda: False
+    )
+    path = _onoats_config.config_toml_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f'{section} = {value}\n[devices]\nmic = "Kept"\n')
+    assert init_mod.main(["--non-interactive", "--no-preflight"]) == 0
+    written = _load_toml(path)
+    assert isinstance(written.get(section, {}), dict)
+    assert written["devices"]["mic"] == "Kept"
+    out = capsys.readouterr().out
+    assert f"note: {section} in config.toml is not a [{section}] table" in out
+    assert "SECRET" not in out

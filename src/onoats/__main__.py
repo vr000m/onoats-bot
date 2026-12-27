@@ -37,7 +37,7 @@ from pathlib import Path
 
 from loguru import logger
 
-from onoats.config import load_dev_env
+from onoats.config import ConfigTableError, load_dev_env
 
 # ---------------------------------------------------------------------------
 # Load dev-local .env (convenience; config.toml / secrets.env is canonical)
@@ -599,7 +599,7 @@ def main(argv: list[str] | None = None) -> int:
     except PortAudioMissingError as exc:
         print(_mask_log_text(str(exc)), file=sys.stderr)
         return 1
-    except (SttPreflightError, RecorderAlreadyRunningError) as exc:
+    except (SttPreflightError, RecorderAlreadyRunningError, ConfigTableError) as exc:
         print(_mask_log_text(f"\n{exc}\n"), file=sys.stderr)
         return 1
 

@@ -569,6 +569,7 @@ def _run_socket_supervisor(rest: list[str], *, config=None) -> int:
     from loguru import logger
 
     from onoats._event_loop import run_bounded_event_loop
+    from onoats.config import ConfigTableError
     from onoats.runtime import (
         RecorderAlreadyRunningError,
         SttPreflightError,
@@ -579,7 +580,11 @@ def _run_socket_supervisor(rest: list[str], *, config=None) -> int:
     async def _run_handled() -> int:
         try:
             return await _supervise_socket_session(rest, config=config)
-        except (SttPreflightError, RecorderAlreadyRunningError) as exc:
+        except (
+            SttPreflightError,
+            RecorderAlreadyRunningError,
+            ConfigTableError,
+        ) as exc:
             # Mirror dual.main: actionable hint, not a traceback.
             print(_mask_log_text(f"\n{exc}\n"), file=sys.stderr)
             return 1
@@ -1891,9 +1896,9 @@ def _model_config():
         raise ValueError(f"config.toml cannot be read ({type(exc).__name__})") from None
     if reason is not None:
         raise ValueError(f"config.toml is {reason}")
-    if not isinstance(raw.get("stt", {}), dict):
-        raise ValueError("stt in config.toml is not a [stt] table")
-    return OnoatsConfig(raw=raw)
+    cfg = OnoatsConfig(raw=raw)
+    cfg.table("stt")  # raises here, not at the first setting that is read
+    return cfg
 
 
 def _cmd_model(rest: list[str]) -> int:
@@ -2135,13 +2140,23 @@ def main(argv: list[str] | None = None) -> int:
     # invalid UTF-8 or an unknown ~user, and block on a FIFO.
     global _PRE_APPLY_ENV
     _PRE_APPLY_ENV = dict(os.environ)
-    if command not in ("init", "model") and not _is_status_json(command, rest):
-        _apply_config_data_dir()
+
+    def run() -> int:
+        from onoats.config import ConfigTableError
+
+        try:
+            if command not in ("init", "model") and not _is_status_json(command, rest):
+                _apply_config_data_dir()
+            return handler(rest)
+        except ConfigTableError as exc:
+            print(f"onoats {command}: {exc}", file=sys.stderr)
+            return 1
+
     if command in ("bot", "bot-single"):
         from onoats._event_loop import exit_code_of
 
-        return exit_code_of(lambda: handler(rest))
-    return handler(rest)
+        return exit_code_of(run)
+    return run()
 
 
 if __name__ == "__main__":

@@ -38,10 +38,12 @@ import sys
 import tempfile
 import tomllib
 from collections.abc import Iterable
+from dataclasses import replace
 from pathlib import Path
 
 from onoats._install_advice import install_advice
 from onoats.config import (
+    ConfigTableError,
     OnoatsConfig,
     _DEFAULTS,
     _read_secrets,
@@ -414,6 +416,21 @@ def _extract_raw_section(text: str, section: str) -> str | None:
             return "\n".join(lines[start:end]).rstrip()
     # Not TOML that can be copied: treat the section as absent.
     return None
+
+
+def _without_broken_sections(existing: OnoatsConfig) -> OnoatsConfig:
+    """``existing`` without the sections that are not tables, each with a note.
+
+    The recorder refuses such a file. This command writes a valid one in its place.
+    """
+    raw = dict(existing.raw)
+    for name in ("storage", "audio", "stt", "speakers", "categories"):
+        try:
+            existing.table(name)
+        except ConfigTableError as exc:
+            del raw[name]
+            print(f"  note: {exc}, so it is replaced with the defaults.")
+    return replace(existing, raw=raw)
 
 
 def _saved_device(existing, key: str) -> str | int | None:
@@ -824,7 +841,9 @@ def main(argv: list[str] | None = None) -> int:
     secrets_path = Path(args.secrets_path) if args.secrets_path else secrets_env_path()
 
     # Load any existing config so re-running is idempotent (offer current values).
-    existing = load_config(config_path=config_path, secrets_path=secrets_path)
+    existing = _without_broken_sections(
+        load_config(config_path=config_path, secrets_path=secrets_path)
+    )
 
     # Interactive only when on a TTY AND no scripted flags AND not forced off.
     interactive = (
@@ -886,7 +905,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
     # ---- 2. STT (local vs hosted FIRST) ----
-    existing_stt = existing.raw.get("stt", {})
+    existing_stt = existing.table("stt")
     # The model each service reads from the file today, the older shared key included.
     models = {
         name: model
@@ -1095,7 +1114,7 @@ def main(argv: list[str] | None = None) -> int:
     speakers = {"me": me, "them": them}
 
     # ---- storage (optional non-default data root) ----
-    existing_data_dir = existing.raw.get("storage", {}).get("data_dir")
+    existing_data_dir = existing.table("storage").get("data_dir")
     if args.data_dir is not None:
         data_dir = args.data_dir.strip() or None
     elif interactive:
