@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 from loguru import logger
 
-from onoats import cli
+from onoats import cli, init
 from onoats.config import ConfigError, audio_devices, stt_model_owner
 from onoats.stt import whisper_model
 
@@ -73,6 +73,37 @@ def test_a_device_name_nobody_has_is_not_repeated(
     assert setting in text
     assert _KEY not in text
     assert "sk-" not in text
+
+
+@pytest.mark.parametrize(
+    ("source", "named", "not_named"),
+    [
+        ("from env", "SYSTEM_INPUT_DEVICE", "[devices].system"),
+        ("from config", "[devices].system", "SYSTEM_INPUT_DEVICE"),
+    ],
+)
+def test_the_warning_names_the_setting_that_gave_the_device(
+    fake_pyaudio, warnings_logged, monkeypatch, source, named, not_named
+):
+    """Without the text, the setting is all that says where to look."""
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: False))
+    with pytest.raises(ConfigError, match=r"\[devices\]\.system"):
+        audio_devices.select_dual_input_devices(
+            "Built-in Mic", _KEY, mic_source=source, system_source=source
+        )
+    text = "".join(warnings_logged)
+    assert named in text
+    assert not_named not in text
+    assert _KEY not in text
+
+
+def test_init_says_which_device_it_drops(fake_pyaudio, warnings_logged):
+    argv = ["--mic", "Built-in Mic", "--system", _KEY, "--no-preflight"]
+    assert init.main(argv) == 0
+    text = "".join(warnings_logged)
+    assert "[devices].system" in text
+    assert "[devices].mic" not in text
+    assert _KEY not in text
 
 
 def test_no_system_device_without_a_terminal_is_a_config_error_not_a_traceback(

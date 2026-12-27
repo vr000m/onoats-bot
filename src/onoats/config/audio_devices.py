@@ -325,6 +325,11 @@ def _config_error(message: str) -> Exception:
     return ConfigError(message)
 
 
+def _device_setting(env_name: str, key: str, source: str) -> str:
+    """The setting a device came from, for a warning that must not show its text."""
+    return f"[devices].{key}" if source == "from config" else env_name
+
+
 def select_dual_input_devices(
     mic_input_env=None,
     system_input_env=None,
@@ -340,19 +345,23 @@ def select_dual_input_devices(
 
     ``mic_source`` / ``system_source`` are required provenance labels (e.g.
     "from env", "from config") describing where each resolved value came from,
-    used only for the log/picker line. They are mandatory — rather than
-    defaulting to "from env" — so a caller passing a config-derived value can
-    never silently mislabel it.
+    used only for what is shown: the log/picker line, and which setting a warning
+    names. They are mandatory — rather than defaulting to "from env" — so a
+    caller passing a config-derived value can never silently mislabel it.
     """
     import pyaudio
 
     pa = pyaudio.PyAudio()
     try:
         env_mic = validate_audio_device(
-            mic_input_env, "MIC_INPUT_DEVICE", need_input=True
+            mic_input_env,
+            _device_setting("MIC_INPUT_DEVICE", "mic", mic_source),
+            need_input=True,
         )
         env_system = validate_audio_device(
-            system_input_env, "SYSTEM_INPUT_DEVICE", need_input=True
+            system_input_env,
+            _device_setting("SYSTEM_INPUT_DEVICE", "system", system_source),
+            need_input=True,
         )
         if env_mic is not None and env_system is not None:
             _ensure_distinct_dual_inputs(env_mic, env_system, pa)
@@ -396,8 +405,9 @@ def select_dual_input_devices(
             mic_dev = int(pa.get_default_input_device_info()["index"])
         if system_dev is None:
             raise _config_error(
-                "No system loopback input selected. Set SYSTEM_INPUT_DEVICE or run "
-                "`onoats bot` in an interactive terminal to choose one."
+                "No system loopback input selected. Set SYSTEM_INPUT_DEVICE or "
+                "[devices].system in config.toml, or run `onoats bot` in an "
+                "interactive terminal to choose one."
             )
 
         for dev_idx, label in [
@@ -409,7 +419,7 @@ def select_dual_input_devices(
                 raise _config_error(
                     f"Audio {label} device [{dev_idx}] {dev_name} does not support "
                     f"{PIPELINE_SAMPLE_RATE}Hz. Set MIC_INPUT_DEVICE/SYSTEM_INPUT_DEVICE "
-                    f"to compatible devices."
+                    f"or [devices] in config.toml to compatible devices."
                 )
 
         _ensure_distinct_dual_inputs(mic_dev, system_dev, pa)
@@ -858,8 +868,9 @@ def _ensure_distinct_dual_inputs(mic_dev: int, system_dev: int, pa) -> None:
     if mic_dev == system_dev:
         name = pa.get_device_info_by_index(mic_dev)["name"]
         raise _config_error(
-            "MIC_INPUT_DEVICE and SYSTEM_INPUT_DEVICE resolved to the same input "
-            f"device [{mic_dev}] {name}. Choose separate devices for bot-dual."
+            "The microphone and system inputs (MIC_INPUT_DEVICE/SYSTEM_INPUT_DEVICE "
+            "or [devices] in config.toml) resolved to the same input device "
+            f"[{mic_dev}] {name}. Choose separate devices for bot-dual."
         )
 
 

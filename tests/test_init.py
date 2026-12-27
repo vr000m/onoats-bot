@@ -1622,7 +1622,9 @@ def test_without_pyaudio_init_writes_a_flags_name_or_keeps_the_files(
 def test_with_pyaudio_two_equal_names_that_exist_are_still_refused(
     tmp_path, monkeypatch, capsys, flags
 ):
-    monkeypatch.setattr(init_mod, "_resolve_device_by_name", lambda name: name)
+    monkeypatch.setattr(
+        init_mod, "_resolve_device_by_name", lambda name, _setting: name
+    )
     config = tmp_path / "config" / "onoats" / "config.toml"
     config.parent.mkdir(parents=True)
     config.write_text('[devices]\nmic = "Same"\nsystem = "Same"\n')
@@ -1725,7 +1727,9 @@ def test_devices_that_is_no_table_names_no_device(
     monkeypatch.setattr(
         "onoats.config.audio_devices.portaudio_available", lambda: has_pyaudio
     )
-    monkeypatch.setattr(init_mod, "_resolve_device_by_name", lambda name: name)
+    monkeypatch.setattr(
+        init_mod, "_resolve_device_by_name", lambda name, _setting: name
+    )
     _patch_devices(monkeypatch, [])
     _force_tty(monkeypatch, guided)
     monkeypatch.setattr("builtins.input", lambda _prompt="": "")
@@ -1744,7 +1748,9 @@ def test_devices_that_is_no_table_names_no_device(
 def test_with_pyaudio_a_saved_index_that_exists_is_written_as_an_index(
     tmp_path, monkeypatch, saved, written
 ):
-    monkeypatch.setattr(init_mod, "_resolve_device_by_name", lambda name: name)
+    monkeypatch.setattr(
+        init_mod, "_resolve_device_by_name", lambda name, _setting: name
+    )
     config = tmp_path / "config" / "onoats" / "config.toml"
     config.parent.mkdir(parents=True)
     config.write_text(f"[devices]\nmic = {saved}\n")
