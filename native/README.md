@@ -395,6 +395,24 @@ only that quoted repository-local path before assembly.
 Release CI runs the full suite on Python 3.12 and a separate recorder-contract
 lane on Python 3.13. PyPI publication depends on both jobs.
 
+### The embedded uv and requirements files
+
+The app carries what its in-app installer needs: `Contents/Helpers/uv` and four files in `Contents/Resources/`.
+
+- `uv-pin.txt` is one line, the `uv` version and the SHA-256 of its arm64 tarball. `make fetch-uv` (run by `make app`) downloads the tarball into `build/uv-<version>/`, checks it and unpacks it; a mismatch stops the build. So the first build for each pinned version needs the network, also through `release_install.sh`. Later builds check and reuse the cached tarball. Offline, pass `UV_TARBALL_URL=file:///path/to/uv-aarch64-apple-darwin.tar.gz`.
+- `requirements-runtime.txt` (the default set) and `requirements-whisper.txt` (the Whisper add-on) are exported from `uv.lock`. Never edit them. After a change of `uv.lock`, run `make fetch-uv` and then, from the repository root:
+
+  ```sh
+  uv=native/build/uv-$(cut -d ' ' -f 1 native/uv-pin.txt)/uv
+  flags=(--no-dev --no-emit-project --hashes --format requirements-txt)
+  $uv export --frozen --only-group runtime-base --only-group runtime-diarization "${flags[@]}" > native/requirements-runtime.txt
+  $uv export --frozen --only-group runtime-whisper "${flags[@]}" > native/requirements-whisper.txt
+  ```
+
+- `runtime-sdist-allow.txt` names the packages that have no wheel for the oldest supported Mac, and `runtime-build-constraints.txt` pins the `setuptools` that builds them, with its hash.
+
+Write `uv.lock` with the same pinned `uv`. To change the pin, edit `uv-pin.txt` and the `version:` of `setup-uv` in the four workflows together. `tests/test_runtime_requirements.py` and `tests/test_release_meta.py` check all of this.
+
 ### Publishing the signed build
 
 The GitHub runners cannot sign, so the zip is built and uploaded from the Mac that holds the "Code Signing" certificate. Build in a clean clone detached at the release tag, then run the script: `--dry-run` runs every gate and builds and verifies the zip without uploading.

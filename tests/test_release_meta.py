@@ -81,6 +81,14 @@ NATIVE_RESOURCES = (
     "OnoatsMenuBarTemplateFailed.png",
     "OnoatsMenuBarTemplateFailed@2x.png",
 )
+# What the in-app installer reads, copied from native/ itself.
+NATIVE_INSTALL_FILES = (
+    "requirements-runtime.txt",
+    "requirements-whisper.txt",
+    "runtime-build-constraints.txt",
+    "runtime-sdist-allow.txt",
+)
+BUNDLE_RESOURCES = NATIVE_RESOURCES + NATIVE_INSTALL_FILES
 
 
 def _make_target(text: str, target: str) -> tuple[str, str]:
@@ -235,6 +243,17 @@ PORTAUDIO_WORKFLOWS = (
 
 
 @pytest.mark.parametrize("name", PORTAUDIO_WORKFLOWS)
+def test_workflow_installs_the_pinned_uv(name):
+    """`setup-uv` takes a version, not the pin file, so each literal is compared."""
+    text = (REPO_ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8")
+    pin = (REPO_ROOT / "native" / "uv-pin.txt").read_text(encoding="utf-8").split()[0]
+    steps = [s for s in text.split("\n      - ") if "astral-sh/setup-uv@" in s]
+    assert steps, f"{name} has no setup-uv step"
+    for step in steps:
+        assert re.findall(r'(?m)^          version: "([^"]+)"$', step) == [pin], step
+
+
+@pytest.mark.parametrize("name", PORTAUDIO_WORKFLOWS)
 def test_workflow_syncs_the_portaudio_extra_and_requires_it(name):
     """These install PortAudio on ubuntu; the extra keeps its path tested, and the
     variable makes a missing PyAudio fail the suite instead of skipping its cases."""
@@ -275,7 +294,7 @@ def test_native_app_recreates_bundle_and_copies_each_resource_explicitly():
         "app assembly must remove the entire staging bundle before recreating it"
     )
     assert "Contents/Resources" in app
-    for name in NATIVE_RESOURCES:
+    for name in BUNDLE_RESOURCES:
         assert re.search(rf"(?m)^\tcp\s+[^\n]*\b{re.escape(name)}\b[^\n]*$", app), (
             f"app target must copy {name} explicitly"
         )
@@ -383,7 +402,7 @@ def _make_adhoc_app(path: Path) -> None:
             },
             fh,
         )
-    for name in NATIVE_RESOURCES:
+    for name in BUNDLE_RESOURCES:
         (resources / name).write_bytes(f"test resource: {name}\n".encode())
     result = subprocess.run(
         ["codesign", "--force", "--deep", "--sign", "-", str(path)],
@@ -1035,9 +1054,8 @@ def test_resource_allowlist_rejects_missing_and_unexpected_files(tmp_path: Path)
     app = tmp_path / "Onoats.app"
     resources = app / "Contents" / "Resources"
     resources.mkdir(parents=True)
-    source = REPO_ROOT / "native" / "onoats-menubar" / "Resources"
-    for name in NATIVE_RESOURCES:
-        (resources / name).write_bytes((source / name).read_bytes())
+    for name in BUNDLE_RESOURCES:
+        (resources / name).write_bytes(b"resource")
 
     complete = _run_resource_verifier(app)
     assert complete.returncode == 0, complete.stdout + complete.stderr
@@ -1059,9 +1077,8 @@ def test_resource_allowlist_rejects_expected_name_with_wrong_type(
     app = tmp_path / "Onoats.app"
     resources = app / "Contents" / "Resources"
     resources.mkdir(parents=True)
-    source = REPO_ROOT / "native" / "onoats-menubar" / "Resources"
-    for name in NATIVE_RESOURCES:
-        (resources / name).write_bytes((source / name).read_bytes())
+    for name in BUNDLE_RESOURCES:
+        (resources / name).write_bytes(b"resource")
     victim = resources / NATIVE_RESOURCES[0]
     victim.unlink()
     if wrong_type == "directory":

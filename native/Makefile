@@ -11,6 +11,9 @@
 #   make cert     create the self-signed "Code Signing" identity (once; scripted)
 #   make build    compile build/onoats-capturer (unsigned; compile smoke only)
 #   make app      assemble Onoats.app with the capturer at Contents/MacOS/
+#   make fetch-uv download and verify the uv pinned in uv-pin.txt (`app` runs it;
+#                 the first build per pinned version needs the network, or
+#                 UV_TARBALL_URL=file:///path/to/uv-aarch64-apple-darwin.tar.gz)
 #   make sign     codesign Onoats.app + print the designated requirement
 #   make dr       print ONLY the DR (byte-compare across rebuilds)
 #   make cdhash   print the cdhash (expected to change every rebuild)
@@ -59,9 +62,19 @@ RESOURCE_NAMES  := Onoats.icns \
 	OnoatsMenuBarTemplateRecording.png OnoatsMenuBarTemplateRecording@2x.png \
 	OnoatsMenuBarTemplateWarning.png OnoatsMenuBarTemplateWarning@2x.png \
 	OnoatsMenuBarTemplateBusy.png OnoatsMenuBarTemplateBusy@2x.png \
-	OnoatsMenuBarTemplateFailed.png OnoatsMenuBarTemplateFailed@2x.png
+	OnoatsMenuBarTemplateFailed.png OnoatsMenuBarTemplateFailed@2x.png \
+	requirements-runtime.txt requirements-whisper.txt \
+	runtime-sdist-allow.txt runtime-build-constraints.txt
 
 BUILD := build
+
+# The uv that the app embeds and its installer copies out. uv-pin.txt is one line,
+# "<version> <sha256 of the arm64 tarball>".
+UV_VERSION     := $(shell awk 'NR == 1 { print $$1 }' uv-pin.txt 2>/dev/null)
+UV_SHA256      := $(shell awk 'NR == 1 { print $$2 }' uv-pin.txt 2>/dev/null)
+UV_TARBALL_URL ?= https://github.com/astral-sh/uv/releases/download/$(UV_VERSION)/uv-aarch64-apple-darwin.tar.gz
+UV_DIR         := $(BUILD)/uv-$(UV_VERSION)
+
 ifneq ($(filter command line environment environment override,$(origin APP)),)
 $(error APP is fixed to the repository-local Onoats.app staging path)
 endif
@@ -72,6 +85,7 @@ APP   := Onoats.app
 # (it keys on identifier + cert, not the executable).
 MAIN_BIN := $(APP)/Contents/MacOS/Onoats
 BIN      := $(APP)/Contents/MacOS/onoats-capturer
+UV_BIN   := $(APP)/Contents/Helpers/uv
 
 SWIFTC_FLAGS := -O -target $(ARCH)-apple-macos$(DEPLOY) \
 	-framework AVFoundation -framework CoreAudio -framework AudioToolbox
@@ -79,34 +93,76 @@ SWIFTC_FLAGS := -O -target $(ARCH)-apple-macos$(DEPLOY) \
 MENUBAR_SWIFTC_FLAGS := -O -target $(ARCH)-apple-macos$(DEPLOY) \
 	-parse-as-library -framework SwiftUI -framework AppKit -framework CoreAudio
 
+# Test seam of the in-app installer (install onoats from a local wheel). Only
+# `make ... DEBUG_INSTALLER=1` builds it: an exported variable has another origin
+# and is ignored. Its binary has its own name, so a later release build can never
+# pick up a debug one that is still newer than the sources.
+MENUBAR_BUILT := $(BUILD)/Onoats
+ifeq ($(origin DEBUG_INSTALLER),command line)
+ifeq ($(DEBUG_INSTALLER),1)
+MENUBAR_BUILT := $(BUILD)/Onoats-debug-installer
+MENUBAR_SWIFTC_FLAGS += -D DEBUG_INSTALLER
+endif
+endif
+
 REPO        := $(abspath ..)
 EXTRAS      ?= macos
 INSTALL_DIR := $(HOME)/Applications
 
-.PHONY: build app verify-resources sign dr cdhash rebuild print-bin clean \
+.PHONY: build fetch-uv app verify-resources sign dr cdhash rebuild print-bin clean \
 	check-identity cert install-cli install app-tree-hash install-staged rollback setup \
 	sign-cli setup-cli test-capturer-watchdog
 
 test-capturer-watchdog:
 	bash test_capturer_watchdog.sh
 
-build: $(BUILD)/onoats-capturer $(BUILD)/Onoats
+build: $(BUILD)/onoats-capturer $(MENUBAR_BUILT)
 
 $(BUILD)/onoats-capturer: $(SOURCES)
 	mkdir -p $(BUILD)
 	swiftc $(SWIFTC_FLAGS) $(SOURCES) -o $@
 	@echo "✓ compiled $@ ($(ARCH), macOS $(DEPLOY) floor)"
 
-$(BUILD)/Onoats: $(MENUBAR_SOURCES)
+$(MENUBAR_BUILT): $(MENUBAR_SOURCES)
 	mkdir -p $(BUILD)
 	swiftc $(MENUBAR_SWIFTC_FLAGS) $(MENUBAR_SOURCES) -o $@
 	@echo "✓ compiled $@ (menu-bar app)"
 
-app: build
+# The tarball is what the pin's checksum covers, so it is the cached file: every
+# build checks it again and unpacks uv from it. A mismatch leaves neither behind.
+fetch-uv:
+	@set -eu; \
+	printf '%s' '$(UV_VERSION)' | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$$' && \
+	printf '%s' '$(UV_SHA256)' | grep -Eq '^[0-9a-f]{64}$$' || { \
+	  echo "✗ uv-pin.txt must hold one line: <version> <sha256>" >&2; exit 1; }; \
+	dir='$(UV_DIR)'; tarball="$$dir/uv.tar.gz"; \
+	matches() { [ "$$(shasum -a 256 < "$$1" | cut -d ' ' -f 1)" = '$(UV_SHA256)' ]; }; \
+	mkdir -p "$$dir"; rm -f "$$dir/uv"; \
+	trap 'rm -rf "$$tarball.part" "$$dir/unpack"' EXIT; \
+	if ! { [ -f "$$tarball" ] && matches "$$tarball"; }; then \
+	  rm -f "$$tarball"; \
+	  curl -fsSL --proto '=https,file' --proto-redir '=https' -o "$$tarball.part" '$(UV_TARBALL_URL)' || { \
+	    echo "✗ could not download uv $(UV_VERSION)" >&2; exit 1; }; \
+	  matches "$$tarball.part" || { \
+	    echo "✗ uv $(UV_VERSION) does not match the checksum in uv-pin.txt" >&2; exit 1; }; \
+	  mv "$$tarball.part" "$$tarball"; \
+	fi; \
+	rm -rf "$$dir/unpack"; mkdir "$$dir/unpack"; \
+	tar -xzf "$$tarball" -C "$$dir/unpack" uv-aarch64-apple-darwin/uv; \
+	chmod 755 "$$dir/unpack/uv-aarch64-apple-darwin/uv"; \
+	mv "$$dir/unpack/uv-aarch64-apple-darwin/uv" "$$dir/uv"; \
+	echo "✓ uv $(UV_VERSION) at $$dir/uv"
+
+app: build fetch-uv
 	rm -rf -- "$(APP)"
-	mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Resources"
-	cp "$(BUILD)/Onoats" "$(MAIN_BIN)"
+	mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Resources" "$(APP)/Contents/Helpers"
+	cp "$(MENUBAR_BUILT)" "$(MAIN_BIN)"
 	cp "$(BUILD)/onoats-capturer" "$(BIN)"
+	cp "$(UV_DIR)/uv" "$(UV_BIN)"
+	cp requirements-runtime.txt "$(APP)/Contents/Resources/requirements-runtime.txt"
+	cp requirements-whisper.txt "$(APP)/Contents/Resources/requirements-whisper.txt"
+	cp runtime-sdist-allow.txt "$(APP)/Contents/Resources/runtime-sdist-allow.txt"
+	cp runtime-build-constraints.txt "$(APP)/Contents/Resources/runtime-build-constraints.txt"
 	cp "$(PLIST)" "$(APP)/Contents/Info.plist"
 	cp "$(RESOURCE_DIR)/Onoats.icns" "$(APP)/Contents/Resources/Onoats.icns"
 	cp "$(RESOURCE_DIR)/OnoatsHeader.png" "$(APP)/Contents/Resources/OnoatsHeader.png"
@@ -155,14 +211,15 @@ check-identity:
 # Inner-first signing: the embedded capturer is signed as its own code object
 # (unsigned, every AudioHardwareCreateProcessTap call blocks ~4 s in security
 # verification — the signature on the capturer BINARY is what avoids that),
-# then the bundle. Same identity + identifier for both => one DR.
-# NO --deep, deliberately: the capturer is the only nested code today and is
-# signed explicitly above. If a resource/helper is ever ADDED to the bundle,
+# then the embedded uv, then the bundle. Same identity + identifier for all => one DR.
+# NO --deep, deliberately: the capturer and uv are the only nested code and each
+# is signed explicitly. If a resource/helper is ever ADDED to the bundle,
 # it must get its own explicit codesign line here — an unsigned addition
 # silently invalidates the outer signature.
 sign: app check-identity
 	$(MAKE) verify-resources
 	codesign --force --sign "$(IDENTITY)" --identifier $(BUNDLE_ID) --timestamp=none $(BIN)
+	codesign --force --sign "$(IDENTITY)" --identifier $(BUNDLE_ID) --timestamp=none $(UV_BIN)
 	codesign --force --sign "$(IDENTITY)" --identifier $(BUNDLE_ID) --timestamp=none $(APP)
 	codesign --verify --deep --strict $(APP)
 	@echo "--- designated requirement (must be byte-stable across rebuilds) ---"

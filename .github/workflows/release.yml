@@ -41,6 +41,8 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v7
         with:
+          # Equal to native/uv-pin.txt (tests/test_release_meta.py).
+          version: "0.14.0"
           python-version: "3.12"
 
       - name: Sync dependencies

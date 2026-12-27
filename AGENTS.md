@@ -1093,6 +1093,15 @@ which would hand the abandoned task more turns — and the process hard-exits.
   process, filesystem, clock, and polling effects; `RecorderRecords.swift` owns
   status/PID schema parsing. Config and audio-device parsing remain in their
   existing `ConfigStore.swift` and `AudioDevices.swift` owners.
+- **The app embeds a pinned `uv` and hashed requirements.** `native/uv-pin.txt` is the
+  one version: the four workflows' `setup-uv` literals equal it, and `uv.lock` and the
+  two `native/requirements-*.txt` exports are written only with that binary
+  (`native/README.md` has the commands). A change of `uv.lock` needs new exports, or
+  `tests/test_runtime_requirements.py` fails. `ONOATS_SKIP_LOCK_EQUALITY` is for
+  `pipecat-drift.yml` alone and skips exactly three comparisons. `DEBUG_INSTALLER=1`
+  works only on the make command line and builds a binary with its own name, so a
+  release build cannot pick it up. A cached `docopt` build makes `uv` ignore
+  `runtime-build-constraints.txt`: test that pin with a fresh `UV_CACHE_DIR`.
 - **One mandatory release identity.** Staged installation and signed-app smoke
   consume the same immutable `ReleaseIdentity`: canonical bundle identifier,
   designated requirement, cdhash, app-tree hash, main-executable hash, canonical
