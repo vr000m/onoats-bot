@@ -7,8 +7,8 @@
 #   native/release_upload.sh vX.Y.Z               # the same, then uploads the zip + .sha256
 #
 # Gates, cheapest first, each with its own message (nothing is uploaded before
-# all pass): 1 tag shape, 2 tools resolve, 3 app version equals the tag and the app
-# has no DEBUG_INSTALLER seam,
+# all pass): 1 tag shape, 2 tools resolve, 3 app version equals the tag, and the app
+# has no DEBUG_INSTALLER seam, lacks no file and has the package lists of native/,
 # 4 the tag is HEAD and the tree is clean, 5 codesign --verify, 6 the designated
 # requirement equals native/release-requirement.txt, 7 gh is logged in and the
 # release is a draft holding neither asset. It then zips with ditto, unpacks the

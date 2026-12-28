@@ -189,7 +189,8 @@ version is `2`.
   2. the app's own runtime, with the source `managed`:
      `~/Library/Application Support/Onoats/runtime/current/venv/bin/onoats`, when
      `current` is a link to a plain `<version>-<8 hex digits>` name and that directory
-     holds the file `.complete`. An outdated runtime is still reported.
+     holds the file `.complete`. A file `.addons` there must be a readable regular file of
+     at most 1 MiB. An outdated runtime is still reported.
   3. otherwise `null`: the app has no CLI and offers to install its own. A
      `~/.local/bin/onoats` is not reported, because the app does not run it. Always
      `null` when not on macOS.
