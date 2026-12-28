@@ -304,6 +304,8 @@ class Harness:
         for part in APP_PARTS:
             (self.app / "Contents" / part).parent.mkdir(exist_ok=True)
             (self.app / "Contents" / part).write_text("binary\n")
+            if part.startswith("Resources/"):
+                (self.native / Path(part).name).write_text("binary\n")
 
     def _write_stubs(self) -> None:
         _stub(self, "codesign", _CODESIGN)
@@ -1129,6 +1131,17 @@ def test_gate_3_refuses_an_app_without_a_part(make, part, change):
     assert h.calls("codesign") == []
 
 
+@pytest.mark.parametrize("part", [p for p in APP_PARTS if p.startswith("Resources/")])
+def test_gate_3_refuses_a_package_list_from_before_the_tag(make, part):
+    h = make(commit=False)
+    (h.native / Path(part).name).write_text("newer\n")
+    h.commit()
+    res = h.selftest()
+    assert_refused(h, res)
+    assert "differs from" in res.stderr and part in res.stderr
+    assert_no_early_work(h)
+
+
 def test_the_app_parts_are_what_the_makefile_puts_in():
     makefile = (ROOT / "native/Makefile").read_text()
     names = set(re.findall(r'"\$\(APP\)/Contents/(Resources/[^"]+\.txt)"', makefile))
@@ -1848,7 +1861,7 @@ def build_signed_app(app: Path, version: str) -> None:
         path = app / "Contents" / part
         path.parent.mkdir(exist_ok=True)
         if path.suffix:
-            path.write_text("resource\n")
+            path.write_text("binary\n")
         else:
             shutil.copy("/usr/bin/true", path)
     data = app / "Contents" / "Resources" / "data.txt"

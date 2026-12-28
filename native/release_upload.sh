@@ -153,6 +153,14 @@ for part in MacOS/Onoats MacOS/onoats-capturer Helpers/uv Resources/requirements
   if [ ! -f "$app/Contents/$part" ] || [ ! -s "$app/Contents/$part" ]; then
     die "gate 3: $app/Contents/$part is missing or empty: run make -C native rebuild"
   fi
+  # A package list from before the tag would install other packages. Gate 4 then shows
+  # that these files are the tag's.
+  case "$part" in
+    Resources/*)
+      /usr/bin/cmp -s "$app/Contents/$part" "$repo_root/native/${part#Resources/}" ||
+        die "gate 3: $app/Contents/$part differs from native/${part#Resources/}: run make -C native rebuild"
+      ;;
+  esac
 done
 
 # Gate 4: the tag exists, HEAD is its commit, and the tree is clean.
