@@ -266,6 +266,23 @@ def test_tap_preflight_precedes_sockets_and_announces_permission_wait():
     )
 
 
+def test_microphone_prompt_is_announced_before_it_can_block():
+    """The microphone request blocks until the user answers, so it needs the event too:
+    without it the first Start of a new user ended after 10 s with the prompt open."""
+    main_swift = (
+        REPO / "native" / "onoats-capturer" / "Sources" / "main.swift"
+    ).read_text(encoding="utf-8")
+    recording = main_swift[main_swift.index("// MARK: - 1. mic grant") :]
+    announce = re.search(
+        r"^if AVCaptureDevice\.authorizationStatus\(for: \.audio\) == \.notDetermined \{\n"
+        r'    emitEvent\("waiting-for-permission", "branch=mic ',
+        recording,
+        re.MULTILINE,
+    )
+    assert announce
+    assert announce.start() < recording.index("if !requestMicGrantBlocking()")
+
+
 def test_level_only_mode_contract():
     """The app reads what `onoats-capturer --levels` writes: the flag, the line, the two
     words, the limits and the exit codes. The two Swift programs share no source."""

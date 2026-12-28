@@ -303,18 +303,22 @@ def test_write_prestart_waiting_note_is_not_branch_grammar(tmp_path: Path):
     assert after.warning == "mic: check hardware mute"
 
 
-def test_production_permission_wait_note_is_dropped_by_the_start_write(tmp_path: Path):
+@pytest.mark.parametrize("name", ["_PERMISSION_WAIT_NOTE", "_MIC_PERMISSION_WAIT_NOTE"])
+def test_production_permission_wait_note_is_dropped_by_the_start_write(
+    tmp_path: Path, name: str
+):
     """The real pre-start note (not a stand-in) must stay outside the branch
     grammar. A ``": "`` in it parses as a branch entry, and ``write_running``'s
     carry-forward then copies it into the running session's ``warning``, where
     no ``zero-run-clear`` ever removes it: the menu bar would show "still
     starting" for the whole session."""
-    from onoats.cli import _PERMISSION_WAIT_NOTE
+    from onoats import cli
 
-    assert _parse_warning_branches(_PERMISSION_WAIT_NOTE) == {}
-    write_prestart_waiting(tmp_path, audio_source="socket", note=_PERMISSION_WAIT_NOTE)
+    note = getattr(cli, name)
+    assert _parse_warning_branches(note) == {}
+    write_prestart_waiting(tmp_path, audio_source="socket", note=note)
     before = read_status(tmp_path)
-    assert before is not None and before.warning == _PERMISSION_WAIT_NOTE
+    assert before is not None and before.warning == note
 
     write_running(
         tmp_path, pid=before.pid, audio_source="socket", stt_label="mlx-whisper"

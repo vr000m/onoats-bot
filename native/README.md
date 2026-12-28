@@ -179,7 +179,8 @@ internals behind that surface:
   creates the tap **before** its sockets exist (announced by `ONOATS-EVENT
   waiting-for-permission`), so the supervisor extends its socket wait
   (+120 s) while the dialog is unanswered and the menu bar shows
-  "waiting for the system-audio permission prompt". Answer the prompt at
+  "waiting for the system-audio permission prompt". The microphone prompt, which
+  comes first, is announced and waited for in the same way. Answer each prompt at
   human speed and the session proceeds — no restart needed.
 - **All-zero watchdog:** if a branch's capture callbacks deliver only zero
   samples for 30 s, the capturer emits a machine-parseable

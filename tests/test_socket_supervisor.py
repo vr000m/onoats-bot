@@ -2268,7 +2268,7 @@ def test_zero_run_clear_event_clears_status_warning(
 # `ONOATS-EVENT waiting-for-permission`. The supervisor must:
 #   * keep the base capturer-start-timeout when no event arrives (a genuine
 #     pre-socket hang is still bounded);
-#   * extend the wait ONCE when the event arrived and the base budget expired
+#   * extend the wait once per announced prompt when the event arrived and the base budget expired
 #     (a prompt answered at human speed must not kill the launch), surfacing
 #     the pending prompt in the status file;
 #   * keep the rc=10/rc=11 prestart mappings (parametrized test above) intact
@@ -2431,8 +2431,6 @@ async def test_wait_for_sockets_extension_writes_waiting_record(
     class _FakeProc:
         returncode = None
 
-    permission_event = asyncio.Event()
-    permission_event.set()
     sock = short_root / "late.sock"
 
     async def _bind_late():
@@ -2447,7 +2445,7 @@ async def test_wait_for_sockets_extension_writes_waiting_record(
                 (str(sock),),
                 logger,
                 on_wait=StartRecord(data_dir, audio_source="socket").wait,
-                permission_event=permission_event,
+                prompts=["system"],
             ),
             timeout=SUP_TIMEOUT,
         )
@@ -2459,6 +2457,75 @@ async def test_wait_for_sockets_extension_writes_waiting_record(
     assert rec is not None, "the extension must write the prestart waiting record"
     assert rec.running is True
     assert rec.warning and "permission prompt" in rec.warning
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("announced_at", [None, 0.0, 0.5])
+@pytest.mark.parametrize("second_at", [None, 0.1, 0.9])
+async def test_each_announced_prompt_gets_its_own_wait(
+    short_root, monkeypatch, announced_at, second_at
+):
+    """Microphone prompt x system prompt x when each is announced: the wait ends one
+    extension after the last prompt that was announced in time, and the note names the
+    prompt that is open."""
+    base, extra = 0.3, 1.0
+    monkeypatch.setattr(cli, "_SOCKET_WAIT_TIMEOUT_SEC", base)
+    monkeypatch.setattr(cli, "_PERMISSION_WAIT_EXTRA_SEC", extra)
+
+    class _FakeProc:
+        returncode = None
+
+    due = [(at, b) for at, b in ((announced_at, "mic"), (second_at, "system"))]
+    due = sorted((at, b) for at, b in due if at is not None)
+    # The contract, from the announcement times alone.
+    end, seen = base, []
+    for at, branch in due:
+        if at < end:
+            end = max(at, base) + extra
+            seen.append((at, branch))
+    want_notes = [
+        cli._MIC_PERMISSION_WAIT_NOTE if b == "mic" else cli._PERMISSION_WAIT_NOTE
+        for i, (at, b) in enumerate(seen)
+        if at >= base or i == max(j for j, (t, _) in enumerate(seen) if t < base)
+    ]
+
+    prompts: list[str] = []
+    notes: list[str] = []
+    loop = asyncio.get_running_loop()
+    for at, branch in due:
+        loop.call_later(at, prompts.append, branch)
+    began = loop.time()
+    ok = await cli._wait_for_sockets(
+        _FakeProc(),
+        (str(short_root / "never.sock"),),
+        logger,
+        on_wait=notes.append,
+        prompts=prompts,
+    )
+    took = loop.time() - began
+    assert ok is False
+    assert notes == want_notes
+    assert end - 0.05 <= took < end + 0.6, (took, end)
+
+
+def test_unanswered_microphone_prompt_is_named(
+    sup_env, set_capturer_behaviour, monkeypatch
+):
+    """The first Start of a new user: macOS asks for the microphone, nobody answers.
+    Without the announcement this ended after the base wait, with no cause."""
+    from onoats import status as status_file
+
+    data_dir, _ = sup_env
+    monkeypatch.setattr(cli, "_SOCKET_WAIT_TIMEOUT_SEC", 2.0)
+    monkeypatch.setattr(cli, "_PERMISSION_WAIT_EXTRA_SEC", 1.0)
+    set_capturer_behaviour(
+        "hang",
+        startup_events=["ONOATS-EVENT waiting-for-permission branch=mic hint=asking"],
+    )
+    assert _run_supervisor_bounded() != 0
+    rec = status_file.read_status(data_dir)
+    assert rec is not None and rec.exit_reason == "capturer-start-timeout"
+    assert "microphone permission prompt" in rec.last_error
 
 
 # ---------------------------------------------------------------------------

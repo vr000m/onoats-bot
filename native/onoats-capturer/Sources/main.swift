@@ -6,7 +6,8 @@
 //
 // Startup sequence (the order is load-bearing; reordered by release-plan
 // Phase 7 — tap preflight BEFORE the sockets):
-//   1. mic TCC grant (fail loud before any socket exists)
+//   1. mic TCC grant (fail loud before any socket exists), announced by the same event
+//      as step 2 when macOS is about to ask
 //   2. system tap preflight: emit `ONOATS-EVENT waiting-for-permission`, then
 //      start the FULL system capture chain (tap → aggregate → IOProc). The
 //      tap creation is the system-audio TCC-prompting call, and a pending
@@ -397,6 +398,11 @@ guard let micSocketPath, let systemSocketPath else {
 // MARK: - 1. mic grant (system-audio TCC surfaces at tap creation, step 2)
 
 StartupClock.mark("mic grant check begins")
+// Without this the supervisor gives up after its base socket wait while the user still
+// reads the prompt. Only when macOS will ask: a settled grant blocks nothing.
+if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+    emitEvent("waiting-for-permission", "branch=mic hint=asking for the microphone")
+}
 if !requestMicGrantBlocking() {
     logLine(
         "ERROR: microphone permission denied — the 'me' branch cannot capture. "

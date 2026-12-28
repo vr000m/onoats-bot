@@ -275,8 +275,10 @@ GitHub renders a newline inside a release body as a line break. So new entries:
   then runs the recorder. The capturer's tap preflight (release-plan Phase 7)
   makes the TCC-prompting tap call **before** binding sockets, announced by
   `ONOATS-EVENT waiting-for-permission`; if the base socket wait expires with
-  that event seen, the supervisor extends the wait once (+120 s) and surfaces
-  the pending prompt in the status file.
+  that event seen, the supervisor extends the wait (+120 s) and surfaces
+  the pending prompt in the status file. The microphone request before it can block on a
+  prompt too, so it sends the same event (`branch=mic`), only when macOS is about to ask.
+  Each announced prompt gets its own extension.
 - **Startup signals are owned before spawn.** Until the recorder installs its
   normal drain handlers, `start_record.run_start` owns SIGINT/SIGTERM and cancels
   startup through the supervisor's authoritative `finally`. Cancellation during spawn
