@@ -252,7 +252,7 @@ cert:
 DEFAULTS := /usr/bin/defaults
 CLI_SHIM := $(HOME)/.local/bin/onoats
 install-cli:
-	uv tool install --editable '$(REPO)[$(EXTRAS)]'
+	UV_TOOL_BIN_DIR="$(HOME)/.local/bin" uv tool install --editable '$(REPO)[$(EXTRAS)]'
 	$(DEFAULTS) write $(BUNDLE_ID) cliPath -string "$(CLI_SHIM)"
 	@echo "✓ CLI shim: $$HOME/.local/bin/onoats (editable — Python edits apply"
 	@echo "  on next run; re-run this target after dependency changes)"

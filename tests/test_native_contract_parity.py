@@ -1351,6 +1351,9 @@ def test_install_cli_installs_where_app_view_says():
     makefile = (REPO / "native" / "Makefile").read_text(encoding="utf-8")
     assert f"CLI_SHIM := $(HOME)/{DEFAULT_CLI_RELATIVE}\n" in makefile
     recipe = re.search(r"(?m)^install-cli:\n((?:\t.*\n)+)", makefile).group(1)
+    # Without it uv puts the command where the user's own uv settings say.
+    folder = DEFAULT_CLI_RELATIVE.rpartition("/")[0]
+    assert f'UV_TOOL_BIN_DIR="$(HOME)/{folder}" uv tool install' in recipe
     assert f'write $(BUNDLE_ID) {CLI_PATH_KEY} -string "$(CLI_SHIM)"' in recipe
 
 

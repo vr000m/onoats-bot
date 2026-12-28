@@ -1089,6 +1089,27 @@ def test_gate_3_compares_versions_exactly_not_as_numbers(make):
     assert h.calls("codesign") == []
 
 
+def test_gate_3_refuses_the_installer_test_build(make):
+    h = make()
+    binary = h.app / "Contents" / "MacOS" / "onoats-menubar"
+    binary.write_bytes(b"\xcf\xfa\x00ONOATS_INSTALL_FIND_LINKS\x00")
+    res = h.selftest()
+    assert_refused(h, res)
+    assert "DEBUG_INSTALLER" in res.stderr
+    assert_no_early_work(h)
+    assert h.calls("codesign") == []
+
+
+def test_the_installer_test_build_is_known_by_its_environment_name():
+    installer = (
+        ROOT / "native/onoats-menubar/Sources/RuntimeInstaller.swift"
+    ).read_text()
+    seam = installer[installer.index("#if DEBUG_INSTALLER") :]
+    assert "ONOATS_INSTALL_FIND_LINKS" in seam[: seam.index("#e")]
+    script = (ROOT / "native/release_upload.sh").read_text()
+    assert "grep -rqF ONOATS_INSTALL_FIND_LINKS" in script
+
+
 def test_gate_4_head_after_the_tag(make):
     h = make()
     (h.repo / "tracked.txt").write_text("changed\n")

@@ -805,6 +805,18 @@ def _marker_is_a_link(root: Path) -> None:
     (root / "1.9.0-0123abcd/.complete").symlink_to("../marker")
 
 
+def _addons_is_a_directory(root: Path) -> None:
+    (root / "1.9.0-0123abcd/.addons").mkdir()
+
+
+def _addons_is_a_link(root: Path) -> None:
+    (root / "1.9.0-0123abcd/.addons").symlink_to("../missing")
+
+
+def _addons_is_a_file(root: Path) -> None:
+    (root / "1.9.0-0123abcd/.addons").write_text("whisper\n")
+
+
 def _version_directory_is_a_link(root: Path) -> None:
     (root / "1.9.0-0123abcd").rename(root / "elsewhere")
     (root / "1.9.0-0123abcd").symlink_to("elsewhere")
@@ -827,6 +839,9 @@ def _absolute(root: Path) -> None:
         (_no_marker, False),
         (_marker_is_a_directory, False),
         (_marker_is_a_link, False),
+        (_addons_is_a_file, True),
+        (_addons_is_a_directory, False),
+        (_addons_is_a_link, False),
         (_version_directory_is_a_link, False),
     ],
 )
