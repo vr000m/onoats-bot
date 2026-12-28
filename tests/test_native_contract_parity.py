@@ -1478,6 +1478,10 @@ _CONFIG_READ_VECTORS: list[tuple[str, str, str, str | None]] = [
     ('"stt" . "service" = "deepgram"\n', "stt", "service", "deepgram"),
     ('[stt]\n"service\' = "deepgram"\n', "stt", "service", None),
     ('[stt]\n"" = "deepgram"\n', "stt", "service", None),
+    ('[stt]\n"serv\\u0069ce" = "deepgram"\n', "stt", "service", "deepgram"),
+    ('["st\\u0074"]\nservice = "deepgram"\n', "stt", "service", "deepgram"),
+    ("[stt]\n'serv\\u0069ce' = \"deepgram\"\n", "stt", "service", None),
+    ('[stt]\n"serv\\qce" = "deepgram"\n', "stt", "service", None),
     ('["stt.service"]\nservice = "x"\n', "stt", "service", None),
     ('[stt]\na = 1\n[[x]] # c\nservice = "no"\n', "stt", "service", None),
     ('[stt]\na = [\n  [1], # c\n]\nservice = "w"\n', "stt", "service", "w"),
@@ -1499,6 +1503,7 @@ _SERVICE_WRITE_VECTORS: list[tuple[str, str | None]] = [
     ('[stt]\n"service" = "whisper"\n', 'service = "deepgram"'),
     ("['stt'] # mine\n'language' = \"de\"\n", 'service = "deepgram"'),
     ('"stt".language = "de"\n', 'stt.service = "deepgram"'),
+    ('[stt]\n"serv\\u0069ce" = "whisper"\n', 'service = "deepgram"'),
     ('[[x]]\nservice = "no"\n', 'service = "deepgram"'),
     ('stt = { service = "whisper" }\n', None),
 ]

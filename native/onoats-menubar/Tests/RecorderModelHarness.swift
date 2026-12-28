@@ -318,7 +318,11 @@ private final class FakeSystemOps: SystemOps {
     /// The real main queue unless a test delivers main-actor work by hand.
     var hop = MainActorHop.mainQueue
     var mainActorHop: MainActorHop { hop }
-    func terminateApplication() { applicationTerminations += 1 }
+    var refusesExit = false
+    func terminateApplication() -> Bool {
+        applicationTerminations += 1
+        return !refusesExit
+    }
 
     func spawn(
         _ request: ProcessRequest,
@@ -1527,6 +1531,36 @@ private func testEveryExitRunsQuit(_ root: URL) throws {
     // The exit that Quit itself asked for waits for nothing more.
     try require(idle.model.mayTerminate(quit: { _ in }) { replies.append($0) }, "asked again")
 
+    // macOS refused the exit that Quit asked for: the app goes on, and asks Quit again.
+    let refused = try world()
+    refused.ops.refusesExit = true
+    refused.model.quitApp()
+    try require(refused.ops.applicationTerminations == 1 && refused.model.spawnAdmission.openGeneration != nil,
+                "refused: commands stay shut")
+    refused.model.sttCommandRunner = Waits(script: "while :; do echo LEVEL 0.5 0.5; sleep 0.1; done")
+    refused.ops.signalOffMain()
+    refused.model.permissions.start()
+    pumpMain { refused.model.permissions.phase == .testing }
+    try require(!refused.model.mayTerminate { replies.append($0) }, "refused: the next exit skipped Quit")
+    pumpMain { !refused.model.permissions.isRunning && SessionRegistry.shared.isEmpty }
+    for action in refused.ops.pollActions { action() }
+    try require(replies == [true], "refused: \(replies)")
+    replies = []
+
+    // Quit waits for a login item that never answers: no after 15 s, and nothing ends later.
+    let login = try world()
+    var pending: [@MainActor () -> Void] = []
+    try require(!login.model.mayTerminate(quit: { pending.append($0) }) { replies.append($0) }, "login: at once")
+    try login.ops.fireNextOneShot()
+    try require(replies == [false] && login.model.flushNote != nil, "login: \(replies)")
+    pending[0]()
+    try require(login.ops.applicationTerminations == 0 && !login.model.isQuitting, "login: ended after a no")
+    // It answers in time.
+    try require(!login.model.mayTerminate(quit: { pending.append($0) }) { replies.append($0) }, "login: again")
+    pending[1]()
+    try require(replies == [false, true], "login: \(replies)")
+    replies = []
+
     // A child runs: later, once, and only when it is gone.
     for before in [false, true] {
         let busy = try world()
@@ -2067,6 +2101,43 @@ private func testSetupAnswersThatMustNotBeLost(_ root: URL) throws {
         try writeSttConfig("service = \"websocket\"")
         try world.next(to: .storage)
         try require(world.setup.configProblem == nil && !world.setup.parts.contains(.service), "the repaired file was not read")
+    }
+
+    // Nor does one that can be read and not changed: every form that `writeValues` refuses.
+    for text in ["stt = { service = \"deepgram\" }\n", "storage = { data_dir = \"/x\" }\n[stt]\nservice = \"websocket\"\n"] {
+        let world = try SetupWorld(root, "inline", config: text)
+        world.setup.next()
+        world.settle()
+        try require(world.setup.page == .start && world.setup.configProblem?.contains("one line") == true,
+                    "\(text): \(world.setup.page), \(String(describing: world.setup.configProblem))")
+    }
+
+    // A pick in Settings changes `[stt]` only, so another section does not stop it.
+    do {
+        let bare = InstalledRuntime(name: RuntimeDirectoryName("1.9.0-0000beef")!, addons: [])
+        let world = try SetupWorld(
+            root, "inline", config: "storage = { data_dir = \"/x\" }\n[stt]\nservice = \"websocket\"\n",
+            runtime: .ready(bare))
+        world.model.sttChoices.pickService("whisper")
+        world.settle()
+        try require(world.setup.configProblem == nil && world.isAsking, "the add-on: \(world.setup.page)")
+    }
+
+    // A question that nothing needs any more is not what the window opens with.
+    for permissions in [false, true] {
+        let world = try SetupWorld(
+            root, "stale", config: "[stt]\nservice = \"whisper\"\n", runtime: .needsAddon(.whisper, runtime))
+        world.setup.open()
+        pumpMain { world.isAsking }
+        world.setup.windowClosed()
+        try require(world.isAsking, "closing the window answered the panel's question")
+        world.setup.open()
+        try require(world.isAsking && world.setup.page == .runtime, "still needed")
+        try writeSttConfig("service = \"websocket\"")
+        world.ops.runtime = .ready(runtime)
+        world.model.refresh()
+        if permissions { world.setup.openPermissions() } else { world.setup.open() }
+        try require(!world.isAsking && world.setup.page == (permissions ? .permissions : .done), "\(world.setup.page)")
     }
 
     // What the environment decides is not asked.

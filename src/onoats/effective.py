@@ -50,6 +50,7 @@ key) -> str | None`` (the Swift line parser), ``normalize_path(raw, home=None)``
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import stat
 import threading
@@ -165,13 +166,17 @@ SWIFT_WHITESPACES_AND_NEWLINES = SWIFT_WHITESPACES + "\n\x0b\x0c\r\x85\u2028\u20
 
 def _swift_key_path(text: str) -> list[str]:
     """Mirror of ``ConfigStore.keyPath`` (Swift)."""
-    names = [part.strip(SWIFT_WHITESPACES) for part in text.split(".")]
-    return [
-        name[1:-1]
-        if len(name) > 2 and name[0] in "\"'" and name[-1] == name[0]
-        else name
-        for name in names
-    ]
+    names = []
+    for part in text.split("."):
+        name = part.strip(SWIFT_WHITESPACES)
+        if len(name) > 2 and name[0] in "\"'" and name[-1] == name[0]:
+            plain = name[1:-1]
+            if name[0] == '"' and "\\" in name:
+                with contextlib.suppress(ValueError):
+                    plain = json.loads(name)
+            name = plain
+        names.append(name)
+    return names
 
 
 def _swift_header_path(line: str) -> list[str] | None:

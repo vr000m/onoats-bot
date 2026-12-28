@@ -1123,18 +1123,39 @@ final class RecorderModel: ObservableObject {
         var isAsking = true
         var answer: Bool?
         quitReply = { ok in if isAsking { answer = ok } else { reply(ok) } }
-        quit { [weak self] in self?.quitApp() }
+        quitRequests += 1
+        let request = quitRequests
+        quit { [weak self] in
+            // After a no, macOS asks again if it still wants the app to end.
+            guard let self, self.quitReply != nil else { return }
+            self.quitApp()
+        }
         isAsking = false
-        return answer == true
+        guard answer == nil else { return answer == true }
+        // `quit` can wait for a login item, and that has no limit of its own.
+        quitLimit = ops.schedule(after: 15) { [weak self] in
+            guard let self, self.quitRequests == request, self.quitRequestedAt == nil, self.quitReply != nil
+            else { return }
+            self.flushNote = "Quit timed out waiting for the Open at Login change."
+            self.answerQuit(false)
+        }
+        return false
     }
+    private var quitRequests = 0
+    private var quitLimit: PollHandle?
 
     private func answerQuit(_ ok: Bool) {
         mayExit = ok
+        quitLimit?.cancel()
+        quitLimit = nil
         if let reply = quitReply {
             quitReply = nil
             reply(ok)
         } else if ok {
-            ops.terminateApplication()
+            if ops.terminateApplication() { return }
+            mayExit = false
+            spawnAdmission.reopen()
+            flushNote = "Close the open dialog, then quit again."
         }
     }
 

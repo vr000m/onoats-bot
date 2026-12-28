@@ -354,15 +354,18 @@ struct RuntimeStore: Sendable {
         }
     }
 
-    /// `.addons`, then `.complete`, then `current`: nothing can select the directory
-    /// before the last step, and `.complete` never lacks its add-ons.
-    func publish(_ name: RuntimeDirectoryName, addons: [RuntimeAddon]) throws {
+    /// `.addons`, then `.complete`, which so never lacks its add-ons. Nothing selects the
+    /// directory before `select`.
+    func complete(_ name: RuntimeDirectoryName, addons: [RuntimeAddon]) throws {
         let home = directory(name)
         let list = addons.map { $0.rawValue + "\n" }.joined()
         try ops.writeNewFile(
             Data(list.utf8), to: home.appendingPathComponent(Self.addonsFile), mode: 0o600)
         try ops.writeNewFile(
             Data(), to: home.appendingPathComponent(Self.completeMarker), mode: 0o600)
+    }
+
+    func select(_ name: RuntimeDirectoryName) throws {
         try replace(current) { try ops.makeSymlink(at: $0, to: name.text) }
     }
 
@@ -389,15 +392,20 @@ struct RuntimeStore: Sendable {
         guard try ops.kind(of: root) == .directory else { return [] }
         let kept = try currentName()?.text
         var found = try ops.names(in: root).filter { name in
-            if name.hasPrefix(Self.temporaryPrefix) { return true }
-            return try name != kept && isOwn(name)
+            try isTemporary(name, in: root) || (name != kept && isOwn(name))
         }.map { root.appendingPathComponent($0) }
         let bin = helper.deletingLastPathComponent()
         if try ops.kind(of: bin) == .directory {
-            found += try ops.names(in: bin).filter { $0.hasPrefix(Self.temporaryPrefix) }
+            found += try ops.names(in: bin).filter { try isTemporary($0, in: bin) }
                 .map { bin.appendingPathComponent($0) }
         }
         return found
+    }
+
+    /// `replace` makes only files and links, so a folder with such a name is not ours.
+    private func isTemporary(_ name: String, in directory: URL) throws -> Bool {
+        guard name.hasPrefix(Self.temporaryPrefix) else { return false }
+        return try ops.kind(of: directory.appendingPathComponent(name)) != .directory
     }
 
     var hasLeftovers: Bool { (try? leftovers().isEmpty) == false }
@@ -405,7 +413,12 @@ struct RuntimeStore: Sendable {
     /// Delete the leftovers. One that cannot be deleted stays for the next launch.
     func prune() {
         do {
-            for url in try leftovers() { removeTree(url) }
+            for url in try leftovers() {
+                // Asked again: deleting the ones before it can take long, and a terminal can
+                // have started a recorder from this one meanwhile.
+                guard try ops.kind(of: url) != .directory || isOwn(url.lastPathComponent) else { continue }
+                removeTree(url)
+            }
         } catch {
             log("did not clean up: \(error)")
         }
@@ -903,12 +916,21 @@ final class RuntimeInstaller: ObservableObject {
     }
 
     /// From here on the install goes to its end: Quit must not delete a directory that
-    /// `current` may already name.
+    /// `current` may already name. The markers come before the settings: a full disk fails
+    /// there, and the old runtime must not be left with settings that need the new one.
     private func publish(_ session: Session) {
         guard let name = session.name else { return }
         overlay = .installing(.publishing)
+        let store = store
+        let addons = session.addons
+        onFiles(session, stoppable: false, { try store.complete(name, addons: addons) }) { [weak self] in
+            self?.saveAndSelect(session, name)
+        }
+    }
+
+    private func saveAndSelect(_ session: Session, _ name: RuntimeDirectoryName) {
         // On the main actor, so a Settings write cannot interleave with this one. Before
-        // the marker, so a crash after `current` moved cannot lose the user's choices.
+        // `current` moves, so a crash after that cannot lose the user's choices.
         do {
             let edits = session.request.config.filter { change in
                 change.replacesExisting
@@ -919,8 +941,7 @@ final class RuntimeInstaller: ObservableObject {
             return abandon(session, .failed("Could not save the settings: \(error)"))
         }
         let store = store
-        let addons = session.addons
-        onFiles(session, stoppable: false, { try store.publish(name, addons: addons) }) { [weak self] in
+        onFiles(session, stoppable: false, { try store.select(name) }) { [weak self] in
             self?.finish(session)
         }
     }

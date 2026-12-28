@@ -182,7 +182,8 @@ protocol SystemOps: AnyObject {
     func isExecutable(at url: URL) -> Bool
     func contentsOfDirectory(at url: URL) -> [URL]
     func open(_ url: URL)
-    func terminateApplication()
+    /// False when macOS refuses, as it does while a dialog is open. Otherwise the app ends.
+    func terminateApplication() -> Bool
     func now() -> Date
     func schedule(every interval: TimeInterval, _ action: @escaping @MainActor () -> Void)
         -> PollHandle
@@ -193,7 +194,10 @@ protocol SystemOps: AnyObject {
 extension SystemOps {
     var backgroundRunner: BackgroundRunner { .concurrent }
     var mainActorHop: MainActorHop { .mainQueue }
-    func terminateApplication() { NSApp.terminate(nil) }
+    func terminateApplication() -> Bool {
+        NSApp.terminate(nil)
+        return false
+    }
     func contentsOfDirectory(at url: URL) -> [URL] {
         (try? FileManager.default.contentsOfDirectory(
             at: url, includingPropertiesForKeys: nil,

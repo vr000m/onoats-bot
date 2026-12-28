@@ -483,6 +483,15 @@ def test_cli_path_absolute_override_kept() -> None:
     assert probe.app_cli_path.value == "/opt/onoats"
 
 
+@pytest.mark.parametrize(
+    "printed", ["(\n)", '(\n    "/a/onoats"\n)', "{\n    a = 1;\n}"]
+)
+def test_cli_path_that_is_no_string_is_not_a_path(printed) -> None:
+    probe = _probe(FakeRunner(defaults=RunResult(0, printed + "\n")))
+    assert probe.app_cli_path is None
+    assert probe.cli_path_note == app_view.CLI_PATH_NOTE_INVALID
+
+
 def test_cli_path_unset_falls_back_with_note() -> None:
     probe = _probe(FakeRunner(defaults=RunResult(1, "")))
     assert probe.app_cli_path is None

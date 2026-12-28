@@ -89,7 +89,8 @@ final class SetupModel: ObservableObject {
     func open() {
         // `cliPath` was set, or another copy of the app installed the runtime.
         let needed = model.neededInstall
-        let isStale = (page == .storage || page == .speech) && needed != .firstInstall
+        let isStale = isStale
+        if isStale { cancel() }
         // Back on the first page the answers are still there.
         let hasAnswers = page == .start && preset == nil && choices != nil && needed == .firstInstall
         // What follows an install waits for nothing, so a new need goes first.
@@ -106,6 +107,13 @@ final class SetupModel: ObservableObject {
         present()
     }
 
+    /// Settings, another copy of the app or a later check took away the need for what is on
+    /// screen. A pick in Settings is its own need.
+    private var isStale: Bool {
+        guard isActive, preset == nil, !installer.isInstalling else { return false }
+        return model.neededInstall != kind
+    }
+
     private func present() {
         (isClosed, hasUnseenStep) = (false, false)
         showWindow()
@@ -113,7 +121,9 @@ final class SetupModel: ObservableObject {
 
     /// The permissions step again, from Settings.
     func openPermissions() {
-        if !isActive {
+        let isStale = isStale
+        if isStale { cancel() }
+        if !isActive || isStale {
             end(.cancelled)
             (preset, onEnd) = (nil, nil)
             page = .permissions
@@ -163,19 +173,22 @@ final class SetupModel: ObservableObject {
         page = .start
         configProblem = nil
         if kind == .firstInstall {
-            noteUnreadableConfig()
+            noteConfigProblem()
             prepareChoices()
         } else {
             next()
         }
     }
 
-    /// A file that cannot be read cannot be changed either, so the install would fail at its
-    /// end, after the downloads. And its settings would look as if they were not there.
-    private func noteUnreadableConfig() {
-        guard case .unreadable = ConfigStore.readConfigText() else { return configProblem = nil }
-        configProblem = "The settings file \(ConfigStore.configURL.path) cannot be read. "
-            + "Repair it or move it away, then try again."
+    /// With a file that the app cannot read or change, the install would fail at its end,
+    /// after the downloads. And its settings can look as if they were not there.
+    private func noteConfigProblem() {
+        let keys = preset.map { $0.config.flatMap(\.edits).map { ($0.section, $0.key) } }
+            ?? (kind == .firstInstall ? [("storage", "data_dir"), ("stt", "service")] : [])
+        configProblem = ConfigStore.refusal(toSet: keys).map {
+            "The settings file \(ConfigStore.configURL.path) cannot be changed. \($0) "
+                + "Repair it or move it away, then try again."
+        }
     }
 
     // MARK: Choices of a first install
@@ -267,7 +280,7 @@ final class SetupModel: ObservableObject {
             // An update and a reinstall write no settings.
             if [.firstInstall, .addon].contains(kind) {
                 let hadProblem = configProblem != nil
-                noteUnreadableConfig()
+                noteConfigProblem()
                 guard configProblem == nil else { return }
                 if hadProblem, kind == .firstInstall { prepareChoices() }
             }

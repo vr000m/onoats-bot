@@ -132,6 +132,11 @@ enum ConfigStore {
             let name = part.trimmingCharacters(in: .whitespaces)
             guard name.count > 2, let quote = name.first, quote == "\"" || quote == "'", name.last == quote
             else { return name }
+            // TOML writes most escapes of a "..." key as JSON does.
+            if quote == "\"", name.contains("\\"),
+                let plain = try? JSONDecoder().decode(String.self, from: Data(name.utf8)) {
+                return plain
+            }
             return String(name.dropFirst().dropLast())
         }
     }
@@ -299,6 +304,22 @@ enum ConfigStore {
         // durability contract holds for every shared file.
         try text
             .write(to: configURL, atomically: true, encoding: .utf8)
+    }
+
+    /// Why `writeValues` would refuse to set one of `keys`, or nil. Writes nothing.
+    static func refusal(toSet keys: [(section: String, key: String)]) -> String? {
+        let text: String
+        switch readConfigText() {
+        case .absent: return nil
+        case .unreadable: return "It cannot be read."
+        case .text(let existing): text = existing
+        }
+        do {
+            for (section, key) in keys { _ = try edited(text, section: section, key: key, value: "x") }
+            return nil
+        } catch {
+            return "\(error)."
+        }
     }
 
     /// `text` with `section.key` set to `value`. Pure: nothing is read or written.

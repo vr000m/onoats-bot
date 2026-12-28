@@ -26,6 +26,8 @@ private final class FaultyOps: RuntimeInstallerOps, @unchecked Sendable {
     private var started: [SessionSpec] = []
     private var dead = false
     var crashAt: Int?
+    /// This change fails, as on a full disk.
+    var failing: String?
     var machineOverride: RuntimeMachine?
     var ids: [String] = []
     /// Called before each change, on the thread that makes it.
@@ -45,6 +47,7 @@ private final class FaultyOps: RuntimeInstallerOps, @unchecked Sendable {
                 dead = true
                 throw Crash()
             }
+            if name == failing { throw Failure(description: "No space left on device") }
             changes.append(name)
         }
     }
@@ -962,7 +965,7 @@ private func testQuit() throws {
 
     // Once the settings are written, the install goes on to its end: Quit starts before
     // each change that is left, up to the delete of the old runtime.
-    for change in ["config", "write .addons", "write .complete", "symlink", "rename to current", "remove"] {
+    for change in ["write .addons", "write .complete", "config", "symlink", "rename to current", "remove"] {
         let world = try World()
         world.appVersion = "1.8.9"
         world.relaunch()
@@ -983,6 +986,68 @@ private func testQuit() throws {
         try equal(world.status().installed?.name.version, "1.9.0", "the runtime after Quit at '\(change)'")
     }
 }
+
+/// A disk that fills up at the end leaves the old runtime with the old settings.
+@MainActor
+private func testFullDiskAtTheEnd() throws {
+    for change in ["write .addons", "write .complete"] {
+        let world = try World()
+        try world.install(world.request())
+        let old = world.current
+        let ops = FaultyOps()
+        ops.failing = change
+        world.relaunch(ops: ops)
+        try world.install(world.request("whisper", kind: .addon, config: [
+            RuntimeConfigChange(edits: [edit("service", "whisper")])]))
+        guard case .failed? = world.installer.state else { throw Failure(description: "\(change) did not fail") }
+        try equal(world.config, [:], "the settings after a full disk at '\(change)'")
+        try equal(world.versions, [old!], "the folders after a full disk at '\(change)'")
+        try equal(world.current, old, "current after a full disk at '\(change)'")
+    }
+}
+
+/// What prune must leave: a folder with a temporary file's name, and a runtime that a
+/// recorder began to use while the ones before it were deleted.
+@MainActor
+private func testPruneAsksAgain() throws {
+    let world = try World()
+    try world.install(world.request())
+    let kept = world.root.appendingPathComponent(".onoats-tmp-backup/recording")
+    try FileManager.default.createDirectory(at: kept, withIntermediateDirectories: true)
+    try Data("x".utf8).write(to: world.root.appendingPathComponent(".onoats-tmp-0000aaaa"))
+    let names = ["1.8.0-00000001", "1.8.0-00000002"]
+    for name in names {
+        try FileManager.default.createDirectory(
+            at: world.root.appendingPathComponent(name + "/venv"), withIntermediateDirectories: true)
+    }
+    let ops = FaultyOps()
+    let late = ProcessBox()
+    let root = world.root.path
+    ops.willChange = { change in
+        guard change == "remove", late.process == nil else { return }
+        // The first delete: a terminal starts from both; one is already too late.
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", "while :; do /bin/sleep 0.1; done"] + names.map { "\(root)/\($0)/venv/bin/python" }
+        try? process.run()
+        // `/bin/sh` runs another shell in its place; its command line cannot be read until then.
+        usleep(200_000)
+        late.process = process
+    }
+    world.relaunch(ops: ops)
+    try world.firstPoll()
+    try world.wait("the temporary file goes") { !world.entries.contains(".onoats-tmp-0000aaaa") }
+    RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+    defer {
+        late.process?.terminate()
+        late.process?.waitUntilExit()
+    }
+    try check(late.process?.isRunning == true, "no recorder started")
+    try check(FileManager.default.fileExists(atPath: kept.path), "a folder was taken for a temporary file")
+    try check(world.versions.contains { names.contains($0) }, "a runtime that came into use was deleted")
+}
+
+private final class ProcessBox: @unchecked Sendable { var process: Process? }
 
 @MainActor
 private func testInstallIDs() throws {
@@ -1032,6 +1097,8 @@ struct RuntimeInstallerHarness {
             try testUpdates()
             try testCurrentThatCannotBeUsed()
             try testInstallIDs()
+            try testFullDiskAtTheEnd()
+            try testPruneAsksAgain()
             try testHelperCopy()
         },
         "failures": { try testFailures() },

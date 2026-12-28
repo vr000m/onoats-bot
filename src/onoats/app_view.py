@@ -527,6 +527,9 @@ def _read_explicit_cli(
         return None, CLI_PATH_NOTE_TOO_LONG
     if not value:
         return None, CLI_PATH_NOTE_EMPTY
+    if value[0] in "({" and value[-1] in ")}" and "\n" in value:
+        # An array or a dictionary. The app reads a string only.
+        return None, CLI_PATH_NOTE_INVALID
     try:
         path = normalize_path(value, home)
     except ValueError:

@@ -607,7 +607,8 @@ which would hand the abandoned task more turns — and the process hard-exits.
   `[section]` headers (a trailing comment allowed) and bare dotted keys at the top
   of the file: it adds `stt.service = ...` beside `stt.language = ...`, because a
   `[stt]` header there is invalid TOML. It refuses `stt = { ... }`. A quoted key
-  (`"service"`) is the bare one, because a second `service` beside it is invalid too.
+  (`"service"`, also with an escape in it) is the bare one, because a second `service`
+  beside it is invalid too.
   `effective.read_app_config_value` mirrors the reader; `tests/test_native_contract_parity.py`
   runs both Swift directions over shared vectors.
 - **Status stamps are additive and first-terminal-wins.** `StatusRecord.warning_at`
@@ -1093,7 +1094,9 @@ which would hand the abandoned task more turns — and the process hard-exits.
   group (SIGTERM, then SIGKILL for the group) and waits until the registry is empty
   before it exits. Every exit is that Quit: `AppDelegate.applicationShouldTerminate` sends
   a log-out, Command-Q and AppleScript to `RecorderModel.mayTerminate`, and macOS waits for
-  the answer (no, when Quit gives up after 15 s). A command that Quit ended returns
+  the answer (no, when Quit gives up after 15 s, also while it still waits for a login item).
+  macOS refuses an exit without asking while a dialog is open; `terminateApplication`
+  returns false then, and the app goes on. A command that Quit ended returns
   `SttAppQuitting` and never a result, also when the app then stays. Quit closes the one
   `AdmissionGate` first (`RecorderModel.spawnAdmission`; every new spawner must take it): a Settings
   command asked for afterwards is refused ("The app is quitting."), and one that
@@ -1115,8 +1118,9 @@ which would hand the abandoned task more turns — and the process hard-exits.
   `pipecat-drift.yml` alone and skips exactly three comparisons. `DEBUG_INSTALLER=1`
   works only on the make command line and builds a binary with its own name, so a
   release build cannot pick it up; `release_upload.sh` (gate 3) also refuses an app whose
-  binary names `ONOATS_INSTALL_FIND_LINKS`, and one without a file that the installer or
-  the recorder needs, which the signature does not notice. A cached `docopt` build makes `uv` ignore
+  binary names `ONOATS_INSTALL_FIND_LINKS`, one without a file that the installer or
+  the recorder needs, which the signature does not notice, and one whose package lists differ
+  from the tag's. A cached `docopt` build makes `uv` ignore
   `runtime-build-constraints.txt`: test that pin with a fresh `UV_CACHE_DIR`.
 - **The app has one order for which `onoats` it runs.** `OnoatsCLI.resolve`: an explicit
   `cliPath` default (whatever is at that path), then the app's own runtime when
@@ -1150,16 +1154,18 @@ which would hand the abandoned task more turns — and the process hard-exits.
   (`RuntimeInstaller.swift`) is the only code that changes
   `~/Library/Application Support/Onoats/runtime`, off the main actor and with
   `.lock` held; `RuntimeInstaller` is the state machine, and `NativeRuntimeOps` has the
-  effects. The order at the end of an install is fixed: version check, config keys,
-  `.addons`, `.complete`, `current`, then the delete of the old directory. From the config
-  keys on, neither Cancel nor Quit stops it, because stopping deletes the new directory
+  effects. The order at the end of an install is fixed: version check, `.addons`,
+  `.complete`, config keys, `current`, then the delete of the old directory. A full disk
+  fails at the markers, before the settings ask for the new runtime. From the
+  markers on, neither Cancel nor Quit stops it, because stopping deletes the new directory
   (`testQuit`), and the app does not exit before that is done
   (`RuntimeInstaller.isPublishing`). Add-ons are read again under the lock, so one that
   another copy of the app added stays. Only a name of the form `<version>-<8 hex>` is ever
   deleted, and a folder only if it holds nothing but the installer's own files: a recording
   folder can have such a name. One that the command line of a running process names stays
   too (`isNamedByProcess`): the app sees only the recorder of its own data folder, and a
-  terminal can have started one for another. The folder pickers refuse a folder in here
+  terminal can have started one for another. `prune` asks this again before each delete. A
+  temporary file is never a folder, so a folder with such a name stays. The folder pickers refuse a folder in here
   (`RuntimeStore.holds`). `RecorderModel` owns the one
   installer: `isRecorderFree` is the condition for an install and for deleting an old
   runtime (nil, so neither, while `ps` cannot say what the recorded PID is), and a delete
@@ -1176,13 +1182,15 @@ which would hand the abandoned task more turns — and the process hard-exits.
   each other refusal to its install, and the panel's button (`SetupAction`) opens it. A
   first install asks for a value only if its key is absent from `config.toml` (an empty
   value counts as set) and not decided by the environment; the Deepgram key field always
-  shows for `deepgram`. A `config.toml` that cannot be read stops the setup before its
-  questions, since the install could not write it at the end. Answers stay in a `HoldSink` until the installer writes them, and
+  shows for `deepgram`. A `config.toml` that the app cannot read or change
+  (`ConfigStore.refusal`) stops the setup before its questions, since the install could not
+  write it at the end. Answers stay in a `HoldSink` until the installer writes them, and
   the key and the models follow the install through Settings' own `SttChoicesModel`. A
   Whisper pick in Settings goes through `AddonSink` to `RecorderModel.runInstall`, which
   returns a refusal or nil for "it began", so never put `??` behind it. It replaces a
   question or failure that an earlier add-on or update left open, a pick of a service that
-  needs no install drops one (`dropInstall`; a Retry would write the old pick over it), and while an install runs
+  needs no install drops one (`dropInstall`; a Retry would write the old pick over it), opening the
+  window drops one that nothing needs any more (`isStale`), and while an install runs
   every service pick is refused, because the install writes its own service at the end. Such a pick waits
   for an answer: closing the window is a no (`windowClosed`), and a check of the Mac that
   ends after a cancel changes nothing (`attempt`). `neededInstall` looks past
@@ -2115,6 +2123,9 @@ should NOT re-flag go here, one per line:
 - **[Logic] won't-fix**: `onoats diarizer` waits for a FIFO at `src/.env` whose writer never closes it, as `onoats model` and the recorder do. Password managers serve the file that way, and Ctrl+C ends the wait with one line. (2026-12-26)
 - **[Logic] won't-fix**: a recording folder inside `runtime/<version>/venv` that was typed into `config.toml` by hand is deleted with that runtime. The folder pickers refuse such a folder, and the installer does not search a virtual environment for files that are not its own. (2026-12-28)
 - **[Logic] analysis-error**: `make install-cli` for a tool that is installed already does create the command in `~/.local/bin`: `uv tool install` puts it in a new `UV_TOOL_BIN_DIR` also when nothing else changes (tried with uv 0.9.18). (2026-12-28)
+- **[Logic] won't-fix**: a terminal recorder that starts from an old runtime in the moment between `prune`'s last look at the processes and the delete loses its files. Nothing can make the two one step, and that Start fails with an error. (2026-12-28)
+- **[Logic] won't-fix**: `onoats model status` runs from the home folder and the recorder from the app's working directory, so a model folder beside the place where the app was started is not seen. An app that macOS starts runs in `/`; only the app's program started from a terminal differs, and that is not supported. (2026-12-28)
+- **[Logic] won't-fix**: a `uv --version` that hangs outlives a force-quit of the app. The time limit is the app's. The process holds no lock and no file of the runtime, and the next install starts its own. (2026-12-28)
 - **[Security] won't-fix**: a `cliPath` that is set while an install runs gets the Deepgram key at its end. The same user sets it, and Settings hands the key to the same path. (2026-12-28)
 - **[Logic] won't-fix**: a second copy of Onoats.app can delete the old runtime, or publish a newer one, while the first copy starts a recording from it. The Start fails with a message or the next poll finds the new runtime. Two running copies of the app are not a supported setup, and the lock already keeps two installs apart. (2026-12-28)
 - **[Logic] won't-fix**: a Settings write in the few milliseconds in which another copy of the app writes `config.toml` at the end of its install can be lost. Same reason as above. (2026-12-28)
