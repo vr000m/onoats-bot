@@ -180,6 +180,12 @@ final class PermissionsModel: ObservableObject {
         finish(session)
     }
 
+    /// The step is opened again: a pass from before says nothing about now. A side that was
+    /// not heard keeps its advice, which comes with "Test again".
+    func askAfterPass() {
+        if session == nil, passed { phase = .ask }
+    }
+
     private func note(_ reading: LevelReading, _ session: Session) {
         guard self.session === session, !session.isDropped else { return }
         // A recorder started elsewhere takes over.

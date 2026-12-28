@@ -1425,6 +1425,7 @@ private func testDeepgramKeyNotice(_ root: URL) throws {
             model.refresh()
             RunLoop.current.run(until: Date().addingTimeInterval(0.05))
             let expected = missing && service == "deepgram"
+            pumpMain { model.deepgramKeyMissing == expected }  // on a busy Mac 0.05 s can be too short
             try require(model.deepgramKeyMissing == expected && model.canStart,
                         "\(service), \(output), \(status), \(inEnvironment): \(model.startNotices)")
         }
@@ -1695,7 +1696,17 @@ private func testSetupOpening(_ root: URL) throws {
         world.setup.open()
         world.settle()
         switch kind {
-        case .firstInstall: try require(world.setup.page == .start, "\(name): \(world.setup.page)")
+        case .firstInstall:
+            try require(world.setup.page == .start, "\(name): \(world.setup.page)")
+            // "Not Now" stays in front of the check of the Mac and of every question.
+            world.setup.cancel()
+            world.setup.windowClosed()
+            try require(world.setup.page == .start && SetupAction(world.setup)?.title == title,
+                        "\(name): Not Now leads to \(world.setup.page)")
+            world.setup.open()
+            // A second click while the Mac is still being checked is not lost.
+            world.setup.next()
+            try world.next(to: .storage)
         case nil: try require(world.setup.page == .done, "\(name): \(world.setup.page)")
         default:
             try require(world.setup.page == .runtime && world.isAsking && world.setup.kind == kind, "\(name): \(world.setup.page)")
@@ -1896,6 +1907,12 @@ private func testSetupFirstInstall(_ root: URL) throws {
     try world.next(to: .speech)
     try world.next(to: .runtime)
     try require(choices.keyField.isEmpty && setup.usesLabels, "the key stayed in its field")
+    // Back: the page reads its state again when it shows, and there is no `onoats` to ask.
+    setup.cancel()
+    choices.refresh()
+    try require(setup.page == .speech && choices.keyState == .held && choices.keySaved == true,
+                "the entered key does not show: \(String(describing: choices.keySaved))")
+    try world.next(to: .runtime)
     try require(setup.consent.joined().contains("199 MB") && setup.consent.joined().contains("api.deepgram.com"),
                 "\(setup.consent)")
     setup.windowClosed()
@@ -1979,9 +1996,12 @@ private func testSettingsPickInstallsTheAddon(_ root: URL) throws {
     try require(live.serviceState == .idle && setup.page == .start && !world.isAsking,
                 "\(live.serviceState) \(setup.page)")
 
-    // Closed at the question.
+    // Closed at the question. This pick comes while the check of a closed one still runs.
+    pick()
+    setup.windowClosed()
     pick()
     pumpMain { world.isAsking }
+    try require(world.isAsking, "a pick during the check is lost: \(live.serviceState) \(setup.page)")
     try require(setup.consent.joined().contains("Whisper, about 1.6 GB"), "\(setup.consent)")
     live.pickService("deepgram")
     try require(service() == "deepgram", "another service has to wait")
@@ -2225,10 +2245,11 @@ private func testPermissionsInTheApp(_ root: URL) throws {
     defer { try? writeSttConfig(nil) }
     struct Shell: SttCommandRunning {
         let pids: URL
+        var script = "sleep 60 & echo $$ $! > \"$0\"; while :; do echo LEVEL 0.5 0.5; sleep 0.1; done"
         func start(_ spec: SessionSpec) throws -> any SttRunningCommand {
             var spec = spec
             spec.executable = URL(fileURLWithPath: "/bin/sh")
-            spec.arguments = ["-c", "sleep 60 & echo $$ $! > \"$0\"; while :; do echo LEVEL 0.5 0.5; sleep 0.1; done", pids.path]
+            spec.arguments = ["-c", script, pids.path]
             return try SessionCommandRunner().start(spec)
         }
     }
@@ -2259,6 +2280,19 @@ private func testPermissionsInTheApp(_ root: URL) throws {
         if end != "quit" {
             try require(model.canStart, "\(end): \(String(describing: model.startRefusal))")
             try require(setup.page == (end == "skip" ? .done : .permissions), "\(end): \(setup.page)")
+            // A test that passed can be run again from Settings, whatever the window shows.
+            model.sttCommandRunner = Shell(pids: pids, script: "for i in 1 2 3 4; do echo LEVEL 0.5 0.5; done")
+            for closes in [true, false] {
+                setup.openPermissions()
+                try require(model.permissions.phase == .ask, "\(end), from Settings: \(model.permissions.phase)")
+                model.permissions.start()
+                pumpMain { !model.permissions.isRunning }
+                try require(model.permissions.passed, "\(end): \(model.permissions.phase)")
+                if closes { setup.next() }
+            }
+            setup.open()
+            try require(setup.page == .permissions && model.permissions.passed, "\(end): the result went away by itself")
+            if end == "skip" { setup.next() }
             setup.open()
             try require(setup.page == (end == "skip" ? .done : .permissions), "\(end), opened again: \(setup.page)")
             // A new need goes before a step that waits for nothing.
@@ -2268,6 +2302,19 @@ private func testPermissionsInTheApp(_ root: URL) throws {
             try require(setup.kind == .addon && setup.page != .permissions, "\(end): \(setup.page)")
         }
     }
+}
+
+/// The small panel beside System Settings must not outlive the setup window: its "Test
+/// again" would listen with no window to show it.
+@MainActor
+private func testPermissionGuideClosesWithTheWindow() throws {
+    let window = SetupWindow()
+    var opened: [String] = []
+    window.guide.openPage = { opened.append($0.absoluteString) }
+    window.guide.show(.systemAudio) {}
+    try require(window.guide.isShown && opened == [PermissionsModel.systemAudioPage], "\(opened)")
+    window.windowWillClose(Notification(name: NSWindow.willCloseNotification))
+    try require(!window.guide.isShown, "the guide stayed open")
 }
 
 /// The suggested folder: the CLI's own only when it holds sessions.
@@ -5882,6 +5929,7 @@ struct RecorderModelHarness {
         try testLevelReadings()
         try testPermissionsStepStateSpace()
         try testPermissionsInTheApp(root)
+        try testPermissionGuideClosesWithTheWindow()
         try testDeepgramKeyNotice(root)
         try testExternalControlsWithoutACommandLine(root)
         try testPerRunLogsPruningAndOwnedRouting(home)

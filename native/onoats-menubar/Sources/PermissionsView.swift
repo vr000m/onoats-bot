@@ -7,7 +7,8 @@ struct PermissionsView: View {
     @ObservedObject var permissions: PermissionsModel
     /// Set when a policy or the user turned the microphone off.
     let micWarning: String?
-    @State private var guide = PermissionGuide()
+    /// The window's, which closes it too: closing a window runs no `onDisappear`.
+    let guide: PermissionGuide
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -131,11 +132,13 @@ struct PermissionsButtons: View {
 final class PermissionGuide {
     enum Side { case microphone, systemAudio }
     private var panel: NSPanel?
+    var openPage: (URL) -> Void = { NSWorkspace.shared.open($0) }
+    var isShown: Bool { panel?.isVisible == true }
 
     func show(_ side: Side, testAgain: @escaping () -> Void) {
         close()
         let page = side == .microphone ? PermissionsModel.microphonePage : PermissionsModel.systemAudioPage
-        if let url = URL(string: page) { NSWorkspace.shared.open(url) }
+        if let url = URL(string: page) { openPage(url) }
         let host = NSHostingController(rootView: PermissionGuideView(side: side) { [weak self] in
             self?.close()
             testAgain()

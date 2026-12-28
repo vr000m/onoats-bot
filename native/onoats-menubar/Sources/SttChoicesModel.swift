@@ -266,7 +266,8 @@ final class SttChoicesModel: ObservableObject {
 
     func refreshKeyStatus() {
         keyFromEnvironment = !(environment["DEEPGRAM_API_KEY"] ?? "").isEmpty
-        guard !keyState.isBusy else { return }
+        // A held key is newer than any answer, and first run has no command to ask.
+        guard !keyState.isBusy, keyState != .held else { return }
         keyStatusGeneration += 1
         let generation = keyStatusGeneration
         commands.deepgramKeyIsSaved { [weak self] saved, tooOld in

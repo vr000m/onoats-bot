@@ -1177,9 +1177,11 @@ which would hand the abandoned task more turns — and the process hard-exits.
   SIGKILL (2 s). Start is refused until the capturer is gone (`StartRefusal.testing`), and
   a recorder that appears ends the test. The model forwards only `runningWillChange`: ten
   readings a second must not redraw the panel. Never test the real mode in a harness, since
-  it raises prompts: `native/test_capturer_watchdog.sh` runs it with stub sides. Pinned by
-  `testPermissionsStepStateSpace`, `testPermissionsInTheApp` and
-  `test_level_only_mode_contract`.
+  it raises prompts: `native/test_capturer_watchdog.sh` runs it with stub sides. A pass does
+  not last: `openPermissions` asks again. The setup window owns the panel beside System
+  Settings and closes it, because closing an AppKit window runs no SwiftUI `onDisappear`.
+  Pinned by `testPermissionsStepStateSpace`, `testPermissionsInTheApp`,
+  `testPermissionGuideClosesWithTheWindow` and `test_level_only_mode_contract`.
 - **One mandatory release identity.** Staged installation and signed-app smoke
   consume the same immutable `ReleaseIdentity`: canonical bundle identifier,
   designated requirement, cdhash, app-tree hash, main-executable hash, canonical

@@ -103,6 +103,7 @@ final class SetupModel: ObservableObject {
             end(.cancelled)
             (preset, onEnd) = (nil, nil)
             page = .permissions
+            model.permissions.askAfterPass()
         }
         present()
     }
@@ -285,8 +286,9 @@ final class SetupModel: ObservableObject {
         end(.cancelled)
     }
 
+    /// The first page stays: its check of the Mac comes before every question.
     private func returnToQuestions() {
-        guard page == .runtime || page == .start else { return }
+        guard page == .runtime else { return }
         page = questions.last ?? .start
     }
 

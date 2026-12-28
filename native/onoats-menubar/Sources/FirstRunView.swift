@@ -9,8 +9,12 @@ import SwiftUI
 final class SetupWindow: NSObject, NSWindowDelegate {
     private var window: NSWindow?
     private weak var setup: SetupModel?
+    let guide = PermissionGuide()
 
-    func windowWillClose(_ notification: Notification) { setup?.windowClosed() }
+    func windowWillClose(_ notification: Notification) {
+        setup?.windowClosed()
+        guide.close()
+    }
 
     /// Shows the window in front, making it the first time.
     func show(_ setup: @autoclosure () -> SetupModel) {
@@ -23,7 +27,7 @@ final class SetupWindow: NSObject, NSWindowDelegate {
     func close() { window?.close() }
 
     private func make(_ setup: SetupModel) -> NSWindow {
-        let host = NSHostingController(rootView: FirstRunView(setup: setup, model: setup.model) { [weak self] in
+        let host = NSHostingController(rootView: FirstRunView(setup: setup, model: setup.model, guide: guide) { [weak self] in
             self?.close()
         })
         host.sizingOptions = [.preferredContentSize]
@@ -42,6 +46,7 @@ struct FirstRunView: View {
     @ObservedObject var setup: SetupModel
     /// Forwards the changes of its installer and checks.
     @ObservedObject var model: RecorderModel
+    let guide: PermissionGuide
     let close: () -> Void
 
     var body: some View {
@@ -92,7 +97,8 @@ struct FirstRunView: View {
             }
         case .runtime: runtime
         case .finish: finish
-        case .permissions: PermissionsView(permissions: model.permissions, micWarning: model.micAccessWarning)
+        case .permissions:
+            PermissionsView(permissions: model.permissions, micWarning: model.micAccessWarning, guide: guide)
         case .done: text("Click the Onoats icon in the menu bar to record.")
         }
     }
