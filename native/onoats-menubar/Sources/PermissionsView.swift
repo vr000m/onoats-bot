@@ -139,11 +139,10 @@ final class PermissionGuide {
         close()
         let page = side == .microphone ? PermissionsModel.microphonePage : PermissionsModel.systemAudioPage
         if let url = URL(string: page) { openPage(url) }
-        let host = NSHostingController(rootView: PermissionGuideView(side: side) { [weak self] in
+        let host = contentSizedHost(PermissionGuideView(side: side) { [weak self] in
             self?.close()
             testAgain()
         })
-        host.sizingOptions = [.preferredContentSize]
         let panel = NSPanel(contentViewController: host)
         panel.styleMask = [.titled, .closable, .utilityWindow, .nonactivatingPanel]
         panel.title = "Onoats"

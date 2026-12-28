@@ -2903,6 +2903,69 @@ private func testPermissionGuideClosesWithTheWindow() throws {
     try require(!window.guide.isShown, "the guide stayed open")
 }
 
+/// AppKit throws when a window is resized inside a layout pass, now and then only, so
+/// this looks for such a resize and not for the crash. Both windows still take their
+/// content's size, and the title bar stays where it is.
+@MainActor
+private func testWindowsAreNotResizedInsideLayout(_ root: URL) throws {
+    defer { cleanupSuite("onoats.harness.setup") }
+    defer { try? writeSttConfig(nil) }
+    var resizes = 0
+    var inLayout: [String] = []
+    let observer = NotificationCenter.default.addObserver(
+        forName: NSWindow.didResizeNotification, object: nil, queue: nil) { note in
+        resizes += 1
+        let stack = Thread.callStackSymbols
+        if stack.contains(where: { $0.contains("FromConstraints") || $0.contains("layoutIfNeeded") }) {
+            inLayout.append((note.object as? NSWindow)?.title ?? "?")
+        }
+    }
+    defer { NotificationCenter.default.removeObserver(observer) }
+    func window(_ title: String) throws -> NSWindow {
+        guard let window = NSApplication.shared.windows.first(where: { $0.title == title && $0.isVisible }) else {
+            throw HarnessFailure(description: "no window \(title)")
+        }
+        window.alphaValue = 0
+        return window
+    }
+    func settle() { RunLoop.main.run(until: Date().addingTimeInterval(0.15)) }
+
+    let world = try SetupWorld(root, "window")
+    world.model.refresh()
+    let shown = SetupWindow()
+    shown.guide.openPage = { _ in }
+    shown.show(world.setup)
+    let setup = try window("Onoats Setup")
+    defer { shown.close() }
+    settle()
+    let top = setup.frame.maxY
+    var heights: Set<CGFloat> = []
+    for page in [SetupModel.Page.start, .storage, .speech] {
+        if page != .start { try world.next(to: page) }
+        settle()
+        let content = setup.contentRect(forFrameRect: setup.frame).size
+        try require(content.width == 460 && content.height > 100, "\(page): \(content)")
+        try require(setup.frame.maxY == top, "\(page): the title bar moved")
+        heights.insert(content.height)
+    }
+    // A choice that adds rows to the page on screen.
+    for service in ["deepgram", "whisper", "websocket"] {
+        world.setup.choices?.pickService(service)
+        settle()
+        heights.insert(setup.contentRect(forFrameRect: setup.frame).height)
+    }
+    try require(heights.count >= 4, "the window does not follow its content: \(heights)")
+    for side in [PermissionGuide.Side.microphone, .systemAudio] {
+        shown.guide.show(side) {}
+        let guide = try window("Onoats")
+        settle()
+        let content = guide.contentRect(forFrameRect: guide.frame).size
+        try require(content.width == 300 && content.height > 60, "\(side): \(content)")
+    }
+    try require(resizes > 0, "no resize was seen")
+    try require(inLayout.isEmpty, "resized inside layout: \(inLayout)")
+}
+
 /// The suggested folder: the CLI's own only when it holds sessions.
 @MainActor
 private func testSuggestedFolder(_ root: URL) throws {
@@ -6584,6 +6647,7 @@ struct RecorderModelHarness {
         try testPermissionsStepStateSpace()
         try testPermissionsInTheApp(root)
         try testPermissionGuideClosesWithTheWindow()
+        try testWindowsAreNotResizedInsideLayout(root)
         try testDeepgramKeyNotice(root)
         try testExternalControlsWithoutACommandLine(root)
         try testPerRunLogsPruningAndOwnedRouting(home)

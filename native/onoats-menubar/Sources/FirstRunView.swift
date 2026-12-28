@@ -27,10 +27,9 @@ final class SetupWindow: NSObject, NSWindowDelegate {
     func close() { window?.close() }
 
     private func make(_ setup: SetupModel) -> NSWindow {
-        let host = NSHostingController(rootView: FirstRunView(setup: setup, model: setup.model, guide: guide) { [weak self] in
+        let host = contentSizedHost(FirstRunView(setup: setup, model: setup.model, guide: guide) { [weak self] in
             self?.close()
         })
-        host.sizingOptions = [.preferredContentSize]
         let window = NSWindow(contentViewController: host)
         window.title = "Onoats Setup"
         window.styleMask = [.titled, .closable, .miniaturizable]

@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 enum PanelAppearance: String, CaseIterable, Identifiable {
@@ -110,5 +111,39 @@ struct PanelActionStyle: ButtonStyle {
         case (.stop, .dark): return Color(red: 1, green: 0.71, blue: 0.74)
         case (.stop, _): return Color(red: 0.61, green: 0.19, blue: 0.23)
         }
+    }
+}
+
+/// Hosts a view whose window takes the view's own size.
+///
+/// AppKit must not size the window from the view (`sizingOptions`): it then resizes the
+/// window inside a layout pass, SwiftUI answers with a request for another pass, and
+/// AppKit throws (macOS 27, seen when the setup window opened). So the view reports its
+/// size, and the window is resized on the next turn of the main queue.
+@MainActor
+func contentSizedHost<Content: View>(_ content: Content) -> NSViewController {
+    weak var view: NSView?
+    let host = NSHostingController(rootView: content.fixedSize().background(GeometryReader { area in
+        let size = area.size
+        Color.clear
+            .onAppear { DispatchQueue.main.async { view?.window?.fitContent(size) } }
+            .onChange(of: size) { _, new in DispatchQueue.main.async { view?.window?.fitContent(new) } }
+    }))
+    host.sizingOptions = []
+    view = host.view
+    host.view.setFrameSize(NSWindow.wholePoints(host.sizeThatFits(in: NSSize(width: 10_000, height: 10_000))))
+    return host
+}
+
+private extension NSWindow {
+    static func wholePoints(_ size: NSSize) -> NSSize {
+        NSSize(width: size.width.rounded(.up), height: size.height.rounded(.up))
+    }
+
+    /// The title bar stays where it is.
+    func fitContent(_ content: NSSize) {
+        let size = frameRect(forContentRect: NSRect(origin: .zero, size: Self.wholePoints(content))).size
+        guard size != frame.size else { return }
+        setFrame(NSRect(origin: NSPoint(x: frame.minX, y: frame.maxY - size.height), size: size), display: true)
     }
 }

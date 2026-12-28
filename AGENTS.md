@@ -1232,6 +1232,13 @@ which would hand the abandoned task more turns — and the process hard-exits.
   first install ends behind a closed window, the panel offers its last steps
   (`hasUnseenStep`). Pinned by the `testSetup…` tests
   and `testSettingsPickInstallsTheAddon` in `RecorderModelHarness.swift`.
+- **AppKit never sizes a window from its SwiftUI content.** The setup window and the
+  permission guide are hosted by `contentSizedHost` (`PanelChrome.swift`): the view reports
+  its size and the window is resized on the next turn of the main queue. With
+  `sizingOptions = [.preferredContentSize]` the window is resized inside a layout pass, and
+  AppKit then throws now and then (macOS 27: 2 of about 40 launches). Host any new window
+  the same way. Pinned by `testWindowsAreNotResizedInsideLayout`, which looks for such a
+  resize, because the crash itself is too rare to test.
 - **The permissions step runs the capturer, never the app's own capture.** The test
   takes a recording's own path to the audio, so `PermissionsModel` spawns `onoats-capturer --levels`
   (`LevelMode.swift`, outside the socket contract) as a `SessionProcess` child behind
