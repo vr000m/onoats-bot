@@ -81,10 +81,17 @@ non-obvious parts; the code and `docs/` cover the rest.
   compared, not even with the same index as text; a saved value of any other type is
   dropped with a note, and a blank one without. With PyAudio, `onoats init` compares the
   two devices by the index that `validate_audio_device` returns, because `0`, `"0"` and
-  the device's name are one device. A refusal names the two settings that gave them;
+  the device's name are one device. A device that is chosen by its number is saved by
+  name if the name leads back to it (`audio_devices.name_leads_to`), which it does not for
+  the second of two inputs with one name. Otherwise the guided setup, which lists only
+  inputs that can be recorded, writes the number, with a note, and the last-used file stays empty: the number can be another
+  microphone's at the next Start. A guided setup that finds no input device
+  follows the rules without PyAudio. A refusal names the two settings that gave them;
   `init._given_device` owns that and the note, for all three ways to run the step. A device
   that cannot be used now is left unset without a terminal, and written with a note in the
-  guided setup, because it may only be unplugged. `uv sync`, `uv tool install` and
+  guided setup, because it may only be unplugged. When `MIC_INPUT_DEVICE` or
+  `SYSTEM_INPUT_DEVICE` is set, a device chosen in `init` gets a note that the recorder
+  reads the variable first. `uv sync`, `uv tool install` and
   `make install-cli` remove the extras they do not name, a plain
   `uv tool install 'onoats[...]'` replaces a tool installed from a checkout with the
   PyPI release, and PyAudio is built from source except on Windows.
@@ -2016,3 +2023,4 @@ should NOT re-flag go here, one per line:
 - **[Logic] won't-fix**: `onoats diarizer` waits for a FIFO at `src/.env` whose writer never closes it, as `onoats model` and the recorder do. Password managers serve the file that way, and Ctrl+C ends the wait with one line. (2026-12-26)
 - **[Security] won't-fix**: a secret that the user pasted into a setting that is not for secrets can be shown, for example by `onoats status`, which prints the configured device names so that a stale one is noticed. Owner decision: onoats does not have to guard against a key pasted in the wrong place, so do not report a new place that shows one. The guards that exist stay, and a key in its own setting (`DEEPGRAM_API_KEY`, `STT_WS_TOKEN`, a proxy password) must still never be shown. (2026-12-27)
 - **[Logic] won't-fix**: a device name with a line break is not remembered as the last used device. No known device has one, and the file, one name per line, would need another format. (2026-12-27)
+- **[Logic] won't-fix**: a device that is connected or removed while `onoats init` waits for an answer can make a number that it saves another device's. That is so for any number, also after `init` has ended, and `init` says so. A device saved by name is not affected. (2026-12-27)

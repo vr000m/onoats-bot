@@ -107,17 +107,17 @@ def _confirm(text: str, default: bool = True) -> bool:
 
 
 def _enumerate_inputs() -> list[tuple[int, str, int]]:
-    """Return ``[(index, name, default_rate), ...]`` for every input device.
+    """``[(index, name, default_rate), ...]`` for every input that can be recorded.
 
     Imported lazily so ``onoats init --help`` never imports pyaudio.
     """
     import pyaudio
 
-    from onoats.config.audio_devices import _enumerate_input_devices
+    from onoats.config.audio_devices import _usable_inputs
 
     pa = pyaudio.PyAudio()
     try:
-        return _enumerate_input_devices(pa)
+        return _usable_inputs(pa)
     finally:
         pa.terminate()
 
@@ -188,22 +188,22 @@ def _pick_devices_interactive(
     inputs: list[tuple[int, str, int]],
     default_mic: str | int | None,
     default_system: str | int | None,
+    mic_setting: str,
+    system_setting: str,
 ) -> tuple[str | int | None, str | int | None]:
     """Interactive Me/Them device selection. Returns (mic, system), names or indexes.
 
-    A device that cannot be used now is written all the same, with a note: it may only
+    ``mic_setting`` and ``system_setting`` say what gave the defaults. A device that cannot be used now is written all the same, with a note: it may only
     be unplugged.
     """
     from onoats.config.audio_devices import (
         _coerce_device_query,
         _shown_name,
+        name_leads_to,
         validate_audio_device,
     )
 
     print("\n--- Audio devices ---")
-    if not inputs:
-        print("  (no input devices found)")
-        return default_mic, default_system
     for idx, name, rate in inputs:
         flag = " [loopback?]" if _looks_like_loopback(name) else ""
         print(f"  [{idx}] {_shown_name(name)} ({rate} Hz){flag}")
@@ -218,46 +218,59 @@ def _pick_devices_interactive(
             "no loopback driver required (see native/README.md)."
         )
 
-    def _ask(label: str, default: str | int | None) -> str | int | None:
+    def _ask(
+        label: str, default: str | int | None, setting: str
+    ) -> tuple[str | int | None, str]:
+        """The device, and what gave it: ``setting`` if the default is kept."""
         shown = "" if default is None else _shown_name(default)
-        choice = _prompt(f"Select {label} device (index or name)", shown)
-        if choice == shown:
-            choice = default  # as it is, not as it is shown
-        index = _coerce_device_query(choice)
+        suffix = f" [{shown}]" if shown else ""
+        choice = _prompt(f"Select {label} device (index or name){suffix}")
+        # The default's name as it is shown can be what finds another device.
+        real = any(choice.casefold() in str(name).casefold() for _, name, _ in inputs)
+        kept = not choice or (choice == shown and not real)
+        device, given_by = (default, setting) if kept else (choice, label)
+        index = _coerce_device_query(device)
         if not isinstance(index, int):
-            return choice
-        # numeric index → resolve to that device's name, unless it would be read back
-        # as another index or as nothing
+            return device, given_by
         for i, name, _ in inputs:
             if i == index:
-                return name if isinstance(_coerce_device_query(name), str) else index
-        if choice != default:
+                return (name if name_leads_to(inputs, i) else i), given_by
+        if not kept:
             print(f"  invalid index {index}, keeping {shown or 'none'}")
-        return default
+        return default, setting
 
     def _pick(
-        key: str, label: str, default: str | int | None
+        key: str, label: str, default: str | int | None, setting: str
     ) -> tuple[str | int | None, str | int | None]:
         """The device to write, and its index; one that has none now stands for itself."""
-        device = _ask(label, default)
+        device, given_by = _ask(label, default, setting)
         if device is None:
             return None, None
-        index = validate_audio_device(device, label)
+        index = validate_audio_device(device, given_by)
         if index is None:
             print(f"  note: it is written to [devices].{key} all the same.")
             return device, _coerce_device_query(device)
         return device, index
 
-    mic, mic_index = _pick("mic", "Me (microphone)", default_mic)
-    system, system_index = _pick("system", "Them (system/loopback)", default_system)
+    mic, mic_index = _pick("mic", "Me (microphone)", default_mic, mic_setting)
+    system, system_index = _pick(
+        "system", "Them (system/loopback)", default_system, system_setting
+    )
     while system is not None and mic_index == system_index:
         print(
             f"  ERROR: Me and Them resolved to the same device ({_shown_name(mic)}). "
             "Choose separate devices."
         )
         system, system_index = _pick(
-            "system", "Them (system/loopback) — pick a DIFFERENT device", None
+            "system", "Them (system/loopback) — pick a DIFFERENT device", None, ""
         )
+    for device in (mic, system):
+        if any(i == device for i, _, _ in inputs):
+            print(
+                f"  note: the name of [{device}] does not lead to this device alone, so "
+                "its number is saved. The number can change when a device is connected "
+                "or removed."
+            )
     return mic, system
 
 
@@ -992,14 +1005,26 @@ def main(argv: list[str] | None = None) -> int:
             "names are not checked. The native capturer needs no PyAudio; to pick a "
             f"device, install it. {install_advice('portaudio', repair=True)}"
         )
+    inputs = _enumerate_inputs() if interactive and has_portaudio else []
+    if interactive and has_portaudio and not inputs:
+        print("  note: no input device was found, so device names are not checked.")
+    # Without a terminal each device is looked up by itself, so an empty list is no matter.
+    can_check = has_portaudio and (not interactive or bool(inputs))
+    for key, flag in (("mic", mic_flag), ("system", system_flag)):
+        chosen_here = flag is not None or (interactive and can_check)
+        if chosen_here and getattr(existing, f"{key}_device_source") == "from env":
+            print(
+                f"  note: {key.upper()}_INPUT_DEVICE is set, so `onoats bot` reads it "
+                f"before [devices].{key} until you unset it."
+            )
     # What is written unchecked is never a device that only MIC_INPUT_DEVICE or
     # SYSTEM_INPUT_DEVICE gives: it goes before the file at every Start anyway, and
     # written here it would replace the saved one.
-    mic, mic_setting = _given_device(existing, "mic", mic_flag, use_env=has_portaudio)
+    mic, mic_setting = _given_device(existing, "mic", mic_flag, use_env=can_check)
     system, system_setting = _given_device(
-        existing, "system", system_flag, use_env=has_portaudio
+        existing, "system", system_flag, use_env=can_check
     )
-    if not has_portaudio:
+    if not can_check:
         # A saved index is a number and is not compared, not even with the same one as
         # text: only a device list says what it means. The recorder refuses equal ones.
         if isinstance(mic, str) and mic == system:
@@ -1011,7 +1036,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  note: {same}, so Them is left unset.")
             system = None
     elif interactive:
-        mic, system = _pick_devices_interactive(_enumerate_inputs(), mic, system)
+        mic, system = _pick_devices_interactive(
+            inputs, mic, system, mic_setting, system_setting
+        )
     else:
         mic, mic_index = _checked_device("mic", mic, mic_setting)
         system, system_index = _checked_device("system", system, system_setting)

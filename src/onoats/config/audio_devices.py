@@ -165,6 +165,19 @@ def _find_device_by_name(pa, query: str) -> int | None:
     return matches[0]
 
 
+def name_leads_to(inputs: list[tuple[int, str, int]], index: int) -> bool:
+    """Whether the name of this input, read back, is this input.
+
+    ``inputs`` are the :func:`_usable_inputs`, which the lookup looks among. Not if it is blank or a number, or if an input before it has the same name.
+    """
+    names = {i: str(name).casefold() for i, name, _ in inputs}
+    query = _coerce_device_query(names.get(index))
+    if not isinstance(query, str):
+        return False
+    exact = [i for i, name in names.items() if name == query]
+    return (exact or [i for i, name in names.items() if query in name])[0] == index
+
+
 def validate_audio_device(device_query, label, *, show_name=False) -> int | None:
     """The index of the input device that ``device_query`` names, or None.
 
@@ -431,6 +444,15 @@ def _enumerate_input_devices(pa) -> list[tuple[int, str, int]]:
     return inputs
 
 
+def _usable_inputs(pa) -> list[tuple[int, str, int]]:
+    """The input devices that take the pipeline's rate, so that can be recorded."""
+    return [
+        device
+        for device in _enumerate_input_devices(pa)
+        if _device_supports_sample_rate(pa, device[0])
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Persistence helpers
 # ---------------------------------------------------------------------------
@@ -479,10 +501,18 @@ def _load_last_dual_inputs():
 
 
 def _save_last_dual_inputs(pa, mic_dev, system_dev):
-    """Persist dual-input device names so selection survives index drift."""
+    """Persist dual-input device names so selection survives index drift.
+
+    Nothing is remembered if a name does not lead back to its device. Its index is no
+    substitute: at the next Start it can be another microphone's, unnoticed.
+    """
     path = _last_dual_device_file()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
+        inputs = _usable_inputs(pa)
+        if not all(name_leads_to(inputs, dev) for dev in (mic_dev, system_dev)):
+            path.write_text("")
+            return
         mic_name = str(pa.get_device_info_by_index(mic_dev)["name"]).strip()
         system_name = str(pa.get_device_info_by_index(system_dev)["name"]).strip()
         path.write_text(f"{mic_name}\n{system_name}\n")

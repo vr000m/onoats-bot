@@ -78,8 +78,8 @@ mic = "MacBook Pro Microphone"   # "me" — your voice
 system = "BlackHole 2ch"         # "them" — system/loopback audio
 ```
 
-Devices are matched **by stable name** (not index — PortAudio indices reshuffle
-when devices come and go). One-off overrides via env: `MIC_INPUT_DEVICE` /
+Use the device's **name**: PortAudio indices reshuffle when devices come and go. An
+index works too, and `onoats init` saves one for the second of two inputs with the same name. One-off overrides via env: `MIC_INPUT_DEVICE` /
 `SYSTEM_INPUT_DEVICE` (index or name) take precedence over `config.toml`.
 
 Verify with:
