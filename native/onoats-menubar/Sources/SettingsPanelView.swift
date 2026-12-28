@@ -98,7 +98,8 @@ struct SettingsPanelView: View {
 
             GroupBox("Speech to text") {
                 SttChoicesView(choices: model.sttChoices, cliAvailable: model.cliAvailable)
-                if model.checks.modelApplies {
+                // Also after a pick of another service, or nothing could stop the download.
+                if model.checks.modelApplies || model.modelDownload.state.isBusy {
                     Divider()
                     WhisperModelView(checks: model.checks, download: model.modelDownload)
                 }

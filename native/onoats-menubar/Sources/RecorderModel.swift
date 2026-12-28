@@ -1449,7 +1449,9 @@ final class RecorderModel: ObservableObject {
         }
         // Settings can have changed since the recording began. The replacement would then stop
         // at once, or wait for a model instead of recording.
-        if let refusal = startRefusal(waiting: true), refusal != .checking {
+        // A version check that a busy Mac held up is no reason: this runtime just recorded.
+        if let refusal = startRefusal(waiting: true), refusal != .checking,
+           !(refusal == .wrongVersion(.unreadable) && checks.versionTimedOut) {
             settleAutomaticRecoveryFailure(
                 reason: "automatic-restart-refused", detail: nil,
                 note: "Automatic capture recovery failed: \(refusal.message)")
@@ -1735,6 +1737,22 @@ final class RecorderModel: ObservableObject {
     private(set) lazy var modelDownload = ModelDownload(
         commands: sttCommands, onEnd: { [weak self] in self?.checks.recheck() })
 
+    /// The recorder's control socket is at this place in the recording folder, and macOS
+    /// limits the length of a socket's whole path (104 bytes with the final NUL).
+    nonisolated static let controlSocketPath = "/.active/onoats-control.sock"
+    nonisolated static let maxSocketPathBytes = 104
+
+    /// Why recordings cannot go in this folder, or nil.
+    nonisolated static func dataDirProblem(_ url: URL, store: RuntimeStore = .standard) -> String? {
+        if store.holds(url) {
+            return "Onoats keeps its recorder in this one and deletes files there when it updates."
+        }
+        let spare = maxSocketPathBytes - 1 - (url.path + controlSocketPath).utf8.count
+        guard spare < 0 else { return nil }
+        return "The path of this one is \(-spare) characters too long for the recorder. "
+            + "Choose a folder with a shorter name or fewer folders above it."
+    }
+
     static func askForDataDir(startingAt directory: URL) -> URL? {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
@@ -1744,10 +1762,10 @@ final class RecorderModel: ObservableObject {
         panel.message = "Choose the onoats data directory (config.toml [storage].data_dir)"
         NSApp.activate(ignoringOtherApps: true)
         guard panel.runModal() == .OK, let url = panel.url else { return nil }
-        guard !RuntimeStore.standard.holds(url) else {
+        if let problem = dataDirProblem(url) {
             let alert = NSAlert()
             alert.messageText = "Choose another folder"
-            alert.informativeText = "Onoats keeps its recorder in this one and deletes files there when it updates."
+            alert.informativeText = problem
             alert.runModal()
             return nil
         }

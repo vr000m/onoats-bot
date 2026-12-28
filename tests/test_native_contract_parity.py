@@ -1974,3 +1974,15 @@ def test_only_the_debug_build_can_install_a_local_wheel():
     for word in ("--no-index", "--find-links", "ONOATS_INSTALL_FIND_LINKS"):
         assert word in seam.group(1)
         assert word not in outside
+
+
+def test_the_folder_picker_knows_the_control_socket_limit():
+    from onoats import control_socket
+
+    source = (REPO / "native/onoats-menubar/Sources/RecorderModel.swift").read_text()
+    place = re.search(r'controlSocketPath = "([^"]+)"', source)
+    limit = re.search(r"maxSocketPathBytes = (\d+)", source)
+    assert place and limit
+    folder = Path("/x")
+    assert str(control_socket.control_socket_path(folder)) == f"/x{place[1]}"
+    assert int(limit[1]) == control_socket._DARWIN_SUN_PATH_BYTES

@@ -308,7 +308,7 @@ GitHub renders a newline inside a release body as a line break. So new entries:
   window and requires a fresh full 60 s; a live external successor cancels the
   app replacement. A manual Start resets the cluster. Stop, Cancel Recovery,
   Quit, stale timers, missing replacement prerequisites (what `startRefusal` refuses, an answer
-  that is still open aside), generic failures, and
+  that is still open or a version check that timed out aside), generic failures, and
   external sessions never auto-restart. If recorder EOF wins the process-exit
   race, the supervisor waits within the native hard-exit bound for a mapped
   capturer rc, preserving `capture-heartbeat-stalled` instead of flattening it
@@ -1121,8 +1121,8 @@ which would hand the abandoned task more turns — and the process hard-exits.
   works only on the make command line and builds a binary with its own name, so a
   release build cannot pick it up; `release_upload.sh` (gate 3) also refuses an app whose
   binary names `ONOATS_INSTALL_FIND_LINKS`, one without a file that the installer or
-  the recorder needs, which the signature does not notice, and one whose package lists or `uv`
-  version differ from the tag's. A cached `docopt` build makes `uv` ignore
+  the recorder needs, which the signature does not notice, and one whose package lists differ
+  from the tag's; gate 5 refuses one whose `uv` has another version than the pin. A cached `docopt` build makes `uv` ignore
   `runtime-build-constraints.txt`: test that pin with a fresh `UV_CACHE_DIR`.
 - **The app has one order for which `onoats` it runs.** `OnoatsCLI.resolve`: an explicit
   `cliPath` default (whatever is at that path), then the app's own runtime when
@@ -1170,7 +1170,8 @@ which would hand the abandoned task more turns — and the process hard-exits.
   too (`isNamedByProcess`): the app sees only the recorder of its own data folder, and a
   terminal can have started one for another. `prune` asks this again before each delete. A
   temporary file is never a folder, so a folder with such a name stays. The folder pickers refuse a folder in here
-  (`RuntimeStore.holds`). `RecorderModel` owns the one
+  (`RuntimeStore.holds`), and one whose path is too long for the recorder's control socket
+  (`RecorderModel.dataDirProblem`). `RecorderModel` owns the one
   installer: `isRecorderFree` is the condition for an install and for deleting an old
   runtime (nil, so neither, while `ps` cannot say what the recorded PID is), and a delete
   also waits until no command of the app runs, since that one can still read the old
@@ -2136,3 +2137,5 @@ should NOT re-flag go here, one per line:
 - **[Logic] won't-fix**: a second copy of Onoats.app can delete the old runtime, or publish a newer one, while the first copy starts a recording from it. The Start fails with a message or the next poll finds the new runtime. Two running copies of the app are not a supported setup, and the lock already keeps two installs apart. (2026-12-28)
 - **[Logic] won't-fix**: a Settings write in the few milliseconds in which another copy of the app writes `config.toml` at the end of its install can be lost. Same reason as above. (2026-12-28)
 - **[Logic] won't-fix**: `remove_old_partials` can delete the partial file of a download that is still alive after the Mac slept for more than an hour. The download fails with a message and the next one starts afresh. (2026-12-28)
+- **[Logic] won't-fix**: an install that fails at its very last step, the rename of `current`, leaves the new service in `config.toml` although its add-on is not there. The settings are written first on purpose, so that a full disk fails before the switch. Start then names the missing add-on and offers its install, and a pick of the old service undoes the choice. (2026-12-28)
+- **[Logic] won't-fix**: a power loss or SIGKILL during `release_install.sh` leaves `cliPath` at `~/.local/bin/onoats`. Only the maintainer runs it, that CLI works, and `defaults delete net.varunsingh.onoats cliPath` undoes it. (2026-12-28)

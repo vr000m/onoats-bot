@@ -3847,6 +3847,40 @@ private func testHeartbeatRecoveryFailureAndCancellationMatrix(_ root: URL) thro
                     "recovery without a model: \(owned.ops.processes.count), \(String(describing: owned.model.startRefusal)), \(String(describing: owned.model.flushNote))")
     }
 
+    // A check that ran out of time does not stop a restart; a wrong version does.
+    for timedOut in [true, false] {
+        let name = "version-\(timedOut)"
+        let owned = makeCase(name)
+        owned.ops.runtime = .ready(InstalledRuntime(name: RuntimeDirectoryName("1.9.0-0000beef")!, addons: []))
+        UserDefaults(suiteName: "onoats.harness.heartbeat-" + name)!.removeObject(forKey: OnoatsCLI.defaultsKey)
+        try writeSttConfig("service = \"websocket\"")
+        defer { try? writeSttConfig(nil) }
+        owned.ops.checkAnswers = { _ in
+            timedOut
+                ? SessionResult(
+                    status: 15, outputTail: Data(), outputTruncated: false, wasSignaled: true, timedOut: true)
+                : checkResult("onoats 1.8.9\n")
+        }
+        owned.model.refresh()
+        owned.model.recheckCommandLine()
+        try finish(owned, reason: RecorderModel.heartbeatStallExitReason)
+        try owned.ops.fireNextOneShot()
+        try require(owned.ops.processes.count == (timedOut ? 2 : 1),
+                    "\(name): \(owned.ops.processes.count), \(String(describing: owned.model.startRefusal))")
+    }
+
+    // The recorder refuses a control socket whose path is longer than macOS allows.
+    do {
+        let room = RecorderModel.maxSocketPathBytes - 1 - RecorderModel.controlSocketPath.utf8.count
+        for (path, fits) in [
+            ("/" + String(repeating: "a", count: room - 1), true),
+            ("/" + String(repeating: "a", count: room), false),
+            ("/" + String(repeating: "é", count: room / 2 + 1), false),
+        ] {
+            try require((RecorderModel.dataDirProblem(URL(fileURLWithPath: path)) == nil) == fits, path)
+        }
+    }
+
     do {
         let owned = makeCase("generic")
         try finish(owned, reason: "capturer-crash")

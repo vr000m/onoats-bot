@@ -132,6 +132,9 @@ final class CommandLineChecks: ObservableObject {
     /// The version of the CLI the app runs now, nil until it is known.
     var installedVersion: InstalledVersion? { cli.flatMap { version.value(for: $0) } }
 
+    /// The last version check got no answer in time, which says little about the CLI.
+    var versionTimedOut: Bool { retryIn != nil }
+
     /// The last answer, also when it was about another CLI: a Start that is already
     /// waiting keeps it until the new one is here.
     var lastVersion: (cli: OnoatsCLI, version: InstalledVersion)? {

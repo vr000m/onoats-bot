@@ -237,8 +237,9 @@ struct SttChoicesView: View {
             }
             if let on = choices.labelsFromEnvironment {
                 caption("ONOATS_DIARIZATION turns speaker labels \(on ? "on" : "off"), whatever is set here.")
-                if on, cliAvailable, !choices.labelsState.isBusy, choices.labelsState != .saved {
-                    Button("Download the Model") { choices.setSpeakerLabels(true, saves: false) }
+                if on, cliAvailable, !choices.labelsState.isBusy {
+                    // Always there, because the model can go while the app runs.
+                    Button("Check or Download the Model") { choices.setSpeakerLabels(true, saves: false) }
                         .buttonStyle(.link)
                 }
             }
@@ -334,6 +335,7 @@ struct WhisperModelView: View {
     }
 
     private var status: String {
+        guard checks.modelApplies else { return "Whisper model" }
         switch checks.modelStatus {
         case .downloaded?: return "Model: downloaded"
         case .missing?: return "Model: not downloaded"
