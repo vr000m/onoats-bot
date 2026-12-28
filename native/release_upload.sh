@@ -147,6 +147,13 @@ seam=0
 LC_ALL=C grep -rqF ONOATS_INSTALL_FIND_LINKS "$app/Contents/MacOS" || seam=$?
 [ "$seam" -ne 0 ] || die "gate 3: the app was built with DEBUG_INSTALLER=1: run make -C native rebuild"
 [ "$seam" -eq 1 ] || die "gate 3: cannot read $app/Contents/MacOS"
+# The signature covers what is there, so it does not notice a file that never was.
+for part in MacOS/Onoats MacOS/onoats-capturer Helpers/uv Resources/requirements-runtime.txt \
+  Resources/requirements-whisper.txt Resources/runtime-sdist-allow.txt Resources/runtime-build-constraints.txt; do
+  if [ ! -f "$app/Contents/$part" ] || [ ! -s "$app/Contents/$part" ]; then
+    die "gate 3: $app/Contents/$part is missing or empty: run make -C native rebuild"
+  fi
+done
 
 # Gate 4: the tag exists, HEAD is its commit, and the tree is clean.
 tag_commit=$("$git" -C "$repo_root" rev-parse --verify --quiet "$tag^{commit}") ||

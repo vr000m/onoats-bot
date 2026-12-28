@@ -80,6 +80,16 @@ HOSTILE_NAMES = [
 ]
 
 US = "\x1f"
+# What the app cannot install or record without.
+APP_PARTS = [
+    "MacOS/Onoats",
+    "MacOS/onoats-capturer",
+    "Helpers/uv",
+    "Resources/requirements-runtime.txt",
+    "Resources/requirements-whisper.txt",
+    "Resources/runtime-sdist-allow.txt",
+    "Resources/runtime-build-constraints.txt",
+]
 LISTING_OK = "Onoats.app/\nOnoats.app/Contents/\nOnoats.app/Contents/Info.plist\n"
 
 _PREAMBLE = r"""#!/bin/bash
@@ -291,7 +301,9 @@ class Harness:
             info["CFBundleShortVersionString"] = version
         with open(self.app / "Contents" / "Info.plist", "wb") as fh:
             plistlib.dump(info, fh)
-        (self.app / "Contents" / "MacOS" / "onoats-menubar").write_text("binary\n")
+        for part in APP_PARTS:
+            (self.app / "Contents" / part).parent.mkdir(exist_ok=True)
+            (self.app / "Contents" / part).write_text("binary\n")
 
     def _write_stubs(self) -> None:
         _stub(self, "codesign", _CODESIGN)
@@ -1091,13 +1103,37 @@ def test_gate_3_compares_versions_exactly_not_as_numbers(make):
 
 def test_gate_3_refuses_the_installer_test_build(make):
     h = make()
-    binary = h.app / "Contents" / "MacOS" / "onoats-menubar"
+    binary = h.app / "Contents" / "MacOS" / "Onoats"
     binary.write_bytes(b"\xcf\xfa\x00ONOATS_INSTALL_FIND_LINKS\x00")
     res = h.selftest()
     assert_refused(h, res)
     assert "DEBUG_INSTALLER" in res.stderr
     assert_no_early_work(h)
     assert h.calls("codesign") == []
+
+
+@pytest.mark.parametrize("change", ["missing", "empty", "directory"])
+@pytest.mark.parametrize("part", APP_PARTS)
+def test_gate_3_refuses_an_app_without_a_part(make, part, change):
+    h = make()
+    path = h.app / "Contents" / part
+    path.unlink()
+    if change == "empty":
+        path.touch()
+    elif change == "directory":
+        path.mkdir()
+    res = h.selftest()
+    assert_refused(h, res)
+    assert "missing or empty" in res.stderr and part in res.stderr
+    assert_no_early_work(h)
+    assert h.calls("codesign") == []
+
+
+def test_the_app_parts_are_what_the_makefile_puts_in():
+    makefile = (ROOT / "native/Makefile").read_text()
+    names = set(re.findall(r'"\$\(APP\)/Contents/(Resources/[^"]+\.txt)"', makefile))
+    names |= set(re.findall(r"= \$\(APP\)/Contents/((?:MacOS|Helpers)/\S+)", makefile))
+    assert names == set(APP_PARTS)
 
 
 def test_the_installer_test_build_is_known_by_its_environment_name():
@@ -1799,7 +1835,7 @@ def build_signed_app(app: Path, version: str) -> None:
     with open(app / "Contents" / "Info.plist", "wb") as fh:
         plistlib.dump(
             {
-                "CFBundleExecutable": "onoats-menubar",
+                "CFBundleExecutable": "Onoats",
                 "CFBundleIdentifier": "net.varunsingh.onoats.fixture",
                 "CFBundleName": "Onoats",
                 "CFBundlePackageType": "APPL",
@@ -1808,7 +1844,13 @@ def build_signed_app(app: Path, version: str) -> None:
             },
             fh,
         )
-    shutil.copy("/usr/bin/true", app / "Contents" / "MacOS" / "onoats-menubar")
+    for part in APP_PARTS:
+        path = app / "Contents" / part
+        path.parent.mkdir(exist_ok=True)
+        if path.suffix:
+            path.write_text("resource\n")
+        else:
+            shutil.copy("/usr/bin/true", path)
     data = app / "Contents" / "Resources" / "data.txt"
     data.write_text("resource\n")
     assert (
