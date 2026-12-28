@@ -432,41 +432,6 @@ def _enumerate_input_devices(pa) -> list[tuple[int, str, int]]:
 
 
 # ---------------------------------------------------------------------------
-# Device tag (for filenames)
-# ---------------------------------------------------------------------------
-
-
-def get_device_tag(input_dev, output_dev=None):
-    """Build a short device tag for recording filenames.
-
-    In silent listener mode, output_dev is omitted.
-
-    Examples:
-        get_device_tag(3) → "in3-jabra"
-        get_device_tag(3, 2) → "in3-jabra_out2-jabra"
-    """
-    import pyaudio
-
-    pa = pyaudio.PyAudio()
-    try:
-
-        def _short_name(idx):
-            if idx is None:
-                return "default"
-            name = pa.get_device_info_by_index(idx)["name"]
-            return name.split()[0].lower()
-
-        in_label = input_dev if input_dev is not None else "D"
-        tag = f"in{in_label}-{_short_name(input_dev)}"
-        if output_dev is not None:
-            out_label = output_dev
-            tag += f"_out{out_label}-{_short_name(output_dev)}"
-        return tag
-    finally:
-        pa.terminate()
-
-
-# ---------------------------------------------------------------------------
 # Persistence helpers
 # ---------------------------------------------------------------------------
 
