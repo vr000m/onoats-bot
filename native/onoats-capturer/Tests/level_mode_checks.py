@@ -1,5 +1,6 @@
 """Exits, cadence and sockets of the capturer's level-only mode, against stub sides."""
 
+import os
 import re
 import signal
 import subprocess
@@ -69,6 +70,26 @@ def limit_before_the_first_line():
     check(child.returncode == 13 and out == "", f"{child.returncode} {out!r}")
 
 
+def the_app_is_killed_while_a_prompt_is_open():
+    app = subprocess.Popen(
+        ["/bin/sh", "-c", '"$0" 0.5 blocks 20 20 & echo $!; wait', HARNESS],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    pid = int(app.stdout.readline())
+    time.sleep(1)
+    os.kill(pid, 0)
+    app.kill()
+    app.wait()
+    # The pipe closes when the last process that holds it is gone.
+    started = time.monotonic()
+    app.stdout.read()
+    took = time.monotonic() - started
+    check(took < 3, f"it went on for {took:.1f} s without its app")
+
+
 def closed_output():
     child = start("0.5", "0.5")
     child.stdout.readline()
@@ -100,6 +121,7 @@ CASES = [
     signals_end_it,
     signals_end_a_blocked_start,
     limit_before_the_first_line,
+    the_app_is_killed_while_a_prompt_is_open,
     closed_output,
     no_socket,
 ]

@@ -63,6 +63,7 @@ final class LevelMode {
     private let finish: (Int32, String) -> Void
     private let signalQueue = DispatchQueue(label: "onoats.levels.signals")
     private var signalSources: [DispatchSourceSignal] = []
+    private var parentSource: DispatchSourceProcess?
     private let lock = NSLock()
     private var hasWritten = false
 
@@ -93,6 +94,16 @@ final class LevelMode {
             source.setEventHandler { [finish] in finish(ExitCode.ok, "signal \(signalNumber)") }
             source.resume()
             signalSources.append(source)
+        }
+        // A force-quit app cannot end it, and a blocked start writes nothing to a closed pipe.
+        let parent = getppid()
+        let source = DispatchSource.makeProcessSource(identifier: parent, eventMask: .exit, queue: signalQueue)
+        source.setEventHandler { [finish] in finish(ExitCode.ok, "the app is gone") }
+        source.resume()
+        parentSource = source
+        if parent == 1 || getppid() != parent {
+            finish(ExitCode.ok, "the app is gone")
+            while true { sleep(1) }
         }
         DispatchQueue.global().asyncAfter(deadline: .now() + beforeFirstLine) { [self] in
             lock.lock()
