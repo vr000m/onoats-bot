@@ -23,7 +23,7 @@ Annotated tags exist from `v0.9.0` forward.
   - Before each Start the app checks the recorder's version and, for Whisper, that the model is there. The panel says what is missing and has a button for it. It also says when Deepgram has no key, and when the `onoats` you set in `cliPath` has another version than the app or lacks its Whisper model; these are notices, and Start stays available.
   - Settings shows whether the Whisper model is downloaded and can download it. Diagnostics shows the state of the app's runtime.
   - The permissions step runs the recorder's own audio capture for five seconds, saves nothing, and opens the right page of System Settings for a side it did not hear. Settings opens it again (**Test Microphone and Mac Sound…**).
-  - An unfinished or cancelled install is never used, and quitting the app ends it. The app does not use `HF_ENDPOINT`: to download a model from a Hugging Face mirror, run `onoats model download` in a terminal.
+  - An unfinished or cancelled install is never used. Quitting the app ends it, except in its last step, which Quit waits for. The app does not use `HF_ENDPOINT`: to download a model from a Hugging Face mirror, run `onoats model download` in a terminal.
   - New: `RuntimeInstaller`, `SetupModel`, `PermissionsModel`, `CommandLineChecks`, and the capturer's `--levels` mode. `native/README.md` says how to change the pinned `uv` and the package lists.
 - **`onoats --version` prints the installed version.** The output is one line, `onoats X.Y.Z`, so a script or the menu-bar app can read it.
   - Only `onoats --version` on its own does this; with anything else on the line, or shortened, it is a usage error (exit 2), except that `--help` still prints help. It reads `importlib.metadata` before any config or heavy import, and `tests/test_release_meta.py` pins it to the `pyproject.toml` version.
@@ -50,11 +50,12 @@ Annotated tags exist from `v0.9.0` forward.
   - It installs with `ONOATS_INSTALL_ROLLBACK_APPROVED=0`, so no rollback record is published; use the rollback-capable command in `native/README.md` for that.
   - If `install-staged` refuses because an old backup or a deleted build is still registered with LaunchServices, it unregisters those entries (the files stay) and retries the install once. It never unregisters the staged bundle or the install destination, or an existing app that is not Onoats (it says which it skipped and why), and when the install still fails it exits with `make`'s status instead of a flat 1.
 - **A script that attaches the signed app to a draft release.** `native/release_upload.sh vX.Y.Z` checks that the tree is at the tag and that the app you built has the tag's version and the pinned signature, zips it with a SHA-256 file and uploads both to a draft GitHub release; `--dry-run` does everything but upload.
-  - Gates, in order: tag shape, tools resolve, app version equals the tag, `HEAD` is the tag and the tree is clean, `codesign --verify --deep --strict`, the designated requirement equals the tracked `native/release-requirement.txt`, and `gh` is logged in with a draft release holding neither asset. The zip is unpacked and re-verified (same cdhash, nothing outside `Onoats.app`, no `._*` or `__MACOSX` entry) before the checksum is written, and the draft is checked again right before upload.
+  - Gates, in order: tag shape, tools resolve, app version equals the tag and the app holds every file and the tag's package lists, `HEAD` is the tag and the tree is clean, `codesign --verify --deep --strict` and the pinned `uv` inside, the designated requirement equals the tracked `native/release-requirement.txt`, and `gh` is logged in with a draft release holding neither asset. The zip is unpacked and re-verified (same cdhash, nothing outside `Onoats.app`, no `._*` or `__MACOSX` entry) before the checksum is written, and the draft is checked again right before upload.
   - It ignores the caller's `PATH`, calls tools by absolute path, never overwrites or deletes an asset. `--selftest` (first argument only) is the one way to swap tools, and `gh` then comes only from a recording `fake-gh` fixture. `native/README.md` ("Publishing the signed build") holds the hand-typed fallback commands.
 
 ### Changed
 
+- **The data folder picker refuses folders that would not work.** It rejects a read-only folder, one whose path is too long for the recorder, and the folder of Onoats's own runtime.
 - **Onoats.app no longer runs `~/.local/bin/onoats` by itself.** It runs its own recorder, unless you name another one. `make -C native install` and `setup` do that for you; if you installed the command-line tool another way, run `defaults write net.varunsingh.onoats cliPath "$(uv tool dir --bin)/onoats"`.
   - `defaults delete net.varunsingh.onoats cliPath` goes back to the app's own recorder. A `~/.local/bin/onoats` stays where it is.
 - **`onoats status --json` is now `schema_version` 2.** A program that reads it and accepts only version 1 needs an update.
@@ -80,6 +81,7 @@ Annotated tags exist from `v0.9.0` forward.
 
 ### Fixed
 
+- **Logging out or pressing Command-Q now stops your recording properly.** Both, and AppleScript, now run the same Quit as in Settings. The app stays open if the cleanup takes too long.
 - **What you or the other side are saying when you stop is now transcribed.** Before, speech that was still going on at Stop was missing from the transcript, with every speech-to-text service and on both sides. Speech that began less than about 0.2 seconds before the stop is still left out.
   - This covers `onoats bot` and `onoats bot-single`. `RecorderVADProcessor` reports the end of open speech when the `EndFrame` arrives, just ahead of it, so the last segment is transcribed and labelled like any other. A cancel still transcribes nothing more. The time limits of a Stop have not changed, but its last segment can now be a long one.
   - Deepgram's live stream lost the last words even when the speech had just ended, because pipecat stops listening before Deepgram answers. A Stop now waits for that answer, for at most 2 s after the request for the last words was sent.

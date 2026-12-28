@@ -259,7 +259,8 @@ registered item that still needs approval displays the approval button. Invalid
 legacy values and registration failures appear as warnings. When macOS cannot
 report the registration, Settings shows **Unavailable**. The status refreshes
 when you return to the panel. If you choose **Quit** during a change, Onoats
-waits for macOS to report the result before quitting.
+waits up to 15 seconds for macOS to report the result. If none comes, the app
+stays open and says so.
 
 ## Logs
 

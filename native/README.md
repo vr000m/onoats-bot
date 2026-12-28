@@ -140,6 +140,8 @@ internals behind that surface:
   then waits for the recorder and any in-flight Flush/Stop helper to exit.
   A 15-second timeout keeps the app open with a cleanup error and retained
   process handles. Quitting an external session leaves its recorder running.
+  Log-out, Command-Q and AppleScript run this same Quit. Quit also waits for
+  the last step of a runtime install.
 - The Settings "Mic (me)" picker sets the macOS **default input device** because the
   capturer binds the system default at start — the only selection that
   actually applies. Named device+STT profiles are a follow-up (need capturer
