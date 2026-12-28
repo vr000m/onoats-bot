@@ -45,7 +45,8 @@ $(foreach input,ONOATS_INSTALL_APP ONOATS_INSTALL_DIR ONOATS_INSTALL_BACKUP_DIR 
 $(foreach legacy,APP APP_NAME INSTALL_DIR BACKUP_DIR ROLLBACK_RECORD STAGED_APP_TREE_HASH ROLLBACK_BASELINE_APPROVED ROLLBACK_BASELINE_DR_HASH ROLLBACK_BASELINE_CDHASH BUNDLE_ID,$(if $(or $(filter environment,$(origin $(legacy))),$(findstring command line,$(origin $(legacy))),$(findstring override,$(origin $(legacy)))),$(error legacy staged-installer variable $(legacy) is unsupported; use ONOATS_INSTALL_* environment variables),))
 endif
 
-ARCH      := $(shell uname -m)
+# Not `uname -m` alone: in a terminal under Rosetta it says x86_64 on Apple Silicon.
+ARCH      := $(if $(filter 1,$(shell sysctl -n hw.optional.arm64 2>/dev/null)),arm64,$(shell uname -m))
 DEPLOY    := 14.4
 IDENTITY  ?= Code Signing
 BUNDLE_ID := net.varunsingh.onoats
