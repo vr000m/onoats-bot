@@ -1061,7 +1061,7 @@ which would hand the abandoned task more turns — and the process hard-exits.
   sends each typed choice (service, WebSocket model, language, speaker labels, the
   Deepgram key) to an `SttCommitSink`: `WriteNowSink` (writes `config.toml` through
   `ConfigStore` at once), `CommandSink` (the Deepgram key and the diarizer download
-  run `onoats` subcommands; every other choice goes to the writer) `HoldSink`
+  run `onoats` subcommands; every other choice goes to the writer), `HoldSink`
   (first run keeps it in memory) or `AddonSink` (in front of them in Settings: a pick of
   Whisper on a runtime without it is saved by the install). Each view shows saving, saved, held, failed (reason),
   or "saved but not checked". A toolbar pick writes `[stt].ws_host` and `[stt].ws_port`

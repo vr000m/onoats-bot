@@ -77,11 +77,13 @@ The gear opens:
 
 - **Appearance** and **Open at Login**;
 - the microphone picker, and a test of the microphone and the sound of your Mac;
-- the configured STT service;
+- the configured STT service and, for Whisper, whether its model is downloaded,
+  with a button to download it;
 - the data-directory chooser;
 - the latest-transcript preview preference;
 - **Open Config**; and
-- diagnostics, the current run log, and the logs folder.
+- diagnostics (with the state of the app's own runtime), the current run log, and
+  the logs folder.
 
 **Appearance** follows macOS by default. Choose **Light** or **Dark** to
 override it for the recorder, Settings, and Diagnostics. The open panel
