@@ -258,7 +258,7 @@ enum ConfigStore {
     /// serializer): plain `[section]` headers, single-line `key = "basic
     /// string"` values with `\\`/`\"` escapes, bare dotted keys at the top of
     /// the file, `#` comments. A section written with dotted keys gets another
-    /// one, because TOML rejects a `[section]` header for it. NO escapes in keys,
+    /// one, because TOML rejects a `[section]` header for it. NO
     /// arrays, multi-line strings, or literal ('…') strings — the Python side
     /// reads with full tomllib, so anything this writer emits must stay
     /// inside the subset both agree on (tests/test_native_contract_parity.py
@@ -310,10 +310,15 @@ enum ConfigStore {
     static func refusal(toSet keys: [(section: String, key: String)]) -> String? {
         let text: String
         switch readConfigText() {
-        case .absent: return nil
+        case .absent: text = ""
         case .unreadable: return "It cannot be read."
         case .text(let existing): text = existing
         }
+        guard !keys.isEmpty else { return nil }
+        // `writeValues` puts a new file in the folder of the one that a link names.
+        var folder = configURL.resolvingSymlinksInPath().deletingLastPathComponent()
+        while access(folder.path, F_OK) != 0, folder.path != "/" { folder.deleteLastPathComponent() }
+        guard access(folder.path, W_OK) == 0 else { return "The folder \(folder.path) is read-only." }
         do {
             for (section, key) in keys { _ = try edited(text, section: section, key: key, value: "x") }
             return nil

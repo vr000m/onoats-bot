@@ -79,6 +79,7 @@ final class RecorderModel: ObservableObject {
     private(set) var sttSelection: SttSelection?
     /// Whether Deepgram has a key, nil when that is not known.
     @Published private var deepgramKeySaved: Bool?
+    @Published private var labelsWaiting = false
     @Published var seminarMode = false
     @Published var dataDirDisplay = ""
     @Published private(set) var activeDataDir: URL? {
@@ -321,6 +322,9 @@ final class RecorderModel: ObservableObject {
             }
         }
         if deepgramKeyMissing { notices.append("Deepgram has no key. Add one in Settings.") }
+        if labelsWaiting {
+            notices.append("Speaker labels turn on once their model is downloaded. A recording that starts now has none.")
+        }
         return notices
     }
 
@@ -1114,40 +1118,55 @@ final class RecorderModel: ObservableObject {
     private var quitReply: (@MainActor (Bool) -> Void)?
 
     /// macOS asks whether the app may exit. True: now. False: `reply` gets the answer when
-    /// the same Quit as in Settings is over. `quit` runs it, at once or later.
+    /// the same Quit as in Settings is over.
     func mayTerminate(
         quit: @MainActor (@escaping @MainActor () -> Void) -> Void = { $0() },
+        giveUp: @escaping @MainActor () -> Void = {},
         reply: @escaping @MainActor (Bool) -> Void
     ) -> Bool {
         if mayExit { return true }
         var isAsking = true
         var answer: Bool?
         quitReply = { ok in if isAsking { answer = ok } else { reply(ok) } }
-        quitRequests += 1
-        let request = quitRequests
-        quit { [weak self] in
-            // After a no, macOS asks again if it still wants the app to end.
-            guard let self, self.quitReply != nil else { return }
+        quitApp(after: quit, giveUp: giveUp)
+        isAsking = false
+        return answer == true
+    }
+
+    /// Quit once `ready` calls back. It can wait for a login item, which has no limit of its
+    /// own: after 15 s `giveUp` drops the wait, and the app stays.
+    func quitApp(
+        after ready: @MainActor (@escaping @MainActor () -> Void) -> Void,
+        giveUp: @escaping @MainActor () -> Void
+    ) {
+        // The wait that is on already ends in the same Quit.
+        guard !isAwaitingQuit else { return }
+        isAwaitingQuit = true
+        ready { [weak self] in
+            guard let self, self.isAwaitingQuit else { return }
+            self.endQuitWait()
             self.quitApp()
         }
-        isAsking = false
-        guard answer == nil else { return answer == true }
-        // `quit` can wait for a login item, and that has no limit of its own.
+        guard isAwaitingQuit else { return }
         quitLimit = ops.schedule(after: 15) { [weak self] in
-            guard let self, self.quitRequests == request, self.quitRequestedAt == nil, self.quitReply != nil
-            else { return }
+            guard let self, self.isAwaitingQuit else { return }
+            self.endQuitWait()
+            giveUp()
             self.flushNote = "Quit timed out waiting for the Open at Login change."
             self.answerQuit(false)
         }
-        return false
     }
-    private var quitRequests = 0
+    private var isAwaitingQuit = false
     private var quitLimit: PollHandle?
+
+    private func endQuitWait() {
+        isAwaitingQuit = false
+        quitLimit?.cancel()
+        quitLimit = nil
+    }
 
     private func answerQuit(_ ok: Bool) {
         mayExit = ok
-        quitLimit?.cancel()
-        quitLimit = nil
         if let reply = quitReply {
             quitReply = nil
             reply(ok)
@@ -1654,6 +1673,7 @@ final class RecorderModel: ObservableObject {
             guard let choices else { return }
             self?.deepgramKeySaved = choices.keyFromEnvironment ? true : choices.keySaved
         }
+        choices.onLabelsWaiting = { [weak self] in self?.labelsWaiting = $0 }
         return choices
     }()
 

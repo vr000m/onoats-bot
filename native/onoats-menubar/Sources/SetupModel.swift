@@ -173,8 +173,8 @@ final class SetupModel: ObservableObject {
         page = .start
         configProblem = nil
         if kind == .firstInstall {
-            noteConfigProblem()
             prepareChoices()
+            noteConfigProblem()
         } else {
             next()
         }
@@ -183,8 +183,15 @@ final class SetupModel: ObservableObject {
     /// With a file that the app cannot read or change, the install would fail at its end,
     /// after the downloads. And its settings can look as if they were not there.
     private func noteConfigProblem() {
-        let keys = preset.map { $0.config.flatMap(\.edits).map { ($0.section, $0.key) } }
-            ?? (kind == .firstInstall ? [("storage", "data_dir"), ("stt", "service")] : [])
+        var keys = preset?.config.flatMap(\.edits).map { (section: $0.section, key: $0.key) } ?? []
+        if preset == nil, kind == .firstInstall {
+            // Only what this setup will write: a complete file may well be read-only.
+            if asksFolder { keys.append(("storage", "data_dir")) }
+            if parts.contains(.service) { keys.append(("stt", "service")) }
+            if parts.contains(.language) { keys.append(("stt", "language")) }
+            // The installer leaves a key alone that was set meanwhile.
+            keys.removeAll { isSet($0.section, $0.key) }
+        }
         configProblem = ConfigStore.refusal(toSet: keys).map {
             "The settings file \(ConfigStore.configURL.path) cannot be changed. \($0) "
                 + "Repair it or move it away, then try again."
@@ -280,9 +287,9 @@ final class SetupModel: ObservableObject {
             // An update and a reinstall write no settings.
             if [.firstInstall, .addon].contains(kind) {
                 let hadProblem = configProblem != nil
+                if hadProblem, kind == .firstInstall { prepareChoices() }
                 noteConfigProblem()
                 guard configProblem == nil else { return }
-                if hadProblem, kind == .firstInstall { prepareChoices() }
             }
             attempt += 1
             let attempt = attempt
@@ -429,7 +436,8 @@ final class SetupModel: ObservableObject {
         if labels { finishing.insert(.labels) }
         offersModel = service == "whisper" && kind != .update
         if let key { live.handOver(key) }
-        if labels { live.setSpeakerLabels(true) }
+        // Only the user's own answer is saved, not what the environment decides.
+        if labels { live.setSpeakerLabels(true, saves: parts.contains(.labels)) }
         page = finishing.isEmpty && !offersModel ? afterFinish : .finish
         hasUnseenStep = isClosed && kind == .firstInstall
     }

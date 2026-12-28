@@ -767,6 +767,22 @@ private func testSpeakerLabelsSequence() throws {
               "a cached model is not downloaded again")
     try check(writer.choices.last == .speakerLabels(true), "cached model: written")
 
+    // The model alone: fetched, and the setting stays as it was.
+    model.setSpeakerLabels(false)
+    try stage.settle()
+    let choicesBefore = writer.choices.count
+    var waiting: [Bool] = []
+    model.onLabelsWaiting = { waiting.append($0) }
+    model.setSpeakerLabels(true, saves: false)
+    try stage.settle()
+    try check(!model.speakerLabels && model.labelsState == .saved && !waiting.contains(true)
+              && !writer.choices[choicesBefore...].contains(.speakerLabels(true)), "model only: \(writer.choices)")
+    // A pick waits for its model, and says so until it is saved.
+    model.setSpeakerLabels(true)
+    try stage.settle()
+    try check(waiting.contains(true) && waiting.last == false, "waiting: \(waiting)")
+    model.onLabelsWaiting = nil
+
     // A failed download writes nothing.
     let writes = writer.choices.count
     model.setSpeakerLabels(false)

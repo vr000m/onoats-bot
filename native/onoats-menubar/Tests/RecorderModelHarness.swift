@@ -165,6 +165,12 @@ private func testLaunchStateRefreshAndQuit(_ root: URL) throws {
     launch.quitWhenReady { quitCount += 1 }
     try require(launch.isQuitPending && quitCount == 0 && !defaults.bool(forKey: ownershipKey),
                 "Quit must wait for the result of a login-item change")
+    launch.cancelQuit()
+    try require(!launch.isQuitPending, "a wait that was given up kept Start and Quit disabled")
+    launch.quitWhenReady {
+        quitCount += 1
+        savedBeforeQuit = defaults.bool(forKey: ownershipKey)
+    }
     probe.finishUnregister.signal()
     try require(waitUntil(2) { quitCount == 1 }, "Quit was not delivered after the login-item change")
     try require(savedBeforeQuit && !launch.isQuitPending && launch.registration?.isRegistered == false,
@@ -1550,15 +1556,27 @@ private func testEveryExitRunsQuit(_ root: URL) throws {
     // Quit waits for a login item that never answers: no after 15 s, and nothing ends later.
     let login = try world()
     var pending: [@MainActor () -> Void] = []
-    try require(!login.model.mayTerminate(quit: { pending.append($0) }) { replies.append($0) }, "login: at once")
+    var dropped = 0
+    try require(!login.model.mayTerminate(quit: { pending.append($0) }, giveUp: { dropped += 1 }) { replies.append($0) },
+                "login: at once")
     try login.ops.fireNextOneShot()
-    try require(replies == [false] && login.model.flushNote != nil, "login: \(replies)")
+    try require(replies == [false] && dropped == 1 && login.model.flushNote != nil, "login: \(replies), \(dropped)")
     pending[0]()
     try require(login.ops.applicationTerminations == 0 && !login.model.isQuitting, "login: ended after a no")
     // It answers in time.
     try require(!login.model.mayTerminate(quit: { pending.append($0) }) { replies.append($0) }, "login: again")
     pending[1]()
     try require(replies == [false, true], "login: \(replies)")
+    // Settings' Quit has the same limit, and macOS can join its wait.
+    let settings = try world()
+    settings.model.quitApp(after: { pending.append($0) }, giveUp: { dropped += 1 })
+    try settings.ops.fireNextOneShot()
+    try require(dropped == 2 && settings.ops.applicationTerminations == 0, "settings: \(dropped)")
+    settings.model.quitApp(after: { pending.append($0) }, giveUp: { dropped += 1 })
+    try require(!settings.model.mayTerminate(quit: { pending.append($0) }) { replies.append($0) }, "settings: at once")
+    try require(pending.count == 4, "settings: a second wait")
+    pending[3]()
+    try require(replies == [false, true, true] && dropped == 2, "settings: \(replies)")
     replies = []
 
     // A child runs: later, once, and only when it is gone.
@@ -2110,6 +2128,32 @@ private func testSetupAnswersThatMustNotBeLost(_ root: URL) throws {
         world.settle()
         try require(world.setup.page == .start && world.setup.configProblem?.contains("one line") == true,
                     "\(text): \(world.setup.page), \(String(describing: world.setup.configProblem))")
+    }
+
+    // A linked file in a folder that cannot be changed (a dotfile manager): refused before the
+    // questions if setup has something to write, and fine if every key is there.
+    for complete in [false, true] {
+        let world = try SetupWorld(root, "readonly")
+        let store = world.home.appendingPathComponent("store")
+        let file = store.appendingPathComponent("config.toml")
+        try FileManager.default.createDirectory(at: store, withIntermediateDirectories: true)
+        try Data(("[stt]\nservice = \"websocket\"\nlanguage = \"en\"\n"
+            + (complete ? "[storage]\ndata_dir = \"/x\"\n" : "")).utf8).write(to: file)
+        try FileManager.default.createDirectory(
+            at: ConfigStore.configURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? FileManager.default.removeItem(at: ConfigStore.configURL)
+        try FileManager.default.createSymbolicLink(at: ConfigStore.configURL, withDestinationURL: file)
+        chmod(store.path, 0o555)
+        defer {
+            chmod(store.path, 0o755)
+            try? FileManager.default.removeItem(at: ConfigStore.configURL)
+        }
+        world.setup.open()
+        world.setup.next()
+        world.settle()
+        try require((world.setup.page == .start) == !complete
+                    && (world.setup.configProblem?.contains("read-only") == true) == !complete,
+                    "complete \(complete): \(world.setup.page), \(String(describing: world.setup.configProblem))")
     }
 
     // A pick in Settings changes `[stt]` only, so another section does not stop it.

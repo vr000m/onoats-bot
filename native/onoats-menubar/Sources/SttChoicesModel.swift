@@ -71,6 +71,8 @@ final class SttChoicesModel: ObservableObject {
 
     // Speaker labels
     @Published private(set) var speakerLabels: Bool
+    /// The labels are chosen and still off, because their model is on its way.
+    var onLabelsWaiting: ((Bool) -> Void)?
     @Published private(set) var labelsState: CommitState = .idle
     @Published private(set) var downloadStartedAt: Date?
     private var labelsHandle: SttCommitHandle?
@@ -429,21 +431,23 @@ final class SttChoicesModel: ObservableObject {
 
     // MARK: Speaker labels
 
-    func setSpeakerLabels(_ on: Bool) {
+    /// `saves` false: fetch the model, and leave the setting as it is.
+    func setSpeakerLabels(_ on: Bool, saves: Bool = true) {
         guard !labelsState.isBusy else { return }
         labelsToken += 1
         let token = labelsToken
         downloadStartedAt = on ? now() : nil
-        labelsHandle = sink.commit(.speakerLabels(on)) { [weak self] state in
+        labelsHandle = sink.commit(on && !saves ? .speakerLabelModel : .speakerLabels(on)) { [weak self] state in
             guard let self, token == self.labelsToken else { return }
             self.labelsState = state
+            self.onLabelsWaiting?(state == .saving && on && saves && !self.speakerLabels)
             if case .failed(let reason) = state, on, self.speakerLabels {
                 self.labelsState = .failed(reason + Self.labelsStillOn)
             }
             switch state {
             case .saved, .held:
                 if state == .held { self.heldKinds.insert(SttChoice.speakerLabels(on).kind) }
-                self.speakerLabels = on
+                if saves { self.speakerLabels = on }
                 self.downloadStartedAt = nil
                 self.labelsHandle = nil
             case .failed, .cliTooOld:

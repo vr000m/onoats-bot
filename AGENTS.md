@@ -1094,7 +1094,8 @@ which would hand the abandoned task more turns — and the process hard-exits.
   group (SIGTERM, then SIGKILL for the group) and waits until the registry is empty
   before it exits. Every exit is that Quit: `AppDelegate.applicationShouldTerminate` sends
   a log-out, Command-Q and AppleScript to `RecorderModel.mayTerminate`, and macOS waits for
-  the answer (no, when Quit gives up after 15 s, also while it still waits for a login item).
+  the answer (no, when Quit gives up after 15 s, also while it still waits for a login item:
+  `quitApp(after:giveUp:)` owns that limit, for Settings' button too).
   macOS refuses an exit without asking while a dialog is open; `terminateApplication`
   returns false then, and the app goes on. A command that Quit ended returns
   `SttAppQuitting` and never a result, also when the app then stays. Quit closes the one
@@ -1146,7 +1147,8 @@ which would hand the abandoned task more turns — and the process hard-exits.
   an answer that refuses it, and is retired when the service or model changes. The app's
   own runtime is refused on a wrong or unreadable version and on a model known to be
   missing; an unknown model status never refuses, and an explicit CLI only gets a notice
-  (`startNotices`). "Deepgram has no key" is a notice too, from `SttChoicesModel`. The
+  (`startNotices`). "Deepgram has no key" is a notice too, from `SttChoicesModel`, and so are speaker labels that
+  still wait for their model (`onLabelsWaiting`). The
   checks run through `SystemOps.runCheck`, which the harness answers. Pinned by
   `testStartChecksStateSpace`, `testStartCheckLifecycle`, `testDeepgramKeyNotice` and the
   second half of `testMicPickAndStartInterleavings`.
@@ -1155,8 +1157,9 @@ which would hand the abandoned task more turns — and the process hard-exits.
   `~/Library/Application Support/Onoats/runtime`, off the main actor and with
   `.lock` held; `RuntimeInstaller` is the state machine, and `NativeRuntimeOps` has the
   effects. The order at the end of an install is fixed: version check, `.addons`,
-  `.complete`, config keys, `current`, then the delete of the old directory. A full disk
-  fails at the markers, before the settings ask for the new runtime. From the
+  `.complete` and the new link under a temporary name, config keys, `current` (a rename),
+  then the delete of the old directory. A full disk fails before the settings ask for the
+  new runtime. From the
   markers on, neither Cancel nor Quit stops it, because stopping deletes the new directory
   (`testQuit`), and the app does not exit before that is done
   (`RuntimeInstaller.isPublishing`). Add-ons are read again under the lock, so one that
@@ -1183,7 +1186,8 @@ which would hand the abandoned task more turns — and the process hard-exits.
   first install asks for a value only if its key is absent from `config.toml` (an empty
   value counts as set) and not decided by the environment; the Deepgram key field always
   shows for `deepgram`. A `config.toml` that the app cannot read or change
-  (`ConfigStore.refusal`) stops the setup before its questions, since the install could not
+  (`ConfigStore.refusal`: the text and the folder, for the keys that this setup writes) stops
+  the setup before its questions, since the install could not
   write it at the end. Answers stay in a `HoldSink` until the installer writes them, and
   the key and the models follow the install through Settings' own `SttChoicesModel`. A
   Whisper pick in Settings goes through `AddonSink` to `RecorderModel.runInstall`, which
@@ -1209,7 +1213,8 @@ which would hand the abandoned task more turns — and the process hard-exits.
   the readings). The first line waits for a bound microphone (`waitUntilBound`), because
   `MicCapture.start()` goes on with paced silence, which reads as a microphone that hears
   nothing. One that starts after that wait goes from `failed` to levels, in both programs.
-  The mode's limit before the first line (240 s) covers the longest microphone start and a
+  The mode also ends when
+  its parent does, because a force-quit app cannot stop it. The mode's limit before the first line (240 s) covers the longest microphone start and a
   prompt. The model forwards only `runningWillChange`: ten
   readings a second must not redraw the panel. Never test the real mode in a harness, since
   it raises prompts: `native/test_capturer_watchdog.sh` runs it with stub sides. A pass does

@@ -8,7 +8,7 @@
 //
 // An install builds in its final directory, because a venv's scripts hold absolute
 // paths. Nothing selects a directory without `.complete`, which is written after the
-// version check and the config keys, so a crash at any point leaves either the old
+// version check; the config keys follow, then `current`. So a crash at any point leaves either the old
 // runtime or the new one. The rules are requirements 1-9 of
 // `docs/dev_plans/20261218-chore-release-upload-signed-app.md`.
 //
@@ -354,20 +354,24 @@ struct RuntimeStore: Sendable {
         }
     }
 
-    /// `.addons`, then `.complete`, which so never lacks its add-ons. Nothing selects the
-    /// directory before `select`.
-    func complete(_ name: RuntimeDirectoryName, addons: [RuntimeAddon]) throws {
+    /// `.addons`, then `.complete`, which so never lacks its add-ons. Returns the link that
+    /// `select` puts in the place of `current`: made here, so that nothing which needs disk
+    /// space is left for after the settings.
+    func complete(_ name: RuntimeDirectoryName, addons: [RuntimeAddon]) throws -> URL {
         let home = directory(name)
         let list = addons.map { $0.rawValue + "\n" }.joined()
         try ops.writeNewFile(
             Data(list.utf8), to: home.appendingPathComponent(Self.addonsFile), mode: 0o600)
         try ops.writeNewFile(
             Data(), to: home.appendingPathComponent(Self.completeMarker), mode: 0o600)
+        let link = root.appendingPathComponent(Self.temporaryPrefix + ops.newInstallID())
+        try ops.makeSymlink(at: link, to: name.text)
+        return link
     }
 
-    func select(_ name: RuntimeDirectoryName) throws {
-        try replace(current) { try ops.makeSymlink(at: $0, to: name.text) }
-    }
+    func select(_ link: URL) throws { try ops.rename(link, to: current) }
+
+    func discard(_ link: URL) { try? ops.remove(link) }
 
     /// A version directory holds only these. Anything else in one was put there by someone
     /// else, such as a recording folder chosen inside `<runtime>`.
@@ -639,6 +643,8 @@ final class RuntimeInstaller: ObservableObject {
         let cancel = CancelFlag()
         var lock: (any RuntimeLock)?
         var name: RuntimeDirectoryName?
+        /// The new `current`, until it is in its place.
+        var link: URL?
         /// The request's, and what another copy of the app added after the question.
         var addons: [RuntimeAddon]
         init(request: RuntimeInstallRequest, generation: Int) {
@@ -923,12 +929,13 @@ final class RuntimeInstaller: ObservableObject {
         overlay = .installing(.publishing)
         let store = store
         let addons = session.addons
-        onFiles(session, stoppable: false, { try store.complete(name, addons: addons) }) { [weak self] in
-            self?.saveAndSelect(session, name)
+        onFiles(session, stoppable: false, { try store.complete(name, addons: addons) }) { [weak self] link in
+            session.link = link
+            self?.saveAndSelect(session, link)
         }
     }
 
-    private func saveAndSelect(_ session: Session, _ name: RuntimeDirectoryName) {
+    private func saveAndSelect(_ session: Session, _ link: URL) {
         // On the main actor, so a Settings write cannot interleave with this one. Before
         // `current` moves, so a crash after that cannot lose the user's choices.
         do {
@@ -941,7 +948,7 @@ final class RuntimeInstaller: ObservableObject {
             return abandon(session, .failed("Could not save the settings: \(error)"))
         }
         let store = store
-        onFiles(session, stoppable: false, { try store.select(name) }) { [weak self] in
+        onFiles(session, stoppable: false, { try store.select(link) }) { [weak self] in
             self?.finish(session)
         }
     }
@@ -976,7 +983,9 @@ final class RuntimeInstaller: ObservableObject {
         let hop = hop
         let lock = session.lock
         let name = session.name
+        let link = session.link
         files.submit {
+            if let link { store.discard(link) }
             if let name { store.removeTree(store.directory(name)) }
             lock?.release()
             hop.submit { [self] in

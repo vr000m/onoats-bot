@@ -31,6 +31,8 @@ enum SttChoice: Equatable {
     case language(String)
     /// `[stt].diarization`, after the model is on disk.
     case speakerLabels(Bool)
+    /// Only the model: something else than this pick turned the labels on.
+    case speakerLabelModel
     /// `DEEPGRAM_API_KEY` in `secrets.env`, through `onoats deepgram-key set`.
     case deepgramKey(SecretText, skipCheck: Bool)
     case deepgramKeyRemoval
@@ -40,7 +42,7 @@ enum SttChoice: Equatable {
         case .service: return "service"
         case .webSocketModel: return "websocket-model"
         case .language: return "language"
-        case .speakerLabels: return "speaker-labels"
+        case .speakerLabels, .speakerLabelModel: return "speaker-labels"
         case .deepgramKey, .deepgramKeyRemoval: return "deepgram-key"
         }
     }
@@ -116,6 +118,8 @@ final class WriteNowSink: SttCommitSink {
             case .deepgramKey, .deepgramKeyRemoval:
                 completion(.failed("The key is saved by the command sink"))
                 return nil
+            case .speakerLabelModel:
+                break
             }
             completion(.saved)
         } catch {
@@ -510,7 +514,9 @@ final class CommandSink: SttCommitSink {
             commands.removeDeepgramKey(completion: completion)
             return nil
         case .speakerLabels(true):
-            return enableSpeakerLabels(completion: completion)
+            return enableSpeakerLabels(.speakerLabels(true), completion: completion)
+        case .speakerLabelModel:
+            return enableSpeakerLabels(.speakerLabelModel, completion: completion)
         default:
             return writer.commit(choice, completion: completion)
         }
@@ -520,6 +526,7 @@ final class CommandSink: SttCommitSink {
     /// only when the model reads cached. A failed or cancelled download writes
     /// nothing.
     private func enableSpeakerLabels(
+        _ choice: SttChoice,
         completion: @escaping @MainActor (CommitState) -> Void
     ) -> SttCommitHandle {
         completion(.saving)
@@ -532,7 +539,7 @@ final class CommandSink: SttCommitSink {
             // downloaded) must not write `true` either.
             if flag.isCancelled { return completion(.failed("Download cancelled.")) }
             if cached {
-                writer.commit(.speakerLabels(true), completion: completion)
+                writer.commit(choice, completion: completion)
             } else {
                 completion(.failed("The speaker-label model is not on this Mac."))
             }

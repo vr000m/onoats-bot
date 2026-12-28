@@ -965,7 +965,7 @@ private func testQuit() throws {
 
     // Once the settings are written, the install goes on to its end: Quit starts before
     // each change that is left, up to the delete of the old runtime.
-    for change in ["write .addons", "write .complete", "config", "symlink", "rename to current", "remove"] {
+    for change in ["write .addons", "write .complete", "symlink", "config", "rename to current", "remove"] {
         let world = try World()
         world.appVersion = "1.8.9"
         world.relaunch()
@@ -990,7 +990,7 @@ private func testQuit() throws {
 /// A disk that fills up at the end leaves the old runtime with the old settings.
 @MainActor
 private func testFullDiskAtTheEnd() throws {
-    for change in ["write .addons", "write .complete"] {
+    for change in ["write .addons", "write .complete", "symlink", "rename to current"] {
         let world = try World()
         try world.install(world.request())
         let old = world.current
@@ -1000,7 +1000,11 @@ private func testFullDiskAtTheEnd() throws {
         try world.install(world.request("whisper", kind: .addon, config: [
             RuntimeConfigChange(edits: [edit("service", "whisper")])]))
         guard case .failed? = world.installer.state else { throw Failure(description: "\(change) did not fail") }
-        try equal(world.config, [:], "the settings after a full disk at '\(change)'")
+        // A rename needs no space; should it fail, the settings were saved already.
+        if change != "rename to current" {
+            try equal(world.config, [:], "the settings after a full disk at '\(change)'")
+        }
+        try check(!world.entries.contains { $0.hasPrefix(".onoats-tmp-") }, "a link was left at '\(change)'")
         try equal(world.versions, [old!], "the folders after a full disk at '\(change)'")
         try equal(world.current, old, "current after a full disk at '\(change)'")
     }

@@ -13,7 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let model = Self.model, let launch = Self.launch else { return .terminateNow }
-        let now = model.mayTerminate(quit: { launch.quitWhenReady($0) }) {
+        let now = model.mayTerminate(quit: { launch.quitWhenReady($0) }, giveUp: { launch.cancelQuit() }) {
             sender.reply(toApplicationShouldTerminate: $0)
         }
         return now ? .terminateNow : .terminateLater

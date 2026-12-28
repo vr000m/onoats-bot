@@ -160,7 +160,7 @@ struct SettingsPanelView: View {
                     .textSelection(.enabled)
                 Spacer()
                 Button(launch.isQuitPending ? "Waiting for Open at Login…" : quitLabel) {
-                    launch.quitWhenReady(model.quitApp)
+                    model.quitApp(after: { launch.quitWhenReady($0) }, giveUp: { launch.cancelQuit() })
                 }
                     .buttonStyle(.plain)
                     .focused($focus, equals: .quit)
