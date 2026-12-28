@@ -165,7 +165,13 @@ SWIFT_WHITESPACES_AND_NEWLINES = SWIFT_WHITESPACES + "\n\x0b\x0c\r\x85\u2028\u20
 
 def _swift_key_path(text: str) -> list[str]:
     """Mirror of ``ConfigStore.keyPath`` (Swift)."""
-    return [part.strip(SWIFT_WHITESPACES) for part in text.split(".")]
+    names = [part.strip(SWIFT_WHITESPACES) for part in text.split(".")]
+    return [
+        name[1:-1]
+        if len(name) > 2 and name[0] in "\"'" and name[-1] == name[0]
+        else name
+        for name in names
+    ]
 
 
 def _swift_header_path(line: str) -> list[str] | None:

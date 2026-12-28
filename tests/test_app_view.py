@@ -817,6 +817,15 @@ def _addons_is_a_file(root: Path) -> None:
     (root / "1.9.0-0123abcd/.addons").write_text("whisper\n")
 
 
+def _addons_is_too_large(root: Path) -> None:
+    (root / "1.9.0-0123abcd/.addons").write_bytes(b"\n" * ((1 << 20) + 1))
+
+
+def _addons_is_unreadable(root: Path) -> None:
+    _addons_is_a_file(root)
+    (root / "1.9.0-0123abcd/.addons").chmod(0)
+
+
 def _version_directory_is_a_link(root: Path) -> None:
     (root / "1.9.0-0123abcd").rename(root / "elsewhere")
     (root / "1.9.0-0123abcd").symlink_to("elsewhere")
@@ -842,6 +851,8 @@ def _absolute(root: Path) -> None:
         (_addons_is_a_file, True),
         (_addons_is_a_directory, False),
         (_addons_is_a_link, False),
+        (_addons_is_too_large, False),
+        (_addons_is_unreadable, False),
         (_version_directory_is_a_link, False),
     ],
 )

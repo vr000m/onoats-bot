@@ -125,10 +125,15 @@ enum ConfigStore {
         return out
     }
 
-    /// `stt.service` as its parts. A quoted part keeps its quotes, so it never
-    /// matches a managed key.
+    /// `stt.service` as its parts. `"service"` and `'service'` are the same key in TOML, and
+    /// a second one beside it would make the file invalid.
     private static func keyPath(_ text: String) -> [String] {
-        text.components(separatedBy: ".").map { $0.trimmingCharacters(in: .whitespaces) }
+        text.components(separatedBy: ".").map { part in
+            let name = part.trimmingCharacters(in: .whitespaces)
+            guard name.count > 2, let quote = name.first, quote == "\"" || quote == "'", name.last == quote
+            else { return name }
+            return String(name.dropFirst().dropLast())
+        }
     }
 
     /// The table a trimmed `[section]` line opens, or nil for any other line. A
@@ -248,7 +253,7 @@ enum ConfigStore {
     /// serializer): plain `[section]` headers, single-line `key = "basic
     /// string"` values with `\\`/`\"` escapes, bare dotted keys at the top of
     /// the file, `#` comments. A section written with dotted keys gets another
-    /// one, because TOML rejects a `[section]` header for it. NO quoted keys,
+    /// one, because TOML rejects a `[section]` header for it. NO escapes in keys,
     /// arrays, multi-line strings, or literal ('…') strings — the Python side
     /// reads with full tomllib, so anything this writer emits must stay
     /// inside the subset both agree on (tests/test_native_contract_parity.py

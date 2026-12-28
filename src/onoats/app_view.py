@@ -91,6 +91,7 @@ MANAGED_ROOT_RELATIVE = "Library/Application Support/Onoats/runtime"
 MANAGED_CLI_RELATIVE = MANAGED_ROOT_RELATIVE + "/current/venv/bin/onoats"
 MANAGED_COMPLETE_MARKER = ".complete"
 MANAGED_ADDONS_FILE = ".addons"
+MANAGED_ADDONS_MAX_BYTES = 1 << 20  # RuntimeStore.maxTextBytes
 _MANAGED_NAME = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{8}")
 SOURCE_EXPLICIT = "defaults"
 SOURCE_MANAGED = "managed"
@@ -471,10 +472,14 @@ def managed_cli(home: str) -> Resolved | None:
             return None
         if not stat.S_ISREG(os.lstat(marker).st_mode):
             return None
-        # The app cannot use a runtime whose add-on list is there but is no plain file.
+        # The app cannot use a runtime whose add-on list is there but cannot be read.
         addons = os.path.join(directory, MANAGED_ADDONS_FILE)
-        if os.path.lexists(addons) and not stat.S_ISREG(os.lstat(addons).st_mode):
-            return None
+        if os.path.lexists(addons):
+            found = os.lstat(addons)
+            if not stat.S_ISREG(found.st_mode) or not os.access(addons, os.R_OK):
+                return None
+            if found.st_size > MANAGED_ADDONS_MAX_BYTES:
+                return None
     except (OSError, ValueError):
         return None
     return Resolved(os.path.join(home, MANAGED_CLI_RELATIVE), SOURCE_MANAGED)
