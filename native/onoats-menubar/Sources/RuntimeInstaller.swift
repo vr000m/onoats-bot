@@ -108,6 +108,9 @@ struct OnoatsCLI: Equatable, Sendable {
     enum Kind: Sendable { case explicit, managed }
     let path: String
     let kind: Kind
+    /// Which runtime `current` named. The path stays the same after an update, and an
+    /// answer about the old runtime must not count for the new one.
+    var runtime: RuntimeDirectoryName?
 
     static let defaultsKey = "cliPath"
     static let managedRelative =
@@ -119,8 +122,8 @@ struct OnoatsCLI: Equatable, Sendable {
         if let explicit, !explicit.isEmpty {
             return OnoatsCLI(path: (explicit as NSString).expandingTildeInPath, kind: .explicit)
         }
-        guard runtime.installed != nil else { return nil }
-        return OnoatsCLI(path: home + "/" + managedRelative, kind: .managed)
+        guard let installed = runtime.installed else { return nil }
+        return OnoatsCLI(path: home + "/" + managedRelative, kind: .managed, runtime: installed.name)
     }
 }
 
@@ -355,6 +358,18 @@ struct RuntimeStore: Sendable {
         try replace(current) { try ops.makeSymlink(at: $0, to: name.text) }
     }
 
+    /// A version directory holds only these. Anything else in one was put there by someone
+    /// else, such as a recording folder chosen inside `<runtime>`.
+    private static let ownContents: Set<String> = ["venv", addonsFile, completeMarker, ".DS_Store"]
+
+    private func isOwn(_ name: String) throws -> Bool {
+        let url = root.appendingPathComponent(name)
+        guard RuntimeDirectoryName(name) != nil else { return false }
+        // Deleting a link does not touch what it names.
+        guard try ops.kind(of: url) == .directory else { return true }
+        return Self.ownContents.isSuperset(of: try ops.names(in: url))
+    }
+
     /// What pruning would delete: version directories that `current` does not name, and
     /// temporary files. A name that is not a version directory's is not ours to delete.
     /// Throws rather than guess when `current` cannot be read.
@@ -362,8 +377,8 @@ struct RuntimeStore: Sendable {
         guard try ops.kind(of: root) == .directory else { return [] }
         let kept = try currentName()?.text
         var found = try ops.names(in: root).filter { name in
-            name.hasPrefix(Self.temporaryPrefix)
-                || (RuntimeDirectoryName(name) != nil && name != kept)
+            if name.hasPrefix(Self.temporaryPrefix) { return true }
+            return try name != kept && isOwn(name)
         }.map { root.appendingPathComponent($0) }
         let bin = helper.deletingLastPathComponent()
         if try ops.kind(of: bin) == .directory {
@@ -599,8 +614,11 @@ final class RuntimeInstaller: ObservableObject {
         let cancel = CancelFlag()
         var lock: (any RuntimeLock)?
         var name: RuntimeDirectoryName?
+        /// The request's, and what another copy of the app added after the question.
+        var addons: [RuntimeAddon]
         init(request: RuntimeInstallRequest, generation: Int) {
             self.request = request
+            addons = request.addons
             self.generation = generation
         }
     }
@@ -691,6 +709,9 @@ final class RuntimeInstaller: ObservableObject {
     var refusal: String? {
         host.isRecorderFree() == true ? nil : Self.recorderShown
     }
+
+    /// The settings may be written and `current` not moved yet, so Quit waits for the end.
+    var isPublishing: Bool { overlay == .installing(.publishing) }
 
     private var mayDelete: Bool { host.isRecorderFree() == true && !host.isCommandRunning() }
 
@@ -806,15 +827,18 @@ final class RuntimeInstaller: ObservableObject {
             try store.ops.makeDirectory(store.root)
             let lock = try store.acquireLock()
             do {
-                return (lock, try store.makeVersionDirectory(version: version))
+                // Read again under the lock: the question can have been open for long.
+                let present = store.status(appVersion: version, service: "").installed?.addons ?? []
+                return (lock, try store.makeVersionDirectory(version: version), present)
             } catch {
                 lock.release()
                 throw error
             }
-        }, always: { (made: (any RuntimeLock, RuntimeDirectoryName)) in
+        }, always: { (made: (any RuntimeLock, RuntimeDirectoryName, [RuntimeAddon])) in
             // Even for a cancelled install: `abandon` needs both.
             session.lock = made.0
             session.name = made.1
+            session.addons = RuntimeAddon.allCases.filter { session.addons.contains($0) || made.2.contains($0) }
         }) { [weak self] made in
             self?.checkHelper(session, lock: made.0, directory: store.directory(made.1))
         }
@@ -838,7 +862,7 @@ final class RuntimeInstaller: ObservableObject {
                 self?.runHelper(
                     session, .installingPackages,
                     commands.installPackages(
-                        directory, addons: session.request.addons, sourceBuilds: names, lock: lock)
+                        directory, addons: session.addons, sourceBuilds: names, lock: lock)
                 ) { [weak self] in
                     self?.runHelper(
                         session, .installingOnoats,
@@ -883,7 +907,7 @@ final class RuntimeInstaller: ObservableObject {
             return abandon(session, .failed("Could not save the settings: \(error)"))
         }
         let store = store
-        let addons = session.request.addons
+        let addons = session.addons
         onFiles(session, stoppable: false, { try store.publish(name, addons: addons) }) { [weak self] in
             self?.finish(session)
         }
@@ -1075,13 +1099,16 @@ final class AddonSink: SttCommitSink {
     private let request: @MainActor (_ service: String) -> RuntimeInstallRequest?
     /// Returns why the install cannot begin, or nil.
     private let install: @MainActor (RuntimeInstallRequest, @escaping End) -> String?
+    /// Why no service can be picked now: an install is running.
+    private let busy: @MainActor () -> String?
 
     init(
-        next: any SttCommitSink,
+        next: any SttCommitSink, busy: @escaping @MainActor () -> String?,
         request: @escaping @MainActor (_ service: String) -> RuntimeInstallRequest?,
         install: @escaping @MainActor (RuntimeInstallRequest, @escaping End) -> String?
     ) {
         self.next = next
+        self.busy = busy
         self.request = request
         self.install = install
     }
@@ -1090,9 +1117,15 @@ final class AddonSink: SttCommitSink {
     func commit(
         _ choice: SttChoice, completion: @escaping @MainActor (CommitState) -> Void
     ) -> SttCommitHandle? {
-        guard case .service(let service) = choice, var wanted = request(service) else {
+        guard case .service(let service) = choice else {
             return next.commit(choice, completion: completion)
         }
+        // The install writes its own service at the end, over whatever is saved meanwhile.
+        if let reason = busy() {
+            completion(.failed(reason))
+            return nil
+        }
+        guard var wanted = request(service) else { return next.commit(choice, completion: completion) }
         wanted.config = [RuntimeConfigChange(
             edits: [ConfigEdit(section: "stt", key: "service", value: service)],
             replacesExisting: true)]

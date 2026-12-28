@@ -46,6 +46,7 @@ final class SetupModel: ObservableObject {
     private let environment: [String: String]
     private let home: URL
     private let preferredLanguages: [String]
+    private let fetchToolbar: @Sendable () -> ToolbarListResult
     private let present: @MainActor () -> Void
 
     private var installer: RuntimeInstaller { model.installer }
@@ -55,12 +56,14 @@ final class SetupModel: ObservableObject {
         environment: [String: String] = ProcessInfo.processInfo.environment,
         home: URL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true),
         preferredLanguages: [String] = Locale.preferredLanguages,
+        fetchToolbar: @escaping @Sendable () -> ToolbarListResult = { ToolbarModels.fetch() },
         present: @escaping @MainActor () -> Void
     ) {
         self.model = model
         self.environment = environment
         self.home = home
         self.preferredLanguages = preferredLanguages
+        self.fetchToolbar = fetchToolbar
         self.present = present
         folder = Self.suggestedFolder(home: home)
         model.runInstall = { [weak self] request, onEnd in
@@ -108,13 +111,17 @@ final class SetupModel: ObservableObject {
         present()
     }
 
-    /// An install that Settings asked for. Returns why it cannot begin, or nil.
+    /// An install that Settings asked for. Returns why it cannot begin, or nil. A question
+    /// or a failure that another add-on or an update left behind gives way to it.
     private func install(
         _ request: RuntimeInstallRequest, onEnd: @escaping @MainActor (RuntimeInstallOutcome) -> Void
     ) -> String? {
-        if isActive { return "Finish the setup that is open first." }
+        if isActive, page != .runtime || kind == .firstInstall || installer.isInstalling {
+            present()
+            return "Finish the setup that is open first."
+        }
         if let refusal = installer.refusal { return refusal }
-        end(.cancelled)
+        // Not told of its end: Settings already shows this pick in its place.
         preset = request
         self.onEnd = onEnd
         begin(request.kind)
@@ -165,7 +172,7 @@ final class SetupModel: ObservableObject {
         asksFolder = !isSet("storage", "data_dir")
         folder = Self.suggestedFolder(home: home)
         let choices = SttChoicesModel(
-            sink: hold, commands: model.sttCommands, environment: environment,
+            sink: hold, commands: model.sttCommands, fetchToolbar: fetchToolbar, environment: environment,
             preferredLanguages: preferredLanguages)
         if parts.contains(.language) {
             choices.presetLanguage()
@@ -242,7 +249,20 @@ final class SetupModel: ObservableObject {
         case .permissions:
             // Skip too: the capturer must not outlive the step.
             model.permissions.stop()
+            leavePermissions()
+        }
+    }
+
+    /// Settings opens that step on a Mac that still needs an install too.
+    private func leavePermissions() {
+        guard let needed = model.neededInstall else {
             page = .done
+            return
+        }
+        if needed == .firstInstall, kind == .firstInstall, choices != nil {
+            page = .start  // with the answers from before
+        } else {
+            begin(needed)
         }
     }
 
@@ -267,8 +287,7 @@ final class SetupModel: ObservableObject {
     private func finishSpeechChoices() -> Bool {
         guard let choices else { return true }
         if service == "deepgram", !choices.keyField.isEmpty { choices.saveKey() }
-        // The address fields show only when no toolbar answers.
-        if service == "websocket", parts.contains(.endpoint), case .unavailable = choices.toolbar,
+        if service == "websocket", parts.contains(.endpoint), !choices.toolbarHasModels,
             !(choices.manualHost.isEmpty && choices.manualPort.isEmpty) {
             choices.saveManualAddress()
             return choices.manualError == nil
@@ -339,7 +358,8 @@ final class SetupModel: ObservableObject {
     /// undo the install.
     private func finishInstall() {
         let service = service
-        let labels = kind == .firstInstall && parts.contains(.labels) && choices?.speakerLabels == true
+        // Also when the setting was there already: the recorder needs the model at Start.
+        let labels = kind == .firstInstall && usesLabels
         var key: SecretText?
         for case .deepgramKey(let typed, _) in hold.held where service == "deepgram" { key = typed }
         hold.discard()
@@ -373,12 +393,14 @@ final class SetupModel: ObservableObject {
         if usesLabels { models.append("speaker labels, 199 MB") }
         if !models.isEmpty {
             lines.append(
-                "After the install, the models come from Hugging Face "
+                "Models that are not on this Mac yet are downloaded after the install. They come from Hugging Face "
                     + "(\(RuntimeInstaller.modelHosts.joined(separator: ", "))) into its usual folder: "
                     + models.joined(separator: "; ") + ".")
         }
         if request.service == "whisper" {
-            lines.append("Whisper runs on this Mac. Your audio is not sent anywhere.")
+            lines.append(
+                "Whisper runs on this Mac. Your audio is not sent anywhere. Once the model is here, "
+                    + "starting a recording contacts no server.")
         }
         if request.service == "deepgram" {
             lines.append("Your Deepgram key is checked with, and your audio is sent to, \(Self.deepgramHost).")

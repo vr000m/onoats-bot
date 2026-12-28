@@ -557,6 +557,29 @@ private func testKeyMutationSerializesAndInvalidatesStatus() throws {
     try check(model.keySaved == true, "a status read before the mutation cannot hide the saved key")
 }
 
+/// A key that was not saved leaves the question whether there is one, which the change had
+/// put aside: it is asked again after each such end, and not after a saved one.
+@MainActor
+private func testKeyStatusAfterAKeyThatWasNotSaved() throws {
+    for (exit, saved) in [(3, false), (4, false), (1, false), (2, false), (0, true)] as [(Int32, Bool)] {
+        let stage = Stage()
+        let runner = FakeCommandRunner()
+        runner.script = { $0.contains("status") ? result(0, "none\n") : result(exit, "no\n") }
+        let commands = SttCommands(
+            runner: runner, cliPath: { "/fake/onoats" }, home: "/fake/home", environment: [:],
+            background: stage.runner, hop: stage.hop)
+        let (model, _) = makeChoices(
+            sink: CommandSink(writer: RecordingSink(), commands: commands), runner: runner, stage: stage)
+        model.refreshKeyStatus()
+        model.keyField = "dg-typed"
+        model.saveKey()
+        try stage.settle()
+        try check(model.keySaved == saved, "exit \(exit): \(String(describing: model.keySaved))")
+        let asked = runner.calls.filter { $0.arguments.contains("status") }.count
+        try check(asked == (saved ? 1 : 2), "exit \(exit): asked \(asked) times")
+    }
+}
+
 @MainActor
 private func testLanguageMenus() throws {
     func codes(_ service: String, _ model: String? = nil, current: String? = nil) -> [String] {
@@ -1330,6 +1353,7 @@ func runSttChoicesHarness() throws {
     try testPicksWriteOnlyHostAndPort()
     try testDeepgramKeyHandling()
     try testKeyMutationSerializesAndInvalidatesStatus()
+    try testKeyStatusAfterAKeyThatWasNotSaved()
     try testLanguageMenus()
     try testSpeakerLabelsSequence()
     try testModelCommands()

@@ -60,13 +60,18 @@ private struct KeyedCheck<Key: Equatable, Value: Equatable> {
     private(set) var settled: (key: Key, value: Value)?
     private var running: (key: Key, token: Int)?
     private var lastToken = 0
+    var isRunning: Bool { running != nil }
 
     func value(for key: Key) -> Value? { settled?.key == key ? settled?.value : nil }
 
     /// The token of a new ask, or nil when `key` is answered or being asked. `again` asks
     /// anyway; the last answer stays until the new one is here.
     mutating func begin(_ key: Key, again: Bool) -> Int? {
-        guard again || (settled?.key != key && running?.key != key) else { return nil }
+        guard again || (settled?.key != key && running?.key != key) else {
+            // An ask about another key must not replace the answer that counts now.
+            if running?.key != key { running = nil }
+            return nil
+        }
         lastToken += 1
         running = (key, lastToken)
         return lastToken
@@ -106,6 +111,12 @@ final class CommandLineChecks: ObservableObject {
     private var cli: OnoatsCLI?
     private var selection: SttSelection?
     private var addonInstalled = false
+    /// After a version check that ran out of time or did not start: how many polls until the
+    /// next try, and the wait after that one. A command that finished is asked only once.
+    private var retryIn: Int?
+    private var retryWait = CommandLineChecks.firstRetryWait
+    nonisolated static let firstRetryWait = 10
+    nonisolated static let maxRetryWait = 300
     private let run: Runner
     private let timeout: TimeInterval
     /// Called after an answer, so a waiting Start is decided again.
@@ -149,7 +160,12 @@ final class CommandLineChecks: ObservableObject {
         self.cli = cli
         self.selection = selection
         self.addonInstalled = addonInstalled
+        let waiting = retryIn
         ask(again: false)
+        if let left = waiting, retryIn == left, !version.isRunning {
+            retryIn = left > 1 ? left - 1 : nil
+            if left <= 1 { askVersion(again: true) }
+        }
     }
 
     /// Ask again although nothing the app knows of changed: Settings opened, an install or
@@ -163,13 +179,25 @@ final class CommandLineChecks: ObservableObject {
 
     private func askVersion(again: Bool) {
         guard let cli, let token = version.begin(cli, again: again) else { return }
+        if !again { retryWait = Self.firstRetryWait }
         run(["--version"], timeout) { [weak self] result in
             let answer = Self.answer(result) {
                 RuntimeVersion.parse($0).map(InstalledVersion.found) ?? .unreadable
             }
             guard let self, self.version.end(token, answer) else { return }
+            self.noteRetry(result)
             self.askModel(again: false)
             self.onSettled?()
+        }
+    }
+
+    /// A busy Mac can need longer than the limit for the first start of a healthy runtime.
+    private func noteRetry(_ result: Result<SessionResult, Error>) {
+        if case .success(let ended) = result, !ended.timedOut {
+            (retryIn, retryWait) = (nil, Self.firstRetryWait)
+        } else {
+            retryIn = retryWait
+            retryWait = min(retryWait * 2, Self.maxRetryWait)
         }
     }
 

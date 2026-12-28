@@ -202,7 +202,13 @@ final class SttChoicesModel: ObservableObject {
             || set(["stt", "ws_socket"]) || envSet("STT_WS_HOST") || envSet("STT_WS_PORT")
     }
 
-    /// The address field shown when no toolbar answers.
+    /// With models to pick from, the page shows them and no address fields.
+    var toolbarHasModels: Bool {
+        if case .models(let models) = toolbar { return !models.isEmpty }
+        return false
+    }
+
+    /// The address fields, shown when the toolbar does not answer or lists no models.
     func saveManualAddress() {
         let host = manualHost.trimmingCharacters(in: .whitespaces)
         guard Self.validHost(host) else {
@@ -348,6 +354,8 @@ final class SttChoicesModel: ObservableObject {
                 break
             }
             self.onKeyStatus?()
+            // The change dropped the answer that was on its way, and saved no key.
+            if self.keySaved == nil { self.refreshKeyStatus() }
         }
     }
 

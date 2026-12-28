@@ -455,6 +455,18 @@ private func testUpdates() throws {
     try equal(world.text("sentinel"), "keep me", "a symlink's target survives pruning")
     try equal(world.text(RuntimeStore.rootRelative + "/python/py/python3"), "interpreter\n", "the interpreter survives")
 
+    // Another copy of the app adds Whisper while this one's question is open.
+    let other = try World()
+    try other.install(other.request())
+    try other.ask(other.request(kind: .reinstall))
+    try Data("whisper\n".utf8).write(to: other.root.appendingPathComponent(other.current! + "/.addons"))
+    let calls = other.calls.count
+    other.installer.consent()
+    try other.settle()
+    try equal(other.status("whisper").installed?.addons, [.whisper], "an add-on from another copy")
+    try check(other.calls.dropFirst(calls).contains { $0.contains { $0.hasSuffix("requirements-whisper.txt") } },
+              "its packages are installed too")
+
     // An add-on that this version does not know.
     try Data("future\nwhisper\n".utf8).write(
         to: world.root.appendingPathComponent(world.current! + "/.addons"))
@@ -805,6 +817,20 @@ private func testRecorderRules() throws {
     world.recorderFree = true
     world.installer.noteStatus(world.status())
     try world.wait("then it goes") { world.versions == [world.current!] }
+
+    // A folder with such a name that holds something else is the user's.
+    let recordings = world.root.appendingPathComponent("1.9.0-0000cafe")
+    for name in ["", "/venv"] {
+        try FileManager.default.createDirectory(
+            at: URL(fileURLWithPath: recordings.path + name), withIntermediateDirectories: true)
+    }
+    try Data("words".utf8).write(to: recordings.appendingPathComponent("session.jsonl"))
+    world.installer.noteStatus(world.status())
+    try world.install(world.request(kind: .reinstall))
+    RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+    try equal(try String(contentsOf: recordings.appendingPathComponent("session.jsonl"), encoding: .utf8), "words",
+              "a recording was deleted")
+    try FileManager.default.removeItem(at: recordings)
 
     // No cleanup before the first settled poll, or while a recorder runs.
     let leftover = world.root.appendingPathComponent("1.9.0-0000beef")

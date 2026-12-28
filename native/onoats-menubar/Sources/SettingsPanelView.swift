@@ -234,11 +234,18 @@ struct SettingsPanelView: View {
 
             GroupBox("Command line") {
                 diagnosticRow("CLI path", model.cliPath ?? "None")
+                if let path = model.cliPath {
+                    HStack {
+                        Spacer(minLength: 0)
+                        Button("Copy Path") { Self.copyForShell(path) }
+                            .help("Copies the path in quotes, ready for Terminal")
+                    }
+                }
                 Divider()
                 diagnosticRow("Status", model.cliAvailable ? "Available" : "Missing or not executable")
                 if model.cli?.kind != .explicit {
                     Divider()
-                    diagnosticRow("App runtime", model.installer.state?.summary ?? "Not read yet")
+                    diagnosticRow("App runtime", model.runtimeSummary)
                 } else if !model.cliAvailable {
                     Text("Install the CLI with `make -C native install-cli`, or correct the cliPath preference.")
                         .font(.caption)
@@ -267,6 +274,13 @@ struct SettingsPanelView: View {
             content()
         }
         .frame(minHeight: 21)
+    }
+
+    /// The app's own path has a space in it.
+    private static func copyForShell(_ path: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(
+            "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'", forType: .string)
     }
 
     private func diagnosticRow(_ label: String, _ value: String) -> some View {

@@ -180,6 +180,12 @@ final class PermissionsModel: ObservableObject {
         finish(session)
     }
 
+    /// A recorder started elsewhere takes over. The poll says so too, because there are no
+    /// readings while a prompt is open and the microphone is already listening.
+    func noteRecorder() {
+        if session != nil, host.isRecorderFree() == false { stop() }
+    }
+
     /// The step is opened again: a pass from before says nothing about now. A side that was
     /// not heard keeps its advice, which comes with "Test again".
     func askAfterPass() {
@@ -188,8 +194,8 @@ final class PermissionsModel: ObservableObject {
 
     private func note(_ reading: LevelReading, _ session: Session) {
         guard self.session === session, !session.isDropped else { return }
-        // A recorder started elsewhere takes over.
-        if host.isRecorderFree() == false { return stop() }
+        noteRecorder()
+        guard !session.isDropped else { return }
         if phase == .waiting {
             phase = .testing
             host.playSound()

@@ -267,6 +267,12 @@ final class RecorderModel: ObservableObject {
     }
     var startRefusal: StartRefusal? { startRefusal(waiting: false) }
 
+    /// Diagnostics. The folder's name and markers alone cannot tell that it does not work.
+    var runtimeSummary: String {
+        if case .wrongVersion = startRefusal, let refusal = startRefusal { return refusal.message }
+        return installer.state?.summary ?? "Not read yet"
+    }
+
     /// The install that would let Start work, if that is what it needs.
     var neededInstall: RuntimeInstallRequest.Kind? {
         switch startRefusal {
@@ -682,7 +688,10 @@ final class RecorderModel: ObservableObject {
     private func applyRefresh(_ facts: RefreshFacts) {
         recorderUnproven = facts.unproven
         // Last, because the installer asks what this refresh found.
-        defer { installer.noteStatus(facts.runtime) }
+        defer {
+            installer.noteStatus(facts.runtime)
+            permissions.noteRecorder()
+        }
         sttService = facts.sttService
         if runtimeStatus != facts.runtime { runtimeStatus = facts.runtime }
         applyCommandLine(facts)
@@ -1116,7 +1125,8 @@ final class RecorderModel: ObservableObject {
         guard let requested = quitRequestedAt else { return }
         // Only retained children are ours. An external recorder keeps running.
         if proc?.isRunning != true && !auxiliary.values.contains(where: { $0.isRunning })
-            && !spawnAdmission.hasPendingSpawns && SessionRegistry.shared.isEmpty {
+            && !spawnAdmission.hasPendingSpawns && SessionRegistry.shared.isEmpty
+            && !installer.isPublishing {
             quitPoll?.cancel()
             quitPoll = nil
             quitRequestedAt = nil
@@ -1569,6 +1579,9 @@ final class RecorderModel: ObservableObject {
         let choices = SttChoicesModel(
             sink: AddonSink(
                 next: CommandSink(writer: WriteNowSink(), commands: sttCommands),
+                busy: { [weak self] in
+                    self?.installer.isInstalling == true ? StartRefusal.installing.message : nil
+                },
                 request: { [weak self] in self?.addonRequest(for: $0) },
                 install: { [weak self] request, onEnd in
                     guard let run = self?.runInstall else { return "The setup window is not available." }

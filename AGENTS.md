@@ -1110,7 +1110,8 @@ which would hand the abandoned task more turns — and the process hard-exits.
   `tests/test_runtime_requirements.py` fails. `ONOATS_SKIP_LOCK_EQUALITY` is for
   `pipecat-drift.yml` alone and skips exactly three comparisons. `DEBUG_INSTALLER=1`
   works only on the make command line and builds a binary with its own name, so a
-  release build cannot pick it up. A cached `docopt` build makes `uv` ignore
+  release build cannot pick it up; `release_upload.sh` (gate 3) also refuses an app whose
+  binary names `ONOATS_INSTALL_FIND_LINKS`. A cached `docopt` build makes `uv` ignore
   `runtime-build-constraints.txt`: test that pin with a fresh `UV_CACHE_DIR`.
 - **The app has one order for which `onoats` it runs.** `OnoatsCLI.resolve`: an explicit
   `cliPath` default (whatever is at that path), then the app's own runtime when
@@ -1119,16 +1120,18 @@ which would hand the abandoned task more turns — and the process hard-exits.
   smoke (and puts the old state back unless the install succeeds), and the smoke fails
   when it is unset. `gatherRefresh` reads the runtime folder off the main actor into
   `RecorderModel.cli` and `runtimeStatus`; the checks and the spawn read only those two.
-  `runtimeAllowsStart` refuses a user's Start on an outdated runtime or one that lacks
-  the service's add-on, never on an explicit path. `app_view.read_app_cli_path` mirrors
+  `RecorderModel.startRefusal(waiting:)` refuses a user's Start on an outdated runtime or
+  one that lacks the service's add-on, never on an explicit path. `app_view.read_app_cli_path` mirrors
   the order for `status --json`, and both sides run one table of directory names
   (`Tests/runtime-directory-names.json`). Pinned by `testCommandLineResolutionStateSpace`,
   `tests/test_app_view.py` and `tests/test_release_install_script.py`.
 - **`CommandLineChecks` owns what the app asks its CLI before Start.** `--version`
   always, `model status --json` when the service is Whisper, the add-on is there and the
-  version is at least 1.9.0. Each answer is keyed (CLI path and kind; for the model also
-  service, model name and config path), only the latest ask may answer, and one that Quit
-  stopped is no answer. `RecorderModel.startRefusal(waiting:)` is the one gate, read at
+  version is at least 1.9.0. Each answer is keyed (CLI path, kind and the runtime that
+  `current` names, because an update keeps the path; for the model also service, model name
+  and config path), only the latest ask may answer, and one that Quit stopped is no answer.
+  A version check that timed out or did not start is asked again after 10 polls, then after
+  twice as many each time, up to 300; a command that finished is not. `RecorderModel.startRefusal(waiting:)` is the one gate, read at
   the click and again before the spawn. A click needs a settled version. A waiting Start
   keeps the last answers while a check runs again or another CLI is asked, is retired by
   an answer that refuses it, and is retired when the service or model changes. The app's
@@ -1145,7 +1148,11 @@ which would hand the abandoned task more turns — and the process hard-exits.
   effects. The order at the end of an install is fixed: version check, config keys,
   `.addons`, `.complete`, `current`, then the delete of the old directory. From the config
   keys on, neither Cancel nor Quit stops it, because stopping deletes the new directory
-  (`testQuit`). Only a name of the form `<version>-<8 hex>` is ever deleted. `RecorderModel` owns the one
+  (`testQuit`), and the app does not exit before that is done
+  (`RuntimeInstaller.isPublishing`). Add-ons are read again under the lock, so one that
+  another copy of the app added stays. Only a name of the form `<version>-<8 hex>` is ever
+  deleted, and a folder only if it holds nothing but the installer's own files: a recording
+  folder can have such a name. `RecorderModel` owns the one
   installer: `isRecorderFree` is the condition for an install and for deleting an old
   runtime (nil, so neither, while `ps` cannot say what the recorded PID is), and a delete
   also waits until no command of the app runs, since that one can still read the old
@@ -1164,7 +1171,9 @@ which would hand the abandoned task more turns — and the process hard-exits.
   shows for `deepgram`. Answers stay in a `HoldSink` until the installer writes them, and
   the key and the models follow the install through Settings' own `SttChoicesModel`. A
   Whisper pick in Settings goes through `AddonSink` to `RecorderModel.runInstall`, which
-  returns a refusal or nil for "it began", so never put `??` behind it. Such a pick waits
+  returns a refusal or nil for "it began", so never put `??` behind it. It replaces a
+  question or failure that an earlier add-on or update left open, and while an install runs
+  every service pick is refused, because the install writes its own service at the end. Such a pick waits
   for an answer: closing the window is a no (`windowClosed`), and a check of the Mac that
   ends after a cancel changes nothing (`attempt`). Pinned by the `testSetup…` tests
   and `testSettingsPickInstallsTheAddon` in `RecorderModelHarness.swift`.
@@ -1175,7 +1184,10 @@ which would hand the abandoned task more turns — and the process hard-exits.
   that mode the signal handling comes before the microphone request, because a prompt
   blocks the calls after it, and the mode's hard exit (1.5 s) comes before the app's
   SIGKILL (2 s). Start is refused until the capturer is gone (`StartRefusal.testing`), and
-  a recorder that appears ends the test. The model forwards only `runningWillChange`: ten
+  a recorder that appears ends the test (`noteRecorder`, from the poll, since a prompt stops
+  the readings). The first line waits for a bound microphone (`waitUntilBound`), because
+  `MicCapture.start()` goes on with paced silence, which reads as a microphone that hears
+  nothing. The model forwards only `runningWillChange`: ten
   readings a second must not redraw the panel. Never test the real mode in a harness, since
   it raises prompts: `native/test_capturer_watchdog.sh` runs it with stub sides. A pass does
   not last: `openPermissions` asks again. The setup window owns the panel beside System
@@ -2086,3 +2098,7 @@ should NOT re-flag go here, one per line:
 - **[Logic] won't-fix**: the refusal of a section that is not a table is printed with a blank line before and after it. Every other Start refusal has the same shape. (2026-12-26)
 - **[Logic] won't-fix**: the last line of `onoats init` can suggest `onoats bot` when `AUDIO_SOURCE` in a checkout's `src/.env` selects a source that cannot be opened, because `init` does not read that file and the recorder does. Owner decision: only a source checkout has the file, and `onoats bot` then refuses with a line that names what is missing. (2026-12-26)
 - **[Logic] won't-fix**: `onoats diarizer` waits for a FIFO at `src/.env` whose writer never closes it, as `onoats model` and the recorder do. Password managers serve the file that way, and Ctrl+C ends the wait with one line. (2026-12-26)
+- **[Security] won't-fix**: a `cliPath` that is set while an install runs gets the Deepgram key at its end. The same user sets it, and Settings hands the key to the same path. (2026-12-28)
+- **[Logic] won't-fix**: a second copy of Onoats.app can delete the old runtime, or publish a newer one, while the first copy starts a recording from it. The Start fails with a message or the next poll finds the new runtime. Two running copies of the app are not a supported setup, and the lock already keeps two installs apart. (2026-12-28)
+- **[Logic] won't-fix**: a Settings write in the few milliseconds in which another copy of the app writes `config.toml` at the end of its install can be lost. Same reason as above. (2026-12-28)
+- **[Logic] won't-fix**: `remove_old_partials` can delete the partial file of a download that is still alive after the Mac slept for more than an hour. The download fails with a message and the next one starts afresh. (2026-12-28)
