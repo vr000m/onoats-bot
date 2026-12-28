@@ -28,6 +28,8 @@ private final class FaultyOps: RuntimeInstallerOps, @unchecked Sendable {
     var crashAt: Int?
     var machineOverride: RuntimeMachine?
     var ids: [String] = []
+    /// Called before each change, on the thread that makes it.
+    var willChange: (@Sendable (String) -> Void)?
 
     struct Crash: Error {}
 
@@ -36,6 +38,7 @@ private final class FaultyOps: RuntimeInstallerOps, @unchecked Sendable {
     var crashed: Bool { lock.withLock { dead } }
 
     func change(_ name: String) throws {
+        willChange?(name)
         try lock.withLock {
             if dead { throw Crash() }
             if changes.count == crashAt {
@@ -296,6 +299,16 @@ private func testPreflight() throws {
         }
         if kind == "ok" { try world.settle() }
     }
+
+    // Asked again while the check still runs: one check, and the last question gets the answer.
+    let world = try World()
+    var answered: [String] = []
+    world.installer.preflight { answered.append("first") }
+    world.installer.preflight { answered.append("second") }
+    try world.wait("the answer") { !answered.isEmpty }
+    world.installer.preflight { answered.append("third") }
+    try world.wait("the next answer") { answered.count == 2 }
+    try equal(answered, ["second", "third"], "questions during a check")
     let real = NativeRuntimeOps().machine(storageAt: World.base.appendingPathComponent("not/there"))
     try check(real.isAppleSilicon && (real.freeBytes ?? 0) > 0, "the facts of this Mac")
 }
@@ -897,6 +910,29 @@ private func testQuit() throws {
     try check(SessionRegistry.shared.isEmpty, "Quit leaves no child")
     try killed.settle()
     try equal(killed.installer.state, .failed("The app is quitting."), "an install whose command Quit ended")
+
+    // Once the settings are written, the install goes on to its end: Quit starts before
+    // each change that is left, up to the delete of the old runtime.
+    for change in ["config", "write .addons", "write .complete", "symlink", "rename to current", "remove"] {
+        let world = try World()
+        world.appVersion = "1.8.9"
+        world.relaunch()
+        try world.install(world.request())
+        world.appVersion = "1.9.0"
+        let ops = FaultyOps()
+        world.relaunch(ops: ops)
+        world.outcomes = []
+        let gate = world.gate
+        ops.willChange = { if $0 == change { gate.close() } }
+        let request = world.request(
+            kind: .update, config: [RuntimeConfigChange(edits: [edit("language", "en")])])
+        try world.install(request)
+        try check(gate.openGeneration == nil, "Quit never came at '\(change)'")
+        try equal(world.installer.state, .ready, "Quit at '\(change)'")
+        try equal(world.outcomes, [.published(request)], "the outcome after Quit at '\(change)'")
+        try equal(world.versions, [world.current!], "the folders after Quit at '\(change)'")
+        try equal(world.status().installed?.name.version, "1.9.0", "the runtime after Quit at '\(change)'")
+    }
 }
 
 @MainActor

@@ -628,7 +628,8 @@ final class RuntimeInstaller: ObservableObject {
     private let versionTimeout: TimeInterval
 
     private var session: Session?
-    private var isChecking = false
+    /// What follows the check of the Mac that runs now; nil while none does.
+    private var afterCheck: (@MainActor () -> Void)?
     private var cleanupPending = true
     private var isCleaning = false
     private var retryAction: (@MainActor () -> Void)?
@@ -702,10 +703,12 @@ final class RuntimeInstaller: ObservableObject {
     // MARK: Before the install
 
     /// Check the machine; nothing is downloaded or started. `then` runs only when it
-    /// is good enough.
+    /// is good enough. Asked again during a check, the last `then` gets its answer.
     func preflight(then: @escaping @MainActor () -> Void) {
-        guard session == nil, !isChecking, refusal == nil else { return }
-        isChecking = true
+        guard session == nil, refusal == nil else { return }
+        let isChecking = afterCheck != nil
+        afterCheck = then
+        guard !isChecking else { return }
         overlay = nil
         retryAction = nil
         let store = store
@@ -713,7 +716,8 @@ final class RuntimeInstaller: ObservableObject {
         files.submit {
             let result = RuntimePreflight(store.ops.machine(storageAt: store.root))
             hop.submit { [self] in
-                self.isChecking = false
+                guard let then = self.afterCheck else { return }
+                self.afterCheck = nil
                 switch result {
                 case .ok: then()
                 case .unsupported(let reason): self.overlay = .unsupported(reason)
@@ -862,6 +866,8 @@ final class RuntimeInstaller: ObservableObject {
         }
     }
 
+    /// From here on the install goes to its end: Quit must not delete a directory that
+    /// `current` may already name.
     private func publish(_ session: Session) {
         guard let name = session.name else { return }
         overlay = .installing(.publishing)
@@ -878,7 +884,7 @@ final class RuntimeInstaller: ObservableObject {
         }
         let store = store
         let addons = session.request.addons
-        onFiles(session, { try store.publish(name, addons: addons) }) { [weak self] in
+        onFiles(session, stoppable: false, { try store.publish(name, addons: addons) }) { [weak self] in
             self?.finish(session)
         }
     }
@@ -891,7 +897,7 @@ final class RuntimeInstaller: ObservableObject {
         let store = store
         let version = appVersion
         let service = session.request.service
-        onFiles(session, { () -> RuntimeStatus in
+        onFiles(session, stoppable: false, { () -> RuntimeStatus in
             if mayPrune { store.prune() }
             return store.status(appVersion: version, service: service)
         }) { [weak self] status in
@@ -933,8 +939,9 @@ final class RuntimeInstaller: ObservableObject {
     // MARK: Effects of a session
 
     /// File work off the main actor; `then` runs only while the install goes on.
+    /// `stoppable`: a Cancel or Quit that came meanwhile ends the install.
     private func onFiles<T: Sendable>(
-        _ session: Session, _ work: @escaping @Sendable () throws -> T,
+        _ session: Session, stoppable: Bool = true, _ work: @escaping @Sendable () throws -> T,
         always: (@MainActor (T) -> Void)? = nil,
         then: @escaping @MainActor (T) -> Void
     ) {
@@ -944,17 +951,18 @@ final class RuntimeInstaller: ObservableObject {
             hop.submit { [self] in
                 guard self.session === session else { return }
                 if case .success(let value) = result { always?(value) }
-                self.proceed(session, result, then: then)
+                self.proceed(session, stoppable: stoppable, result, then: then)
             }
         }
     }
 
     private func proceed<T>(
-        _ session: Session, _ result: Result<T, Error>, then: @MainActor (T) -> Void
+        _ session: Session, stoppable: Bool = true, _ result: Result<T, Error>,
+        then: @MainActor (T) -> Void
     ) {
-        if session.cancel.isCancelled { return abandon(session, .cancelled) }
+        if stoppable, session.cancel.isCancelled { return abandon(session, .cancelled) }
         // Quit ends the running command, whose own result then says only that it died.
-        if admission.openGeneration != session.generation {
+        if stoppable, admission.openGeneration != session.generation {
             return abandon(session, .failed(SttCommands.spawnFailure(SttAppQuitting())))
         }
         switch result {

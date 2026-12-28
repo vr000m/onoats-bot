@@ -1143,8 +1143,9 @@ which would hand the abandoned task more turns — and the process hard-exits.
   `~/Library/Application Support/Onoats/runtime`, off the main actor and with
   `.lock` held; `RuntimeInstaller` is the state machine, and `NativeRuntimeOps` has the
   effects. The order at the end of an install is fixed: version check, config keys,
-  `.addons`, `.complete`, `current`, then the delete of the old directory. Only a name
-  of the form `<version>-<8 hex>` is ever deleted. `RecorderModel` owns the one
+  `.addons`, `.complete`, `current`, then the delete of the old directory. From the config
+  keys on, neither Cancel nor Quit stops it, because stopping deletes the new directory
+  (`testQuit`). Only a name of the form `<version>-<8 hex>` is ever deleted. `RecorderModel` owns the one
   installer: `isRecorderFree` is the condition for an install and for deleting an old
   runtime (nil, so neither, while `ps` cannot say what the recorded PID is), and a delete
   also waits until no command of the app runs, since that one can still read the old
