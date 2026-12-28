@@ -353,11 +353,9 @@ def _build_portaudio_transports(cfg):
     # SYSTEM_INPUT_DEVICE) wins, else config.toml [devices] mic/system written
     # by `onoats init`. Without this the recorder ignored the saved config and
     # re-prompted on every launch.
-    mic_input = cfg.mic_device or None
-    system_input = cfg.system_device or None
     mic_dev, system_dev = select_dual_input_devices(
-        mic_input_env=mic_input,
-        system_input_env=system_input,
+        mic_input_env=cfg.mic_device,
+        system_input_env=cfg.system_device,
         mic_source=cfg.mic_device_source,
         system_source=cfg.system_device_source,
     )
