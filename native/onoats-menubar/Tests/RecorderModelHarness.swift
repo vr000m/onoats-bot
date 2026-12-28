@@ -3869,6 +3869,15 @@ private func testHeartbeatRecoveryFailureAndCancellationMatrix(_ root: URL) thro
                     "\(name): \(owned.ops.processes.count), \(String(describing: owned.model.startRefusal))")
     }
 
+    for writable in [true, false] {
+        let folder = root.appendingPathComponent("chosen-\(writable)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        chmod(folder.path, writable ? 0o755 : 0o555)
+        defer { chmod(folder.path, 0o755) }
+        try require((RecorderModel.dataDirProblem(folder)?.contains("read-only") == true) == !writable,
+                    "writable \(writable): \(String(describing: RecorderModel.dataDirProblem(folder)))")
+    }
+
     // The recorder refuses a control socket whose path is longer than macOS allows.
     do {
         let room = RecorderModel.maxSocketPathBytes - 1 - RecorderModel.controlSocketPath.utf8.count

@@ -1747,6 +1747,10 @@ final class RecorderModel: ObservableObject {
         if store.holds(url) {
             return "Onoats keeps its recorder in this one and deletes files there when it updates."
         }
+        let files = FileManager.default
+        if files.fileExists(atPath: url.path), !files.isWritableFile(atPath: url.path) {
+            return "Onoats cannot write in this one. It, or the disk it is on, is read-only."
+        }
         let spare = maxSocketPathBytes - 1 - (url.path + controlSocketPath).utf8.count
         guard spare < 0 else { return nil }
         return "The path of this one is \(-spare) characters too long for the recorder. "

@@ -1170,7 +1170,7 @@ which would hand the abandoned task more turns — and the process hard-exits.
   too (`isNamedByProcess`): the app sees only the recorder of its own data folder, and a
   terminal can have started one for another. `prune` asks this again before each delete. A
   temporary file is never a folder, so a folder with such a name stays. The folder pickers refuse a folder in here
-  (`RuntimeStore.holds`), and one whose path is too long for the recorder's control socket
+  (`RuntimeStore.holds`), one that is read-only and one whose path is too long for the recorder's control socket
   (`RecorderModel.dataDirProblem`). `RecorderModel` owns the one
   installer: `isRecorderFree` is the condition for an install and for deleting an old
   runtime (nil, so neither, while `ps` cannot say what the recorded PID is), and a delete
@@ -2139,3 +2139,6 @@ should NOT re-flag go here, one per line:
 - **[Logic] won't-fix**: `remove_old_partials` can delete the partial file of a download that is still alive after the Mac slept for more than an hour. The download fails with a message and the next one starts afresh. (2026-12-28)
 - **[Logic] won't-fix**: an install that fails at its very last step, the rename of `current`, leaves the new service in `config.toml` although its add-on is not there. The settings are written first on purpose, so that a full disk fails before the switch. Start then names the missing add-on and offers its install, and a pick of the old service undoes the choice. (2026-12-28)
 - **[Logic] won't-fix**: a power loss or SIGKILL during `release_install.sh` leaves `cliPath` at `~/.local/bin/onoats`. Only the maintainer runs it, that CLI works, and `defaults delete net.varunsingh.onoats cliPath` undoes it. (2026-12-28)
+- **[Logic] won't-fix**: a service picked in Settings while the setup window waits at its install question is not in that install. Start then names the missing add-on and offers it. (2026-12-28)
+- **[Logic] won't-fix**: an automatic restart downloads the Whisper model if, during one recording, the user switches to Whisper without its model, a later version check times out and capture then stalls. The timeout clears the model's answer. Three rare events in a row, and the panel shows the download with Cancel. (2026-12-28)
+- **[Logic] won't-fix**: Start is offered while a first install still checks the Deepgram key. A click in those seconds fails with the recorder's missing-key message, and the next one works. (2026-12-28)
