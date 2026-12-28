@@ -45,6 +45,15 @@ private func side(_ name: String) -> LevelMode.Start {
         switch name {
         case "refused": return .refused
         case "failed": return .failed
+        case "late":
+            Thread.detachNewThread {
+                sleep(1)
+                while true {
+                    meter.add(pcm([16384, 0]))
+                    usleep(10_000)
+                }
+            }
+            return .failed
         case "blocks":
             while true { sleep(1) }
         default:

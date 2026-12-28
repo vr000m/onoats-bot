@@ -6,7 +6,7 @@
 //   LEVEL <mic> <system>
 // Each value is the loudest sample since the line before, 0.0000 to 1.0000, or one word:
 // `refused` (microphone only: its permission is denied) or `failed` (that side could not
-// start). The other side goes on. A refused system tap reads 0, because macOS does not say.
+// start; a level follows if its sound comes later). The other side goes on. A refused system tap reads 0, because macOS does not say.
 //
 // Depends on Support.swift only: native/test_capturer_watchdog.sh runs it with a stub.
 
@@ -48,8 +48,8 @@ final class LevelMode {
     static let flag = "--levels"
     static let intervalSec = 0.1
     /// Both end the mode whatever the app does. The first is longer than a prompt stayed
-    /// open in the by-hand gate (77 s) and than a slow `coreaudiod` holds the mic start.
-    static let limitBeforeFirstLineSec = 180.0
+    /// open in the by-hand gate (77 s) together with the longest microphone start (110 s).
+    static let limitBeforeFirstLineSec = 240.0
     static let limitAfterFirstLineSec = 30.0
     /// After the microphone's own start, for a bind that a slow `coreaudiod` holds up.
     static let micWaitSec = 45.0
@@ -103,7 +103,7 @@ final class LevelMode {
 
         let (micMeter, systemMeter) = (LevelMeter(), LevelMeter())
         // The microphone first: its start stalls once a process tap exists (main.swift).
-        let mic = startMic(micMeter)
+        var mic = startMic(micMeter)
         let system = startSystem(systemMeter)
 
         lock.lock()
@@ -119,7 +119,10 @@ final class LevelMode {
             let now = MonotonicClock.nowNanos()
             // After a pause, go on from now: no burst of lines for the time that was missed.
             if next > now { usleep(UInt32((next - now) / 1000)) } else { next = now }
-            let line = Self.line(mic: mic, micMeter.take(), system: system, systemMeter.take())
+            let micLevel = micMeter.take()
+            // It started after the wait for it was over. Until then its silence reads 0.
+            if mic == .failed, micLevel > 0 { mic = .running }
+            let line = Self.line(mic: mic, micLevel, system: system, systemMeter.take())
             if !Self.write(line) {
                 finish(ExitCode.socketFailed, "standard output is closed")
                 while true { sleep(1) }  // another end won; it exits the process

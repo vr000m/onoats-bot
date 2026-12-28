@@ -305,7 +305,7 @@ def test_level_only_mode_contract():
         assert absent not in block
 
     assert "static let intervalSec = 0.1\n" in mode
-    assert "static let limitBeforeFirstLineSec = 180.0\n" in mode
+    assert "static let limitBeforeFirstLineSec = 240.0\n" in mode
     assert "static let limitAfterFirstLineSec = 30.0\n" in mode
     capture = (capturer / "MicCapture.swift").read_text(encoding="utf-8")
     holds = [
@@ -316,7 +316,8 @@ def test_level_only_mode_contract():
             ("micWaitSec", mode),
         )
     ]
-    assert sum(holds) < 180  # the mode's own limit must not come first
+    # The mode's own limit must not come first, also after a prompt that was open for 77 s.
+    assert sum(holds) + 77 < 240
     seconds = re.search(r"testSeconds: TimeInterval = (\d+)\n", app)
     assert seconds and int(seconds[1]) < 30
     # The signal handling comes before the first call that a prompt can block.

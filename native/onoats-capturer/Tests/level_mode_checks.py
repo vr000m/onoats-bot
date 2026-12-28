@@ -36,6 +36,15 @@ def lines_and_limit():
     )
 
 
+def a_late_microphone_is_heard():
+    child = start("late", "0.5", after=2)
+    out, _ = child.communicate(timeout=10)
+    words = [line.split()[1] for line in out.splitlines()]
+    late = words.index("0.5000")
+    check(late > 0 and set(words[:late]) == {"failed"}, str(words))
+    check("failed" not in words[late:], str(words))
+
+
 def signals_end_it():
     for number in (signal.SIGTERM, signal.SIGINT):
         child = start("0.5", "refused")
@@ -87,6 +96,7 @@ def no_socket():
 
 CASES = [
     lines_and_limit,
+    a_late_microphone_is_heard,
     signals_end_it,
     signals_end_a_blocked_start,
     limit_before_the_first_line,
