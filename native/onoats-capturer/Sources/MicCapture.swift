@@ -295,6 +295,20 @@ final class MicCapture {
             emit: emit)
     }
 
+    /// Whether a device is capturing, waiting for it up to `seconds`. For the level-only
+    /// mode; a recording goes on with paced silence instead.
+    func waitUntilBound(seconds: Double) -> Bool {
+        let deadline = MonotonicClock.nowNanos() + UInt64(seconds * 1e9)
+        while true {
+            bindLock.lock()
+            let bound = ioProcID != nil
+            bindLock.unlock()
+            if bound { return true }
+            if MonotonicClock.nowNanos() >= deadline { return false }
+            usleep(50_000)
+        }
+    }
+
     func start() throws {
         let workerThread = Thread { [weak self] in self?.runWorker() }
         workerThread.name = "mic-capture-worker"

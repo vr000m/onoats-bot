@@ -51,6 +51,8 @@ final class LevelMode {
     /// open in the by-hand gate (77 s) and than a slow `coreaudiod` holds the mic start.
     static let limitBeforeFirstLineSec = 180.0
     static let limitAfterFirstLineSec = 30.0
+    /// After the microphone's own start, for a bind that a slow `coreaudiod` holds up.
+    static let micWaitSec = 45.0
 
     /// Starts one side, which feeds the meter from then on. Blocks while a prompt is open.
     typealias Start = (LevelMeter) -> LevelSide

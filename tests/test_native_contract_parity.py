@@ -293,6 +293,12 @@ def test_level_only_mode_contract():
     block = block[: block.index("guard let micSocketPath, let systemSocketPath")]
     mic, system = block.split("startSystem: {")
     assert "return .refused" in mic and ".refused" not in system
+    # A microphone that is not bound yet would read as one that hears nothing.
+    assert (
+        mic.index("capture.start()")
+        < mic.index("guard capture.waitUntilBound(seconds: LevelMode.micWaitSec)")
+        < mic.index("return .running")
+    )
     assert 'emitEvent("waiting-for-permission"' in system
     assert system.index("emitEvent(") < system.index("capture.start()")
     for absent in ("makeListeningSocket", "nonce", "FrameWriter("):
@@ -301,6 +307,16 @@ def test_level_only_mode_contract():
     assert "static let intervalSec = 0.1\n" in mode
     assert "static let limitBeforeFirstLineSec = 180.0\n" in mode
     assert "static let limitAfterFirstLineSec = 30.0\n" in mode
+    capture = (capturer / "MicCapture.swift").read_text(encoding="utf-8")
+    holds = [
+        float(re.search(rf"{name}(?:: \w+)? = ([\d.]+)", source)[1])
+        for name, source in (
+            ("halInitCapSec", capture),
+            ("startTimeoutSec", capture),
+            ("micWaitSec", mode),
+        )
+    ]
+    assert sum(holds) < 180  # the mode's own limit must not come first
     seconds = re.search(r"testSeconds: TimeInterval = (\d+)\n", app)
     assert seconds and int(seconds[1]) < 30
     # The signal handling comes before the first call that a prompt can block.

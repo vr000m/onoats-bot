@@ -364,6 +364,12 @@ if cliArgs.contains(LevelMode.flag) {
                 logLine("ERROR: mic capture: \(error)")
                 return .failed
             }
+            // `start()` goes on without a slow microphone. Here its silence would read as
+            // a microphone that hears nothing.
+            guard capture.waitUntilBound(seconds: LevelMode.micWaitSec) else {
+                logLine("ERROR: mic capture: no microphone after \(Int(LevelMode.micWaitSec))s")
+                return .failed
+            }
             return .running
         },
         startSystem: { meter in
