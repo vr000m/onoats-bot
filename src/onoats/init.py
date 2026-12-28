@@ -133,7 +133,7 @@ def _resolve_device_by_name(name: str, setting: str) -> str | None:
     """Best-effort validate a device name → return the validated name or None.
 
     Uses the picker's validator so a 16 kHz-incapable device is rejected. Its warning
-    does not show the name, so ``setting`` says which device is dropped.
+    does not show the name, so ``setting`` says where the name came from.
     """
     if not name:
         return None
@@ -141,6 +141,21 @@ def _resolve_device_by_name(name: str, setting: str) -> str | None:
 
     idx = validate_audio_device(name, setting, need_input=True)
     return name if idx is not None else None
+
+
+def _checked_device(
+    key: str, flag: str | None, device: str | None, source: str
+) -> str | None:
+    """``device`` if it can be used; else None, and a note that the key stays unset."""
+    if not device:
+        return device
+    from onoats.config.audio_devices import _device_setting
+
+    setting = f"--{key}" if flag else _device_setting(key, source)
+    checked = _resolve_device_by_name(device, setting)
+    if checked is None:
+        print(f"  note: [devices].{key} is left unset.")
+    return checked
 
 
 # ---------------------------------------------------------------------------
@@ -957,15 +972,9 @@ def main(argv: list[str] | None = None) -> int:
         inputs = _enumerate_inputs()
         mic, system = _pick_devices_interactive(inputs, default_mic, default_system)
     else:
-        mic = (
-            _resolve_device_by_name(default_mic, "[devices].mic")
-            if default_mic
-            else default_mic
-        )
-        system = (
-            _resolve_device_by_name(default_system, "[devices].system")
-            if default_system
-            else default_system
+        mic = _checked_device("mic", args.mic, default_mic, existing.mic_device_source)
+        system = _checked_device(
+            "system", args.system, default_system, existing.system_device_source
         )
         if mic and system and mic == system:
             print(

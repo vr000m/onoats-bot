@@ -168,8 +168,11 @@ entrypoints print it and the status file stores it. The status file's `audio_sou
 empty for an unknown source. What only reports the service (`onoats status --json`,
 `onoats init`) shows `config.shown_stt_service`: the name, or `unknown`. A warning in `config` or `runtime` that a setting is
 ignored, and a note of `onoats init` that a setting is not carried over, name the
-setting and never show text typed there; `audio_devices` still shows
-a device name it cannot find. `int()` quotes what it was given, so a port
+setting and never show text typed there. The same holds for a device name in
+`audio_devices` that matches nothing: the warning names what really gave it (a flag of
+`onoats init`, the environment or `[devices]`), and says only that it is not used. The
+last used device's name is shown, because onoats saved it from PortAudio's list. A device
+problem that the user can fix is a `ConfigError`, in `bot` and `bot-single`. `int()` quotes what it was given, so a port
 (`runtime._resolve_stt_ws_target`) or `INPUT_DEVICE` that is no number is a
 `ConfigError` too.
 Neither imports pipecat, `onoats.runtime`, `mlx` or `mlx_whisper` (MLX is
@@ -477,7 +480,9 @@ Load-bearing invariants (pinned by `tests/test_cli.py`):
   `_event_loop.exit_code_of`: the `onoats` command for `bot` and `bot-single`, and the
   two `if __name__ == "__main__"` blocks. `onoats diarizer` does both too, for its
   download: huggingface_hub fetches in threads that Python waits for, so Ctrl+C would
-  otherwise take effect only once the file is complete. If such a call is still running
+  otherwise take effect only once the file is complete. `onoats model` does both too: its
+  download looks for the model, and waits for the download's child process, in such threads.
+  If such a call is still running
   the process waits `OWN_CALL_GRACE_SECONDS`, flushes the logs and ends the process with the code it
   already had; stop signals are ignored in that time. Do not use a plain daemon thread instead: a daemon in MLX aborted the
   interpreter's own shutdown (rc 134) in 1 of 45 stops. Nor a non-daemon one: Python

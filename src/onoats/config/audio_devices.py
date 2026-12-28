@@ -31,6 +31,7 @@ from pathlib import Path
 from loguru import logger
 
 from onoats._install_advice import install_advice
+from onoats.config import ConfigError
 
 
 def _device_state_dir() -> Path:
@@ -181,8 +182,13 @@ def _find_device_by_name(pa, query: str, *, need_input: bool) -> int | None:
     return matches[0]
 
 
-def validate_audio_device(device_query, label, need_input=False):
+def validate_audio_device(device_query, label, need_input=False, *, show_name=False):
     """Resolve a device query and verify it supports the pipeline sample rate.
+
+    A warning says only that the device is not used: what takes its place is the
+    caller's choice. ``label`` says where the device came from. A name that matches
+    nothing is shown only with ``show_name``, for names that onoats saved itself; one
+    from a setting can be a secret pasted into the wrong place.
 
     ``device_query`` may be:
     - an integer device index
@@ -201,17 +207,17 @@ def validate_audio_device(device_query, label, need_input=False):
             device_index = query
             if device_index >= pa.get_device_count():
                 logger.warning(
-                    f"{label}={device_index} not found, using system default"
+                    f"{label} ({device_index}) is not the index of a device, "
+                    "so it is not used"
                 )
                 return None
         else:
             device_index = _find_device_by_name(pa, query, need_input=need_input)
             if device_index is None:
-                # Never the text: no device matched it, so it can be a secret pasted
-                # into the wrong setting.
+                shown = f"{label} ({query})" if show_name else label
                 logger.warning(
-                    f"{label} names no device that works at {PIPELINE_SAMPLE_RATE}Hz, "
-                    "using system default"
+                    f"{shown} matches no {'input' if need_input else 'output'} device "
+                    f"that works at {PIPELINE_SAMPLE_RATE}Hz, so it is not used"
                 )
                 return None
 
@@ -219,15 +225,15 @@ def validate_audio_device(device_query, label, need_input=False):
         channels = info["maxInputChannels"] if need_input else info["maxOutputChannels"]
         if channels == 0:
             logger.warning(
-                f"{label}={device_query!r} ({info['name']}) has no "
-                f"{'input' if need_input else 'output'} channels, using system default"
+                f"{label} ([{device_index}] {info['name']}) has no "
+                f"{'input' if need_input else 'output'} channels, so it is not used"
             )
             return None
 
         if not _device_supports_sample_rate(pa, device_index, need_input=need_input):
             logger.warning(
-                f"{label}={device_query!r} ({info['name']}) does not support "
-                f"{PIPELINE_SAMPLE_RATE}Hz, using system default"
+                f"{label} ([{device_index}] {info['name']}) does not support "
+                f"{PIPELINE_SAMPLE_RATE}Hz, so it is not used"
             )
             return None
         return device_index
@@ -238,6 +244,16 @@ def validate_audio_device(device_query, label, need_input=False):
 # ---------------------------------------------------------------------------
 # Silent listener mode — input only
 # ---------------------------------------------------------------------------
+
+
+def _default_input_index(pa, settings: str) -> int:
+    """The default microphone; ``settings`` names what can choose one instead."""
+    try:
+        return int(pa.get_default_input_device_info()["index"])
+    except OSError:
+        raise ConfigError(
+            f"There is no default microphone. Connect one, or set {settings}."
+        ) from None
 
 
 def select_input_device(input_device_env=None, *, source="from env"):
@@ -274,7 +290,9 @@ def select_input_device(input_device_env=None, *, source="from env"):
 
         # Load last-used input device
         last_in = _load_last_input()
-        last_in = validate_audio_device(last_in, "last_input", need_input=True)
+        last_in = validate_audio_device(
+            last_in, "The last used microphone", need_input=True, show_name=True
+        )
 
         # Interactive or non-interactive selection
         if sys.stdin.isatty():
@@ -286,22 +304,14 @@ def select_input_device(input_device_env=None, *, source="from env"):
 
         # Fall back to system default
         if input_dev is None:
-            input_dev = int(pa.get_default_input_device_info()["index"])
+            input_dev = _default_input_index(pa, "INPUT_DEVICE")
 
         # Validate default supports PIPELINE_SAMPLE_RATE
-        try:
-            pa.is_format_supported(
-                PIPELINE_SAMPLE_RATE,
-                input_device=input_dev,
-                input_channels=1,
-                input_format=pyaudio.paInt16,
-            )
-        except ValueError:
+        if not _device_supports_sample_rate(pa, input_dev, need_input=True):
             dev_name = pa.get_device_info_by_index(input_dev)["name"]
-            raise RuntimeError(
+            raise ConfigError(
                 f"Audio input device [{input_dev}] {dev_name} does not support "
-                f"{PIPELINE_SAMPLE_RATE}Hz. Set INPUT_DEVICE to a compatible device, "
-                f"or change PIPELINE_SAMPLE_RATE."
+                f"{PIPELINE_SAMPLE_RATE}Hz. Set INPUT_DEVICE to a compatible device."
             )
 
         in_info = pa.get_device_info_by_index(input_dev)
@@ -315,19 +325,14 @@ def select_input_device(input_device_env=None, *, source="from env"):
         pa.terminate()
 
 
-def _config_error(message: str) -> Exception:
-    """A ``ConfigError``: ``onoats bot`` ends in one line on it, not in a traceback.
+def _device_setting(key: str, source: str) -> str:
+    """The setting that gave the ``mic`` or ``system`` device, for a warning.
 
-    Imported late: ``onoats.config`` is this module's package.
+    ``source`` is ``OnoatsConfig.mic_device_source`` or ``.system_device_source``.
     """
-    from onoats.config import ConfigError
-
-    return ConfigError(message)
-
-
-def _device_setting(env_name: str, key: str, source: str) -> str:
-    """The setting a device came from, for a warning that must not show its text."""
-    return f"[devices].{key}" if source == "from config" else env_name
+    if source == "from config":
+        return f"[devices].{key}"
+    return f"{key.upper()}_INPUT_DEVICE"
 
 
 def select_dual_input_devices(
@@ -355,12 +360,12 @@ def select_dual_input_devices(
     try:
         env_mic = validate_audio_device(
             mic_input_env,
-            _device_setting("MIC_INPUT_DEVICE", "mic", mic_source),
+            _device_setting("mic", mic_source),
             need_input=True,
         )
         env_system = validate_audio_device(
             system_input_env,
-            _device_setting("SYSTEM_INPUT_DEVICE", "system", system_source),
+            _device_setting("system", system_source),
             need_input=True,
         )
         if env_mic is not None and env_system is not None:
@@ -378,10 +383,13 @@ def select_dual_input_devices(
 
         last_mic_name, last_system_name = _load_last_dual_inputs()
         last_mic = validate_audio_device(
-            last_mic_name, "last_mic_input", need_input=True
+            last_mic_name, "The last used microphone", need_input=True, show_name=True
         )
         last_system = validate_audio_device(
-            last_system_name, "last_system_input", need_input=True
+            last_system_name,
+            "The last used system input",
+            need_input=True,
+            show_name=True,
         )
 
         if sys.stdin.isatty():
@@ -401,13 +409,15 @@ def select_dual_input_devices(
         mic_dev = env_mic if env_mic is not None else picked_mic
         system_dev = env_system if env_system is not None else picked_system
 
-        if mic_dev is None:
-            mic_dev = int(pa.get_default_input_device_info()["index"])
         if system_dev is None:
-            raise _config_error(
+            raise ConfigError(
                 "No system loopback input selected. Set SYSTEM_INPUT_DEVICE or "
                 "[devices].system in config.toml, or run `onoats bot` in an "
                 "interactive terminal to choose one."
+            )
+        if mic_dev is None:
+            mic_dev = _default_input_index(
+                pa, "MIC_INPUT_DEVICE or [devices].mic in config.toml"
             )
 
         for dev_idx, label in [
@@ -416,7 +426,7 @@ def select_dual_input_devices(
         ]:
             if not _device_supports_sample_rate(pa, dev_idx, need_input=True):
                 dev_name = pa.get_device_info_by_index(dev_idx)["name"]
-                raise _config_error(
+                raise ConfigError(
                     f"Audio {label} device [{dev_idx}] {dev_name} does not support "
                     f"{PIPELINE_SAMPLE_RATE}Hz. Set MIC_INPUT_DEVICE/SYSTEM_INPUT_DEVICE "
                     f"or [devices] in config.toml to compatible devices."
@@ -867,7 +877,7 @@ def _pick_dual_input_devices(
 def _ensure_distinct_dual_inputs(mic_dev: int, system_dev: int, pa) -> None:
     if mic_dev == system_dev:
         name = pa.get_device_info_by_index(mic_dev)["name"]
-        raise _config_error(
+        raise ConfigError(
             "The microphone and system inputs (MIC_INPUT_DEVICE/SYSTEM_INPUT_DEVICE "
             "or [devices] in config.toml) resolved to the same input device "
             f"[{mic_dev}] {name}. Choose separate devices for bot-dual."

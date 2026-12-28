@@ -1916,8 +1916,8 @@ def _cmd_model(rest: list[str]) -> int:
     """
     from onoats._event_loop import exit_code_of
 
-    # Ctrl+C leaves a call from run_in_own_thread running, and Python would wait for
-    # it (as for `onoats diarizer`); this ends the process with the code it has.
+    # `download` uses run_in_own_thread, whose threads are daemons. One that Ctrl+C
+    # left in native code can abort the interpreter's own shutdown.
     return exit_code_of(lambda: _model_main(rest))
 
 
