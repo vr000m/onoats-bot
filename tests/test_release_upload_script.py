@@ -90,6 +90,7 @@ APP_PARTS = [
     "Resources/runtime-sdist-allow.txt",
     "Resources/runtime-build-constraints.txt",
 ]
+UV_STUB = "#!/bin/sh\necho 'uv 0.14.0 (5fa93ac02 2026-12-17 aarch64-apple-darwin)'\n"
 LISTING_OK = "Onoats.app/\nOnoats.app/Contents/\nOnoats.app/Contents/Info.plist\n"
 
 _PREAMBLE = r"""#!/bin/bash
@@ -288,6 +289,7 @@ class Harness:
             f"#!/bin/bash\necho called >> '{self.log}/release_check.called'\n",
         )
         (self.repo / "tracked.txt").write_text("tracked\n")
+        (self.native / "uv-pin.txt").write_text(f"0.14.0 {'a' * 64}\n")
         if app_dir:
             self._write_app(app_version)
         self._write_stubs()
@@ -304,6 +306,8 @@ class Harness:
         for part in APP_PARTS:
             (self.app / "Contents" / part).parent.mkdir(exist_ok=True)
             (self.app / "Contents" / part).write_text("binary\n")
+            if part == "Helpers/uv":
+                _write_exec(self.app / "Contents" / part, UV_STUB)
             if part.startswith("Resources/"):
                 (self.native / Path(part).name).write_text("binary\n")
 
@@ -1142,6 +1146,18 @@ def test_gate_3_refuses_a_package_list_from_before_the_tag(make, part):
     assert_no_early_work(h)
 
 
+@pytest.mark.parametrize(
+    "says", ["echo 'uv 0.13.9 (x)'", "echo 'uv 0.14.01'", "echo", "exit 1"]
+)
+def test_gate_5_refuses_an_app_with_another_uv(make, says):
+    h = make()
+    _write_exec(h.app / "Contents" / "Helpers" / "uv", f"#!/bin/sh\n{says}\n")
+    res = h.selftest()
+    assert_refused(h, res)
+    assert "gate 5: the app" in res.stderr
+    assert_no_early_work(h)
+
+
 def test_the_app_parts_are_what_the_makefile_puts_in():
     makefile = (ROOT / "native/Makefile").read_text()
     names = set(re.findall(r'"\$\(APP\)/Contents/(Resources/[^"]+\.txt)"', makefile))
@@ -1862,6 +1878,16 @@ def build_signed_app(app: Path, version: str) -> None:
         path.parent.mkdir(exist_ok=True)
         if path.suffix:
             path.write_text("binary\n")
+        elif path.name == "uv":
+            # A program, because a script's signature is in attributes that the zip drops.
+            source = 'int puts(const char *); int main(void) { puts("uv 0.14.0"); }'
+            built = subprocess.run(
+                ["/usr/bin/cc", "-x", "c", "-", "-o", str(path)],
+                input=source,
+                capture_output=True,
+                text=True,
+            )
+            assert built.returncode == 0, built.stderr
         else:
             shutil.copy("/usr/bin/true", path)
     data = app / "Contents" / "Resources" / "data.txt"

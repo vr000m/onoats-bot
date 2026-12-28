@@ -9,7 +9,7 @@
 # Gates, cheapest first, each with its own message (nothing is uploaded before
 # all pass): 1 tag shape, 2 tools resolve, 3 app version equals the tag, and the app
 # has no DEBUG_INSTALLER seam, lacks no file and has the package lists of native/,
-# 4 the tag is HEAD and the tree is clean, 5 codesign --verify, 6 the designated
+# 4 the tag is HEAD and the tree is clean, 5 codesign --verify and the pinned uv inside, 6 the designated
 # requirement equals native/release-requirement.txt, 7 gh is logged in and the
 # release is a draft holding neither asset. It then zips with ditto, unpacks the
 # zip and re-verifies the copy (same cdhash, no AppleDouble entries), writes the
@@ -176,6 +176,16 @@ $dirty"
 
 # Gate 5: the signature verifies.
 "$codesign" --verify --deep --strict "$app" || die "gate 5: codesign --verify --deep --strict failed on $app"
+
+# Still gate 5: the uv inside, which runs only now that its signature is known to be good.
+# Signing changes its bytes, so the pinned checksum cannot be compared.
+read -r uv_pin _ < "$repo_root/native/uv-pin.txt" || die "gate 5: cannot read native/uv-pin.txt"
+uv_line=$(/usr/bin/env -i PATH="$PATH" HOME=/var/empty "$app/Contents/Helpers/uv" --version) ||
+  die "gate 5: the app's uv does not run"
+case "$uv_line" in
+  "uv $uv_pin" | "uv $uv_pin "*) ;;
+  *) die "gate 5: the app holds '$uv_line', but native/uv-pin.txt says $uv_pin: run make -C native rebuild" ;;
+esac
 
 # Gate 6: the designated requirement is the pinned one, byte for byte.
 req_file="$repo_root/native/release-requirement.txt"
