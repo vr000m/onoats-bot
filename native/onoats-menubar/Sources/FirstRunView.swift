@@ -162,14 +162,16 @@ struct FirstRunView: View {
     }
 
     @ViewBuilder private var finish: some View {
-        text("The recorder is installed. You can close this window; downloads go on.")
+        text("The recorder is installed. If you close this window, a download goes on.")
         if !setup.finishing.isEmpty {
             SttChoicesView(choices: model.sttChoices, parts: setup.finishing)
         }
         if setup.offersModel {
             if model.checks.modelApplies {
                 WhisperModelView(checks: model.checks, download: model.modelDownload)
-                caption("Whisper needs its model, about 1.6 GB, before you can record.")
+                if model.checks.modelStatus != .downloaded {
+                    caption("Whisper needs its model, about 1.6 GB, before you can record.")
+                }
             } else {
                 caption("Checking the Whisper model…")
             }
