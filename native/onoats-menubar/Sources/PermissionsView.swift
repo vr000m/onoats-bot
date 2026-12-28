@@ -192,13 +192,18 @@ struct PermissionGuideView: View {
         .frame(width: 300)
     }
 
+    /// Seen on macOS 27: a changed switch makes macOS offer this, and the test is gone after it.
+    private static let reopen =
+        " If macOS asks, choose “Quit & Reopen”, then test again from Onoats’ Settings."
+
     private var instruction: String {
         switch side {
         case .microphone:
             return "Turn on Onoats in this list. If you see two rows, take the one with this icon."
+                + Self.reopen
         case .systemAudio:
             return "Under “System Audio Recording Only”, turn on Onoats. If you see two rows, take the one "
-                + "with this icon. If there is none, drag this icon into the list."
+                + "with this icon. If there is none, drag this icon into the list." + Self.reopen
         }
     }
 }

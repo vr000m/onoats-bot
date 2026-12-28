@@ -147,3 +147,22 @@ private extension NSWindow {
         setFrame(NSRect(origin: NSPoint(x: frame.minX, y: frame.maxY - size.height), size: size), display: true)
     }
 }
+
+/// One view at its own height, up to a limit. A `ScrollView` takes all the height it is
+/// offered, so in the panel a one-line notice stood in a box for eight. This asks for the
+/// content's height in the layout pass itself, so no second pass resizes the panel.
+struct CappedHeight: Layout {
+    let limit: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let content = subviews.first else { return .zero }
+        let size = content.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
+        return CGSize(width: proposal.width ?? size.width, height: min(size.height, limit))
+    }
+
+    func placeSubviews(
+        in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
+    ) {
+        subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
+    }
+}

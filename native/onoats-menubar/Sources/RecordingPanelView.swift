@@ -168,7 +168,7 @@ struct RecordingPanelView: View {
                 Text(sttSummary).multilineTextAlignment(.trailing)
             }
             .font(.callout)
-            if let aggregate = model.aggregateStt, aggregate != .ready {
+            if let aggregate = model.aggregateStt, aggregate != .ready, sttWaiting == nil {
                 if let me = model.meStt { sttDetail("Me", me) }
                 if let them = model.themStt { sttDetail("Them", them) }
             }
@@ -200,21 +200,20 @@ struct RecordingPanelView: View {
         let warnings = warningMessages
         if !warnings.isEmpty {
             VStack(alignment: .leading, spacing: 7) {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 5) {
-                        ForEach(Array(warnings.enumerated()), id: \.offset) { _, warning in
-                            ForEach(Array(hintCaptionLines(warning).enumerated()), id: \.offset) { i, line in
-                                Text(i == 0 ? "⚠ \(line)" : "   \(line)")
-                                    .font(.caption)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .fixedSize(horizontal: false, vertical: true)
+                CappedHeight(limit: 128) {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 5) {
+                            ForEach(Array(warnings.enumerated()), id: \.offset) { _, warning in
+                                ForEach(Array(hintCaptionLines(warning).enumerated()), id: \.offset) { i, line in
+                                    Text(i == 0 ? "⚠ \(line)" : "   \(line)")
+                                        .font(.caption)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
                             }
                         }
                     }
                 }
-                .frame(
-                    minHeight: 36, idealHeight: 48, maxHeight: 128,
-                    alignment: .topLeading)
 
                 HStack {
                     if model.canOpenLogForCurrentSurface {
@@ -407,10 +406,15 @@ struct RecordingPanelView: View {
         }
     }
 
+    private var sttWaiting: String? {
+        sttWaitingForSpeech(me: model.meStt?.state, them: model.themStt?.state)
+    }
+
     private var sttSummary: String {
         guard let state = model.aggregateStt else {
             return model.sttLabel.map { "\($0) — status unavailable" } ?? "Status unavailable"
         }
+        if let waiting = sttWaiting { return waiting }
         if state == .unknown {
             return "status not reported (\(model.sttLabel ?? model.sttService))"
         }

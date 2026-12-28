@@ -118,6 +118,34 @@ private final class LoginItemServiceProbe: @unchecked Sendable {
     }
 }
 
+/// Lines of text x height that is offered: a notice takes its own height and no more.
+@MainActor
+private func testNoticeTakesItsOwnHeight(_ root: URL) throws {
+    func height(_ lines: Int, offered: CGFloat) -> CGFloat {
+        var seen: CGFloat = -1
+        let view = NSHostingView(rootView: CappedHeight(limit: 128) {
+            ScrollView { Text(Array(repeating: "x", count: lines).joined(separator: "\n")).font(.caption) }
+        }
+        .background(GeometryReader { box in Color.clear.onAppear { seen = box.size.height } })
+        .frame(width: 300, height: offered))
+        view.frame = NSRect(x: 0, y: 0, width: 300, height: offered)
+        let window = NSWindow(
+            contentRect: NSRect(x: -3000, y: -3000, width: 300, height: offered),
+            styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = view
+        view.layoutSubtreeIfNeeded()
+        _ = waitUntil(1) { seen >= 0 }
+        return seen
+    }
+    for offered: CGFloat in [200, 500] {
+        let one = height(1, offered: offered)
+        try require(one > 5 && one < 25, "one line took \(one) points of \(offered)")
+        let three = height(3, offered: offered)
+        try require(three > 2 * one && three < 4 * one, "three lines took \(three) points")
+        try require(height(40, offered: offered) == 128, "a long notice must stop at the limit")
+    }
+}
+
 @MainActor
 private func testLaunchStateRefreshAndQuit(_ root: URL) throws {
     NSApplication.shared.setActivationPolicy(.prohibited)
@@ -6609,6 +6637,7 @@ struct RecorderModelHarness {
         try testMenuBarStatus()
         try testLoginItemRegistration()
         try testLaunchStateRefreshAndQuit(root)
+        try testNoticeTakesItsOwnHeight(root)
         try testAppVersionLabel()
         try testStartAuxiliaryStateSpace(root)
         try testExitDiagnosticIdentityStateSpace(root)
