@@ -95,6 +95,7 @@ struct FirstRunView: View {
             if let choices = setup.choices {
                 SttChoicesView(choices: choices, parts: setup.parts)
             }
+            if let problem = setup.configProblem { warning(problem) }
         case .runtime: runtime
         case .finish: finish
         case .permissions:

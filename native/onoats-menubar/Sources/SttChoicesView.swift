@@ -228,12 +228,19 @@ struct SttChoicesView: View {
         VStack(alignment: .leading, spacing: 3) {
             row("Speaker labels") {
                 Toggle("Speaker labels", isOn: Binding(
-                    get: { choices.speakerLabels },
+                    get: { choices.labelsFromEnvironment ?? choices.speakerLabels },
                     set: { choices.setSpeakerLabels($0) }
                 ))
                 .toggleStyle(.switch)
                 .labelsHidden()
-                .disabled(choices.labelsState.isBusy || !cliAvailable)
+                .disabled(choices.labelsState.isBusy || !cliAvailable || choices.labelsFromEnvironment != nil)
+            }
+            if let on = choices.labelsFromEnvironment {
+                caption("ONOATS_DIARIZATION turns speaker labels \(on ? "on" : "off"), whatever is set here.")
+                if on, cliAvailable, !choices.labelsState.isBusy, choices.labelsState != .saved {
+                    Button("Download the Model") { choices.setSpeakerLabels(true, saves: false) }
+                        .buttonStyle(.link)
+                }
             }
             caption("Labels the other people in a call (Them: S1, S2). Turning this on downloads a 199 MB model once.")
             if choices.effectiveService == "whisper" {

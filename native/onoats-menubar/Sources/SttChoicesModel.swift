@@ -441,8 +441,12 @@ final class SttChoicesModel: ObservableObject {
             guard let self, token == self.labelsToken else { return }
             self.labelsState = state
             self.onLabelsWaiting?(state == .saving && on && saves && !self.speakerLabels)
-            if case .failed(let reason) = state, on, self.speakerLabels {
-                self.labelsState = .failed(reason + Self.labelsStillOn)
+            if case .failed(let reason) = state, on {
+                if self.labelsFromEnvironment == true {
+                    self.labelsState = .failed(reason + " Recording cannot start without the model.")
+                } else if self.speakerLabels {
+                    self.labelsState = .failed(reason + Self.labelsStillOn)
+                }
             }
             switch state {
             case .saved, .held:
@@ -457,6 +461,12 @@ final class SttChoicesModel: ObservableObject {
                 break
             }
         }
+    }
+
+    /// What `ONOATS_DIARIZATION` decides for the recorder, whatever the setting says.
+    var labelsFromEnvironment: Bool? {
+        guard let value = environment["ONOATS_DIARIZATION"], !value.isEmpty else { return nil }
+        return Self.isTrue(value)
     }
 
     /// The setting can be on already when the model is fetched after an install.

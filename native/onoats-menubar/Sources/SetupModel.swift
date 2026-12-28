@@ -182,13 +182,19 @@ final class SetupModel: ObservableObject {
 
     /// With a file that the app cannot read or change, the install would fail at its end,
     /// after the downloads. And its settings can look as if they were not there.
-    private func noteConfigProblem() {
+    ///
+    /// `answered`: with what the user picked, just before the consent question. The first
+    /// check cannot know that, and must let a complete read-only file pass.
+    private func noteConfigProblem(answered: Bool = false) {
         var keys = preset?.config.flatMap(\.edits).map { (section: $0.section, key: $0.key) } ?? []
         if preset == nil, kind == .firstInstall {
-            // Only what this setup will write: a complete file may well be read-only.
             if asksFolder { keys.append(("storage", "data_dir")) }
             if parts.contains(.service) { keys.append(("stt", "service")) }
             if parts.contains(.language) { keys.append(("stt", "language")) }
+            if answered {
+                keys += heldConfig.flatMap(\.edits).map { (section: $0.section, key: $0.key) }
+                if parts.contains(.labels), usesLabels { keys.append(("stt", "diarization")) }
+            }
             // The installer leaves a key alone that was set meanwhile.
             keys.removeAll { isSet($0.section, $0.key) }
         }
@@ -338,6 +344,10 @@ final class SetupModel: ObservableObject {
         if questions.indices.contains(index) {
             page = questions[index]
         } else {
+            if kind == .firstInstall {
+                noteConfigProblem(answered: true)
+                guard configProblem == nil else { return }
+            }
             page = .runtime
             installer.askConsent(request) { [weak self] in self?.ended($0) }
         }

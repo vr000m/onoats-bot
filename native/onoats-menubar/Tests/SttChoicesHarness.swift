@@ -777,6 +777,11 @@ private func testSpeakerLabelsSequence() throws {
     try stage.settle()
     try check(!model.speakerLabels && model.labelsState == .saved && !waiting.contains(true)
               && !writer.choices[choicesBefore...].contains(.speakerLabels(true)), "model only: \(writer.choices)")
+    for (value, on) in [("1", true), ("0", false), ("", nil)] as [(String, Bool?)] {
+        let set = SttChoicesModel(
+            sink: sink, commands: commands, readConfig: { _ in nil }, environment: ["ONOATS_DIARIZATION": value])
+        try check(set.labelsFromEnvironment == on, "ONOATS_DIARIZATION=\(value)")
+    }
     // A pick waits for its model, and says so until it is saved.
     model.setSpeakerLabels(true)
     try stage.settle()

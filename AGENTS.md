@@ -307,7 +307,8 @@ GitHub renders a newline inside a release body as a line break. So new entries:
   to rearm it. Missing or replaced PID publication cancels that stability
   window and requires a fresh full 60 s; a live external successor cancels the
   app replacement. A manual Start resets the cluster. Stop, Cancel Recovery,
-  Quit, stale timers, missing replacement prerequisites, generic failures, and
+  Quit, stale timers, missing replacement prerequisites (what `startRefusal` refuses, an answer
+  that is still open aside), generic failures, and
   external sessions never auto-restart. If recorder EOF wins the process-exit
   race, the supervisor waits within the native hard-exit bound for a mapped
   capturer rc, preserving `capture-heartbeat-stalled` instead of flattening it
@@ -1120,8 +1121,8 @@ which would hand the abandoned task more turns — and the process hard-exits.
   works only on the make command line and builds a binary with its own name, so a
   release build cannot pick it up; `release_upload.sh` (gate 3) also refuses an app whose
   binary names `ONOATS_INSTALL_FIND_LINKS`, one without a file that the installer or
-  the recorder needs, which the signature does not notice, and one whose package lists differ
-  from the tag's. A cached `docopt` build makes `uv` ignore
+  the recorder needs, which the signature does not notice, and one whose package lists or `uv`
+  version differ from the tag's. A cached `docopt` build makes `uv` ignore
   `runtime-build-constraints.txt`: test that pin with a fresh `UV_CACHE_DIR`.
 - **The app has one order for which `onoats` it runs.** `OnoatsCLI.resolve`: an explicit
   `cliPath` default (whatever is at that path), then the app's own runtime when
@@ -1187,7 +1188,7 @@ which would hand the abandoned task more turns — and the process hard-exits.
   value counts as set) and not decided by the environment; the Deepgram key field always
   shows for `deepgram`. A `config.toml` that the app cannot read or change
   (`ConfigStore.refusal`: the text and the folder, for the keys that this setup writes) stops
-  the setup before its questions, since the install could not
+  the setup before its questions, or before the consent for what the user picked, since the install could not
   write it at the end. Answers stay in a `HoldSink` until the installer writes them, and
   the key and the models follow the install through Settings' own `SttChoicesModel`. A
   Whisper pick in Settings goes through `AddonSink` to `RecorderModel.runInstall`, which

@@ -1447,6 +1447,14 @@ final class RecorderModel: ObservableObject {
                 note: "Automatic capture recovery failed: the onoats CLI is unavailable")
             return
         }
+        // Settings can have changed since the recording began. The replacement would then stop
+        // at once, or wait for a model instead of recording.
+        if let refusal = startRefusal(waiting: true), refusal != .checking {
+            settleAutomaticRecoveryFailure(
+                reason: "automatic-restart-refused", detail: nil,
+                note: "Automatic capture recovery failed: \(refusal.message)")
+            return
+        }
         heartbeatRecoveryReady = false
         beginStart(
             directory: request.directory, seminar: request.seminarMode, automatic: true)

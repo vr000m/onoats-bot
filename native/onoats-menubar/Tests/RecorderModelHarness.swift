@@ -548,7 +548,7 @@ private func makeModel(
     defaults.set("/fake/onoats", forKey: "cliPath")
     return RecorderModel(
         systemOps: ops, userDefaults: defaults,
-        resolveDataDir: { directory.url }, startPolling: false)
+        resolveDataDir: { directory.url }, appVersion: "1.9.0", startPolling: false)
 }
 
 @MainActor
@@ -2154,6 +2154,26 @@ private func testSetupAnswersThatMustNotBeLost(_ root: URL) throws {
         try require((world.setup.page == .start) == !complete
                     && (world.setup.configProblem?.contains("read-only") == true) == !complete,
                     "complete \(complete): \(world.setup.page), \(String(describing: world.setup.configProblem))")
+        // Nor may the last question lead to an install that cannot save its answer.
+        guard complete else { continue }
+        try world.next(to: .speech)
+        world.setup.next()
+        world.settle()
+        try require(world.isAsking && world.setup.configProblem == nil, "nothing to save: \(world.setup.page)")
+        world.setup.cancel()
+        world.setup.choices!.setSpeakerLabels(true)
+        world.setup.next()
+        world.settle()
+        try require(world.setup.page == .speech && world.setup.configProblem?.contains("read-only") == true,
+                    "labels: \(world.setup.page)")
+        world.setup.choices!.setSpeakerLabels(false)
+        world.setup.choices!.pickService("websocket")
+        world.setup.choices!.manualHost = "localhost"
+        world.setup.choices!.manualPort = "8766"
+        world.setup.next()
+        world.settle()
+        try require(world.setup.page == .speech && world.setup.configProblem?.contains("read-only") == true,
+                    "address: \(world.setup.page)")
     }
 
     // A pick in Settings changes `[stt]` only, so another section does not stop it.
@@ -3806,6 +3826,25 @@ private func testHeartbeatRecoveryFailureAndCancellationMatrix(_ root: URL) thro
                 epoch: statusEpoch ?? owned.epoch, reason: reason),
             active(owned.directory, "onoats.status.json"))
         owned.ops.finish(owned.process, status: 1)
+    }
+
+    do {
+        // Whisper was picked during the recording, and its model is not here.
+        let owned = makeCase("model-missing")
+        owned.ops.runtime = .ready(InstalledRuntime(
+            name: RuntimeDirectoryName("1.9.0-0000beef")!, addons: [.whisper]))
+        UserDefaults(suiteName: "onoats.harness.heartbeat-model-missing")!
+            .removeObject(forKey: OnoatsCLI.defaultsKey)
+        try writeSttConfig("service = \"whisper\"")
+        defer { try? writeSttConfig(nil) }
+        owned.ops.checkAnswers = { checkResult($0 == ["--version"] ? "onoats 1.9.0\n" : modelJSON(cached: false)) }
+        owned.model.refresh()
+        owned.model.recheckCommandLine()
+        try finish(owned, reason: RecorderModel.heartbeatStallExitReason)
+        try owned.ops.fireNextOneShot()
+        try require(owned.ops.processes.count == 1 && !owned.model.automaticRecoveryActive
+                    && owned.model.flushNote?.contains("recovery failed") == true,
+                    "recovery without a model: \(owned.ops.processes.count), \(String(describing: owned.model.startRefusal)), \(String(describing: owned.model.flushNote))")
     }
 
     do {
