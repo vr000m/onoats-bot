@@ -57,6 +57,7 @@ from onoats.config import (
     file_stt_model,
     load_config,
     normalize_launchd_label,
+    device_or_none,
     parse_diarization_value,
     parse_idle_remint_sec,
     parse_other_speaker_sec,
@@ -129,14 +130,12 @@ def _looks_like_loopback(name: str) -> bool:
     return any(h in low for h in _LOOPBACK_HINTS)
 
 
-def _resolve_device_by_name(name: str, setting: str) -> str | None:
-    """Best-effort validate a device name → return the validated name or None.
+def _resolve_device_by_name(name: str | int, setting: str) -> str | int | None:
+    """Best-effort validate a device name or index → return it as it is, or None.
 
     Uses the picker's validator so a 16 kHz-incapable device is rejected. Its warning
     does not show the name, so ``setting`` says where the name came from.
     """
-    if not name:
-        return None
     from onoats.config.audio_devices import validate_audio_device
 
     idx = validate_audio_device(name, setting, need_input=True)
@@ -144,11 +143,11 @@ def _resolve_device_by_name(name: str, setting: str) -> str | None:
 
 
 def _checked_device(
-    key: str, flag: str | None, device: str | None, source: str
-) -> str | None:
+    key: str, flag: str | None, device: str | int | None, source: str
+) -> str | int | None:
     """``device`` if it can be used; else None, and a note that the key stays unset."""
-    if not device:
-        return device
+    if device is None:
+        return None
     from onoats.config.audio_devices import _device_setting
 
     setting = f"--{key}" if flag else _device_setting(key, source)
@@ -165,9 +164,9 @@ def _checked_device(
 
 def _pick_devices_interactive(
     inputs: list[tuple[int, str, int]],
-    default_mic: str | None,
-    default_system: str | None,
-) -> tuple[str | None, str | None]:
+    default_mic: str | int | None,
+    default_system: str | int | None,
+) -> tuple[str | int | None, str | int | None]:
     """Interactive Me/Them device selection. Returns (mic_name, system_name)."""
     print("\n--- Audio devices ---")
     if not inputs:
@@ -187,8 +186,9 @@ def _pick_devices_interactive(
             "no loopback driver required (see native/README.md)."
         )
 
-    def _pick(label: str, default: str | None) -> str | None:
-        choice = _prompt(f"Select {label} device (index or name)", default)
+    def _pick(label: str, default: str | int | None) -> str | int | None:
+        shown = None if default is None else str(default)
+        choice = _prompt(f"Select {label} device (index or name)", shown)
         if not choice:
             return default
         # numeric index → resolve to that device's name
@@ -204,7 +204,7 @@ def _pick_devices_interactive(
 
     mic = _pick("Me (microphone)", default_mic)
     system = _pick("Them (system/loopback)", default_system)
-    if mic and system and mic == system:
+    if mic is not None and mic == system:
         print(
             f"  ERROR: Me and Them resolved to the same device ({mic!r}). Choose separate devices."
         )
@@ -517,22 +517,23 @@ def _saved_device(existing, key: str) -> str | int | None:
     type names no device and is dropped with a note.
     """
     value = existing.file_device(key)
-    if value is None or isinstance(value, str) or type(value) is int:
-        return value
-    print(
-        f"  note: [devices].{key} is neither a device name nor an index, so it is "
-        "not carried into the regenerated config.toml."
-    )
-    return None
+    device = device_or_none(value)
+    if device is None and value is not None:
+        print(
+            f"  note: [devices].{key} is neither a device name nor an index, so it is "
+            "not carried into the regenerated config.toml."
+        )
+    return device
 
 
 def _device_line(key: str, value: object) -> str:
     """The ``[devices]`` line for a name or an index; anything else is left unset."""
-    if type(value) is int:  # not a bool, which TOML would spell differently
-        return f"{key} = {value}"
-    if value and isinstance(value, str):
-        return f'{key} = "{_toml_escape(value)}"'
-    return f'# {key} = "..."'
+    device = device_or_none(value)
+    if device is None:
+        return f'# {key} = "..."'
+    if isinstance(device, str):
+        return f'{key} = "{_toml_escape(device)}"'
+    return f"{key} = {device}"
 
 
 def _render_config_toml(
@@ -935,12 +936,18 @@ def main(argv: list[str] | None = None) -> int:
         print("onoats init — guided setup\n")
 
     # ---- 1. devices ----
-    default_mic = args.mic or existing.mic_device or None
-    default_system = args.system or existing.system_device or None
+    # A flag's text, "0" too; a blank one is no flag. What the file has can be of any type.
+    mic_flag, system_flag = device_or_none(args.mic), device_or_none(args.system)
+    default_mic = mic_flag or existing.mic_device
+    default_system = system_flag or existing.system_device
     from onoats.config.audio_devices import portaudio_available
 
     has_portaudio = portaudio_available()
-    if not has_portaudio and (interactive or default_mic or default_system):
+    if not has_portaudio and (
+        interactive
+        or device_or_none(default_mic) is not None
+        or device_or_none(default_system) is not None
+    ):
         # One line, then on: devices matter only to the PortAudio path, and a
         # missing extra must not stop the config from being written.
         print(
@@ -952,11 +959,11 @@ def main(argv: list[str] | None = None) -> int:
         # The names to write, unchecked: a flag's, else the file's. Never one that
         # only MIC_INPUT_DEVICE or SYSTEM_INPUT_DEVICE gives: it goes before the file
         # at every Start anyway, and written here it would replace the saved name.
-        mic = args.mic or _saved_device(existing, "mic")
-        system = args.system or _saved_device(existing, "system")
+        mic = mic_flag or _saved_device(existing, "mic")
+        system = system_flag or _saved_device(existing, "system")
         # Two equal indexes are left to the recorder, like every index.
-        if isinstance(mic, str) and mic.strip() and mic == system:
-            if args.mic or args.system:
+        if isinstance(mic, str) and mic == system:
+            if mic_flag or system_flag:
                 print(
                     f"Error: --mic and --system are the same device ({mic!r}).",
                     file=sys.stderr,
@@ -970,13 +977,15 @@ def main(argv: list[str] | None = None) -> int:
             system = None
     elif interactive:
         inputs = _enumerate_inputs()
-        mic, system = _pick_devices_interactive(inputs, default_mic, default_system)
-    else:
-        mic = _checked_device("mic", args.mic, default_mic, existing.mic_device_source)
-        system = _checked_device(
-            "system", args.system, default_system, existing.system_device_source
+        mic, system = _pick_devices_interactive(
+            inputs, device_or_none(default_mic), device_or_none(default_system)
         )
-        if mic and system and mic == system:
+    else:
+        mic = _checked_device("mic", mic_flag, default_mic, existing.mic_device_source)
+        system = _checked_device(
+            "system", system_flag, default_system, existing.system_device_source
+        )
+        if mic is not None and mic == system:
             print(
                 f"Error: --mic and --system are the same device ({mic!r}).",
                 file=sys.stderr,

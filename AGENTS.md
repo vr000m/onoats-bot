@@ -78,7 +78,8 @@ non-obvious parts; the code and `docs/` cover the rest.
   file's, never one that only `MIC_INPUT_DEVICE` or `SYSTEM_INPUT_DEVICE` gives. Two
   equal saved names leave Them unset; equal names are an error only if `--mic` or
   `--system` gave one. A saved index is written back as a number, unchecked and never
-  compared; a saved value of any other type is dropped with a note. `uv sync`, `uv tool install` and `make install-cli` remove the
+  compared; a saved value of any other type is dropped with a note, and a blank one
+  without. `uv sync`, `uv tool install` and `make install-cli` remove the
   extras they do not name, a plain `uv tool install 'onoats[...]'` replaces a tool
   installed from a checkout with the PyPI release, and PyAudio is built from source
   except on Windows. `_install_advice.install_advice` owns all of this. A message uses
@@ -171,7 +172,13 @@ ignored, and a note of `onoats init` that a setting is not carried over, name th
 setting and never show text typed there. The same holds for a device name in
 `audio_devices` that matches nothing: the warning names what really gave it (a flag of
 `onoats init`, the environment or `[devices]`), and says only that it is not used. The
-last used device's name is shown, because onoats saved it from PortAudio's list. A device
+last used device's name is shown, because onoats saved it from PortAudio's list, and
+every message shows a device's name through `_shown_name`, on one line.
+`config.device_or_none` is the one test for whether a value names a device: any text that
+is not blank, or any index. Never use the value's truth, because index 0 is a device. A
+boolean in `[devices]`, which is an `int` in Python, is none. `validate_audio_device`
+warns about that and about an index that no device has, a negative one too, but not about
+an unset or blank value. A device
 problem that the user can fix is a `ConfigError`, in `bot` and `bot-single`. `int()` quotes what it was given, so a port
 (`runtime._resolve_stt_ws_target`) or `INPUT_DEVICE` that is no number is a
 `ConfigError` too.

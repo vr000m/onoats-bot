@@ -278,6 +278,17 @@ def _env_or(env_name: str, file_value: Any) -> Any:
     return _env_or_with_source(env_name, file_value)[0]
 
 
+def device_or_none(value: Any) -> str | int | None:
+    """``value`` if it names a device: any text that is not blank, or any index, 0 too.
+
+    The one test for that; the truth of the value is not one, because 0 is false. A
+    TOML boolean is an ``int`` in Python, but it names no device.
+    """
+    if type(value) is int or (isinstance(value, str) and value.strip()):
+        return value
+    return None
+
+
 def _source_of(env_name: str, file_value: Any) -> str:
     """Provenance label for the value :func:`_env_or` would return."""
     return _env_or_with_source(env_name, file_value)[1]
@@ -420,9 +431,13 @@ class OnoatsConfig:
 
     # ---- devices ----
     def file_device(self, key: str) -> Any:
-        """``[devices].<key>`` as written, of any type; None if there is no such table."""
+        """``[devices].<key>`` as written, of any type; None if it is unset or blank.
+
+        What is set need not name a device: see :func:`device_or_none`.
+        """
         devices = self.raw.get("devices")
-        return devices.get(key) if isinstance(devices, dict) else None
+        value = devices.get(key) if isinstance(devices, dict) else None
+        return None if isinstance(value, str) and not value.strip() else value
 
     @property
     def mic_device(self) -> str | None:

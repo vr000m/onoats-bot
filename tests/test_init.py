@@ -1638,7 +1638,7 @@ _SAVED = {
     "a name": ('"Same"', True),
     "another name": ('"Other"', True),
     "numeric text": ('"5"', True),
-    "blank text": ('"  "', True),
+    "blank text": ('"  "', False),
     "empty text": ('""', False),
     "zero": ("0", True),
     "an index": ("5", True),
@@ -1693,7 +1693,7 @@ def test_without_pyaudio_a_saved_device_of_any_type_gives_a_valid_config(
         said = capsys.readouterr()
 
         mic, system = expected(mic_flag, mic_kind), expected(system_flag, system_kind)
-        equal = isinstance(mic, str) and bool(mic.strip()) and mic == system
+        equal = isinstance(mic, str) and mic == system
         if equal and (mic_flag or system_flag):
             assert rc == 1 and config.read_text() == old, cell
             continue
@@ -1709,7 +1709,7 @@ def test_without_pyaudio_a_saved_device_of_any_type_gives_a_valid_config(
             ("system", system_flag, system_kind),
         ):
             text, kept = _SAVED[kind]
-            dropped = not (flag or kept or text in (None, '""'))
+            dropped = not (flag or kept or text in (None, '""', '"  "'))
             assert (f"[devices].{arm} is neither" in said.out) is dropped, cell
 
 
@@ -1743,7 +1743,7 @@ def test_devices_that_is_no_table_names_no_device(
 
 @pytest.mark.parametrize(
     ("saved", "written"),
-    [("5", {"mic": 5}), ("0", {}), ("true", {}), ('"Mic"', {"mic": "Mic"})],
+    [("5", {"mic": 5}), ("0", {"mic": 0}), ("true", {}), ('"Mic"', {"mic": "Mic"})],
 )
 def test_with_pyaudio_a_saved_index_that_exists_is_written_as_an_index(
     tmp_path, monkeypatch, saved, written

@@ -15,13 +15,14 @@ Usage::
 import contextlib
 import io
 import os
+import re
 import sys
 from pathlib import Path
 
 from loguru import logger
 
 from onoats._install_advice import install_advice
-from onoats.config import ConfigError
+from onoats.config import ConfigError, device_or_none
 
 
 def _device_state_dir() -> Path:
@@ -103,18 +104,19 @@ PIPELINE_SAMPLE_RATE = 16000
 
 def _coerce_device_query(device_query):
     """Normalize a device query into ``int`` index, ``str`` name, or ``None``."""
-    if device_query is None:
-        return None
-    if isinstance(device_query, int):
-        return device_query if device_query >= 0 else None
-    raw = str(device_query).strip()
-    if not raw:
-        return None
+    device = device_or_none(device_query)
+    if not isinstance(device, str):
+        return device
+    raw = device.strip()
     try:
-        value = int(raw)
+        return int(raw)
     except ValueError:
         return raw
-    return value if value >= 0 else None
+
+
+def _shown_name(name) -> str:
+    """A device's name for a message, which is one line; elsewhere the name stays as is."""
+    return " ".join(re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", str(name)).split())
 
 
 def _device_supports_sample_rate(pa, device_index, *, need_input: bool) -> bool:
@@ -163,10 +165,10 @@ def _find_device_by_name(pa, query: str, *, need_input: bool) -> int | None:
         return None
     if len(matches) > 1:
         names = ", ".join(
-            str(pa.get_device_info_by_index(idx)["name"]) for idx in matches[:5]
+            _shown_name(pa.get_device_info_by_index(idx)["name"]) for idx in matches[:5]
         )
         logger.warning(
-            f"Device query '{query}' matched multiple devices for "
+            f"Device query '{_shown_name(query)}' matched multiple devices for "
             f"{'input' if need_input else 'output'} selection: {names}. Using [{matches[0]}]."
         )
     return matches[0]
@@ -187,6 +189,10 @@ def validate_audio_device(device_query, label, need_input=False, *, show_name=Fa
     """
     query = _coerce_device_query(device_query)
     if query is None:
+        if device_query is not None and not isinstance(device_query, str):
+            logger.warning(
+                f"{label} is neither a device name nor an index, so it is not used"
+            )
         return None
     require_portaudio()
     import pyaudio
@@ -195,7 +201,7 @@ def validate_audio_device(device_query, label, need_input=False, *, show_name=Fa
     try:
         if isinstance(query, int):
             device_index = query
-            if device_index >= pa.get_device_count():
+            if not 0 <= device_index < pa.get_device_count():
                 logger.warning(
                     f"{label} ({device_index}) is not the index of a device, "
                     "so it is not used"
@@ -204,7 +210,7 @@ def validate_audio_device(device_query, label, need_input=False, *, show_name=Fa
         else:
             device_index = _find_device_by_name(pa, query, need_input=need_input)
             if device_index is None:
-                shown = f"{label} ({query})" if show_name else label
+                shown = f"{label} ({_shown_name(query)})" if show_name else label
                 logger.warning(
                     f"{shown} matches no {'input' if need_input else 'output'} device "
                     f"that works at {PIPELINE_SAMPLE_RATE}Hz, so it is not used"
@@ -215,14 +221,14 @@ def validate_audio_device(device_query, label, need_input=False, *, show_name=Fa
         channels = info["maxInputChannels"] if need_input else info["maxOutputChannels"]
         if channels == 0:
             logger.warning(
-                f"{label} ([{device_index}] {info['name']}) has no "
+                f"{label} ([{device_index}] {_shown_name(info['name'])}) has no "
                 f"{'input' if need_input else 'output'} channels, so it is not used"
             )
             return None
 
         if not _device_supports_sample_rate(pa, device_index, need_input=need_input):
             logger.warning(
-                f"{label} ([{device_index}] {info['name']}) does not support "
+                f"{label} ([{device_index}] {_shown_name(info['name'])}) does not support "
                 f"{PIPELINE_SAMPLE_RATE}Hz, so it is not used"
             )
             return None
@@ -272,7 +278,9 @@ def select_input_device(input_device_env=None, *, source="from env"):
         )
         if env_in is not None:
             in_info = pa.get_device_info_by_index(env_in)
-            logger.info(f"Audio input:  [{env_in}] {in_info['name']} ({source})")
+            logger.info(
+                f"Audio input:  [{env_in}] {_shown_name(in_info['name'])} ({source})"
+            )
             return env_in
 
         # Build input device list
@@ -298,14 +306,14 @@ def select_input_device(input_device_env=None, *, source="from env"):
 
         # Validate default supports PIPELINE_SAMPLE_RATE
         if not _device_supports_sample_rate(pa, input_dev, need_input=True):
-            dev_name = pa.get_device_info_by_index(input_dev)["name"]
+            dev_name = _shown_name(pa.get_device_info_by_index(input_dev)["name"])
             raise ConfigError(
                 f"Audio input device [{input_dev}] {dev_name} does not support "
                 f"{PIPELINE_SAMPLE_RATE}Hz. Set INPUT_DEVICE to a compatible device."
             )
 
         in_info = pa.get_device_info_by_index(input_dev)
-        logger.info(f"Audio input:  [{input_dev}] {in_info['name']}")
+        logger.info(f"Audio input:  [{input_dev}] {_shown_name(in_info['name'])}")
 
         # Save for next time (input only)
         _save_last_input(input_dev)
@@ -415,7 +423,7 @@ def select_dual_input_devices(
             (system_dev, "system"),
         ]:
             if not _device_supports_sample_rate(pa, dev_idx, need_input=True):
-                dev_name = pa.get_device_info_by_index(dev_idx)["name"]
+                dev_name = _shown_name(pa.get_device_info_by_index(dev_idx)["name"])
                 raise ConfigError(
                     f"Audio {label} device [{dev_idx}] {dev_name} does not support "
                     f"{PIPELINE_SAMPLE_RATE}Hz. Set MIC_INPUT_DEVICE/SYSTEM_INPUT_DEVICE "
@@ -643,7 +651,7 @@ def _pick_dual_input_devices(
 
 def _ensure_distinct_dual_inputs(mic_dev: int, system_dev: int, pa) -> None:
     if mic_dev == system_dev:
-        name = pa.get_device_info_by_index(mic_dev)["name"]
+        name = _shown_name(pa.get_device_info_by_index(mic_dev)["name"])
         raise ConfigError(
             "The microphone and system inputs (MIC_INPUT_DEVICE/SYSTEM_INPUT_DEVICE "
             "or [devices] in config.toml) resolved to the same input device "
@@ -663,5 +671,9 @@ def _log_dual_inputs(
     system_info = pa.get_device_info_by_index(system_dev)
     mic_suffix = f" ({mic_label})" if mic_label else ""
     system_suffix = f" ({system_label})" if system_label else ""
-    logger.info(f"Mic input:    [{mic_dev}] {mic_info['name']}{mic_suffix}")
-    logger.info(f"System input: [{system_dev}] {system_info['name']}{system_suffix}")
+    logger.info(
+        f"Mic input:    [{mic_dev}] {_shown_name(mic_info['name'])}{mic_suffix}"
+    )
+    logger.info(
+        f"System input: [{system_dev}] {_shown_name(system_info['name'])}{system_suffix}"
+    )

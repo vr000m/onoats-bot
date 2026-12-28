@@ -1835,13 +1835,15 @@ def _cmd_status(rest: list[str]) -> int:
     # but suppressed while a LIVE socket session is displayed (this shell's
     # config may resolve portaudio even though the running session, e.g.
     # menu-bar-launched, is socket; showing both blocks would mislead).
-    from onoats.config import load_config
+    from onoats.config import device_or_none, load_config
 
     cfg = load_config()
     socket_session_live = live.alive and st is not None and st.audio_source == "socket"
     if cfg.audio_source != "socket" and not socket_session_live:
-        mic = cfg.mic_device or "<system default>"
-        system = cfg.system_device or "<not configured>"
+        mic = device_or_none(cfg.mic_device)
+        mic = "<system default>" if mic is None else mic
+        system = device_or_none(cfg.system_device)
+        system = "<not configured>" if system is None else system
         print(f"  configured mic (PortAudio): {mic} ({cfg.mic_device_source})")
         print(f"  configured system (PortAudio): {system} ({cfg.system_device_source})")
     return 0
