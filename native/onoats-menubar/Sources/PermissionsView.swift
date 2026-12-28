@@ -23,7 +23,7 @@ struct PermissionsView: View {
                     ProgressView().controlSize(.small)
                     Text("Waiting for your answer…")
                 }
-                text("macOS can show two questions. Allow both.")
+                text("macOS can show two questions. Allow both. If you see none, the microphone is still starting.")
             case .testing:
                 text("Say something…")
                 meters

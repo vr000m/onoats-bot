@@ -674,6 +674,23 @@ struct NativeRuntimeOps: RuntimeInstallerOps {
         return try handle.read(upToCount: maxBytes) ?? Data()
     }
 
+    func isNamedByProcess(_ text: String) throws -> Bool {
+        let wanted = Data(text.utf8)
+        // Some more than there are now, for processes that start meanwhile.
+        var pids = [pid_t](repeating: 0, count: Int(max(proc_listallpids(nil, 0), 0)) + 256)
+        let count = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.stride))
+        guard count > 0 else { throw failure("Could not list the processes") }
+        var buffer = [UInt8](repeating: 0, count: Int(ARG_MAX))
+        for pid in pids.prefix(Int(count)) where pid > 0 {
+            var size = buffer.count
+            var name = [CTL_KERN, KERN_PROCARGS2, pid]
+            // Fails for another user's process and for one that has just ended.
+            guard sysctl(&name, 3, &buffer, &size, nil, 0) == 0 else { continue }
+            if Data(buffer.prefix(size)).range(of: wanted) != nil { return true }
+        }
+        return false
+    }
+
     func linkTarget(of url: URL) throws -> String {
         try FileManager.default.destinationOfSymbolicLink(atPath: url.path)
     }

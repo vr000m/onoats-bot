@@ -213,6 +213,11 @@ enum AdmittedCommand {
         // flag is what lets `failure` say the command took too long. A command
         // that ended by itself, even a failing one, is not a timeout.
         if limit.fired && ended.wasSignaled { ended.timedOut = true }
+        // Quit ended it, so its result says nothing about the command, also when Quit gave
+        // up later and the app goes on.
+        if ended.wasSignaled, !ended.timedOut, admission.openGeneration != generation {
+            return .failure(SttAppQuitting())
+        }
         return .success(ended)
     }
 }
@@ -529,7 +534,7 @@ final class CommandSink: SttCommitSink {
             if cached {
                 writer.commit(.speakerLabels(true), completion: completion)
             } else {
-                completion(.failed("The speaker-label model is not on this Mac, so labels stay off."))
+                completion(.failed("The speaker-label model is not on this Mac."))
             }
         }
         commands.diarizerStatus { status, tooOld in
@@ -542,7 +547,7 @@ final class CommandSink: SttCommitSink {
             // download and before anything is written.
             if status.extraInstalled == false {
                 return completion(.failed(
-                    "This install of onoats lacks the speaker-label package, so labels stay off."))
+                    "This install of onoats lacks the speaker-label package."))
             }
             if status.cached { return finish(true) }
             if flag.isCancelled { return completion(.failed("Download cancelled.")) }

@@ -1994,7 +1994,9 @@ def test_login_item_sync_is_owned_by_app_lifecycle_not_the_recorder_model():
     assert "LoginItemManager.sync(" in launch
     # Owned once per launch by the App, and observed by the menu separately
     # from recorder state.
-    assert "@StateObject private var launch = LaunchState()" in app
+    assert "@StateObject private var launch: LaunchState\n" in app
+    assert app.count("LaunchState()") == 1  # in `init`, shared with the app delegate
+    assert "_launch = StateObject(wrappedValue: launch)" in app
     assert "@ObservedObject var launch: LaunchState" in app
     # The @MainActor isolation verified in round 8 is preserved: the sync runs
     # off the main actor and hops back through a dedicated isolated method

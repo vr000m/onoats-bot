@@ -73,6 +73,8 @@ final class PermissionsModel: ObservableObject {
             switch reading {
             case .level(let level):
                 self.level = level
+                // A slow microphone can start after the capturer stopped waiting for it.
+                problem = nil
                 if level > PermissionsModel.heardLevel { loud += 1 }
             case .refused: problem = .refused
             case .failed: problem = .failed
@@ -226,7 +228,7 @@ final class PermissionsModel: ObservableObject {
             phase = .done
             misses = passed ? 0 : misses + 1
         default:
-            phase = .failed("The test ended before macOS allowed it to listen. Try again and answer the question that macOS shows.")
+            phase = .failed("The test ended before it could listen. Try again, and answer the question if macOS shows one.")
         }
     }
 }

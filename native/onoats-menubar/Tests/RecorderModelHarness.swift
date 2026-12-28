@@ -306,6 +306,8 @@ private final class FakeSystemOps: SystemOps {
     func readOffMain(_ reader: RefreshReader, on runner: BackgroundRunner) {
         (background, runOffMain) = (reader, runner)
     }
+    /// For a test that polls nothing, so that Quit's signals do not hold the main actor.
+    func signalOffMain() { runOffMain = .concurrent }
     func readInline() { (background, runOffMain) = (nil, .inline) }
     /// Main-actor calls that can block on the disk or the process table, and
     /// how many had been made at each spawn: a Start's launch step makes none
@@ -1450,6 +1452,109 @@ private func testStartCheckAsksAgain(_ root: URL) throws {
     try require(model.canStart && ops.heldChecks.count == 1, "the first CLI's answer was dropped")
     ops.answerCheck(0, .success(checkResult("broken\n")))
     try require(model.canStart, "the other CLI's late answer counted: \(String(describing: model.startRefusal))")
+
+    // A retry that ends without an answer, by Quit or by a look at another CLI, stays due.
+    for way in ["quit", "another CLI"] {
+        ops.holdChecks = false
+        answer = late
+        model.recheckCommandLine()
+        try require(model.startRefusal == .wrongVersion(.unreadable), "\(way): \(String(describing: model.startRefusal))")
+        ops.holdChecks = true
+        let held = ops.heldChecks.count
+        var count = 0
+        while ops.heldChecks.count == held, count < 1000 { model.refresh(); count += 1 }
+        try require(ops.heldChecks.count == held + 1, "\(way): no retry")
+        if way == "quit" {
+            ops.answerCheck(held, .failure(SttAppQuitting()))
+        } else {
+            defaults.set("/opt/onoats", forKey: OnoatsCLI.defaultsKey)
+            model.refresh()
+            defaults.removePersistentDomain(forName: suite)
+        }
+        ops.holdChecks = false
+        answer = checkResult("onoats 1.9.0\n")
+        model.refresh()
+        model.refresh()
+        try require(model.canStart, "\(way): the retry was lost: \(String(describing: model.startRefusal))")
+    }
+}
+
+/// A command that Quit ended has no result, also when Quit gave up and the gate is open
+/// again. One that its own limit or somebody else ended has.
+@MainActor
+private func testQuitTakesTheResultOfACommand() throws {
+    for (way, quits, limit) in [("quit", true, nil), ("limit", false, 0.2), ("other", false, nil)] as [(String, Bool, TimeInterval?)] {
+        let gate = AdmissionGate()
+        let generation = gate.openGeneration!
+        let spec = SessionSpec(
+            executable: URL(fileURLWithPath: "/bin/sleep"), arguments: ["30"], environment: [:],
+            workingDirectory: URL(fileURLWithPath: "/"), output: .merged)
+        let result = AdmittedCommand.run(
+            spec, runner: SessionCommandRunner(), admission: gate, generation: generation, timeout: limit,
+            onStart: { command in
+                if quits { gate.close(); gate.reopen() }
+                if limit == nil { command.cancel() }
+            })
+        switch result {
+        case .failure(let error): try require(quits && error is SttAppQuitting, "\(way): \(error)")
+        case .success(let ended): try require(!quits && ended.timedOut == (limit != nil), "\(way): \(ended)")
+        }
+    }
+}
+
+/// A log-out, Command-Q and AppleScript get the Quit of Settings, and macOS its answer.
+@MainActor
+private func testEveryExitRunsQuit(_ root: URL) throws {
+    defer { cleanupSuite("onoats.harness.setup") }
+    defer { try? writeSttConfig(nil) }
+    struct Waits: SttCommandRunning {
+        let script: String
+        func start(_ spec: SessionSpec) throws -> any SttRunningCommand {
+            var spec = spec
+            (spec.executable, spec.arguments) = (URL(fileURLWithPath: "/bin/sh"), ["-c", script])
+            return try SessionCommandRunner().start(spec)
+        }
+    }
+    let ready = InstalledRuntime(name: RuntimeDirectoryName("1.9.0-0000beef")!, addons: [])
+    func world() throws -> SetupWorld {
+        try SetupWorld(root, "exit", config: "[stt]\nservice = \"websocket\"\n", runtime: .ready(ready))
+    }
+    var replies: [Bool] = []
+    // Nothing runs: at once, and the app is not asked to end a second time.
+    let idle = try world()
+    try require(idle.model.mayTerminate { replies.append($0) } && replies.isEmpty, "idle: \(replies)")
+    try require(idle.ops.applicationTerminations == 0, "idle: ended twice")
+    // The exit that Quit itself asked for waits for nothing more.
+    try require(idle.model.mayTerminate(quit: { _ in }) { replies.append($0) }, "asked again")
+
+    // A child runs: later, once, and only when it is gone.
+    for before in [false, true] {
+        let busy = try world()
+        busy.model.sttCommandRunner = Waits(script: "while :; do echo LEVEL 0.5 0.5; sleep 0.1; done")
+        busy.ops.signalOffMain()
+        busy.model.permissions.start()
+        pumpMain { busy.model.permissions.phase == .testing }
+        // Quit in Settings was first.
+        if before { busy.model.quitApp() }
+        try require(!busy.model.mayTerminate { replies.append($0) } && replies.isEmpty, "busy: at once")
+        pumpMain { !busy.model.permissions.isRunning && SessionRegistry.shared.isEmpty }
+        for action in busy.ops.pollActions { action() }
+        try require(replies == [true] && busy.ops.applicationTerminations == 0, "busy, \(before): \(replies)")
+        replies = []
+    }
+
+    // Quit gives up after 15 s: no, and the next request starts afresh.
+    let stuck = try world()
+    stuck.model.sttCommandRunner = Waits(script: "trap '' TERM; while :; do echo LEVEL 0.5 0.5; sleep 0.1; done")
+    stuck.ops.signalOffMain()
+    stuck.model.permissions.start()
+    pumpMain { stuck.model.permissions.phase == .testing }
+    try require(!stuck.model.mayTerminate { replies.append($0) }, "stuck: at once")
+    stuck.ops.nowValue += 16
+    for action in stuck.ops.pollActions { action() }
+    try require(replies == [false] && !stuck.model.isQuitting, "stuck: \(replies)")
+    pumpMain { !stuck.model.permissions.isRunning && SessionRegistry.shared.isEmpty }
+    try require(stuck.model.mayTerminate { replies.append($0) } && replies == [false], "afterwards: \(replies)")
 }
 
 /// "Deepgram has no key" shows only for a settled `none`.
@@ -1926,6 +2031,54 @@ private func testSetupAnswersThatMustNotBeLost(_ root: URL) throws {
         world.setup.cancel()
     }
 
+    // Skip while the test runs: its capturer still ends then, and hides no install.
+    struct Listens: SttCommandRunning {
+        func start(_ spec: SessionSpec) throws -> any SttRunningCommand {
+            var spec = spec
+            spec.executable = URL(fileURLWithPath: "/bin/sh")
+            spec.arguments = ["-c", "while :; do echo LEVEL 0.5 0.5; sleep 0.1; done"]
+            return try SessionCommandRunner().start(spec)
+        }
+    }
+    for (status, page) in [(.ready(runtime), .done), (.notInstalled, .start)] as [(RuntimeStatus, SetupModel.Page)] {
+        let world = try SetupWorld(root, "skipping", config: "[stt]\nservice = \"websocket\"\n", runtime: status)
+        world.model.sttCommandRunner = Listens()
+        world.setup.openPermissions()
+        world.model.permissions.start()
+        pumpMain { world.model.permissions.phase == .testing }
+        world.setup.open()
+        try require(world.setup.page == .permissions, "Show the Test: \(world.setup.page)")
+        world.setup.next()
+        try require(world.model.permissions.isRunning && world.setup.page == page, "\(status): \(world.setup.page)")
+        if page == .start {
+            world.setup.next()
+            try require(world.setup.page != .done, "Continue during the end of the test")
+        }
+        pumpMain { !world.model.permissions.isRunning }
+    }
+
+    // A settings file that cannot be read stops the setup before any question.
+    do {
+        let world = try SetupWorld(root, "unreadable", config: "[stt]\nlanguage = \"de\"\n")
+        try Data([0xFF, 0xFE, 0x00]).write(to: ConfigStore.configURL)
+        world.setup.next()
+        world.settle()
+        try require(world.setup.page == .start && world.setup.configProblem != nil, "\(world.setup.page)")
+        try writeSttConfig("service = \"websocket\"")
+        try world.next(to: .storage)
+        try require(world.setup.configProblem == nil && !world.setup.parts.contains(.service), "the repaired file was not read")
+    }
+
+    // What the environment decides is not asked.
+    for (environment, part) in [
+        (["STT_LANGUAGE": "de"], .language), (["STT_WS_LANGUAGE": "de"], .language),
+        (["ONOATS_DIARIZATION": "1"], .labels), (["ONOATS_DIARIZATION": "0"], .labels),
+    ] as [([String: String], SttChoiceParts)] {
+        let world = try SetupWorld(root, "environment", environment: environment)
+        try require(!world.setup.parts.contains(part), "\(environment)")
+        try require(world.setup.usesLabels == (environment["ONOATS_DIARIZATION"] == "1"), "\(environment): labels")
+    }
+
     // Speaker labels that are on already need their model too.
     let world = try SetupWorld(root, "labels", config: all + "service = \"deepgram\"\ndiarization = true\n")
     let link = try world.linkHome()
@@ -1936,7 +2089,7 @@ private func testSetupAnswersThatMustNotBeLost(_ root: URL) throws {
           "deepgram-key status") echo none ;;
           "diarizer status") if [ -f "$control/model" ]; then c=true; else c=false; fi
             echo "{\\"schema\\":1,\\"repo_id\\":\\"r\\",\\"cached\\":$c,\\"extra_installed\\":true}" ;;
-          "diarizer download") touch "$control/model" ;;
+          "diarizer download") [ ! -f "$control/fails.sh" ] || exit 1; touch "$control/model" ;;
           *) echo "onoats 1.9.0" ;;
         esac
         """)
@@ -1946,10 +2099,48 @@ private func testSetupAnswersThatMustNotBeLost(_ root: URL) throws {
     world.model.installer.consent()
     pumpMain { world.setup.page == .finish }
     try require(world.setup.finishing.contains(.labels), "\(world.setup.finishing)")
+    // It ended behind a window that `present` never opened here; opening it is enough.
+    world.setup.windowClosed()
+    // Text in the key field is saved by Continue, which stays to show the answer.
+    let live = world.model.sttChoices
+    pumpMain { !live.keyState.isBusy }
+    live.keyField = "typed-late"
+    world.setup.next()
+    try require(world.setup.page == .finish && live.keyField.isEmpty && live.keyState.isBusy, "\(world.setup.page), \(live.keyState)")
+    pumpMain { !live.keyState.isBusy }
     pumpMain { world.model.sttChoices.labelsState == .saved }
     let commands = (try? String(contentsOf: world.home.appendingPathComponent("control/commands"), encoding: .utf8)) ?? ""
     try require(world.model.sttChoices.labelsState == .saved && commands.contains("diarizer download"),
                 "\(world.model.sttChoices.labelsState): \(commands)")
+    try require(commands.contains("deepgram-key set"), commands)
+
+    // The setting is on: a download that failed must not say that it is off.
+    try FileManager.default.removeItem(at: world.home.appendingPathComponent("control/model"))
+    try world.step("fails", "")
+    live.setSpeakerLabels(true)
+    pumpMain { !live.labelsState.isBusy }
+    guard case .failed(let reason) = live.labelsState, live.speakerLabels, reason.hasSuffix(SttChoicesModel.labelsStillOn)
+    else { throw HarnessFailure(description: "a failed download: \(live.labelsState)") }
+}
+
+/// An install that ends behind a closed window leaves a way to its last steps.
+@MainActor
+private func testUnseenStepsAreOffered(_ root: URL) throws {
+    defer { cleanupSuite("onoats.harness.setup") }
+    defer { try? writeSttConfig(nil) }
+    for closes in [false, true] {
+        let world = try SetupWorld(root, "unseen", config: "[storage]\ndata_dir = \"/x\"\n[stt]\nservice = \"websocket\"\nlanguage = \"en\"\ndiarization = false\nws_port = \"1\"\n")
+        let link = try world.linkHome()
+        defer { try? FileManager.default.removeItem(at: link) }
+        try world.next(to: .runtime)
+        world.model.installer.consent()
+        if closes { world.setup.windowClosed() }
+        pumpMain { world.setup.page == .permissions && world.model.startRefusal == nil }
+        let title = SetupAction(world.setup)?.title
+        try require(title == (closes ? "Continue Setup" : nil), "closes \(closes): \(String(describing: title))")
+        world.setup.open()
+        try require(world.setup.page == .permissions && SetupAction(world.setup) == nil, "closes \(closes): seen")
+    }
 }
 
 /// Between the settings and `current`, no child runs, but the install is not over.
@@ -2163,10 +2354,10 @@ private func testSettingsPickInstallsTheAddon(_ root: URL) throws {
     try require(world.isAsking, "a pick during the check is lost: \(live.serviceState) \(setup.page)")
     try require(setup.consent.joined().contains("Whisper, about 1.6 GB"), "\(setup.consent)")
     live.pickService("deepgram")
-    try require(service() == "deepgram", "another service has to wait")
+    try require(service() == "deepgram" && !world.isAsking && setup.page == .done, "another service answers the question with no")
     live.pickService("websocket")
     setup.windowClosed()
-    try require(live.serviceState == .idle && !world.isAsking && service() == "websocket", "\(live.serviceState)")
+    try require(live.serviceState == .saved && !world.isAsking && service() == "websocket", "\(live.serviceState)")
 
     // Back and Continue still mean Whisper; a failure is said, and Retry saves the pick.
     pick()
@@ -2181,6 +2372,8 @@ private func testSettingsPickInstallsTheAddon(_ root: URL) throws {
     model.installer.consent()
     pumpMain { !model.installer.isInstalling }
     guard case .failed = live.serviceState else { throw HarnessFailure(description: "\(live.serviceState)") }
+    live.refresh()
+    try require(live.serviceState == .idle, "Settings opened again shows an old refusal")
     try require(service() == "websocket" && live.service == "websocket", "a failed add-on changed the service")
     try world.step("packages", nil)
     model.installer.retry()
@@ -2239,6 +2432,33 @@ private func testSettingsPickReplacesALeftover(_ root: URL) throws {
         try require(live.serviceState == .saved && ConfigStore.readValue(section: "stt", key: "service") == "whisper",
                     "closes \(closes): \(live.serviceState)")
     }
+    // Another service takes the place of a question or a failure: Retry must not bring
+    // the first one back.
+    for (failed, closes) in [(true, false), (true, true), (false, false)] {
+        let world = try SetupWorld(root, "leftover", config: config)
+        let (setup, installer, live) = (world.setup, world.model.installer, world.model.sttChoices)
+        try world.next(to: .runtime)
+        installer.consent()
+        pumpMain { setup.page == .permissions }
+        setup.next()
+        try world.step("packages", "exit 1")
+        live.pickService("whisper")
+        pumpMain { world.isAsking }
+        if failed {
+            installer.consent()
+            pumpMain { !installer.isInstalling }
+        }
+        if closes { setup.windowClosed() }
+        try world.step("packages", nil)
+        live.pickService("deepgram")
+        try require(live.serviceState == .saved && setup.page == .done, "failed \(failed): \(live.serviceState), \(setup.page)")
+        installer.retry()
+        installer.consent()
+        setup.next()
+        world.settle()
+        try require(!installer.isInstalling && ConfigStore.readValue(section: "stt", key: "service") == "deepgram",
+                    "failed \(failed), closes \(closes): the first pick came back")
+    }
     // A first install is not replaced, also when another copy of the app has installed the
     // runtime meanwhile; its window comes to the front.
     let world = try SetupWorld(root, "leftover", config: "[stt]\nservice = \"websocket\"\n", runtime: .notInstalled)
@@ -2248,7 +2468,7 @@ private func testSettingsPickReplacesALeftover(_ root: URL) throws {
     let shown = world.shown()
     world.model.sttChoices.pickService("whisper")
     guard case .failed = world.model.sttChoices.serviceState else {
-        throw HarnessFailure(description: "\(world.model.sttChoices.serviceState)")
+        throw HarnessFailure(description: "a first install was replaced: \(world.model.sttChoices.serviceState)")
     }
     try require(world.shown() == shown + 1 && world.setup.page == .storage, "\(world.setup.page)")
 }
@@ -2517,6 +2737,15 @@ private func testPermissionsInTheApp(_ root: URL) throws {
             if end == "skip" { setup.next() }
             setup.open()
             try require(setup.page == (end == "skip" ? .done : .permissions), "\(end), opened again: \(setup.page)")
+            // A microphone that starts late is no failure once it is heard.
+            if end == "skip" {
+                model.sttCommandRunner = Shell(pids: pids, script: "echo LEVEL failed 0.5; for i in 1 2 3; do echo LEVEL 0.5 0.5; done")
+                setup.openPermissions()
+                model.permissions.start()
+                pumpMain { !model.permissions.isRunning }
+                try require(model.permissions.passed, "a late microphone: \(model.permissions.mic)")
+                setup.next()
+            }
             // A new need goes before a step that waits for nothing.
             world.ops.runtime = .needsAddon(.whisper, ready)
             model.refresh()
@@ -6140,6 +6369,9 @@ struct RecorderModelHarness {
         try testStartChecksStateSpace(root)
         try testStartCheckLifecycle(root)
         try testStartCheckAsksAgain(root)
+        try testQuitTakesTheResultOfACommand()
+        try testEveryExitRunsQuit(root)
+        try testUnseenStepsAreOffered(root)
         try testInstallerInTheModel(root)
         try testSetupQuestionsStateSpace(root)
         try testSetupOpening(root)

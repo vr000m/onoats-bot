@@ -4,14 +4,34 @@
 // system-audio grants to the terminal and cost ~2-3 s of tap-creation dropout).
 import SwiftUI
 
+/// Every way to end the app runs the Quit of Settings: a log-out, Command-Q in the setup
+/// window and AppleScript come here without it.
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    static var model: RecorderModel?
+    static var launch: LaunchState?
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let model = Self.model, let launch = Self.launch else { return .terminateNow }
+        let now = model.mayTerminate(quit: { launch.quitWhenReady($0) }) {
+            sender.reply(toApplicationShouldTerminate: $0)
+        }
+        return now ? .terminateNow : .terminateLater
+    }
+}
+
 @main
 struct OnoatsMenuBarApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @StateObject private var model: RecorderModel
-    @StateObject private var launch = LaunchState()
+    @StateObject private var launch: LaunchState
     @StateObject private var setup: SetupModel
 
     init() {
         let model = RecorderModel()
+        let launch = LaunchState()
+        (AppDelegate.model, AppDelegate.launch) = (model, launch)
+        _launch = StateObject(wrappedValue: launch)
         _model = StateObject(wrappedValue: model)
         _setup = StateObject(wrappedValue: Self.makeSetup(model))
     }

@@ -154,6 +154,7 @@ struct FirstRunView: View {
     }
 
     @ViewBuilder private var problem: some View {
+        if let problem = setup.configProblem { warning(problem) }
         switch installer.state {
         case .failed(let reason), .unsupported(let reason): warning(reason)
         default: EmptyView()
@@ -275,6 +276,7 @@ struct SetupAction: Equatable {
         case .wrongVersion: self.init(title: "Reinstall")
         case .modelMissing: self.init(title: "Open Settings", opensSettings: true)
         case .checking: return nil
+        case nil where setup.hasUnseenStep: self.init(title: "Continue Setup")
         case nil:
             guard model.deepgramKeyMissing else { return nil }
             self.init(title: "Open Settings", opensSettings: true)

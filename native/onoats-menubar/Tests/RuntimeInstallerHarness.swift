@@ -59,6 +59,7 @@ private final class FaultyOps: RuntimeInstallerOps, @unchecked Sendable {
     func names(in directory: URL) throws -> [String] { try real.names(in: directory) }
     func readFile(_ url: URL, maxBytes: Int) throws -> Data { try real.readFile(url, maxBytes: maxBytes) }
     func linkTarget(of url: URL) throws -> String { try real.linkTarget(of: url) }
+    func isNamedByProcess(_ text: String) throws -> Bool { try real.isNamedByProcess(text) }
     func isRunnable(_ url: URL) -> Bool { real.isRunnable(url) }
     func makeDirectory(_ url: URL) throws {
         try change("mkdir \(url.lastPathComponent)")
@@ -831,6 +832,28 @@ private func testRecorderRules() throws {
     try equal(try String(contentsOf: recordings.appendingPathComponent("session.jsonl"), encoding: .utf8), "words",
               "a recording was deleted")
     try FileManager.default.removeItem(at: recordings)
+
+    // A recorder that a terminal started for another data folder is not seen by the app,
+    // but its command line names the runtime that it still loads from.
+    let used = world.current!
+    let other = Process()
+    other.executableURL = URL(fileURLWithPath: "/bin/sh")
+    other.arguments = ["-c", "while :; do /bin/sleep 0.1; done", world.root.path + "/\(used)/venv/bin/python"]
+    try other.run()
+    try world.install(world.request(kind: .reinstall))
+    RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+    try equal(world.versions.count, 2, "the runtime of a running recorder was deleted")
+    other.terminate()
+    other.waitUntilExit()
+    world.relaunch()
+    try world.firstPoll()
+    try world.wait("it goes with the recorder") { world.versions == [world.current!] }
+
+    // Such a folder is refused as a recording folder.
+    let store = world.installer.store
+    for (path, held) in [("", true), ("/current/venv/recordings", true), ("/../runtime-2", false), ("/..", false)] {
+        try equal(store.holds(URL(fileURLWithPath: world.root.path + path)), held, "holds \(path)")
+    }
 
     // No cleanup before the first settled poll, or while a recorder runs.
     let leftover = world.root.appendingPathComponent("1.9.0-0000beef")

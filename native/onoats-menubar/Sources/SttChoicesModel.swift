@@ -118,6 +118,8 @@ final class SttChoicesModel: ObservableObject {
 
     /// Re-read what is on disk, then ask the toolbar and the key command.
     func refresh() {
+        // Why a pick was refused, such as a running install, may be over.
+        if case .failed = serviceState { serviceState = .idle }
         if !heldKinds.contains(SttChoice.service("").kind) {
             service = Self.configuredService(readConfig)
         }
@@ -435,6 +437,9 @@ final class SttChoicesModel: ObservableObject {
         labelsHandle = sink.commit(.speakerLabels(on)) { [weak self] state in
             guard let self, token == self.labelsToken else { return }
             self.labelsState = state
+            if case .failed(let reason) = state, on, self.speakerLabels {
+                self.labelsState = .failed(reason + Self.labelsStillOn)
+            }
             switch state {
             case .saved, .held:
                 if state == .held { self.heldKinds.insert(SttChoice.speakerLabels(on).kind) }
@@ -450,7 +455,11 @@ final class SttChoicesModel: ObservableObject {
         }
     }
 
-    /// Stop the diarizer download. Nothing is written, and the switch stays off.
+    /// The setting can be on already when the model is fetched after an install.
+    static let labelsStillOn = " Speaker labels are still on, and recording cannot start without their model. "
+        + "Turn them off, or off and on again to retry."
+
+    /// Stop the diarizer download. Nothing is written, and the switch stays as it was.
     func cancelSpeakerLabelDownload() {
         labelsHandle?.cancel()
     }

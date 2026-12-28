@@ -247,6 +247,11 @@ final class RecorderModel: ObservableObject {
     private func startRefusal(waiting: Bool) -> StartRefusal? {
         if installer.isInstalling { return .installing }
         if permissions.isRunning { return .testing }
+        return runtimeRefusal(waiting: waiting)
+    }
+
+    /// The part of `startRefusal` that lasts until something is installed or downloaded.
+    private func runtimeRefusal(waiting: Bool) -> StartRefusal? {
         guard let cli else { return .notInstalled }
         if cli.kind == .managed {
             switch runtimeStatus {
@@ -273,9 +278,10 @@ final class RecorderModel: ObservableObject {
         return installer.state?.summary ?? "Not read yet"
     }
 
-    /// The install that would let Start work, if that is what it needs.
+    /// The install that would let Start work, if that is what it needs. The permissions
+    /// test does not hide it: its capturer can take 2 s to end after a Skip.
     var neededInstall: RuntimeInstallRequest.Kind? {
-        switch startRefusal {
+        switch installer.isInstalling ? .installing : runtimeRefusal(waiting: false) {
         case .notInstalled: return .firstInstall
         case .outdated: return .update
         case .needsAddon: return .addon
@@ -287,6 +293,8 @@ final class RecorderModel: ObservableObject {
     /// Show the setup window with this install, for a choice in Settings. Returns why it
     /// cannot begin, or nil. Set by `SetupModel`.
     var runInstall: (@MainActor (RuntimeInstallRequest, @escaping AddonSink.End) -> String?)?
+    /// Forget an install that `runInstall` got and that has not begun or has failed.
+    var dropInstall: (@MainActor () -> Void)?
 
     /// What a pick of `service` in Settings has to install first. A CLI that the user chose
     /// has no add-ons to manage.
@@ -1100,6 +1108,35 @@ final class RecorderModel: ObservableObject {
     }
 
     var isQuitting: Bool { quitRequestedAt != nil }
+    /// Set once the app may exit, so that the exit itself does not start another Quit.
+    private var mayExit = false
+    /// macOS waits for this answer (a log-out, Command-Q, AppleScript).
+    private var quitReply: (@MainActor (Bool) -> Void)?
+
+    /// macOS asks whether the app may exit. True: now. False: `reply` gets the answer when
+    /// the same Quit as in Settings is over. `quit` runs it, at once or later.
+    func mayTerminate(
+        quit: @MainActor (@escaping @MainActor () -> Void) -> Void = { $0() },
+        reply: @escaping @MainActor (Bool) -> Void
+    ) -> Bool {
+        if mayExit { return true }
+        var isAsking = true
+        var answer: Bool?
+        quitReply = { ok in if isAsking { answer = ok } else { reply(ok) } }
+        quit { [weak self] in self?.quitApp() }
+        isAsking = false
+        return answer == true
+    }
+
+    private func answerQuit(_ ok: Bool) {
+        mayExit = ok
+        if let reply = quitReply {
+            quitReply = nil
+            reply(ok)
+        } else if ok {
+            ops.terminateApplication()
+        }
+    }
 
     func quitApp() {
         guard quitRequestedAt == nil else { return }
@@ -1130,7 +1167,7 @@ final class RecorderModel: ObservableObject {
             quitPoll?.cancel()
             quitPoll = nil
             quitRequestedAt = nil
-            ops.terminateApplication()
+            answerQuit(true)
         } else if ops.now().timeIntervalSince(requested) >= 15 {
             // Killing the supervisor would bypass its capturer-group teardown.
             // Keep the app/handles alive and surface a bounded failure instead.
@@ -1139,6 +1176,7 @@ final class RecorderModel: ObservableObject {
             quitRequestedAt = nil
             spawnAdmission.reopen()
             flushNote = "Quit timed out waiting for recorder cleanup. Check the run log and retry."
+            answerQuit(false)
         }
     }
 
@@ -1582,6 +1620,7 @@ final class RecorderModel: ObservableObject {
                 busy: { [weak self] in
                     self?.installer.isInstalling == true ? StartRefusal.installing.message : nil
                 },
+                drop: { [weak self] in self?.dropInstall?() },
                 request: { [weak self] in self?.addonRequest(for: $0) },
                 install: { [weak self] request, onEnd in
                     guard let run = self?.runInstall else { return "The setup window is not available." }
@@ -1655,7 +1694,15 @@ final class RecorderModel: ObservableObject {
         panel.directoryURL = directory
         panel.message = "Choose the onoats data directory (config.toml [storage].data_dir)"
         NSApp.activate(ignoringOtherApps: true)
-        return panel.runModal() == .OK ? panel.url : nil
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        guard !RuntimeStore.standard.holds(url) else {
+            let alert = NSAlert()
+            alert.messageText = "Choose another folder"
+            alert.informativeText = "Onoats keeps its recorder in this one and deletes files there when it updates."
+            alert.runModal()
+            return nil
+        }
+        return url
     }
 
     func chooseDataDir() {

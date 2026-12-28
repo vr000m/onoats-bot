@@ -175,6 +175,8 @@ protocol RuntimeInstallerOps: SttCommandRunning {
     func remove(_ url: URL) throws
     /// nil when another process, or an earlier install of this one, holds it.
     func lock(_ url: URL) throws -> (any RuntimeLock)?
+    /// Whether the command line of a process of this user holds `text`.
+    func isNamedByProcess(_ text: String) throws -> Bool
     /// 8 lowercase hex digits.
     func newInstallID() -> String
 }
@@ -231,6 +233,12 @@ struct RuntimeStore: Sendable {
     var helper: URL { root.appendingPathComponent("bin/uv") }
     var current: URL { root.appendingPathComponent("current") }
     var lockFile: URL { root.appendingPathComponent(".lock") }
+
+    /// Whether `url` is inside the runtime directory, where an update deletes files.
+    func holds(_ url: URL) -> Bool {
+        let own = root.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        return url.resolvingSymlinksInPath().standardizedFileURL.pathComponents.starts(with: own)
+    }
 
     func directory(_ name: RuntimeDirectoryName) -> URL {
         root.appendingPathComponent(name.text, isDirectory: true)
@@ -367,7 +375,11 @@ struct RuntimeStore: Sendable {
         guard RuntimeDirectoryName(name) != nil else { return false }
         // Deleting a link does not touch what it names.
         guard try ops.kind(of: url) == .directory else { return true }
-        return Self.ownContents.isSuperset(of: try ops.names(in: url))
+        guard Self.ownContents.isSuperset(of: try ops.names(in: url)) else { return false }
+        // The app only sees the recorder of its own data folder. One that a terminal
+        // started for another folder still loads modules from here; its launcher runs
+        // `<name>/venv/bin/python`.
+        return try !ops.isNamedByProcess("/\(name)/venv/")
     }
 
     /// What pruning would delete: version directories that `current` does not name, and
@@ -1101,14 +1113,19 @@ final class AddonSink: SttCommitSink {
     private let install: @MainActor (RuntimeInstallRequest, @escaping End) -> String?
     /// Why no service can be picked now: an install is running.
     private let busy: @MainActor () -> String?
+    /// Drop the question or the failed install of an earlier pick: its Retry would write
+    /// that service over this one.
+    private let drop: @MainActor () -> Void
 
     init(
         next: any SttCommitSink, busy: @escaping @MainActor () -> String?,
+        drop: @escaping @MainActor () -> Void,
         request: @escaping @MainActor (_ service: String) -> RuntimeInstallRequest?,
         install: @escaping @MainActor (RuntimeInstallRequest, @escaping End) -> String?
     ) {
         self.next = next
         self.busy = busy
+        self.drop = drop
         self.request = request
         self.install = install
     }
@@ -1125,7 +1142,10 @@ final class AddonSink: SttCommitSink {
             completion(.failed(reason))
             return nil
         }
-        guard var wanted = request(service) else { return next.commit(choice, completion: completion) }
+        guard var wanted = request(service) else {
+            drop()
+            return next.commit(choice, completion: completion)
+        }
         wanted.config = [RuntimeConfigChange(
             edits: [ConfigEdit(section: "stt", key: "service", value: service)],
             replacesExisting: true)]

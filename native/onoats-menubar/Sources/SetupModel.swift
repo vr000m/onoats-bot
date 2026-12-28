@@ -35,6 +35,11 @@ final class SetupModel: ObservableObject {
     /// What the last page shows.
     @Published private(set) var finishing: SttChoiceParts = []
     @Published private(set) var offersModel = false
+    /// Why the settings file stops the setup.
+    @Published private(set) var configProblem: String?
+    /// The install ended behind a closed window, and what follows it was not seen yet.
+    @Published private(set) var hasUnseenStep = false
+    private var isClosed = true
 
     private var hold = HoldSink()
     /// Set when Settings asked for the install. Back and Continue keep both; Settings
@@ -47,7 +52,7 @@ final class SetupModel: ObservableObject {
     private let home: URL
     private let preferredLanguages: [String]
     private let fetchToolbar: @Sendable () -> ToolbarListResult
-    private let present: @MainActor () -> Void
+    private let showWindow: @MainActor () -> Void
 
     private var installer: RuntimeInstaller { model.installer }
 
@@ -64,13 +69,14 @@ final class SetupModel: ObservableObject {
         self.home = home
         self.preferredLanguages = preferredLanguages
         self.fetchToolbar = fetchToolbar
-        self.present = present
+        showWindow = present
         folder = Self.suggestedFolder(home: home)
         model.runInstall = { [weak self] request, onEnd in
             // Not `??`: nil from `install` means that it began.
             guard let self else { return SttCommands.spawnFailure(SttAppQuitting()) }
             return self.install(request, onEnd: onEnd)
         }
+        model.dropInstall = { [weak self] in self?.dropPreset() }
         // By itself only on a Mac without a runtime. An update waits for a click.
         if model.neededInstall == .firstInstall { open() }
     }
@@ -87,7 +93,7 @@ final class SetupModel: ObservableObject {
         // Back on the first page the answers are still there.
         let hasAnswers = page == .start && preset == nil && choices != nil && needed == .firstInstall
         // What follows an install waits for nothing, so a new need goes first.
-        let isFollowing = [.finish, .permissions].contains(page) && needed == nil
+        let isFollowing = [.finish, .permissions].contains(page) && (needed == nil || model.permissions.isRunning)
         if !(isActive || hasAnswers || isFollowing) || isStale {
             end(.cancelled)
             (preset, onEnd) = (nil, nil)
@@ -98,6 +104,11 @@ final class SetupModel: ObservableObject {
             }
         }
         present()
+    }
+
+    private func present() {
+        (isClosed, hasUnseenStep) = (false, false)
+        showWindow()
     }
 
     /// The permissions step again, from Settings.
@@ -129,9 +140,18 @@ final class SetupModel: ObservableObject {
         return nil
     }
 
+    /// Settings saved another service, so the install for the earlier pick must not follow.
+    private func dropPreset() {
+        guard preset != nil, isActive || page == .start, !installer.isInstalling else { return }
+        cancel()
+        (preset, onEnd) = (nil, nil)
+        page = .done
+    }
+
     /// The window was closed. A first install waits for "Continue Setup"; a pick in
     /// Settings would wait for ever, so its question counts as answered with no.
     func windowClosed() {
+        isClosed = true
         if page == .permissions { model.permissions.stop() }
         if preset != nil, page == .start || page == .runtime, !installer.isInstalling { cancel() }
     }
@@ -141,11 +161,21 @@ final class SetupModel: ObservableObject {
         model.permissions.stop()
         attempt += 1
         page = .start
+        configProblem = nil
         if kind == .firstInstall {
+            noteUnreadableConfig()
             prepareChoices()
         } else {
             next()
         }
+    }
+
+    /// A file that cannot be read cannot be changed either, so the install would fail at its
+    /// end, after the downloads. And its settings would look as if they were not there.
+    private func noteUnreadableConfig() {
+        guard case .unreadable = ConfigStore.readConfigText() else { return configProblem = nil }
+        configProblem = "The settings file \(ConfigStore.configURL.path) cannot be read. "
+            + "Repair it or move it away, then try again."
     }
 
     // MARK: Choices of a first install
@@ -166,8 +196,10 @@ final class SetupModel: ObservableObject {
             !["STT_WS_URI", "STT_WS_SOCKET", "STT_WS_HOST", "STT_WS_PORT"].contains(where: isInEnvironment) {
             parts.insert(.endpoint)
         }
-        if !isSet("stt", "language") { parts.insert(.language) }
-        if !isSet("stt", "diarization") { parts.insert(.labels) }
+        if !isSet("stt", "language"), !["STT_LANGUAGE", "STT_WS_LANGUAGE"].contains(where: isInEnvironment) {
+            parts.insert(.language)
+        }
+        if !isSet("stt", "diarization"), !isInEnvironment("ONOATS_DIARIZATION") { parts.insert(.labels) }
         self.parts = parts
         asksFolder = !isSet("storage", "data_dir")
         folder = Self.suggestedFolder(home: home)
@@ -209,6 +241,7 @@ final class SetupModel: ObservableObject {
     /// Speaker labels are on, or will be after this install.
     var usesLabels: Bool {
         if kind == .firstInstall, parts.contains(.labels) { return choices?.speakerLabels == true }
+        if isInEnvironment("ONOATS_DIARIZATION") { return SttChoicesModel.isTrue(environment["ONOATS_DIARIZATION"]) }
         return SttChoicesModel.isTrue(ConfigStore.readValue(section: "stt", key: "diarization"))
     }
 
@@ -231,6 +264,13 @@ final class SetupModel: ObservableObject {
                 if let needed = model.neededInstall { begin(needed) } else { page = .done }
                 return
             }
+            // An update and a reinstall write no settings.
+            if [.firstInstall, .addon].contains(kind) {
+                let hadProblem = configProblem != nil
+                noteUnreadableConfig()
+                guard configProblem == nil else { return }
+                if hadProblem, kind == .firstInstall { prepareChoices() }
+            }
             attempt += 1
             let attempt = attempt
             installer.preflight { [weak self] in
@@ -245,6 +285,11 @@ final class SetupModel: ObservableObject {
         case .runtime, .done:
             break
         case .finish:
+            let live = model.sttChoices
+            if finishing.contains(.key), !live.keyField.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                // Typed and not saved. The page stays, to show whether Deepgram takes it.
+                return live.saveKey()
+            }
             page = afterFinish
         case .permissions:
             // Skip too: the capturer must not outlive the step.
@@ -373,6 +418,7 @@ final class SetupModel: ObservableObject {
         if let key { live.handOver(key) }
         if labels { live.setSpeakerLabels(true) }
         page = finishing.isEmpty && !offersModel ? afterFinish : .finish
+        hasUnseenStep = isClosed && kind == .firstInstall
     }
 
     // MARK: What the consent says

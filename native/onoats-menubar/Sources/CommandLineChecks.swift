@@ -162,10 +162,9 @@ final class CommandLineChecks: ObservableObject {
         self.addonInstalled = addonInstalled
         let waiting = retryIn
         ask(again: false)
-        if let left = waiting, retryIn == left, !version.isRunning {
-            retryIn = left > 1 ? left - 1 : nil
-            if left <= 1 { askVersion(again: true) }
-        }
+        guard let left = waiting, retryIn == left, !version.isRunning else { return }
+        // A retry stays due until it has an answer: Quit or another CLI can end it without one.
+        if left > 1 { retryIn = left - 1 } else { askVersion(again: true) }
     }
 
     /// Ask again although nothing the app knows of changed: Settings opened, an install or
