@@ -1661,7 +1661,7 @@ def _cmd_devices(rest: list[str]) -> int:
             "see `onoats status` for the devices bound by a running session.\n"
         )
 
-    from onoats.config.audio_devices import require_portaudio
+    from onoats.config.audio_devices import _shown_name, require_portaudio
 
     try:
         require_portaudio()
@@ -1678,7 +1678,7 @@ def _cmd_devices(rest: list[str]) -> int:
             info = pa.get_device_info_by_index(i)
             if info["maxInputChannels"] > 0:
                 print(
-                    f"  [{i}] {info['name']} "
+                    f"  [{i}] {_shown_name(info['name'])} "
                     f"({int(info['defaultSampleRate'])} Hz, "
                     f"{info['maxInputChannels']} ch)"
                 )
@@ -1687,7 +1687,7 @@ def _cmd_devices(rest: list[str]) -> int:
             info = pa.get_device_info_by_index(i)
             if info["maxOutputChannels"] > 0:
                 print(
-                    f"  [{i}] {info['name']} "
+                    f"  [{i}] {_shown_name(info['name'])} "
                     f"({int(info['defaultSampleRate'])} Hz, "
                     f"{info['maxOutputChannels']} ch)"
                 )
@@ -1836,14 +1836,20 @@ def _cmd_status(rest: list[str]) -> int:
     # config may resolve portaudio even though the running session, e.g.
     # menu-bar-launched, is socket; showing both blocks would mislead).
     from onoats.config import device_or_none, load_config
+    from onoats.config.audio_devices import _shown_name
+
+    def configured(device, unset: str) -> str:
+        if device is None:
+            return unset
+        if device_or_none(device) is None:
+            return "<not used: neither a device name nor an index>"
+        return _shown_name(device)
 
     cfg = load_config()
     socket_session_live = live.alive and st is not None and st.audio_source == "socket"
     if cfg.audio_source != "socket" and not socket_session_live:
-        mic = device_or_none(cfg.mic_device)
-        mic = "<system default>" if mic is None else mic
-        system = device_or_none(cfg.system_device)
-        system = "<not configured>" if system is None else system
+        mic = configured(cfg.mic_device, "<system default>")
+        system = configured(cfg.system_device, "<not configured>")
         print(f"  configured mic (PortAudio): {mic} ({cfg.mic_device_source})")
         print(f"  configured system (PortAudio): {system} ({cfg.system_device_source})")
     return 0

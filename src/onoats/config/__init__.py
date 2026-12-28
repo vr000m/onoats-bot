@@ -440,11 +440,18 @@ class OnoatsConfig:
         return None if isinstance(value, str) and not value.strip() else value
 
     @property
-    def mic_device(self) -> str | None:
+    def mic_device(self) -> Any:
+        """env ``MIC_INPUT_DEVICE`` > :meth:`file_device`; None if neither is set.
+
+        As written, so it can be an index, or a value from the file that names no
+        device. The picker checks it with :func:`device_or_none` and warns; any other
+        reader must check it too.
+        """
         return _env_or("MIC_INPUT_DEVICE", self.file_device("mic"))
 
     @property
-    def system_device(self) -> str | None:
+    def system_device(self) -> Any:
+        """Like :attr:`mic_device`, from env ``SYSTEM_INPUT_DEVICE``."""
         return _env_or("SYSTEM_INPUT_DEVICE", self.file_device("system"))
 
     @property

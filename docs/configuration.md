@@ -12,7 +12,8 @@
 The main configuration contains:
 
 - `[storage]`: `data_dir`;
-- `[devices]`: PortAudio device names;
+- `[devices]`: the PortAudio inputs `mic` and `system`, each a device name or a number
+  from `onoats devices`, 0 included (anything else is not used, with a warning);
 - `[audio]`: capture source and manual socket paths;
 - `[stt]`: service, language, websocket endpoint, launchd label, and
   diarization (Settings writes `diarization` only after

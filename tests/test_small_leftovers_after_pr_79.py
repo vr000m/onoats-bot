@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib
 import itertools
+import json
 import os
 import select
 import signal
@@ -250,7 +251,8 @@ def _write_devices(**devices):
 def test_index_zero_is_a_device_and_a_boolean_a_blank_or_a_negative_index_is_none(
     fake_pyaudio, warnings_logged, monkeypatch, capsys, caller, arm, source, value
 ):
-    """The other branch has the loopback; this one is set nowhere but in ``source``."""
+    """The other branch has the loopback; this one is set nowhere but in ``source``.
+    `init` drops a value of the wrong type with a note of its own, not a warning."""
     fake_pyaudio.PyAudio = _AllInputs
     other = "system" if arm == "mic" else "mic"
     in_file = {other: '"Loopback"'}
@@ -285,59 +287,198 @@ def test_index_zero_is_a_device_and_a_boolean_a_blank_or_a_negative_index_is_non
             kept = 0 if value == "0" and source == "file" else "0"
             assert got == {arm: kept if said == "" else None, other: "Loopback"}
             assert type(got[arm]) is type(kept if said == "" else None)
-            note = f"note: [devices].{arm} is left unset."
-            assert (note in capsys.readouterr().out) is bool(said)
+            dropped = said == _NEITHER
+            out = capsys.readouterr().out
+            assert (f"note: [devices].{arm} {_DROPPED}" in out) is dropped
+            unusable = bool(said) and not dropped
+            assert (f"note: [devices].{arm} is left unset." in out) is unusable
+            said = said if unusable else None
     warned = [line.split(" - ", 1)[1].strip() for line in warnings_logged]
     assert warned == ([f"{label} {said}, so it is not used"] if said else [])
 
 
-@pytest.mark.parametrize("arm", _GOOD)
-@pytest.mark.parametrize("value", _IN_TOML)
-def test_guided_init_offers_the_saved_device_and_enter_keeps_it(
-    fake_pyaudio, monkeypatch, arm, value
-):
-    fake_pyaudio.PyAudio = _AllInputs
+_DROPPED = "is neither a device name nor an index, so it is not carried into"
+_NOT_NOW = "note: it is written to [devices].{} all the same."
+
+
+@pytest.fixture
+def at_a_terminal(monkeypatch):
+    """What the person types, by the start of the prompt; Enter for the rest."""
+    answers: dict[str, list[str]] = {}
+    asked: list[str] = []
+
+    def answer(prompt=""):
+        asked.append(prompt)
+        typed = next((a for start, a in answers.items() if start in prompt), [])
+        return typed.pop(0) if typed else ""
+
     monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
-    asked = []
-    monkeypatch.setattr("builtins.input", lambda prompt="": asked.append(prompt) or "")
+    monkeypatch.setattr("builtins.input", answer)
+    return SimpleNamespace(answers=answers, asked=asked)
+
+
+@pytest.mark.parametrize("arm", _GOOD)
+@pytest.mark.parametrize("value", [*_IN_TOML, '"Gone"'])
+def test_guided_init_offers_the_saved_device_and_enter_keeps_it(
+    fake_pyaudio, at_a_terminal, warnings_logged, capsys, arm, value
+):
+    """What names no device is dropped with a note. What cannot be used now is kept,
+    with a warning: it may only be unplugged."""
+    fake_pyaudio.PyAudio = _AllInputs
     _write_devices(**{arm: value})
     assert init.main(["--no-preflight"]) == 0
-    said = _IN_TOML[value]
-    # An index is written as its device's name; one that nothing has is kept.
-    raw = -1 if value == "-1" else "-1"
-    kept = {"": "First", _NOT_AN_INDEX: raw}.get(said)
-    assert load_config().file_device(arm) == kept
-    prompts = dict(zip(_GOOD, asked))
-    shown = value.strip('"') if said in ("", _NOT_AN_INDEX) else None
+    said = {**_IN_TOML, '"Gone"': _NO_MATCH}[value]
+    label = {"mic": "Me (microphone)", "system": "Them (system/loopback)"}[arm]
+    # An index is written as its device's name.
+    raw = {"-1": -1, '"-1"': "-1", '"Gone"': "Gone"}.get(value)
+    assert load_config().file_device(arm) == ("First" if said == "" else raw)
+    prompts = dict(zip(_GOOD, at_a_terminal.asked))
+    shown = None if said in (None, _NEITHER) else value.strip('"')
     ending = f"(index or name) [{shown}]: " if shown else "(index or name): "
     assert prompts[arm].endswith(ending)
+    out = capsys.readouterr().out
+    assert (f"note: [devices].{arm} {_DROPPED}" in out) is (said == _NEITHER)
+    assert (_NOT_NOW.format(arm) in out) is (raw is not None)
+    warned = [line.split(" - ", 1)[1].strip() for line in warnings_logged]
+    assert warned == ([f"{label} {said}, so it is not used"] if raw is not None else [])
 
 
-def test_guided_init_refuses_index_zero_for_both_branches(
-    fake_pyaudio, monkeypatch, capsys
+@pytest.mark.parametrize(
+    ("typed", "written", "refused"),
+    [
+        (["0", "0", "FIRST", "fir", "2"], ("First", "Loopback"), 3),
+        (["first", "0", ""], ("first", None), 1),
+        (["9", "0"], (None, "First"), 0),
+        (["Gone", "Gone", "2"], ("Gone", "Loopback"), 1),
+        (["Gone", "Gone too"], ("Gone", "Gone too"), 0),
+    ],
+)
+def test_guided_init_asks_until_the_two_devices_differ(
+    fake_pyaudio, at_a_terminal, warnings_logged, capsys, typed, written, refused
 ):
     fake_pyaudio.PyAudio = _AllInputs
-    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
-    monkeypatch.setattr("builtins.input", lambda prompt="": "")
-    _write_devices(mic="0", system="0")
+    at_a_terminal.answers["device"] = list(typed)
     assert init.main(["--no-preflight"]) == 0
-    assert "resolved to the same device" in capsys.readouterr().out
     cfg = load_config()
-    assert (cfg.file_device("mic"), cfg.file_device("system")) == ("First", None)
+    assert (cfg.file_device("mic"), cfg.file_device("system")) == written
+    out = capsys.readouterr().out
+    assert out.count("resolved to the same device") == refused
+    assert ("invalid index 9, keeping none" in out) is (typed[0] == "9")
+    # One that cannot be used is reported each time, and never by the name typed.
+    assert len(warnings_logged) == sum(name.startswith("Gone") for name in typed)
+    assert "Gone" not in "".join(warnings_logged)
 
 
-def test_init_without_a_terminal_refuses_index_zero_for_both_branches(
-    fake_pyaudio, capsys
+def test_guided_init_writes_the_index_of_a_device_whose_name_cannot_stand_for_it(
+    fake_pyaudio, at_a_terminal, monkeypatch
 ):
+    """A blank name reads as unset, and a number as another device's index."""
+    names = [{**_AllInputs.DEVICES[0], "name": name} for name in ("", "3", "C", "D")]
+    monkeypatch.setattr(_AllInputs, "DEVICES", names)
     fake_pyaudio.PyAudio = _AllInputs
-    _write_devices(mic="0", system="0")
-    assert init.main(["--non-interactive", "--no-preflight"]) == 1
-    assert "are the same device (0)" in capsys.readouterr().err
+    at_a_terminal.answers["device"] = ["0", "1"]
+    assert init.main(["--no-preflight"]) == 0
+    cfg = load_config()
+    assert (cfg.file_device("mic"), cfg.file_device("system")) == (0, 1)
+    assert _run_picker("bot") == (0, 1)
+
+
+# Every way to name device 0, and device 2. As text, 0 and "0" are the same.
+_FIRST = [0, "0", "First", "first", "Fir"]
+_OTHER = [2, "2", "Loopback", "loop"]
+_PAIR_SOURCES = {
+    "bot": ("env", "file"),
+    "init": ("flag", "env", "file"),
+    "guided init": ("env", "file"),
+    "init without PyAudio": ("flag", "file"),
+}
+
+
+@pytest.mark.parametrize(
+    ("caller", "mic_source", "system_source"),
+    [
+        (caller, *pair)
+        for caller, sources in _PAIR_SOURCES.items()
+        for pair in itertools.product(sources, repeat=2)
+    ],
+)
+def test_one_device_for_both_branches_is_found_however_it_is_named(
+    fake_pyaudio, monkeypatch, capsys, request, caller, mic_source, system_source
+):
+    """By the device, not by the text. Without PyAudio only equal text is the same.
+    What init accepts, `bot` must accept."""
+    fake_pyaudio.PyAudio = _AllInputs
+    checked = caller != "init without PyAudio"
+    monkeypatch.setattr(audio_devices, "portaudio_available", lambda: checked)
+    if caller == "guided init":
+        request.getfixturevalue("at_a_terminal")
+    path = audio_devices._device_state_dir() / "config.toml"
+    sources = {"mic": mic_source, "system": system_source}
+    label = {
+        "flag": "--{}",
+        "env": "{}_INPUT_DEVICE",
+        "file": "[devices].{}",
+    }
+    named = [
+        label[s].format(arm.upper() if s == "env" else arm)
+        for arm, s in sources.items()
+    ]
+    for mic, system in itertools.product(_FIRST, [*_FIRST, *_OTHER]):
+        cell = (mic, system)
+        given = {"mic": mic, "system": system}
+        flags, in_file = [], {}
+        for arm, source in sources.items():
+            if source == "file":
+                in_file[arm] = repr(given[arm])
+                continue
+            given[arm] = str(given[arm])  # a flag and the environment give text
+            if source == "flag":
+                flags += [f"--{arm}", given[arm]]
+            else:
+                monkeypatch.setenv(f"{arm.upper()}_INPUT_DEVICE", given[arm])
+        _write_devices(**in_file)
+        before = path.read_text()
+        same = system in _FIRST
+        if not checked:
+            same = isinstance(given["mic"], str) and given["mic"] == given["system"]
+
+        if caller == "bot":
+            if same:
+                with pytest.raises(ConfigError, match=r"same input device \[0\] First"):
+                    _run_picker("bot")
+            else:
+                assert _run_picker("bot") == (0, 2), cell
+            continue
+        scripted = [] if caller == "guided init" else ["--non-interactive"]
+        rc = init.main([*flags, *scripted, "--no-preflight"])
+        said = capsys.readouterr()
+        text = f"{named[0]} and {named[1]} are the same device ({given['mic']})"
+        if same and caller != "guided init" and (checked or flags):
+            assert (rc, said.err) == (1, f"Error: {text}.\n"), cell
+            assert path.read_text() == before, cell
+            continue
+        assert (rc, said.err) == (0, ""), cell
+        cfg = load_config()
+        got = {arm: cfg.file_device(arm) for arm in given}
+        if caller == "guided init":
+            assert ("resolved to the same device" in said.out) is same, cell
+            names = {"0": "First", "2": "Loopback"}
+            given = {arm: names.get(str(v), v) for arm, v in given.items()}
+        else:
+            assert (f"note: {text}, so Them is left unset." in said.out) is same, cell
+        want = {**given, "system": None} if same else given
+        assert got == want, cell
+        assert [type(v) for v in got.values()] == [type(v) for v in want.values()], cell
+        if checked and not same:
+            with monkeypatch.context() as patch:
+                for arm in given:
+                    patch.delenv(f"{arm.upper()}_INPUT_DEVICE", raising=False)
+                assert _run_picker("bot") == (0, 2), cell
 
 
 @pytest.mark.parametrize("arm", _GOOD)
-@pytest.mark.parametrize("value", _IN_TOML)
-def test_onoats_status_shows_a_configured_index_zero(
+@pytest.mark.parametrize("value", [*_IN_TOML, '"Slow\\n\\tMic"'])
+def test_onoats_status_shows_a_configured_device_and_where_it_came_from(
     fake_pyaudio, monkeypatch, tmp_path, capsys, arm, value
 ):
     from onoats import cli
@@ -347,9 +488,15 @@ def test_onoats_status_shows_a_configured_index_zero(
     _write_devices(**{arm: value})
     assert cli.main(["status", "--data-dir", str(tmp_path / "data")]) in (0, 1)
     unset = "<system default>" if arm == "mic" else "<not configured>"
-    named = _IN_TOML[value] in ("", _NOT_AN_INDEX)
-    shown = value.strip('"') if named else unset
-    assert f"configured {arm} (PortAudio): {shown} (" in capsys.readouterr().out
+    said = _IN_TOML.get(value, "")
+    if said is None:
+        shown = f"{unset} (default)"
+    elif said == _NEITHER:
+        shown = "<not used: neither a device name nor an index> (from config)"
+    else:
+        shown = value.strip('"').replace("\\n\\t", " ") + " (from config)"
+    lines = capsys.readouterr().out.splitlines()
+    assert f"  configured {arm} (PortAudio): {shown}" in lines
 
 
 _TWO_LINES = "Slow\n\tMic\x1b"
@@ -410,24 +557,82 @@ def test_a_warning_shows_a_device_name_with_a_newline_on_one_line(
     fake_pyaudio, warnings_logged, monkeypatch, names, query, said
 ):
     _with_names(monkeypatch, *names)
-    audio_devices.validate_audio_device(query, "S", need_input=True, show_name=True)
+    audio_devices.validate_audio_device(query, "S", show_name=True)
     (warning,) = warnings_logged
     text = warning.split(" - ", 1)[1]
     assert text.startswith(said) and text.count("\n") == 1
 
 
-def test_a_device_name_with_a_newline_is_matched_and_saved_as_it_is(
-    fake_pyaudio, monkeypatch
+@pytest.mark.parametrize("caller", ["bot", "bot-single", "init", "devices"])
+def test_a_list_shows_a_device_name_with_a_newline_on_one_line(
+    fake_pyaudio, at_a_terminal, monkeypatch, capsys, caller
 ):
+    """Each device is one line. What is matched, chosen and saved is the real name."""
+    from onoats import cli
+
     _with_names(monkeypatch, _TWO_LINES, "A", "Loopback", "B")
-    monkeypatch.setenv("MIC_INPUT_DEVICE", _TWO_LINES)
-    monkeypatch.setenv("SYSTEM_INPUT_DEVICE", "Loopback")
-    assert _run_picker("bot") == (0, 2)
-    audio_devices._save_last_dual_inputs(_FakePortAudio(), 0, 2)
-    saved = audio_devices._last_dual_device_file().read_text()
-    assert saved == f"{_TWO_LINES}\nLoopback\n"
+    _write_devices(mic=json.dumps(_TWO_LINES))
+    at_a_terminal.answers.update({"Them": ["2"], "system input": ["2"]})
+    monkeypatch.delenv("AUDIO_SOURCE", raising=False)
+    if caller == "init":
+        assert init.main(["--no-preflight"]) == 0
+        cfg = load_config()
+        assert (cfg.file_device("mic"), cfg.file_device("system")) == (
+            _TWO_LINES,
+            "Loopback",
+        )
+        assert "device (index or name) [Slow Mic]: " in at_a_terminal.asked[0]
+    elif caller == "devices":
+        assert cli.main(["devices"]) == 0
+    else:
+        audio_devices._last_device_file().write_text("0\n")
+        assert _run_picker(caller) == ((0, 2) if caller == "bot" else 0)
+    out = capsys.readouterr().out
+    # The device that a setting gave is not the last used one.
+    first = {"bot": "Microphone: [0] Slow Mic (from config)\n"}
+    assert first.get(caller, "\n  [0] Slow Mic") in out
+    assert ("Last used: IN=[0] Slow Mic\n" in out) is (caller == "bot-single")
+    assert "Last microphone" not in out and "Slow\n" not in out
+
+
+def test_a_flag_gives_a_device_name_with_a_newline_as_it_is(fake_pyaudio, monkeypatch):
+    _with_names(monkeypatch, _TWO_LINES, "A", "Loopback", "B")
     assert init.main(["--mic", _TWO_LINES, "--no-preflight"]) == 0
     assert load_config().file_device("mic") == _TWO_LINES
+
+
+# The last-used files: what they hold, and what is used of it.
+@pytest.mark.parametrize(
+    ("caller", "saved", "used"),
+    [
+        ("bot", b"First\nLoopback\n", (0, 2)),
+        ("bot", b"Fir\nst\nLoopback\n", None),  # a name with a line break
+        ("bot", b"First\nLoop\nback\n", None),
+        ("bot", b"First\n", None),
+        ("bot", b"\xff\n\xff\n", None),
+        ("bot-single", b"1\n", 1),
+        ("bot-single", b"1\n2\n", 1),  # an older version added an output device
+        ("bot-single", b"First\n", 3),
+        ("bot-single", b"\xff\n", 3),
+        ("bot-single", b"", 3),
+    ],
+)
+def test_a_last_used_file_gives_its_devices_or_none(
+    fake_pyaudio, warnings_logged, caller, saved, used
+):
+    fake_pyaudio.PyAudio = _AllInputs
+    audio_devices._device_state_dir().mkdir(exist_ok=True)
+    dual = audio_devices._last_dual_device_file()
+    single = audio_devices._last_device_file()
+    (dual if caller == "bot" else single).write_bytes(saved)
+    if used is None:
+        with pytest.raises(ConfigError, match="No system loopback input selected"):
+            _run_picker(caller)
+    else:
+        assert _run_picker(caller) == used
+        kept = dual.read_text() if caller == "bot" else single.read_text()
+        assert kept == ("First\nLoopback\n" if caller == "bot" else f"{used}\n")
+    assert warnings_logged == []
 
 
 # (system device there, default microphone): what `bot` says; None: it records.

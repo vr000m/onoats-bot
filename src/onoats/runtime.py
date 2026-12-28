@@ -36,7 +36,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 if TYPE_CHECKING:
     # Type-checking only: this module keeps MLX/pipecat-service imports lazy
@@ -200,8 +200,9 @@ class RecorderSessionConfig:
     """Immutable STT/config authority captured once for a recorder run."""
 
     audio_source: str
-    mic_device: str | None
-    system_device: str | None
+    #: As written, of any type: see ``OnoatsConfig.mic_device``.
+    mic_device: Any
+    system_device: Any
     mic_device_source: str
     system_device_source: str
     mic_socket: str | None
