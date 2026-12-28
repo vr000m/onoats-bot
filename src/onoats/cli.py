@@ -1661,7 +1661,7 @@ def _cmd_devices(rest: list[str]) -> int:
             "see `onoats status` for the devices bound by a running session.\n"
         )
 
-    from onoats.config.audio_devices import require_portaudio
+    from onoats.config.audio_devices import _shown_name, require_portaudio
 
     try:
         require_portaudio()
@@ -1678,7 +1678,7 @@ def _cmd_devices(rest: list[str]) -> int:
             info = pa.get_device_info_by_index(i)
             if info["maxInputChannels"] > 0:
                 print(
-                    f"  [{i}] {info['name']} "
+                    f"  [{i}] {_shown_name(info['name'])} "
                     f"({int(info['defaultSampleRate'])} Hz, "
                     f"{info['maxInputChannels']} ch)"
                 )
@@ -1687,7 +1687,7 @@ def _cmd_devices(rest: list[str]) -> int:
             info = pa.get_device_info_by_index(i)
             if info["maxOutputChannels"] > 0:
                 print(
-                    f"  [{i}] {info['name']} "
+                    f"  [{i}] {_shown_name(info['name'])} "
                     f"({int(info['defaultSampleRate'])} Hz, "
                     f"{info['maxOutputChannels']} ch)"
                 )
@@ -1835,13 +1835,21 @@ def _cmd_status(rest: list[str]) -> int:
     # but suppressed while a LIVE socket session is displayed (this shell's
     # config may resolve portaudio even though the running session, e.g.
     # menu-bar-launched, is socket; showing both blocks would mislead).
-    from onoats.config import load_config
+    from onoats.config import device_or_none, load_config
+    from onoats.config.audio_devices import _shown_name
+
+    def configured(device, unset: str) -> str:
+        if device is None:
+            return unset
+        if device_or_none(device) is None:
+            return "<not used: neither a device name nor an index>"
+        return _shown_name(device)
 
     cfg = load_config()
     socket_session_live = live.alive and st is not None and st.audio_source == "socket"
     if cfg.audio_source != "socket" and not socket_session_live:
-        mic = cfg.mic_device or "<system default>"
-        system = cfg.system_device or "<not configured>"
+        mic = configured(cfg.mic_device, "<system default>")
+        system = configured(cfg.system_device, "<not configured>")
         print(f"  configured mic (PortAudio): {mic} ({cfg.mic_device_source})")
         print(f"  configured system (PortAudio): {system} ({cfg.system_device_source})")
     return 0
@@ -1913,6 +1921,19 @@ def _cmd_model(rest: list[str]) -> int:
     Lazy: imports neither pipecat, ``onoats.runtime``, ``mlx`` nor ``mlx_whisper``
     (tests/test_onoats_imports.py). The model is the one the recorder would load,
     except that an install where ``mlx_whisper`` is present but broken counts as MLX.
+    """
+    from onoats._event_loop import exit_code_of
+
+    # `download` uses run_in_own_thread, whose threads are daemons. One that Ctrl+C
+    # left in native code can abort the interpreter's own shutdown.
+    return exit_code_of(lambda: _model_main(rest))
+
+
+def _model_main(rest: list[str]) -> int:
+    """The command itself, without the process-end rule of :func:`_cmd_model`.
+
+    Tests that leave a call running on purpose drive this, as they drive
+    ``diarizer_cmd.main`` for `onoats diarizer`.
     """
     args = _model_parser().parse_args(rest)
     stderr = sys.stderr  # quiet_hub can still hold it back after Ctrl+C

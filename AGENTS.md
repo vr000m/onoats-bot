@@ -78,10 +78,24 @@ non-obvious parts; the code and `docs/` cover the rest.
   file's, never one that only `MIC_INPUT_DEVICE` or `SYSTEM_INPUT_DEVICE` gives. Two
   equal saved names leave Them unset; equal names are an error only if `--mic` or
   `--system` gave one. A saved index is written back as a number, unchecked and never
-  compared; a saved value of any other type is dropped with a note. `uv sync`, `uv tool install` and `make install-cli` remove the
-  extras they do not name, a plain `uv tool install 'onoats[...]'` replaces a tool
-  installed from a checkout with the PyPI release, and PyAudio is built from source
-  except on Windows. `_install_advice.install_advice` owns all of this. A message uses
+  compared, not even with the same index as text; a saved value of any other type is
+  dropped with a note, and a blank one without. With PyAudio, `onoats init` compares the
+  two devices by the index that `validate_audio_device` returns, because `0`, `"0"` and
+  the device's name are one device. A device that is chosen by its number is saved by
+  name if the name leads back to it (`audio_devices.name_leads_to`), which it does not for
+  the second of two inputs with one name. Otherwise the guided setup, which lists only
+  inputs that can be recorded, writes the number, with a note, and the last-used file stays empty: the number can be another
+  microphone's at the next Start. A guided setup that finds no input device
+  follows the rules without PyAudio. A refusal names the two settings that gave them;
+  `init._given_device` owns that and the note, for all three ways to run the step. A device
+  that cannot be used now is left unset without a terminal, and written with a note in the
+  guided setup, because it may only be unplugged. When `MIC_INPUT_DEVICE` or
+  `SYSTEM_INPUT_DEVICE` is set, a device chosen in `init` gets a note that the recorder
+  reads the variable first. `uv sync`, `uv tool install` and
+  `make install-cli` remove the extras they do not name, a plain
+  `uv tool install 'onoats[...]'` replaces a tool installed from a checkout with the
+  PyPI release, and PyAudio is built from source except on Windows.
+  `_install_advice.install_advice` owns all of this. A message uses
   its text whole and adds no install command of its own; the tests scan `src/` for one.
   A test that stubs the PortAudio transport must stub `require_portaudio` too:
   `tests/conftest.py` fails any test that leaves `pyaudio` imported.
@@ -168,8 +182,20 @@ entrypoints print it and the status file stores it. The status file's `audio_sou
 empty for an unknown source. What only reports the service (`onoats status --json`,
 `onoats init`) shows `config.shown_stt_service`: the name, or `unknown`. A warning in `config` or `runtime` that a setting is
 ignored, and a note of `onoats init` that a setting is not carried over, name the
-setting and never show text typed there; `audio_devices` still shows
-a device name it cannot find. `int()` quotes what it was given, so a port
+setting and never show text typed there. The same holds for a device name in
+`audio_devices` that matches nothing: the warning names what really gave it (a flag of
+`onoats init`, the environment or `[devices]`), and says only that it is not used. The
+last used device's name is shown, because onoats saved it from PortAudio's list. A
+PortAudio device's name in a message, a list or a prompt goes through `_shown_name`, on
+one line; what is matched, returned and saved is the name as it is.
+`config.device_or_none` is the one test for whether a value names a device: any text that
+is not blank, or any index. Never use the value's truth, because index 0 is a device. A
+boolean in `[devices]`, which is an `int` in Python, is none. `mic_device` and
+`system_device` pass on what is written, of any type, so that `validate_audio_device` can
+warn; any other reader calls `device_or_none` itself. `validate_audio_device`
+warns about that and about an index that no device has, a negative one too, but not about
+an unset or blank value. A device
+problem that the user can fix is a `ConfigError`, in `bot` and `bot-single`. `int()` quotes what it was given, so a port
 (`runtime._resolve_stt_ws_target`) or `INPUT_DEVICE` that is no number is a
 `ConfigError` too.
 Neither imports pipecat, `onoats.runtime`, `mlx` or `mlx_whisper` (MLX is
@@ -477,7 +503,9 @@ Load-bearing invariants (pinned by `tests/test_cli.py`):
   `_event_loop.exit_code_of`: the `onoats` command for `bot` and `bot-single`, and the
   two `if __name__ == "__main__"` blocks. `onoats diarizer` does both too, for its
   download: huggingface_hub fetches in threads that Python waits for, so Ctrl+C would
-  otherwise take effect only once the file is complete. If such a call is still running
+  otherwise take effect only once the file is complete. `onoats model` does both too: its
+  download looks for the model, and waits for the download's child process, in such threads.
+  If such a call is still running
   the process waits `OWN_CALL_GRACE_SECONDS`, flushes the logs and ends the process with the code it
   already had; stop signals are ignored in that time. Do not use a plain daemon thread instead: a daemon in MLX aborted the
   interpreter's own shutdown (rc 134) in 1 of 45 stops. Nor a non-daemon one: Python
@@ -1993,3 +2021,6 @@ should NOT re-flag go here, one per line:
 - **[Logic] won't-fix**: the refusal of a section that is not a table is printed with a blank line before and after it. Every other Start refusal has the same shape. (2026-12-26)
 - **[Logic] won't-fix**: the last line of `onoats init` can suggest `onoats bot` when `AUDIO_SOURCE` in a checkout's `src/.env` selects a source that cannot be opened, because `init` does not read that file and the recorder does. Owner decision: only a source checkout has the file, and `onoats bot` then refuses with a line that names what is missing. (2026-12-26)
 - **[Logic] won't-fix**: `onoats diarizer` waits for a FIFO at `src/.env` whose writer never closes it, as `onoats model` and the recorder do. Password managers serve the file that way, and Ctrl+C ends the wait with one line. (2026-12-26)
+- **[Security] won't-fix**: a secret that the user pasted into a setting that is not for secrets can be shown, for example by `onoats status`, which prints the configured device names so that a stale one is noticed. Owner decision: onoats does not have to guard against a key pasted in the wrong place, so do not report a new place that shows one. The guards that exist stay, and a key in its own setting (`DEEPGRAM_API_KEY`, `STT_WS_TOKEN`, a proxy password) must still never be shown. (2026-12-27)
+- **[Logic] won't-fix**: a device name with a line break is not remembered as the last used device. No known device has one, and the file, one name per line, would need another format. (2026-12-27)
+- **[Logic] won't-fix**: a device that is connected or removed while `onoats init` waits for an answer can make a number that it saves another device's. That is so for any number, also after `init` has ended, and `init` says so. A device saved by name is not affected. (2026-12-27)

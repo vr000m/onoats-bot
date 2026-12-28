@@ -3,34 +3,26 @@
 Provides interactive device picker with last-used memory, env var
 overrides, and device validation.
 
-onoats is a silent recorder — it only needs a mic (input) device in
-normal operation. Output devices are only required in interactive mode.
+onoats is a silent recorder — it only needs input devices.
 
-Usage — silent recorder mode (input only)::
+Usage::
 
     from onoats.config.audio_devices import select_input_device
 
     mic = select_input_device(input_device_env=os.getenv("INPUT_DEVICE"))
-
-Usage — interactive mode (input + output)::
-
-    from onoats.config.audio_devices import select_audio_devices
-
-    mic, speaker = select_audio_devices(
-        input_device_env=os.getenv("INPUT_DEVICE"),
-        output_device_env=os.getenv("OUTPUT_DEVICE"),
-    )
 """
 
 import contextlib
 import io
 import os
+import re
 import sys
 from pathlib import Path
 
 from loguru import logger
 
 from onoats._install_advice import install_advice
+from onoats.config import ConfigError, device_or_none
 
 
 def _device_state_dir() -> Path:
@@ -112,53 +104,45 @@ PIPELINE_SAMPLE_RATE = 16000
 
 def _coerce_device_query(device_query):
     """Normalize a device query into ``int`` index, ``str`` name, or ``None``."""
-    if device_query is None:
-        return None
-    if isinstance(device_query, int):
-        return device_query if device_query >= 0 else None
-    raw = str(device_query).strip()
-    if not raw:
-        return None
+    device = device_or_none(device_query)
+    if not isinstance(device, str):
+        return device
+    raw = device.strip()
     try:
-        value = int(raw)
+        return int(raw)
     except ValueError:
         return raw
-    return value if value >= 0 else None
 
 
-def _device_supports_sample_rate(pa, device_index, *, need_input: bool) -> bool:
+def _shown_name(name) -> str:
+    """A device's name for a message, which is one line; elsewhere the name stays as is."""
+    return " ".join(re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", str(name)).split())
+
+
+def _device_supports_sample_rate(pa, device_index) -> bool:
     import pyaudio
 
     try:
-        if need_input:
-            pa.is_format_supported(
-                PIPELINE_SAMPLE_RATE,
-                input_device=device_index,
-                input_channels=1,
-                input_format=pyaudio.paInt16,
-            )
-        else:
-            pa.is_format_supported(
-                PIPELINE_SAMPLE_RATE,
-                output_device=device_index,
-                output_channels=1,
-                output_format=pyaudio.paInt16,
-            )
+        pa.is_format_supported(
+            PIPELINE_SAMPLE_RATE,
+            input_device=device_index,
+            input_channels=1,
+            input_format=pyaudio.paInt16,
+        )
     except ValueError:
         return False
     return True
 
 
-def _find_device_by_name(pa, query: str, *, need_input: bool) -> int | None:
+def _find_device_by_name(pa, query: str) -> int | None:
     query_norm = query.casefold()
     exact_matches: list[int] = []
     partial_matches: list[int] = []
     for i in range(pa.get_device_count()):
         info = pa.get_device_info_by_index(i)
-        channels = info["maxInputChannels"] if need_input else info["maxOutputChannels"]
-        if channels == 0:
+        if info["maxInputChannels"] == 0:
             continue
-        if not _device_supports_sample_rate(pa, i, need_input=need_input):
+        if not _device_supports_sample_rate(pa, i):
             continue
         name = str(info["name"])
         name_norm = name.casefold()
@@ -172,17 +156,37 @@ def _find_device_by_name(pa, query: str, *, need_input: bool) -> int | None:
         return None
     if len(matches) > 1:
         names = ", ".join(
-            str(pa.get_device_info_by_index(idx)["name"]) for idx in matches[:5]
+            _shown_name(pa.get_device_info_by_index(idx)["name"]) for idx in matches[:5]
         )
         logger.warning(
-            f"Device query '{query}' matched multiple devices for "
-            f"{'input' if need_input else 'output'} selection: {names}. Using [{matches[0]}]."
+            f"Device query '{_shown_name(query)}' matched multiple devices for "
+            f"input selection: {names}. Using [{matches[0]}]."
         )
     return matches[0]
 
 
-def validate_audio_device(device_query, label, need_input=False):
-    """Resolve a device query and verify it supports the pipeline sample rate.
+def name_leads_to(inputs: list[tuple[int, str, int]], index: int) -> bool:
+    """Whether the name of this input, read back, is this input.
+
+    ``inputs`` are the :func:`_usable_inputs`, which the lookup looks among. Not if it is blank or a number, or if an input before it has the same name.
+    """
+    names = {i: str(name).casefold() for i, name, _ in inputs}
+    query = _coerce_device_query(names.get(index))
+    if not isinstance(query, str):
+        return False
+    exact = [i for i, name in names.items() if name == query]
+    return (exact or [i for i, name in names.items() if query in name])[0] == index
+
+
+def validate_audio_device(device_query, label, *, show_name=False) -> int | None:
+    """The index of the input device that ``device_query`` names, or None.
+
+    It must take the pipeline's sample rate.
+
+    A warning says only that the device is not used: what takes its place is the
+    caller's choice. ``label`` says where the device came from. A name that matches
+    nothing is shown only with ``show_name``, for names that onoats saved itself; one
+    from a setting can be a secret pasted into the wrong place.
 
     ``device_query`` may be:
     - an integer device index
@@ -191,6 +195,10 @@ def validate_audio_device(device_query, label, need_input=False):
     """
     query = _coerce_device_query(device_query)
     if query is None:
+        if device_query is not None and not isinstance(device_query, str):
+            logger.warning(
+                f"{label} is neither a device name nor an index, so it is not used"
+            )
         return None
     require_portaudio()
     import pyaudio
@@ -199,32 +207,34 @@ def validate_audio_device(device_query, label, need_input=False):
     try:
         if isinstance(query, int):
             device_index = query
-            if device_index >= pa.get_device_count():
+            if not 0 <= device_index < pa.get_device_count():
                 logger.warning(
-                    f"{label}={device_index} not found, using system default"
+                    f"{label} ({device_index}) is not the index of a device, "
+                    "so it is not used"
                 )
                 return None
         else:
-            device_index = _find_device_by_name(pa, query, need_input=need_input)
+            device_index = _find_device_by_name(pa, query)
             if device_index is None:
+                shown = f"{label} ({_shown_name(query)})" if show_name else label
                 logger.warning(
-                    f"{label}={query!r} not found at {PIPELINE_SAMPLE_RATE}Hz, using system default"
+                    f"{shown} matches no input device that works at "
+                    f"{PIPELINE_SAMPLE_RATE}Hz, so it is not used"
                 )
                 return None
 
         info = pa.get_device_info_by_index(device_index)
-        channels = info["maxInputChannels"] if need_input else info["maxOutputChannels"]
-        if channels == 0:
+        if info["maxInputChannels"] == 0:
             logger.warning(
-                f"{label}={device_query!r} ({info['name']}) has no "
-                f"{'input' if need_input else 'output'} channels, using system default"
+                f"{label} ([{device_index}] {_shown_name(info['name'])}) has no "
+                "input channels, so it is not used"
             )
             return None
 
-        if not _device_supports_sample_rate(pa, device_index, need_input=need_input):
+        if not _device_supports_sample_rate(pa, device_index):
             logger.warning(
-                f"{label}={device_query!r} ({info['name']}) does not support "
-                f"{PIPELINE_SAMPLE_RATE}Hz, using system default"
+                f"{label} ([{device_index}] {_shown_name(info['name'])}) does not support "
+                f"{PIPELINE_SAMPLE_RATE}Hz, so it is not used"
             )
             return None
         return device_index
@@ -235,6 +245,16 @@ def validate_audio_device(device_query, label, need_input=False):
 # ---------------------------------------------------------------------------
 # Silent listener mode — input only
 # ---------------------------------------------------------------------------
+
+
+def _default_input_index(pa, settings: str) -> int:
+    """The default microphone; ``settings`` names what can choose one instead."""
+    try:
+        return int(pa.get_default_input_device_info()["index"])
+    except OSError:
+        raise ConfigError(
+            f"There is no default microphone. Connect one, or set {settings}."
+        ) from None
 
 
 def select_input_device(input_device_env=None, *, source="from env"):
@@ -258,12 +278,12 @@ def select_input_device(input_device_env=None, *, source="from env"):
     pa = pyaudio.PyAudio()
     try:
         # Check env var override
-        env_in = validate_audio_device(
-            input_device_env, "INPUT_DEVICE", need_input=True
-        )
+        env_in = validate_audio_device(input_device_env, "INPUT_DEVICE")
         if env_in is not None:
             in_info = pa.get_device_info_by_index(env_in)
-            logger.info(f"Audio input:  [{env_in}] {in_info['name']} ({source})")
+            logger.info(
+                f"Audio input:  [{env_in}] {_shown_name(in_info['name'])} ({source})"
+            )
             return env_in
 
         # Build input device list
@@ -271,7 +291,9 @@ def select_input_device(input_device_env=None, *, source="from env"):
 
         # Load last-used input device
         last_in = _load_last_input()
-        last_in = validate_audio_device(last_in, "last_input", need_input=True)
+        last_in = validate_audio_device(
+            last_in, "The last used microphone", show_name=True
+        )
 
         # Interactive or non-interactive selection
         if sys.stdin.isatty():
@@ -283,26 +305,18 @@ def select_input_device(input_device_env=None, *, source="from env"):
 
         # Fall back to system default
         if input_dev is None:
-            input_dev = int(pa.get_default_input_device_info()["index"])
+            input_dev = _default_input_index(pa, "INPUT_DEVICE")
 
         # Validate default supports PIPELINE_SAMPLE_RATE
-        try:
-            pa.is_format_supported(
-                PIPELINE_SAMPLE_RATE,
-                input_device=input_dev,
-                input_channels=1,
-                input_format=pyaudio.paInt16,
-            )
-        except ValueError:
-            dev_name = pa.get_device_info_by_index(input_dev)["name"]
-            raise RuntimeError(
+        if not _device_supports_sample_rate(pa, input_dev):
+            dev_name = _shown_name(pa.get_device_info_by_index(input_dev)["name"])
+            raise ConfigError(
                 f"Audio input device [{input_dev}] {dev_name} does not support "
-                f"{PIPELINE_SAMPLE_RATE}Hz. Set INPUT_DEVICE to a compatible device, "
-                f"or change PIPELINE_SAMPLE_RATE."
+                f"{PIPELINE_SAMPLE_RATE}Hz. Set INPUT_DEVICE to a compatible device."
             )
 
         in_info = pa.get_device_info_by_index(input_dev)
-        logger.info(f"Audio input:  [{input_dev}] {in_info['name']}")
+        logger.info(f"Audio input:  [{input_dev}] {_shown_name(in_info['name'])}")
 
         # Save for next time (input only)
         _save_last_input(input_dev)
@@ -310,6 +324,16 @@ def select_input_device(input_device_env=None, *, source="from env"):
         return input_dev
     finally:
         pa.terminate()
+
+
+def _device_setting(key: str, source: str) -> str:
+    """The setting that gave the ``mic`` or ``system`` device, for a warning.
+
+    ``source`` is ``OnoatsConfig.mic_device_source`` or ``.system_device_source``.
+    """
+    if source == "from config":
+        return f"[devices].{key}"
+    return f"{key.upper()}_INPUT_DEVICE"
 
 
 def select_dual_input_devices(
@@ -327,19 +351,19 @@ def select_dual_input_devices(
 
     ``mic_source`` / ``system_source`` are required provenance labels (e.g.
     "from env", "from config") describing where each resolved value came from,
-    used only for the log/picker line. They are mandatory — rather than
-    defaulting to "from env" — so a caller passing a config-derived value can
-    never silently mislabel it.
+    used only for what is shown: the log/picker line, and which setting a warning
+    names. They are mandatory — rather than defaulting to "from env" — so a
+    caller passing a config-derived value can never silently mislabel it.
     """
     import pyaudio
 
     pa = pyaudio.PyAudio()
     try:
         env_mic = validate_audio_device(
-            mic_input_env, "MIC_INPUT_DEVICE", need_input=True
+            mic_input_env, _device_setting("mic", mic_source)
         )
         env_system = validate_audio_device(
-            system_input_env, "SYSTEM_INPUT_DEVICE", need_input=True
+            system_input_env, _device_setting("system", system_source)
         )
         if env_mic is not None and env_system is not None:
             _ensure_distinct_dual_inputs(env_mic, env_system, pa)
@@ -356,10 +380,10 @@ def select_dual_input_devices(
 
         last_mic_name, last_system_name = _load_last_dual_inputs()
         last_mic = validate_audio_device(
-            last_mic_name, "last_mic_input", need_input=True
+            last_mic_name, "The last used microphone", show_name=True
         )
         last_system = validate_audio_device(
-            last_system_name, "last_system_input", need_input=True
+            last_system_name, "The last used system input", show_name=True
         )
 
         if sys.stdin.isatty():
@@ -379,24 +403,27 @@ def select_dual_input_devices(
         mic_dev = env_mic if env_mic is not None else picked_mic
         system_dev = env_system if env_system is not None else picked_system
 
-        if mic_dev is None:
-            mic_dev = int(pa.get_default_input_device_info()["index"])
         if system_dev is None:
-            raise RuntimeError(
-                "No system loopback input selected. Set SYSTEM_INPUT_DEVICE or run "
-                "`onoats bot` in an interactive terminal to choose one."
+            raise ConfigError(
+                "No system loopback input selected. Set SYSTEM_INPUT_DEVICE or "
+                "[devices].system in config.toml, or run `onoats bot` in an "
+                "interactive terminal to choose one."
+            )
+        if mic_dev is None:
+            mic_dev = _default_input_index(
+                pa, "MIC_INPUT_DEVICE or [devices].mic in config.toml"
             )
 
         for dev_idx, label in [
             (mic_dev, "microphone"),
             (system_dev, "system"),
         ]:
-            if not _device_supports_sample_rate(pa, dev_idx, need_input=True):
-                dev_name = pa.get_device_info_by_index(dev_idx)["name"]
-                raise RuntimeError(
+            if not _device_supports_sample_rate(pa, dev_idx):
+                dev_name = _shown_name(pa.get_device_info_by_index(dev_idx)["name"])
+                raise ConfigError(
                     f"Audio {label} device [{dev_idx}] {dev_name} does not support "
                     f"{PIPELINE_SAMPLE_RATE}Hz. Set MIC_INPUT_DEVICE/SYSTEM_INPUT_DEVICE "
-                    f"to compatible devices."
+                    f"or [devices] in config.toml to compatible devices."
                 )
 
         _ensure_distinct_dual_inputs(mic_dev, system_dev, pa)
@@ -417,156 +444,13 @@ def _enumerate_input_devices(pa) -> list[tuple[int, str, int]]:
     return inputs
 
 
-# ---------------------------------------------------------------------------
-# Interactive mode — input + output (Phase 2)
-# ---------------------------------------------------------------------------
-
-
-def select_audio_devices(input_device_env=None, output_device_env=None):
-    """Select audio input and output devices interactively.
-
-    Use this in interactive mode when onoats responds with voice.
-
-    Args:
-        input_device_env:  INPUT_DEVICE env var value (int or None).
-        output_device_env: OUTPUT_DEVICE env var value (int or None).
-
-    Returns:
-        Tuple of (input_device_index, output_device_index). Either may be
-        None for system default.
-    """
-    import pyaudio
-
-    pa = pyaudio.PyAudio()
-    try:
-        # Check env var overrides
-        env_in = validate_audio_device(
-            input_device_env, "INPUT_DEVICE", need_input=True
-        )
-        env_out = validate_audio_device(
-            output_device_env, "OUTPUT_DEVICE", need_input=False
-        )
-
-        # If both env vars are set, skip interactive selection entirely
-        if env_in is not None and env_out is not None:
-            in_info = pa.get_device_info_by_index(env_in)
-            out_info = pa.get_device_info_by_index(env_out)
-            logger.info(f"Audio input:  [{env_in}] {in_info['name']}")
-            logger.info(f"Audio output: [{env_out}] {out_info['name']}")
-            return env_in, env_out
-
-        # Build device lists
-        inputs = []
-        outputs = []
-        for i in range(pa.get_device_count()):
-            d = pa.get_device_info_by_index(i)
-            if d["maxInputChannels"] > 0:
-                inputs.append((i, d["name"], int(d["defaultSampleRate"])))
-            if d["maxOutputChannels"] > 0:
-                outputs.append((i, d["name"], int(d["defaultSampleRate"])))
-
-        # Load last-used devices
-        last_in, last_out = _load_last_devices()
-        last_in = validate_audio_device(last_in, "last_input", need_input=True)
-        last_out = validate_audio_device(last_out, "last_output", need_input=False)
-
-        # Use env overrides where available, pick the rest interactively
-        if sys.stdin.isatty():
-            picked_in, picked_out = _pick_devices(
-                inputs,
-                outputs,
-                env_in if env_in is not None else last_in,
-                env_out if env_out is not None else last_out,
-                skip_input=env_in is not None,
-                skip_output=env_out is not None,
-            )
-        else:
-            picked_in = last_in
-            picked_out = last_out
-
-        input_dev = env_in if env_in is not None else picked_in
-        output_dev = env_out if env_out is not None else picked_out
-
-        # Fall back to system defaults
-        if input_dev is None:
-            input_dev = int(pa.get_default_input_device_info()["index"])
-        if output_dev is None:
-            output_dev = int(pa.get_default_output_device_info()["index"])
-
-        # Validate both defaults support PIPELINE_SAMPLE_RATE
-        for dev_idx, direction, label in [
-            (input_dev, True, "default input"),
-            (output_dev, False, "default output"),
-        ]:
-            try:
-                if direction:
-                    pa.is_format_supported(
-                        PIPELINE_SAMPLE_RATE,
-                        input_device=dev_idx,
-                        input_channels=1,
-                        input_format=pyaudio.paInt16,
-                    )
-                else:
-                    pa.is_format_supported(
-                        PIPELINE_SAMPLE_RATE,
-                        output_device=dev_idx,
-                        output_channels=1,
-                        output_format=pyaudio.paInt16,
-                    )
-            except ValueError:
-                dev_name = pa.get_device_info_by_index(dev_idx)["name"]
-                raise RuntimeError(
-                    f"Audio {label} device [{dev_idx}] {dev_name} does not support "
-                    f"{PIPELINE_SAMPLE_RATE}Hz. Set INPUT_DEVICE/OUTPUT_DEVICE to a "
-                    f"compatible device, or change PIPELINE_SAMPLE_RATE."
-                )
-
-        in_info = pa.get_device_info_by_index(input_dev)
-        out_info = pa.get_device_info_by_index(output_dev)
-        logger.info(f"Audio input:  [{input_dev}] {in_info['name']}")
-        logger.info(f"Audio output: [{output_dev}] {out_info['name']}")
-
-        # Save for next time
-        _save_last_devices(input_dev, output_dev)
-
-        return input_dev, output_dev
-    finally:
-        pa.terminate()
-
-
-# ---------------------------------------------------------------------------
-# Device tag (for filenames)
-# ---------------------------------------------------------------------------
-
-
-def get_device_tag(input_dev, output_dev=None):
-    """Build a short device tag for recording filenames.
-
-    In silent listener mode, output_dev is omitted.
-
-    Examples:
-        get_device_tag(3) → "in3-jabra"
-        get_device_tag(3, 2) → "in3-jabra_out2-jabra"
-    """
-    import pyaudio
-
-    pa = pyaudio.PyAudio()
-    try:
-
-        def _short_name(idx):
-            if idx is None:
-                return "default"
-            name = pa.get_device_info_by_index(idx)["name"]
-            return name.split()[0].lower()
-
-        in_label = input_dev if input_dev is not None else "D"
-        tag = f"in{in_label}-{_short_name(input_dev)}"
-        if output_dev is not None:
-            out_label = output_dev
-            tag += f"_out{out_label}-{_short_name(output_dev)}"
-        return tag
-    finally:
-        pa.terminate()
+def _usable_inputs(pa) -> list[tuple[int, str, int]]:
+    """The input devices that take the pipeline's rate, so that can be recorded."""
+    return [
+        device
+        for device in _enumerate_input_devices(pa)
+        if _device_supports_sample_rate(pa, device[0])
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -575,16 +459,16 @@ def get_device_tag(input_dev, output_dev=None):
 
 
 def _load_last_input():
-    """Read the last-used input device index from disk (input-only format)."""
+    """Read the last-used input device index from disk."""
     path = _last_device_file()
     if not path.exists():
         return None
     try:
         parts = path.read_text().strip().split("\n")
-        # Support both single-line (input-only) and two-line (input+output) formats
-        if len(parts) >= 1 and parts[0].strip():
+        # An older version wrote an output device on a second line.
+        if parts[0].strip():
             return int(parts[0])
-    except (ValueError, IndexError):
+    except (OSError, ValueError):
         pass
     return None
 
@@ -594,45 +478,7 @@ def _save_last_input(input_dev):
     path = _last_device_file()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        # Preserve existing output device line if present
-        existing_out = None
-        if path.exists():
-            try:
-                parts = path.read_text().strip().split("\n")
-                if len(parts) == 2 and parts[1].strip():
-                    existing_out = parts[1].strip()
-            except (ValueError, IndexError):
-                pass
-        if existing_out is not None:
-            path.write_text(f"{input_dev}\n{existing_out}\n")
-        else:
-            path.write_text(f"{input_dev}\n")
-    except OSError:
-        pass
-
-
-def _load_last_devices():
-    """Read the last-used input and output device indices from disk."""
-    path = _last_device_file()
-    if not path.exists():
-        return None, None
-    try:
-        parts = path.read_text().strip().split("\n")
-        if len(parts) == 2:
-            return int(parts[0]), int(parts[1])
-        if len(parts) == 1 and parts[0].strip():
-            return int(parts[0]), None
-    except (ValueError, IndexError):
-        pass
-    return None, None
-
-
-def _save_last_devices(input_dev, output_dev):
-    """Write the last-used input and output device indices to disk."""
-    path = _last_device_file()
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(f"{input_dev}\n{output_dev}\n")
+        path.write_text(f"{input_dev}\n")
     except OSError:
         pass
 
@@ -644,20 +490,29 @@ def _load_last_dual_inputs():
         return None, None
     try:
         parts = path.read_text().strip().split("\n")
-        if len(parts) >= 2:
+        # More lines: a name holds a line break, and which part is whose is unknown.
+        if len(parts) == 2:
             mic = parts[0].strip() or None
             system = parts[1].strip() or None
             return mic, system
-    except OSError:
+    except (OSError, ValueError):
         pass
     return None, None
 
 
 def _save_last_dual_inputs(pa, mic_dev, system_dev):
-    """Persist dual-input device names so selection survives index drift."""
+    """Persist dual-input device names so selection survives index drift.
+
+    Nothing is remembered if a name does not lead back to its device. Its index is no
+    substitute: at the next Start it can be another microphone's, unnoticed.
+    """
     path = _last_dual_device_file()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
+        inputs = _usable_inputs(pa)
+        if not all(name_leads_to(inputs, dev) for dev in (mic_dev, system_dev)):
+            path.write_text("")
+            return
         mic_name = str(pa.get_device_info_by_index(mic_dev)["name"]).strip()
         system_name = str(pa.get_device_info_by_index(system_dev)["name"]).strip()
         path.write_text(f"{mic_name}\n{system_name}\n")
@@ -680,13 +535,13 @@ def _pick_input_device(inputs, last_in):
 
     print("\n--- Mic Device Selection ---")
     if last_in_name:
-        print(f"Last used: IN=[{last_in}] {last_in_name}")
+        print(f"Last used: IN=[{last_in}] {_shown_name(last_in_name)}")
         print("Press Enter to reuse, or pick a new device.\n")
 
     print("Input devices:")
     for idx, name, rate in inputs:
         marker = " *" if idx == last_in else ""
-        print(f"  [{idx}] {name}{marker}")
+        print(f"  [{idx}] {_shown_name(name)}{marker}")
 
     try:
         default_label = f" [{last_in}]" if last_in is not None else ""
@@ -705,86 +560,6 @@ def _pick_input_device(inputs, last_in):
     return input_dev
 
 
-def _pick_devices(
-    inputs, outputs, last_in, last_out, *, skip_input=False, skip_output=False
-):
-    """Interactive device picker showing both input and output."""
-    last_in_name = (
-        next((n for i, n, _ in inputs if i == last_in), None)
-        if last_in is not None
-        else None
-    )
-    last_out_name = (
-        next((n for i, n, _ in outputs if i == last_out), None)
-        if last_out is not None
-        else None
-    )
-
-    print("\n--- Audio Device Selection ---")
-    if last_in_name and last_out_name and not skip_input and not skip_output:
-        print(
-            f"Last used: IN=[{last_in}] {last_in_name}, OUT=[{last_out}] {last_out_name}"
-        )
-        print("Press Enter to reuse, or pick new devices.\n")
-
-    # Input device
-    if skip_input:
-        input_dev = last_in
-        in_name = (
-            next((n for i, n, _ in inputs if i == last_in), "?")
-            if last_in is not None
-            else "?"
-        )
-        print(f"Input device: [{last_in}] {in_name} (from env)")
-    else:
-        print("Input devices:")
-        for idx, name, rate in inputs:
-            marker = " *" if idx == last_in else ""
-            print(f"  [{idx}] {name}{marker}")
-        try:
-            default_label = f" [{last_in}]" if last_in is not None else ""
-            choice = input(f"Select input device{default_label}: ").strip()
-            if choice:
-                input_dev = int(choice)
-                if not any(d[0] == input_dev for d in inputs):
-                    print(f"  Invalid device {input_dev}, using last/default")
-                    input_dev = last_in
-            else:
-                input_dev = last_in
-        except (ValueError, EOFError, KeyboardInterrupt):
-            input_dev = last_in
-
-    # Output device
-    if skip_output:
-        output_dev = last_out
-        out_name = (
-            next((n for i, n, _ in outputs if i == last_out), "?")
-            if last_out is not None
-            else "?"
-        )
-        print(f"Output device: [{last_out}] {out_name} (from env)")
-    else:
-        print("\nOutput devices:")
-        for idx, name, rate in outputs:
-            marker = " *" if idx == last_out else ""
-            print(f"  [{idx}] {name}{marker}")
-        try:
-            default_label = f" [{last_out}]" if last_out is not None else ""
-            choice = input(f"Select output device{default_label}: ").strip()
-            if choice:
-                output_dev = int(choice)
-                if not any(d[0] == output_dev for d in outputs):
-                    print(f"  Invalid device {output_dev}, using last/default")
-                    output_dev = last_out
-            else:
-                output_dev = last_out
-        except (ValueError, EOFError, KeyboardInterrupt):
-            output_dev = last_out
-
-    print()
-    return input_dev, output_dev
-
-
 def _pick_dual_input_devices(
     inputs,
     last_mic,
@@ -800,13 +575,13 @@ def _pick_dual_input_devices(
     def _pick(label, default_idx, *, skip: bool = False, source: str = "from env"):
         if skip:
             name = next((n for i, n, _ in inputs if i == default_idx), "?")
-            print(f"{label}: [{default_idx}] {name} ({source})")
+            print(f"{label}: [{default_idx}] {_shown_name(name)} ({source})")
             return default_idx
 
         print(f"{label} input devices:")
         for idx, name, _rate in inputs:
             marker = " *" if idx == default_idx else ""
-            print(f"  [{idx}] {name}{marker}")
+            print(f"  [{idx}] {_shown_name(name)}{marker}")
         try:
             default_label = f" [{default_idx}]" if default_idx is not None else ""
             choice = input(
@@ -823,15 +598,18 @@ def _pick_dual_input_devices(
             return default_idx
 
     print("\n--- Dual Input Device Selection ---")
-    if last_mic is not None:
+    # One that is skipped comes from a setting, and is shown with its source below.
+    offer_mic = last_mic is not None and not skip_mic
+    offer_system = last_system is not None and not skip_system
+    if offer_mic:
         mic_name = next((n for i, n, _ in inputs if i == last_mic), None)
         if mic_name:
-            print(f"Last microphone: [{last_mic}] {mic_name}")
-    if last_system is not None:
+            print(f"Last microphone: [{last_mic}] {_shown_name(mic_name)}")
+    if offer_system:
         system_name = next((n for i, n, _ in inputs if i == last_system), None)
         if system_name:
-            print(f"Last system:     [{last_system}] {system_name}")
-    if last_mic is not None or last_system is not None:
+            print(f"Last system:     [{last_system}] {_shown_name(system_name)}")
+    if offer_mic or offer_system:
         print("Press Enter to reuse a highlighted device.\n")
 
     mic_dev = _pick("Microphone", last_mic, skip=skip_mic, source=mic_source)
@@ -843,10 +621,11 @@ def _pick_dual_input_devices(
 
 def _ensure_distinct_dual_inputs(mic_dev: int, system_dev: int, pa) -> None:
     if mic_dev == system_dev:
-        name = pa.get_device_info_by_index(mic_dev)["name"]
-        raise RuntimeError(
-            "MIC_INPUT_DEVICE and SYSTEM_INPUT_DEVICE resolved to the same input "
-            f"device [{mic_dev}] {name}. Choose separate devices for bot-dual."
+        name = _shown_name(pa.get_device_info_by_index(mic_dev)["name"])
+        raise ConfigError(
+            "The microphone and system inputs (MIC_INPUT_DEVICE/SYSTEM_INPUT_DEVICE "
+            "or [devices] in config.toml) resolved to the same input device "
+            f"[{mic_dev}] {name}. Choose separate devices for bot-dual."
         )
 
 
@@ -862,5 +641,9 @@ def _log_dual_inputs(
     system_info = pa.get_device_info_by_index(system_dev)
     mic_suffix = f" ({mic_label})" if mic_label else ""
     system_suffix = f" ({system_label})" if system_label else ""
-    logger.info(f"Mic input:    [{mic_dev}] {mic_info['name']}{mic_suffix}")
-    logger.info(f"System input: [{system_dev}] {system_info['name']}{system_suffix}")
+    logger.info(
+        f"Mic input:    [{mic_dev}] {_shown_name(mic_info['name'])}{mic_suffix}"
+    )
+    logger.info(
+        f"System input: [{system_dev}] {_shown_name(system_info['name'])}{system_suffix}"
+    )

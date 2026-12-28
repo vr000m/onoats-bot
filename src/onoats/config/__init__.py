@@ -278,6 +278,17 @@ def _env_or(env_name: str, file_value: Any) -> Any:
     return _env_or_with_source(env_name, file_value)[0]
 
 
+def device_or_none(value: Any) -> str | int | None:
+    """``value`` if it names a device: any text that is not blank, or any index, 0 too.
+
+    The one test for that; the truth of the value is not one, because 0 is false. A
+    TOML boolean is an ``int`` in Python, but it names no device.
+    """
+    if type(value) is int or (isinstance(value, str) and value.strip()):
+        return value
+    return None
+
+
 def _source_of(env_name: str, file_value: Any) -> str:
     """Provenance label for the value :func:`_env_or` would return."""
     return _env_or_with_source(env_name, file_value)[1]
@@ -420,16 +431,27 @@ class OnoatsConfig:
 
     # ---- devices ----
     def file_device(self, key: str) -> Any:
-        """``[devices].<key>`` as written, of any type; None if there is no such table."""
+        """``[devices].<key>`` as written, of any type; None if it is unset or blank.
+
+        What is set need not name a device: see :func:`device_or_none`.
+        """
         devices = self.raw.get("devices")
-        return devices.get(key) if isinstance(devices, dict) else None
+        value = devices.get(key) if isinstance(devices, dict) else None
+        return None if isinstance(value, str) and not value.strip() else value
 
     @property
-    def mic_device(self) -> str | None:
+    def mic_device(self) -> Any:
+        """env ``MIC_INPUT_DEVICE`` > :meth:`file_device`; None if neither is set.
+
+        As written, so it can be an index, or a value from the file that names no
+        device. The picker checks it with :func:`device_or_none` and warns; any other
+        reader must check it too.
+        """
         return _env_or("MIC_INPUT_DEVICE", self.file_device("mic"))
 
     @property
-    def system_device(self) -> str | None:
+    def system_device(self) -> Any:
+        """Like :attr:`mic_device`, from env ``SYSTEM_INPUT_DEVICE``."""
         return _env_or("SYSTEM_INPUT_DEVICE", self.file_device("system"))
 
     @property
