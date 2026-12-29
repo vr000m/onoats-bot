@@ -1938,8 +1938,9 @@ list is a pointer, not the contract itself.
   it would outlast the finalizer budget and turn a clean Stop into rc 1. And
   `exit_code_of()`, which ends the process despite such a call. And
   `run_command_coroutine()`, which `onoats model download` and `onoats diarizer download`
-  use instead of `asyncio.run`, so that Ctrl+C before the coroutine starts adds no "never
-  awaited" warning to the one stop line.
+  use instead of `asyncio.run`: it handles SIGINT itself, because an interrupt while
+  asyncio still builds its loop or task would add a warning or a traceback to the one stop
+  line. Pinned by `tests/test_ctrl_c_before_coroutine_starts.py`.
 - `src/onoats/ui_telemetry.py` — the stdlib-only, display-only live snapshot
   contract and its in-memory state/publisher. Telemetry is fail-open: producer,
   persistence, and cleanup failures may degrade the menu-bar panel but must not
