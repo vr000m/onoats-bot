@@ -243,19 +243,26 @@ def run_command_coroutine(make: Callable[[], Coroutine[Any, Any, T]]) -> T:
     that (about 0.1 ms, measured) the interrupt is raised inside asyncio's own code, or
     cancels the task without being counted. Python then adds to the command's one line
     a "was never awaited" warning, a traceback from the half-built loop or "Task was
-    destroyed", or the command ends with a ``CancelledError``. So SIGINT is handled here:
+    destroyed", or the command ends with a ``CancelledError``. The same can happen while
+    asyncio closes its loop at the end. So SIGINT is handled here, from before the loop
+    is built until after it is closed:
 
     ===========================  ================================================
     interrupt                    what it does
     ===========================  ================================================
-    before the coroutine starts  noted; ``make`` is not called, KeyboardInterrupt
-    the first one after that     cancels the coroutine, then KeyboardInterrupt
-    any later one, or one after  KeyboardInterrupt at once
-      the coroutine has ended
+    before the coroutine starts  noted; ``make`` is not called
+    the first one, while the     noted; cancels the coroutine
+      coroutine runs
+    the first one, after the     noted; asyncio closes its loop first
+      coroutine has ended
+    a later one, once the        KeyboardInterrupt at once, so that a cleanup that
+      coroutine has started      hangs can be ended
     ===========================  ================================================
 
-    The last two are what ``asyncio.run`` does. Outside the main thread, or if SIGINT
-    has another handler, nothing is handled here.
+    After a noted interrupt this function always raises KeyboardInterrupt, whatever the
+    coroutine or asyncio returned or raised. Python's own handler is back whenever
+    control leaves this function. Outside the main thread, or if SIGINT has another
+    handler, nothing is handled here.
 
     A third interrupt can leave ``asyncio.run`` while the coroutine still waits. The
     close then runs its cleanup, which fails at its first use of the loop. That error
@@ -269,12 +276,14 @@ def run_command_coroutine(make: Callable[[], Coroutine[Any, Any, T]]) -> T:
         interrupts += 1
         if task is None:
             return
-        if interrupts == 1 and not task.done():
+        if interrupts > 1:
+            # First: the exception can come up in the cleanup below and skip its restore.
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+            raise KeyboardInterrupt
+        if not task.done():
             task.cancel()
             # The loop can be waiting in select().
             task.get_loop().call_soon_threadsafe(lambda: None)
-            return
-        raise KeyboardInterrupt
 
     async def started() -> T:
         nonlocal task
@@ -291,16 +300,24 @@ def run_command_coroutine(make: Callable[[], Coroutine[Any, Any, T]]) -> T:
         signal.signal(signal.SIGINT, on_sigint)
     coroutine = started()
     try:
-        return asyncio.run(coroutine)
-    except asyncio.CancelledError:
-        if interrupts:
-            raise KeyboardInterrupt from None
-        raise
-    finally:
-        with contextlib.suppress(Exception):
-            coroutine.close()
-        if owns_sigint:
-            signal.signal(signal.SIGINT, signal.default_int_handler)
+        try:
+            result = asyncio.run(coroutine)
+        finally:
+            with contextlib.suppress(Exception):
+                coroutine.close()
+            # Python drops an interrupt that is raised while an object is freed, and
+            # freeing the task and its loop runs asyncio's code. So before the restore.
+            task = None
+            if owns_sigint:
+                signal.signal(signal.SIGINT, signal.default_int_handler)
+    except BaseException:
+        if not interrupts:
+            raise
+    # Not in the except block: the dropped error would stay attached, and a half-built
+    # loop in its traceback prints one of its own when it is freed.
+    if interrupts:
+        raise KeyboardInterrupt
+    return result
 
 
 def own_calls() -> frozenset[threading.Thread]:

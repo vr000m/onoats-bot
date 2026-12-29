@@ -1,7 +1,7 @@
-"""Ctrl+C that lands before ``asyncio.run`` has started its coroutine.
+"""Ctrl+C that lands while ``asyncio.run`` sets up or closes its loop.
 
-The window is about 0.1 ms at the start of ``onoats model download`` (measured with a
-real SIGINT sent at random moments). An interrupt there used to add lines to the
+The first window is about 0.1 ms at the start of ``onoats model download`` (measured with
+a real SIGINT sent at random moments). An interrupt there used to add lines to the
 command's one stop line: "coroutine ... was never awaited", a traceback from the
 half-built event loop, "Task was destroyed", or it ended with a CancelledError.
 """
@@ -16,6 +16,7 @@ import signal
 import subprocess
 import sys
 import warnings
+from asyncio import base_events
 
 import pytest
 
@@ -111,7 +112,7 @@ def test_diarizer_download_leaves_no_unawaited_coroutine(interrupt_run, monkeypa
 
 # A real SIGINT at one step of asyncio's own setup, in the whole command.
 _INTERRUPTED_SETUP = """
-import asyncio, signal, sys
+import asyncio, os, signal, socket, sys
 from asyncio import base_events, selector_events
 from pathlib import Path
 import onoats.config
@@ -120,11 +121,18 @@ from onoats.stt import diarization_model, whisper_download, whisper_model
 
 onoats.config._DEV_ENV_PATH = Path("/nonexistent")
 whisper_model.mlx_installed = lambda: True
-whisper_download.model_folder = lambda model, *, mlx: print("it started")
-diarization_model.download = lambda: print("it started")
+# Not print(): quiet_hub holds sys.stdout back.
+whisper_download.model_folder = lambda model, *, mlx: os.write(1, b"it started")
+diarization_model.download = lambda: os.write(1, b"it started")
 
+def no_descriptor_left(*args, **kwargs):
+    raise OSError(24, "Too many open files")
+
+if sys.argv[2] == "the loop cannot be built":
+    socket.socketpair = no_descriptor_left
 owner, name, after = {
     "the loop is built": (selector_events.BaseSelectorEventLoop, "_make_self_pipe", 0),
+    "the loop cannot be built": (socket, "socketpair", 0),
     "the task is made": (base_events.BaseEventLoop, "call_soon", 1),
     "the handler is set": (signal, "signal", 1),
 }[sys.argv[2]]
@@ -146,7 +154,13 @@ sys.exit(cli.main([sys.argv[1], "download"]))
 
 @pytest.mark.skipif(sys.platform == "win32", reason="patches the Unix event loop")
 @pytest.mark.parametrize(
-    "while_", ["the loop is built", "the task is made", "the handler is set"]
+    "while_",
+    [
+        "the loop is built",
+        "the loop cannot be built",
+        "the task is made",
+        "the handler is set",
+    ],
 )
 @pytest.mark.parametrize(
     ("command", "prefix"), [("model", "onoats model"), ("diarizer", "diarizer")]
@@ -173,3 +187,182 @@ def test_the_helper_gives_the_interrupt_handler_back():
     assert before is signal.default_int_handler
     assert _event_loop.run_command_coroutine(work) == 1
     assert signal.getsignal(signal.SIGINT) is before
+
+
+@pytest.fixture
+def leftovers(monkeypatch, caplog):
+    """What Python and asyncio would print besides the command's own line."""
+    seen = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda u: seen.append(repr(u)))
+
+    def collect() -> list[str]:
+        gc.collect()
+        found = seen + [str(w.message) for w in caught]
+        found += [r.getMessage() for r in caplog.records if r.levelname != "DEBUG"]
+        seen.clear()
+        caught.clear()
+        caplog.clear()
+        return found
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        gc.collect()
+        # Keeps each collection short, and no other test's garbage is freed in here.
+        gc.freeze()
+        gc.disable()
+        try:
+            yield collect
+        finally:
+            gc.enable()
+            gc.unfreeze()
+
+
+def test_an_interrupt_just_before_the_handler_is_given_back(monkeypatch):
+    real = signal.signal
+
+    def interrupted(number, handler):
+        if handler is signal.default_int_handler:
+            monkeypatch.setattr(signal, "signal", real)
+            signal.raise_signal(signal.SIGINT)
+        return real(number, handler)
+
+    async def work():
+        return 1
+
+    monkeypatch.setattr(signal, "signal", interrupted)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            _event_loop.run_command_coroutine(work)
+        assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+    finally:
+        real(signal.SIGINT, signal.default_int_handler)
+
+
+@pytest.mark.parametrize("interrupts", [1, 2])
+def test_an_interrupt_while_asyncio_closes_its_loop(monkeypatch, leftovers, interrupts):
+    """The first lets asyncio finish. The second ends a close that hangs."""
+    real = base_events.BaseEventLoop.shutdown_default_executor
+    went_on_after = []
+
+    async def interrupted(self, *args):
+        for number in range(1, interrupts + 1):
+            signal.raise_signal(signal.SIGINT)
+            went_on_after.append(number)
+        await real(self, *args)
+
+    async def work():
+        return 1
+
+    monkeypatch.setattr(
+        base_events.BaseEventLoop, "shutdown_default_executor", interrupted
+    )
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            _event_loop.run_command_coroutine(work)
+        assert went_on_after == [1]
+        assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+        if interrupts == 1:
+            assert leftovers() == []
+    finally:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+
+
+async def _returns():
+    await asyncio.sleep(0)
+    return 1
+
+
+async def _raises():
+    await asyncio.sleep(0)
+    raise ValueError("no")
+
+
+async def _ignores_the_cancel():
+    with contextlib.suppress(asyncio.CancelledError):
+        await asyncio.sleep(0)
+    return 1
+
+
+def _interrupted_at_line(
+    number: int, make, *, interrupts: int = 1, below: bool = True
+) -> tuple[str, str | None]:
+    """How the helper ends with SIGINTs at its ``number``-th line, and that line.
+
+    Every line counts that runs in the helper or below it: asyncio, ``signal``, ``make``.
+    With ``below=False`` only the helper's own lines count.
+    The line is None if the helper ended before it.
+    """
+    lines = 0
+    where = None
+    own = _event_loop.__file__
+
+    def trace(frame, event, _arg):
+        nonlocal lines, where
+        if event == "line" and (below or frame.f_code.co_filename == own):
+            lines += 1
+            if lines == number:
+                where = f"{frame.f_code.co_filename}:{frame.f_lineno}"
+                for _ in range(interrupts):
+                    signal.raise_signal(signal.SIGINT)
+        return trace
+
+    before = sys.gettrace()
+    sys.settrace(trace)
+    try:
+        _event_loop.run_command_coroutine(make)
+        ended = "returned"
+    except BaseException as exc:
+        ended = type(exc).__name__
+    finally:
+        sys.settrace(before)
+    return ended, where
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="traces the Unix event loop")
+@pytest.mark.parametrize("make", [_returns, _raises, _ignores_the_cancel])
+def test_one_interrupt_at_any_line_is_one_clean_keyboard_interrupt(make, leftovers):
+    """Python's own handler has the lines before ours is set and after it is given back.
+
+    The same holds there: no coroutine exists yet, or it is closed.
+    """
+    wrong = []
+    number = 0
+    try:
+        # A few are enough, and a failure can leave asyncio with more lines each time.
+        while len(wrong) < 5:
+            number += 1
+            ended, where = _interrupted_at_line(number, make)
+            if where is None:
+                break
+            restored = signal.getsignal(signal.SIGINT) is signal.default_int_handler
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+            left = leftovers()
+            if ended != "KeyboardInterrupt" or not restored or left:
+                wrong.append((where, ended, restored, left))
+    finally:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+    assert wrong == []
+    assert number > 100  # it did trace asyncio
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="traces the Unix event loop")
+def test_two_interrupts_at_any_line_of_the_helper_give_the_handler_back(leftovers):
+    """The second can cut asyncio off, so what that leaves behind is not checked."""
+    wrong = []
+    number = 0
+    try:
+        while len(wrong) < 5:
+            number += 1
+            ended, where = _interrupted_at_line(
+                number, _returns, interrupts=2, below=False
+            )
+            if where is None:
+                break
+            restored = signal.getsignal(signal.SIGINT) is signal.default_int_handler
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+            if ended != "KeyboardInterrupt" or not restored:
+                wrong.append((where, ended, restored))
+    finally:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+    assert wrong == []
+    assert number > 20

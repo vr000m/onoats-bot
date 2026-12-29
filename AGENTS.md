@@ -1939,8 +1939,10 @@ list is a pointer, not the contract itself.
   `exit_code_of()`, which ends the process despite such a call. And
   `run_command_coroutine()`, which `onoats model download` and `onoats diarizer download`
   use instead of `asyncio.run`: it handles SIGINT itself, because an interrupt while
-  asyncio still builds its loop or task would add a warning or a traceback to the one stop
-  line. Pinned by `tests/test_ctrl_c_before_coroutine_starts.py`.
+  asyncio builds its loop or task, or closes the loop, would add a warning or a traceback
+  to the one stop line. Once an interrupt is noted it always raises KeyboardInterrupt,
+  and Python's own handler is back whenever control leaves it. Pinned by
+  `tests/test_ctrl_c_before_coroutine_starts.py`.
 - `src/onoats/ui_telemetry.py` — the stdlib-only, display-only live snapshot
   contract and its in-memory state/publisher. Telemetry is fail-open: producer,
   persistence, and cleanup failures may degrade the menu-bar panel but must not
