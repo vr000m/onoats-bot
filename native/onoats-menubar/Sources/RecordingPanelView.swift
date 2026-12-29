@@ -6,6 +6,7 @@ import SwiftUI
 struct RecordingPanelView: View {
     @ObservedObject var model: RecorderModel
     @ObservedObject var launch: LaunchState
+    @ObservedObject var setup: SetupModel
     let showSettings: () -> Void
 
     private enum FocusTarget: Hashable {
@@ -22,6 +23,7 @@ struct RecordingPanelView: View {
             Divider()
             statusSection
             warningSection
+            setupButton
             directoryDisclosure
             controls
         }
@@ -166,7 +168,7 @@ struct RecordingPanelView: View {
                 Text(sttSummary).multilineTextAlignment(.trailing)
             }
             .font(.callout)
-            if let aggregate = model.aggregateStt, aggregate != .ready {
+            if let aggregate = model.aggregateStt, aggregate != .ready, sttWaiting == nil {
                 if let me = model.meStt { sttDetail("Me", me) }
                 if let them = model.themStt { sttDetail("Them", them) }
             }
@@ -198,21 +200,20 @@ struct RecordingPanelView: View {
         let warnings = warningMessages
         if !warnings.isEmpty {
             VStack(alignment: .leading, spacing: 7) {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 5) {
-                        ForEach(Array(warnings.enumerated()), id: \.offset) { _, warning in
-                            ForEach(Array(hintCaptionLines(warning).enumerated()), id: \.offset) { i, line in
-                                Text(i == 0 ? "⚠ \(line)" : "   \(line)")
-                                    .font(.caption)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .fixedSize(horizontal: false, vertical: true)
+                CappedHeight(limit: 128) {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 5) {
+                            ForEach(Array(warnings.enumerated()), id: \.offset) { _, warning in
+                                ForEach(Array(hintCaptionLines(warning).enumerated()), id: \.offset) { i, line in
+                                    Text(i == 0 ? "⚠ \(line)" : "   \(line)")
+                                        .font(.caption)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
                             }
                         }
                     }
                 }
-                .frame(
-                    minHeight: 36, idealHeight: 48, maxHeight: 128,
-                    alignment: .topLeading)
 
                 HStack {
                     if model.canOpenLogForCurrentSurface {
@@ -229,6 +230,18 @@ struct RecordingPanelView: View {
             .padding(9)
             .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
             .accessibilityElement(children: .contain)
+        }
+    }
+
+    @ViewBuilder
+    private var setupButton: some View {
+        if !isActive, let action = SetupAction(setup) {
+            Button(action.title) {
+                if action.opensSettings { showSettings() } else { setup.open() }
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .frame(maxWidth: .infinity)
         }
     }
 
@@ -276,14 +289,16 @@ struct RecordingPanelView: View {
                 .keyboardShortcut(.defaultAction)
                 .disabled(!model.canStart)
                 .disabled(launch.isQuitPending)
-                .help(!model.cliAvailable ? "CLI unavailable; see Settings, Diagnostics"
-                      : model.canStart ? "Start recording" : "Finishing previous recording")
+                .help(model.startRefusal?.message
+                      ?? (!model.cliAvailable ? "CLI unavailable; see Settings, Diagnostics"
+                          : model.canStart ? "Start recording" : "Finishing previous recording"))
         case .running(let ours):
             HStack(spacing: 10) {
                 Button("Flush") { model.flush() }
                     .buttonStyle(.bordered)
                     .controlSize(.large)
                     .focused($focus, equals: .flush)
+                    .disabled(!model.cliAvailable)
                     .help("Rotate the current transcript and keep recording")
                 Spacer(minLength: 12)
                 Button("Stop Recording", systemImage: "stop.fill") {
@@ -292,7 +307,7 @@ struct RecordingPanelView: View {
                 .buttonStyle(PanelActionStyle(action: .stop))
                 .focused($focus, equals: .primary)
                 .keyboardShortcut(.defaultAction)
-                .disabled(model.stopRequested)
+                .disabled(model.stopRequested || (!ours && !model.cliAvailable))
                 .help("Stop recording and drain pending transcripts")
             }
         case .starting:
@@ -338,6 +353,15 @@ struct RecordingPanelView: View {
         if let micWarning = model.panelMicAccessWarning { values.append(micWarning) }
         if let warning = model.warning, !warning.isEmpty { values.append(warning) }
         if let detail = model.prestartDetail, !detail.isEmpty { values.append(detail) }
+        if case .running(ours: false) = model.displayState, !model.cliAvailable {
+            values.append("This app cannot stop this recording. Stop it where you started it.")
+        }
+        if !isActive {
+            if let refusal = model.startRefusal, refusal != .checking {
+                values.append(refusal.message)
+            }
+            values += model.startNotices
+        }
         if model.schemaDrift { values.append("Status file schema drift — update onoats / this app") }
         if let note = model.flushNote, !note.isEmpty { values.append(note) }
         if let hint = launch.loginItemHint, !hint.isEmpty { values.append(hint) }
@@ -349,10 +373,22 @@ struct RecordingPanelView: View {
         return values
     }
 
+    /// The panel shows a recorder instead of the Start button.
+    private var isActive: Bool {
+        switch model.displayState {
+        case .stopped, .failed: return false
+        case .starting, .running, .stopping: return true
+        }
+    }
+
     private var statusTitle: String {
         switch model.displayState {
         case .stopped:
-            return model.cliAvailable ? "Ready to record" : "Recorder unavailable"
+            switch model.startRefusal {
+            case .checking?: return "Checking…"
+            case .some: return "Not ready to record"
+            case nil: return model.cliAvailable ? "Ready to record" : "Recorder unavailable"
+            }
         case .starting: return model.automaticRecoveryActive ? "Recovering…" : "Starting…"
         case .running: return model.stopRequested ? "Stopping (draining)…" : "Recording"
         case .stopping: return "Stopping (draining)…"
@@ -370,10 +406,15 @@ struct RecordingPanelView: View {
         }
     }
 
+    private var sttWaiting: String? {
+        sttWaitingForSpeech(me: model.meStt?.state, them: model.themStt?.state)
+    }
+
     private var sttSummary: String {
         guard let state = model.aggregateStt else {
             return model.sttLabel.map { "\($0) — status unavailable" } ?? "Status unavailable"
         }
+        if let waiting = sttWaiting { return waiting }
         if state == .unknown {
             return "status not reported (\(model.sttLabel ?? model.sttService))"
         }

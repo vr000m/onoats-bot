@@ -81,6 +81,14 @@ NATIVE_RESOURCES = (
     "OnoatsMenuBarTemplateFailed.png",
     "OnoatsMenuBarTemplateFailed@2x.png",
 )
+# What the in-app installer reads, copied from native/ itself.
+NATIVE_INSTALL_FILES = (
+    "requirements-runtime.txt",
+    "requirements-whisper.txt",
+    "runtime-build-constraints.txt",
+    "runtime-sdist-allow.txt",
+)
+BUNDLE_RESOURCES = NATIVE_RESOURCES + NATIVE_INSTALL_FILES
 
 
 def _make_target(text: str, target: str) -> tuple[str, str]:
@@ -235,6 +243,17 @@ PORTAUDIO_WORKFLOWS = (
 
 
 @pytest.mark.parametrize("name", PORTAUDIO_WORKFLOWS)
+def test_workflow_installs_the_pinned_uv(name):
+    """`setup-uv` takes a version, not the pin file, so each literal is compared."""
+    text = (REPO_ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8")
+    pin = (REPO_ROOT / "native" / "uv-pin.txt").read_text(encoding="utf-8").split()[0]
+    steps = [s for s in text.split("\n      - ") if "astral-sh/setup-uv@" in s]
+    assert steps, f"{name} has no setup-uv step"
+    for step in steps:
+        assert re.findall(r'(?m)^          version: "([^"]+)"$', step) == [pin], step
+
+
+@pytest.mark.parametrize("name", PORTAUDIO_WORKFLOWS)
 def test_workflow_syncs_the_portaudio_extra_and_requires_it(name):
     """These install PortAudio on ubuntu; the extra keeps its path tested, and the
     variable makes a missing PyAudio fail the suite instead of skipping its cases."""
@@ -275,7 +294,7 @@ def test_native_app_recreates_bundle_and_copies_each_resource_explicitly():
         "app assembly must remove the entire staging bundle before recreating it"
     )
     assert "Contents/Resources" in app
-    for name in NATIVE_RESOURCES:
+    for name in BUNDLE_RESOURCES:
         assert re.search(rf"(?m)^\tcp\s+[^\n]*\b{re.escape(name)}\b[^\n]*$", app), (
             f"app target must copy {name} explicitly"
         )
@@ -383,7 +402,7 @@ def _make_adhoc_app(path: Path) -> None:
             },
             fh,
         )
-    for name in NATIVE_RESOURCES:
+    for name in BUNDLE_RESOURCES:
         (resources / name).write_bytes(f"test resource: {name}\n".encode())
     result = subprocess.run(
         ["codesign", "--force", "--deep", "--sign", "-", str(path)],
@@ -1035,9 +1054,8 @@ def test_resource_allowlist_rejects_missing_and_unexpected_files(tmp_path: Path)
     app = tmp_path / "Onoats.app"
     resources = app / "Contents" / "Resources"
     resources.mkdir(parents=True)
-    source = REPO_ROOT / "native" / "onoats-menubar" / "Resources"
-    for name in NATIVE_RESOURCES:
-        (resources / name).write_bytes((source / name).read_bytes())
+    for name in BUNDLE_RESOURCES:
+        (resources / name).write_bytes(b"resource")
 
     complete = _run_resource_verifier(app)
     assert complete.returncode == 0, complete.stdout + complete.stderr
@@ -1059,9 +1077,8 @@ def test_resource_allowlist_rejects_expected_name_with_wrong_type(
     app = tmp_path / "Onoats.app"
     resources = app / "Contents" / "Resources"
     resources.mkdir(parents=True)
-    source = REPO_ROOT / "native" / "onoats-menubar" / "Resources"
-    for name in NATIVE_RESOURCES:
-        (resources / name).write_bytes((source / name).read_bytes())
+    for name in BUNDLE_RESOURCES:
+        (resources / name).write_bytes(b"resource")
     victim = resources / NATIVE_RESOURCES[0]
     victim.unlink()
     if wrong_type == "directory":
@@ -1086,6 +1103,17 @@ def test_resource_verification_precedes_codesigning():
         "resource allowlist must be checked before signing and the signed bundle "
         "must receive strict verification"
     )
+
+
+def test_only_the_capturer_and_the_bundle_carry_the_app_identifier():
+    """The mic and system-audio grants key on it, and uv can start any program."""
+    _, sign = _make_target(NATIVE_MAKEFILE.read_text(encoding="utf-8"), "sign")
+    signed = re.findall(r"--identifier (\S+) --timestamp=none (\S+)$", sign, re.M)
+    assert signed == [
+        ("$(BUNDLE_ID)", "$(BIN)"),
+        ("$(BUNDLE_ID).uv", "$(UV_BIN)"),
+        ("$(BUNDLE_ID)", "$(APP)"),
+    ]
 
 
 def test_staged_installer_never_resolves_trust_executables_through_path():
@@ -2262,13 +2290,42 @@ def _release_repo(tmp_path: Path) -> Path:
     (repo / "CHANGELOG.md").write_text(
         f"# Changelog\n\n## [{RELEASE_VERSION}] - 2026-10-08\n", encoding="utf-8"
     )
+    (repo / ".gitignore").write_text("build/\n", encoding="utf-8")
+    (repo / "native/uv-pin.txt").write_text(f"1.2.3 {'0' * 64}\n", encoding="utf-8")
+    (repo / "native/runtime-sdist-allow.txt").write_text(
+        "first\nsecond\n", encoding="utf-8"
+    )
     _git(repo, "init", "-q")
     _git(repo, "add", ".")
     _git(repo, "commit", "-q", "-m", "release")
     return repo
 
 
-def _run_release_check(tmp_path: Path, repo: Path, *commit: str):
+# The pinned uv of check 7: it logs its arguments, "builds" a wheel and "creates" an
+# environment whose python does what the test asks.
+FAKE_PINNED_UV = """\
+#!/bin/sh
+echo "$@" >> '{log}'
+case "$1" in
+build) mkdir -p "$4" && : > "$4/onoats-{wheel_version}-py3-none-any.whl" ;;
+venv)
+  for dir; do :; done
+  mkdir -p "$dir/bin"
+  printf '#!/bin/sh\\necho python "$@" >> "%s"\\nexit {python_rc}\\n' '{log}' > "$dir/bin/python"
+  chmod 755 "$dir/bin/python" ;;
+pip) exit {pip_rc} ;;
+esac
+"""
+
+
+def _run_release_check(
+    tmp_path: Path,
+    repo: Path,
+    *commit: str,
+    wheel_version: str = RELEASE_VERSION,
+    pip_rc: int = 0,
+    python_rc: int = 0,
+):
     import os
     import subprocess
 
@@ -2278,6 +2335,24 @@ def _run_release_check(tmp_path: Path, repo: Path, *commit: str):
     fake_uv = bindir / "uv"
     fake_uv.write_text('#!/bin/sh\necho "$@" >> "$UV_LOG"\nexit 0\n', encoding="utf-8")
     fake_uv.chmod(0o755)
+    pinned = tmp_path / "pinned-uv"
+    pinned.write_text(
+        FAKE_PINNED_UV.format(
+            log=tmp_path / "pinned-uv.log",
+            wheel_version=wheel_version,
+            pip_rc=pip_rc,
+            python_rc=python_rc,
+        ),
+        encoding="utf-8",
+    )
+    pinned.chmod(0o755)
+    fake_make = bindir / "make"
+    fake_make.write_text(
+        '#!/bin/sh\n[ "$*" = "-C native fetch-uv" ] || exit 9\n'
+        f"mkdir -p native/build/uv-1.2.3 && cp '{pinned}' native/build/uv-1.2.3/uv\n",
+        encoding="utf-8",
+    )
+    fake_make.chmod(0o755)
     fake_uname = bindir / "uname"
     fake_uname.write_text("#!/bin/sh\necho Darwin\n", encoding="utf-8")
     fake_uname.chmod(0o755)
@@ -2307,6 +2382,77 @@ def test_release_check_runs_contract_from_clean_checkout_of_commit(tmp_path):
     assert ran_contract
     assert "ok:   mlx_audio diarization contract" in proc.stdout
     assert "ok:   native capturer heartbeat contract" in proc.stdout
+    assert "ok:   default runtime imports" in proc.stdout
+
+
+def test_release_check_installs_the_runtime_as_the_app_does(tmp_path):
+    proc, _ = _run_release_check(tmp_path, _release_repo(tmp_path))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    build, venv, dependencies, package, imports = (
+        (tmp_path / "pinned-uv.log").read_text(encoding="utf-8").splitlines()
+    )
+    assert build.startswith("build --wheel --out-dir ")
+    assert venv.startswith("venv --python 3.12 --python-preference only-managed ")
+    assert dependencies.split(" --require-hashes ")[1] == (
+        "--build-constraints native/runtime-build-constraints.txt "
+        "--only-binary :all: --no-binary first --no-binary second "
+        "-r native/requirements-runtime.txt"
+    )
+    assert " --no-deps --only-binary :all: " in package
+    assert package.endswith(f"/onoats-{RELEASE_VERSION}-py3-none-any.whl")
+    assert re.fullmatch(r"python -I .*/scripts/check_runtime_imports\.py", imports)
+    work = Path(build.split()[3]).parent
+    assert not work.exists(), "the environment was left behind"
+
+
+@pytest.mark.parametrize(
+    "broken", [{"wheel_version": "9.8.6"}, {"pip_rc": 1}, {"python_rc": 1}]
+)
+def test_release_check_fails_when_the_runtime_check_fails(tmp_path, broken):
+    proc, _ = _run_release_check(tmp_path, _release_repo(tmp_path), **broken)
+    assert proc.returncode != 0, proc.stdout
+    assert "FAIL: default runtime imports" in proc.stderr
+    assert "NOT safe to tag" in proc.stderr
+
+
+_WHISPER_MISSING = 'raise ModuleNotFoundError("x", name="faster_whisper")\n'
+_WRAPPED = (
+    "try:\n    raise ModuleNotFoundError('x', name='faster_whisper')\n"
+    "except ModuleNotFoundError as e:\n    raise ImportError('Missing module') from e\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("whisper", "extra", "problem"),
+    [
+        (_WHISPER_MISSING, "", None),
+        (_WRAPPED, "", None),
+        (_WHISPER_MISSING, "import no_such_package_x\n", "onoats.sub"),
+        (_WHISPER_MISSING, "raise RuntimeError('x')\n", "onoats.sub"),
+        ("", "", "imported without"),
+        ("import no_such_package_x\n", "", "onoats.stt.whisper_service"),
+        (None, "", "onoats.stt.whisper_service: not found"),
+    ],
+)
+def test_the_runtime_import_walk(tmp_path, whisper, extra, problem):
+    """A stand-in onoats, whose `sub` package fails in its own __init__."""
+    package = tmp_path / "onoats"
+    for folder in (package, package / "stt", package / "sub"):
+        folder.mkdir()
+        (folder / "__init__.py").write_text("", encoding="utf-8")
+    (package / "sub/__init__.py").write_text(extra, encoding="utf-8")
+    if whisper is not None:
+        (package / "stt/whisper_service.py").write_text(whisper, encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts/check_runtime_imports.py")],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == (0 if problem is None else 1), proc.stdout + proc.stderr
+    assert (problem or "") in proc.stderr
 
 
 def test_release_check_contract_fails_when_head_is_not_commit(tmp_path):

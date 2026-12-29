@@ -4,23 +4,40 @@
 // through its commit sink: the view writes nothing itself.
 import SwiftUI
 
+/// The choices a view offers. Setup leaves out what `config.toml` already says.
+struct SttChoiceParts: OptionSet {
+    let rawValue: Int
+    static let service = SttChoiceParts(rawValue: 1)
+    static let endpoint = SttChoiceParts(rawValue: 2)
+    static let key = SttChoiceParts(rawValue: 4)
+    static let language = SttChoiceParts(rawValue: 8)
+    static let labels = SttChoiceParts(rawValue: 16)
+    static let all: SttChoiceParts = [.service, .endpoint, .key, .language, .labels]
+}
+
 struct SttChoicesView: View {
     @ObservedObject var choices: SttChoicesModel
+    var parts = SttChoiceParts.all
     /// True when the installed `onoats` can run the commands of this step.
     var cliAvailable: Bool = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
-            servicePicker
-            switch choices.service {
-            case "websocket": webSocketModel
-            case "deepgram": deepgramKey
+            if parts.contains(.service) { servicePicker }
+            // Without the picker, what the recorder will use counts.
+            switch parts.contains(.service) ? choices.service : choices.effectiveService {
+            case "websocket" where parts.contains(.endpoint): webSocketModel
+            case "deepgram" where parts.contains(.key): deepgramKey
             default: EmptyView()
             }
-            Divider()
-            languageMenu
-            Divider()
-            speakerLabels
+            if parts.contains(.language) {
+                if !parts.isDisjoint(with: [.service, .endpoint, .key]) { Divider() }
+                languageMenu
+            }
+            if parts.contains(.labels) {
+                if parts != .labels { Divider() }
+                speakerLabels
+            }
         }
         .onAppear { choices.refresh() }
     }
@@ -39,8 +56,13 @@ struct SttChoicesView: View {
                 }
                 .pickerStyle(.menu)
                 .labelsHidden()
+                .disabled(choices.serviceState.isBusy)
             }
-            stateLine(choices.serviceState)
+            if choices.serviceState == .saving {
+                caption("Whisper needs an extra install (about 0.7 GB). Go on in the setup window.")
+            } else {
+                stateLine(choices.serviceState)
+            }
         }
     }
 
@@ -140,8 +162,7 @@ struct SttChoicesView: View {
                 if choices.keySaved == true {
                     row("API key") {
                         HStack(spacing: 8) {
-                            Text(choices.keyState == .savedNotChecked
-                                ? "Key saved but not checked" : "Key saved")
+                            Text(savedKeyText)
                                 .foregroundStyle(.secondary)
                             Button("Remove") { choices.removeKey() }.buttonStyle(.link)
                                 .disabled(choices.keyState.isBusy)
@@ -160,11 +181,20 @@ struct SttChoicesView: View {
                 stateLine(choices.keyState)
                 if case .notChecked = choices.keyState {
                     HStack(spacing: 8) {
-                        Button("Save without checking") { choices.saveKeyWithoutCheck() }
-                        Button("Discard") { choices.discardPendingKey() }
+                        Button("Save anyway") { choices.saveKeyWithoutCheck() }
+                        Button("Try again") { choices.checkKeyAgain() }
+                        Button("Skip") { choices.discardPendingKey() }
                     }
                 }
             }
+        }
+    }
+
+    private var savedKeyText: String {
+        switch choices.keyState {
+        case .savedNotChecked: return "Key saved but not checked"
+        case .held: return "Key entered"
+        default: return "Key saved"
         }
     }
 
@@ -198,12 +228,20 @@ struct SttChoicesView: View {
         VStack(alignment: .leading, spacing: 3) {
             row("Speaker labels") {
                 Toggle("Speaker labels", isOn: Binding(
-                    get: { choices.speakerLabels },
+                    get: { choices.labelsFromEnvironment ?? choices.speakerLabels },
                     set: { choices.setSpeakerLabels($0) }
                 ))
                 .toggleStyle(.switch)
                 .labelsHidden()
-                .disabled(choices.labelsState.isBusy || !cliAvailable)
+                .disabled(choices.labelsState.isBusy || !cliAvailable || choices.labelsFromEnvironment != nil)
+            }
+            if let on = choices.labelsFromEnvironment {
+                caption("ONOATS_DIARIZATION turns speaker labels \(on ? "on" : "off"), whatever is set here.")
+                if on, cliAvailable, !choices.labelsState.isBusy {
+                    // Always there, because the model can go while the app runs.
+                    Button("Check or Download the Model") { choices.setSpeakerLabels(true, saves: false) }
+                        .buttonStyle(.link)
+                }
             }
             caption("Labels the other people in a call (Them: S1, S2). Turning this on downloads a 199 MB model once.")
             if choices.effectiveService == "whisper" {
@@ -250,9 +288,8 @@ struct SttChoicesView: View {
     @ViewBuilder
     private func stateLine(_ state: CommitState) -> some View {
         switch state {
-        case .idle, .saving: EmptyView()
+        case .idle, .saving, .held: EmptyView()
         case .saved: caption("Saved")
-        case .held: caption("Kept for the install")
         case .savedNotChecked: caption("Saved but not checked")
         case .rejected(let text), .notChecked(let text), .failed(let text):
             Text(text).font(.caption).foregroundStyle(.orange)
@@ -261,6 +298,49 @@ struct SttChoicesView: View {
             Text("The installed onoats is too old for this. Update it, then try again.")
                 .font(.caption).foregroundStyle(.orange)
                 .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+/// Whether the Whisper model is on this Mac, with its download. The next download of a
+/// cancelled one starts over.
+struct WhisperModelView: View {
+    @ObservedObject var checks: CommandLineChecks
+    @ObservedObject var download: ModelDownload
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 8) {
+                Text(status)
+                Spacer(minLength: 0)
+                if !download.state.isBusy, checks.modelStatus == .missing {
+                    Button("Download") { download.start() }
+                }
+            }
+            .frame(minHeight: 21)
+            if let started = download.startedAt {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    TimelineView(.periodic(from: started, by: 1)) { context in
+                        Text("Downloading… \(max(0, Int(context.date.timeIntervalSince(started)))) s")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Button("Cancel") { download.cancel() }.buttonStyle(.link)
+                }
+            } else if case .failed(let reason) = download.state, checks.modelStatus != .downloaded {
+                Text(reason).font(.caption).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var status: String {
+        guard checks.modelApplies else { return "Whisper model" }
+        switch checks.modelStatus {
+        case .downloaded?: return "Model: downloaded"
+        case .missing?: return "Model: not downloaded"
+        case .unknown?: return "Model: could not be checked"
+        case nil: return "Model: checking…"
         }
     }
 }

@@ -7,6 +7,8 @@ struct SettingsPanelView: View {
     @ObservedObject var model: RecorderModel
     @ObservedObject var launch: LaunchState
     @Binding var appearance: PanelAppearance
+    /// Opens the permissions step in the setup window.
+    var testPermissions: (() -> Void)? = nil
     let goBack: () -> Void
 
     private enum Destination { case settings, diagnostics }
@@ -29,6 +31,7 @@ struct SettingsPanelView: View {
         .onAppear {
             focus = .back
             model.refreshAudioDevices()
+            model.recheckCommandLine()
             launch.refreshLoginItem()
         }
         .background {
@@ -87,10 +90,19 @@ struct SettingsPanelView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 caption("Microphone changes set the macOS system default input")
+                if let testPermissions {
+                    Button("Test Microphone and Mac Sound…", action: testPermissions)
+                        .disabled(model.permissions.refusal != nil)
+                }
             }
 
             GroupBox("Speech to text") {
                 SttChoicesView(choices: model.sttChoices, cliAvailable: model.cliAvailable)
+                // Also after a pick of another service, or nothing could stop the download.
+                if model.checks.modelApplies || model.modelDownload.state.isBusy {
+                    Divider()
+                    WhisperModelView(checks: model.checks, download: model.modelDownload)
+                }
                 appliesNextStart
                 Divider()
                 Button("Open config.toml", systemImage: "arrow.up.right") { model.openConfig() }
@@ -149,7 +161,7 @@ struct SettingsPanelView: View {
                     .textSelection(.enabled)
                 Spacer()
                 Button(launch.isQuitPending ? "Waiting for Open at Login…" : quitLabel) {
-                    launch.quitWhenReady(model.quitApp)
+                    model.quitApp(after: { launch.quitWhenReady($0) }, giveUp: { launch.cancelQuit() })
                 }
                     .buttonStyle(.plain)
                     .focused($focus, equals: .quit)
@@ -222,10 +234,20 @@ struct SettingsPanelView: View {
             }
 
             GroupBox("Command line") {
-                diagnosticRow("CLI path", model.cliPath)
+                diagnosticRow("CLI path", model.cliPath ?? "None")
+                if let path = model.cliPath {
+                    HStack {
+                        Spacer(minLength: 0)
+                        Button("Copy Path") { Self.copyForShell(path) }
+                            .help("Copies the path in quotes, ready for Terminal")
+                    }
+                }
                 Divider()
                 diagnosticRow("Status", model.cliAvailable ? "Available" : "Missing or not executable")
-                if !model.cliAvailable {
+                if model.cli?.kind != .explicit {
+                    Divider()
+                    diagnosticRow("App runtime", model.runtimeSummary)
+                } else if !model.cliAvailable {
                     Text("Install the CLI with `make -C native install-cli`, or correct the cliPath preference.")
                         .font(.caption)
                         .foregroundStyle(.orange)
@@ -253,6 +275,13 @@ struct SettingsPanelView: View {
             content()
         }
         .frame(minHeight: 21)
+    }
+
+    /// The app's own path has a space in it.
+    private static func copyForShell(_ path: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(
+            "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'", forType: .string)
     }
 
     private func diagnosticRow(_ label: String, _ value: String) -> some View {

@@ -1,0 +1,3 @@
+files.pythonhosted.org
+pypi.org
+releases.astral.sh

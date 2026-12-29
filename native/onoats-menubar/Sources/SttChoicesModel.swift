@@ -40,6 +40,8 @@ final class SttChoicesModel: ObservableObject {
     @Published private(set) var serviceState: CommitState = .idle
     /// Called after a service pick is saved, so the app's own state follows.
     var onServiceSaved: (@MainActor () -> Void)?
+    /// Called when `keySaved` or `keyFromEnvironment` may have changed.
+    var onKeyStatus: (@MainActor () -> Void)?
 
     // WebSocket model
     @Published private(set) var toolbar: ToolbarListState = .idle
@@ -64,9 +66,13 @@ final class SttChoicesModel: ObservableObject {
     // Language
     @Published private(set) var language: String
     @Published private(set) var languageState: CommitState = .idle
+    /// The user's own pick, which outlasts a look at a service that lacks it.
+    private var pickedLanguage: String?
 
     // Speaker labels
     @Published private(set) var speakerLabels: Bool
+    /// The labels are chosen and still off, because their model is on its way.
+    var onLabelsWaiting: ((Bool) -> Void)?
     @Published private(set) var labelsState: CommitState = .idle
     @Published private(set) var downloadStartedAt: Date?
     private var labelsHandle: SttCommitHandle?
@@ -114,6 +120,8 @@ final class SttChoicesModel: ObservableObject {
 
     /// Re-read what is on disk, then ask the toolbar and the key command.
     func refresh() {
+        // Why a pick was refused, such as a running install, may be over.
+        if case .failed = serviceState { serviceState = .idle }
         if !heldKinds.contains(SttChoice.service("").kind) {
             service = Self.configuredService(readConfig)
         }
@@ -198,7 +206,13 @@ final class SttChoicesModel: ObservableObject {
             || set(["stt", "ws_socket"]) || envSet("STT_WS_HOST") || envSet("STT_WS_PORT")
     }
 
-    /// The address field shown when no toolbar answers.
+    /// With models to pick from, the page shows them and no address fields.
+    var toolbarHasModels: Bool {
+        if case .models(let models) = toolbar { return !models.isEmpty }
+        return false
+    }
+
+    /// The address fields, shown when the toolbar does not answer or lists no models.
     func saveManualAddress() {
         let host = manualHost.trimmingCharacters(in: .whitespaces)
         guard Self.validHost(host) else {
@@ -262,7 +276,8 @@ final class SttChoicesModel: ObservableObject {
 
     func refreshKeyStatus() {
         keyFromEnvironment = !(environment["DEEPGRAM_API_KEY"] ?? "").isEmpty
-        guard !keyState.isBusy else { return }
+        // A held key is newer than any answer, and first run has no command to ask.
+        guard !keyState.isBusy, keyState != .held else { return }
         keyStatusGeneration += 1
         let generation = keyStatusGeneration
         commands.deepgramKeyIsSaved { [weak self] saved, tooOld in
@@ -275,6 +290,7 @@ final class SttChoicesModel: ObservableObject {
             } else if tooOld {
                 self.keyCommandTooOld = true
             }
+            self.onKeyStatus?()
         }
     }
 
@@ -306,6 +322,19 @@ final class SttChoicesModel: ObservableObject {
         keyState = .idle
     }
 
+    /// First run: save a key that was typed before `onoats` was installed.
+    func handOver(_ key: SecretText) {
+        guard !keyState.isBusy else { return }
+        pendingKey = key
+        commitKeyMutation(.deepgramKey(key, skipCheck: false))
+    }
+
+    /// After "could not be checked": check the same key again.
+    func checkKeyAgain() {
+        guard case .notChecked = keyState, let key = pendingKey else { return }
+        commitKeyMutation(.deepgramKey(key, skipCheck: false))
+    }
+
     private func commitKeyMutation(_ choice: SttChoice) {
         guard !keyState.isBusy else { return }
         keyStatusGeneration += 1
@@ -328,18 +357,21 @@ final class SttChoicesModel: ObservableObject {
             case .notChecked, .saving, .idle:
                 break
             }
+            self.onKeyStatus?()
+            // The change dropped the answer that was on its way, and saved no key.
+            if self.keySaved == nil { self.refreshKeyStatus() }
         }
     }
 
     // MARK: Language
 
     var effectiveService: String {
-        let override = (environment["STT_SERVICE"] ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return override.isEmpty ? service : override
+        SttCommands.effectiveService(file: service, environment: environment)
     }
 
-    var languageChoices: [LanguageChoice] {
+    var languageChoices: [LanguageChoice] { languageChoices(current: language) }
+
+    private func languageChoices(current: String?) -> [LanguageChoice] {
         // The recorder's own rule (`file_stt_model`): a shared `[stt].model` that
         // names another service's model is not this service's. `STT_MODEL` in the
         // environment outranks the file, and an app started from the Dock does not
@@ -353,7 +385,7 @@ final class SttChoicesModel: ObservableObject {
                 ? SttLanguages.fileModel(service: service, read: readConfig) : fromEnvironment
             model = named.isEmpty ? nil : named
         }
-        return SttLanguages.choices(service: service, model: model, current: language)
+        return SttLanguages.choices(service: service, model: model, current: current)
     }
 
     var languageNote: String? {
@@ -372,13 +404,23 @@ final class SttChoicesModel: ObservableObject {
         return languageChoices.first { $0.code.lowercased() == wanted }?.code ?? language
     }
 
-    /// The first of the user's languages the menu offers, for a first choice.
-    var languagePreset: String? {
-        SttLanguages.preset(preferred: preferredLanguages, offered: languageChoices)
+    /// First run: the Mac's language, else English, else detection, whichever the service
+    /// has. A language the user picked goes before all three.
+    func presetLanguage() {
+        let choices = languageChoices(current: nil)
+        let offered = choices.map(\.code)
+        let preset = SttLanguages.preset(preferred: preferredLanguages, offered: choices)
+            ?? (offered.contains("en") ? "en" : SttLanguages.auto)
+        commitLanguage(pickedLanguage.flatMap { offered.contains($0) ? $0 : nil } ?? preset)
     }
 
     func pickLanguage(_ code: String) {
         guard languageChoices.contains(where: { $0.code == code }) else { return }
+        pickedLanguage = code
+        commitLanguage(code)
+    }
+
+    private func commitLanguage(_ code: String) {
         sink.commit(.language(code)) { [weak self] state in
             guard let self else { return }
             self.languageState = state
@@ -389,18 +431,27 @@ final class SttChoicesModel: ObservableObject {
 
     // MARK: Speaker labels
 
-    func setSpeakerLabels(_ on: Bool) {
+    /// `saves` false: fetch the model, and leave the setting as it is.
+    func setSpeakerLabels(_ on: Bool, saves: Bool = true) {
         guard !labelsState.isBusy else { return }
         labelsToken += 1
         let token = labelsToken
         downloadStartedAt = on ? now() : nil
-        labelsHandle = sink.commit(.speakerLabels(on)) { [weak self] state in
+        labelsHandle = sink.commit(on && !saves ? .speakerLabelModel : .speakerLabels(on)) { [weak self] state in
             guard let self, token == self.labelsToken else { return }
             self.labelsState = state
+            self.onLabelsWaiting?(state == .saving && on && saves && !self.speakerLabels)
+            if case .failed(let reason) = state, on {
+                if self.labelsFromEnvironment == true {
+                    self.labelsState = .failed(reason + " Recording cannot start without the model.")
+                } else if self.speakerLabels {
+                    self.labelsState = .failed(reason + Self.labelsStillOn)
+                }
+            }
             switch state {
             case .saved, .held:
                 if state == .held { self.heldKinds.insert(SttChoice.speakerLabels(on).kind) }
-                self.speakerLabels = on
+                if saves { self.speakerLabels = on }
                 self.downloadStartedAt = nil
                 self.labelsHandle = nil
             case .failed, .cliTooOld:
@@ -412,7 +463,17 @@ final class SttChoicesModel: ObservableObject {
         }
     }
 
-    /// Stop the diarizer download. Nothing is written, and the switch stays off.
+    /// What `ONOATS_DIARIZATION` decides for the recorder, whatever the setting says.
+    var labelsFromEnvironment: Bool? {
+        guard let value = environment["ONOATS_DIARIZATION"], !value.isEmpty else { return nil }
+        return Self.isTrue(value)
+    }
+
+    /// The setting can be on already when the model is fetched after an install.
+    static let labelsStillOn = " Speaker labels are still on, and recording cannot start without their model. "
+        + "Turn them off, or off and on again to retry."
+
+    /// Stop the diarizer download. Nothing is written, and the switch stays as it was.
     func cancelSpeakerLabelDownload() {
         labelsHandle?.cancel()
     }

@@ -254,8 +254,9 @@ When `AUDIO_SOURCE=socket`, `onoats bot` runs the supervisor
    the recorder. **Phase-7 extension:** if the capturer announced
    `ONOATS-EVENT waiting-for-permission` (its tap preflight is about to make
    the TCC-prompting call, which a pending Screen & System Audio Recording
-   prompt blocks) and the base budget expires, the wait is extended **once**
-   (default +120 s) and the pending prompt is surfaced in the status file
+   prompt blocks, or before that the microphone request, when macOS is about to
+   ask) and the base budget expires, the wait is extended (default +120 s, once
+   for each of the two prompts) and the pending prompt is surfaced in the status file
    (`write_prestart_waiting`, through `onoats.start_record`: fresh `running=true` record, note in `warning`).
    Without the event the base `capturer-start-timeout` behaviour is unchanged;
 6. on shutdown stops the recorder, then the capturer's **entire process group**
@@ -383,7 +384,7 @@ Defined events:
 | `zero-run-warning` | `branch=<mic\|system> hint=<text>` | sets the status-file `warning` (schema v2) to `"<branch>: <hint>"`; per-branch messages merge `; `-joined in branch order. Emitted once per zero-run (30 s of all-zero real input); re-armed by real audio. |
 | `zero-run-clear` | `branch=<mic\|system>` | removes that branch's message; clears `warning` to `null` when none remain. |
 | `device` | `branch=<mic\|system> hint=<name> (uid=<uid>)` | populates the status-file `mic_device` / `system_device` (schema v2) with the hint text verbatim — the trailing free-text `hint` is load-bearing here, since device names contain spaces. Mic: emitted **once per bind still current when its device-identity read finishes** (initial + default-input rebind), naming the bound device; a bind superseded by a rebind (whose bind announces instead) or closed by stop() before then emits nothing. System: emitted **once per session**; the tap is global (all processes' output), not bound to one output device, so the description is `system-output tap (uid=<aggregate uid>)`. The events can arrive before or after the recorder's start write: the supervisor records each one and applies those that arrive first via a deferred task keyed on this session's `write_running` (`cli._apply_device_fields_when_recorded`), while later ones (the mic announcement is read off the bind path and can land after it) apply live; a non-running record is never device-stamped. |
-| `waiting-for-permission` | `branch=system hint=<text>` | emitted on **every start**, immediately before the TCC-prompting tap call (there is no TCC preflight API, so the capturer cannot know whether the call will block). If the supervisor's base socket wait then expires, it extends the wait once (+120 s) and writes the prompt-pending status record; on the granted/fast path the event has no effect. The same extension covers the capturer's mic-start hold (up to 65 s before the sockets exist) when `coreaudiod` is slow; the status note then names both causes. |
+| `waiting-for-permission` | `branch=<mic\|system> hint=<text>` | `mic`: emitted before the microphone request, only when macOS is about to ask. `system`: emitted on **every start**, immediately before the TCC-prompting tap call (there is no TCC preflight API, so the capturer cannot know whether the call will block). If the supervisor's base socket wait then expires, it extends the wait (+120 s for each announced prompt; one announced during an extension starts its own) and writes the prompt-pending status record; on the granted/fast path the event has no effect. The same extension covers the capturer's mic-start hold (up to 65 s before the sockets exist) when `coreaudiod` is slow; the status note then names both causes. |
 
 ### Default-device changes (capturer requirement, verified live)
 
@@ -408,6 +409,10 @@ own rc. A capturer-originated "clean stop" signal (a capturer `rc=0` honoured as
 success with no stop request) is **reserved for a future capturer exit-code
 contract** — adopting it would also require redefining the transport's
 EOF-is-fatal rule, so it is out of scope for v1.
+
+### Outside this contract: `--levels`
+
+`onoats-capturer --levels` is the menu-bar app's permissions test. It opens no socket, takes no nonce and has no supervisor, so nothing in this document applies to it, and changing it bumps no wire version. It writes `LEVEL <mic> <system>` lines to standard output. The rules are in the header of `native/onoats-capturer/Sources/LevelMode.swift`, and `tests/test_native_contract_parity.py` pins them to the app's reader.
 
 ## Status-file schema (v2)
 

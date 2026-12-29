@@ -266,6 +266,95 @@ def test_tap_preflight_precedes_sockets_and_announces_permission_wait():
     )
 
 
+def test_microphone_prompt_is_announced_before_it_can_block():
+    """The microphone request blocks until the user answers, so it needs the event too:
+    without it the first Start of a new user ended after 10 s with the prompt open."""
+    main_swift = (
+        REPO / "native" / "onoats-capturer" / "Sources" / "main.swift"
+    ).read_text(encoding="utf-8")
+    recording = main_swift[main_swift.index("// MARK: - 1. mic grant") :]
+    announce = re.search(
+        r"^if AVCaptureDevice\.authorizationStatus\(for: \.audio\) == \.notDetermined \{\n"
+        r'    emitEvent\("waiting-for-permission", "branch=mic ',
+        recording,
+        re.MULTILINE,
+    )
+    assert announce
+    assert announce.start() < recording.index("if !requestMicGrantBlocking()")
+
+
+def test_level_only_mode_contract():
+    """The app reads what `onoats-capturer --levels` writes: the flag, the line, the two
+    words, the limits and the exit codes. The two Swift programs share no source."""
+    capturer = REPO / "native" / "onoats-capturer" / "Sources"
+    mode = (capturer / "LevelMode.swift").read_text(encoding="utf-8")
+    main = (capturer / "main.swift").read_text(encoding="utf-8")
+    app = (
+        REPO / "native" / "onoats-menubar" / "Sources" / "PermissionsModel.swift"
+    ).read_text(encoding="utf-8")
+
+    assert 'static let flag = "--levels"' in mode
+    assert 'static let flag = "--levels"' in app
+    assert (
+        'return "LEVEL \\(field(mic, micLevel)) \\(field(system, systemLevel))\\n"'
+        in mode
+    )
+    assert 'fields[0] == "LEVEL"' in app and "fields.count == 3" in app
+    assert 'String(format: "%.4f", min(max(level, 0), 1))' in mode
+    assert "(0...1).contains(level)" in app
+    for word in ("refused", "failed"):
+        assert f'case .{word}: return "{word}"' in mode
+        assert f'field == "{word}"' in app
+    # Only the microphone can be refused.
+    block = main[main.index("if cliArgs.contains(LevelMode.flag)") :]
+    block = block[: block.index("guard let micSocketPath, let systemSocketPath")]
+    mic, system = block.split("startSystem: {")
+    assert "return .refused" in mic and ".refused" not in system
+    # A microphone that is not bound yet would read as one that hears nothing.
+    assert (
+        mic.index("capture.start()")
+        < mic.index("guard capture.waitUntilBound(seconds: LevelMode.micWaitSec)")
+        < mic.index("return .running")
+    )
+    assert 'emitEvent("waiting-for-permission"' in system
+    assert system.index("emitEvent(") < system.index("capture.start()")
+    for absent in ("makeListeningSocket", "nonce", "FrameWriter("):
+        assert absent not in block
+
+    assert "static let intervalSec = 0.1\n" in mode
+    assert "static let limitBeforeFirstLineSec = 240.0\n" in mode
+    assert "static let limitAfterFirstLineSec = 30.0\n" in mode
+    capture = (capturer / "MicCapture.swift").read_text(encoding="utf-8")
+    holds = [
+        float(re.search(rf"{name}(?:: \w+)? = ([\d.]+)", source)[1])
+        for name, source in (
+            ("halInitCapSec", capture),
+            ("startTimeoutSec", capture),
+            ("micWaitSec", mode),
+        )
+    ]
+    # The mode's own limit must not come first, also after a prompt that was open for 77 s.
+    assert sum(holds) + 77 < 240
+    seconds = re.search(r"testSeconds: TimeInterval = (\d+)\n", app)
+    assert seconds and int(seconds[1]) < 30
+    # The signal handling comes before the first call that a prompt can block.
+    run = mode[mode.index("func run(") :]
+    assert (
+        run.index("makeSignalSource")
+        < run.index("startMic(micMeter)")
+        < run.index("startSystem(systemMeter)")
+    )
+    assert "finish(ExitCode.ok, " in run
+    assert 'finish(ExitCode.socketFailed, "standard output is closed")' in run
+    # The app kills the group after 2 s; the mode's own hard exit comes first.
+    choices = (
+        REPO / "native" / "onoats-menubar" / "Sources" / "SttChoices.swift"
+    ).read_text(encoding="utf-8")
+    grace = re.search(r"child\.terminate\(grace: ([\d.]+)\)", choices)
+    hard_exit = re.search(r"hardExitAfterSeconds: ([\d.]+)", block)
+    assert grace and hard_exit and float(hard_exit[1]) < float(grace[1])
+
+
 def test_capturer_exit_codes_are_all_accounted_for():
     """Every non-ok ExitCode in Support.swift must be either mapped to a
     specific exit_reason in cli._CAPTURER_RC_REASONS or deliberately listed
@@ -1018,7 +1107,11 @@ def test_recording_panel_keeps_primary_actions_and_live_distinctions_visible():
     assert ".frame(maxWidth: .infinity)" in recording
     assert re.search(r"\.disabled\s*\(\s*!model\.canStart\s*\)", recording)
     assert ".disabled(launch.isQuitPending)" in recording
-    assert re.search(r"\.disabled\s*\(\s*model\.stopRequested\s*\)", recording)
+    # Stop of a recorder that the app did not start, and Flush, run the CLI.
+    assert (
+        ".disabled(model.stopRequested || (!ours && !model.cliAvailable))" in recording
+    )
+    assert ".disabled(!model.cliAvailable)" in recording
     assert "model.categoryUnavailable" in recording
     assert "model.activeDataDirDisplay" in recording
     assert "model.nextDataDirDisplay" in recording
@@ -1124,16 +1217,12 @@ def test_panel_keyboard_focus_and_icon_accessibility_contracts_are_explicit():
 def test_warning_region_is_bounded_and_panel_does_not_render_log_contents():
     _, recording, settings = _panel_sources()
     assert "hintCaptionLines" in recording
-    height_bounds = re.search(
-        r"\.frame\s*\(\s*minHeight:\s*(\d+),\s*idealHeight:\s*(\d+),"
-        r"\s*maxHeight:\s*(\d+)",
-        recording,
+    # `testNoticeTakesItsOwnHeight` checks the height that the text really gets.
+    cap = re.search(
+        r"CappedHeight\s*\(\s*limit:\s*(\d+)\s*\)\s*\{\s*ScrollView", recording
     )
-    assert height_bounds, (
-        "warning/failure text must reserve visible wrapped height and remain bounded"
-    )
-    minimum, ideal, maximum = map(int, height_bounds.groups())
-    assert 28 <= minimum <= ideal <= maximum <= 160
+    assert cap, "warning/failure text must scroll inside a bounded height"
+    assert 28 <= int(cap.group(1)) <= 160
     assert re.search(r"\.fixedSize\s*\(\s*horizontal:\s*false", recording)
 
     combined = recording + settings
@@ -1252,6 +1341,7 @@ def test_audio_device_monitor_registers_removable_coreaudio_listeners():
 
 CONFIG_STORE = REPO / "native" / "onoats-menubar" / "Sources" / "ConfigStore.swift"
 MENU_BAR_INFO_PLIST = REPO / "native" / "onoats-menubar" / "Info.plist"
+MENU_BAR_SOURCES = REPO / "native" / "onoats-menubar" / "Sources"
 CONFIG_READ_HARNESS = (
     REPO / "native" / "onoats-menubar" / "Tests" / "ConfigStoreReadHarness.swift"
 )
@@ -1267,19 +1357,34 @@ def test_app_view_bundle_id_matches_menu_bar_info_plist():
     assert swift == APP_BUNDLE_ID
 
 
-def test_app_view_cli_path_key_and_default_match_swift():
+def test_app_view_cli_path_order_matches_swift():
+    from onoats import app_view
+
+    installer = (MENU_BAR_SOURCES / "RuntimeInstaller.swift").read_text("utf-8")
+    cli = re.search(r"(?s)struct OnoatsCLI\b.*?\n}\n", installer).group(0)
+    assert f'defaultsKey = "{app_view.CLI_PATH_KEY}"' in cli
+    managed = re.search(r'managedRelative =\s*"([^"]+)"', cli)
+    assert managed and managed.group(1) == app_view.MANAGED_CLI_RELATIVE
+    assert f'rootRelative = "{app_view.MANAGED_ROOT_RELATIVE}"' in installer
+    assert f'completeMarker = "{app_view.MANAGED_COMPLETE_MARKER}"' in installer
+    # An empty override is unset, and a set one is not trimmed.
+    assert "!explicit.isEmpty" in cli and "trimming" not in cli
+    # The app picks no CLI by itself: no source names the shim's folder.
+    for path in sorted(MENU_BAR_SOURCES.glob("*.swift")):
+        code = re.sub(r"(?m)//.*$", "", path.read_text(encoding="utf-8"))
+        assert app_view.DEFAULT_CLI_RELATIVE not in code, path.name
+
+
+def test_install_cli_installs_where_app_view_says():
     from onoats.app_view import CLI_PATH_KEY, DEFAULT_CLI_RELATIVE
 
-    getter = _extract(r"(?s)var cliPath: String \{(.*?)\n    \}", RECORDER_MODEL)
-    key = re.search(r'defaults\.string\(forKey:\s*"([^"]+)"\)', getter)
-    default = re.search(r'return NSHomeDirectory\(\)\s*\+\s*"/([^"]+)"', getter)
-    assert key and default, "RecorderModel.cliPath no longer has the parsed shape"
-    assert key.group(1) == CLI_PATH_KEY
-    assert default.group(1) == DEFAULT_CLI_RELATIVE
-    # An empty override falls back to the default (app_view treats it as unset).
-    assert "!override.isEmpty" in getter
-    # The override is not trimmed, so app_view keeps surrounding spaces too.
-    assert "trimming" not in getter
+    makefile = (REPO / "native" / "Makefile").read_text(encoding="utf-8")
+    assert f"CLI_SHIM := $(HOME)/{DEFAULT_CLI_RELATIVE}\n" in makefile
+    recipe = re.search(r"(?m)^install-cli:\n((?:\t.*\n)+)", makefile).group(1)
+    # Without it uv puts the command where the user's own uv settings say.
+    folder = DEFAULT_CLI_RELATIVE.rpartition("/")[0]
+    assert f'UV_TOOL_BIN_DIR="$(HOME)/{folder}" uv tool install' in recipe
+    assert f'write $(BUNDLE_ID) {CLI_PATH_KEY} -string "$(CLI_SHIM)"' in recipe
 
 
 def test_app_view_pinned_environment_matches_swift():
@@ -1381,6 +1486,16 @@ _CONFIG_READ_VECTORS: list[tuple[str, str, str, str | None]] = [
     ('stt.language = "de"\n', "stt", "service", None),
     ('[x]\nstt.service = "deepgram"\n', "stt", "service", None),
     ('stt.deepgram.service = "x"\n', "stt", "service", None),
+    ('[stt]\n"service" = "deepgram"\n', "stt", "service", "deepgram"),
+    ("[ 'stt' ]\n'service' = \"deepgram\"\n", "stt", "service", "deepgram"),
+    ('"stt" . "service" = "deepgram"\n', "stt", "service", "deepgram"),
+    ('[stt]\n"service\' = "deepgram"\n', "stt", "service", None),
+    ('[stt]\n"" = "deepgram"\n', "stt", "service", None),
+    ('[stt]\n"serv\\u0069ce" = "deepgram"\n', "stt", "service", "deepgram"),
+    ('["st\\u0074"]\nservice = "deepgram"\n', "stt", "service", "deepgram"),
+    ("[stt]\n'serv\\u0069ce' = \"deepgram\"\n", "stt", "service", None),
+    ('[stt]\n"serv\\qce" = "deepgram"\n', "stt", "service", None),
+    ('["stt.service"]\nservice = "x"\n', "stt", "service", None),
     ('[stt]\na = 1\n[[x]] # c\nservice = "no"\n', "stt", "service", None),
     ('[stt]\na = [\n  [1], # c\n]\nservice = "w"\n', "stt", "service", "w"),
 ]
@@ -1398,6 +1513,10 @@ _SERVICE_WRITE_VECTORS: list[tuple[str, str | None]] = [
     ('stt.words = [\n  "a",\n]\n', 'stt.service = "deepgram"'),
     ('[stt.deepgram]\nmodel = "nova-2"\n', 'service = "deepgram"'),
     ('[x]\nstt.language = "de"\n', 'service = "deepgram"'),
+    ('[stt]\n"service" = "whisper"\n', 'service = "deepgram"'),
+    ("['stt'] # mine\n'language' = \"de\"\n", 'service = "deepgram"'),
+    ('"stt".language = "de"\n', 'stt.service = "deepgram"'),
+    ('[stt]\n"serv\\u0069ce" = "whisper"\n', 'service = "deepgram"'),
     ('[[x]]\nservice = "no"\n', 'service = "deepgram"'),
     ('stt = { service = "whisper" }\n', None),
 ]
@@ -1789,3 +1908,94 @@ def test_the_key_is_never_an_argument_or_an_environment_value_in_swift():
     # The key is built into standard input and nowhere else.
     assert swift.count("secret + ") == 1
     assert "input: input" in swift
+
+
+# --- the app's runtime installer ----------------------------------------------
+
+RUNTIME_INSTALLER = (
+    REPO / "native" / "onoats-menubar" / "Sources" / "RuntimeInstaller.swift"
+)
+
+
+@pytest.mark.parametrize(
+    ("literal", "tracked"),
+    [("consentHosts", "runtime-hosts.txt"), ("modelHosts", "model-hosts.txt")],
+)
+def test_consent_hosts_match_the_tracked_files(literal: str, tracked: str):
+    raw = _extract(rf"static let {literal} = \[([^\]]+)\]", RUNTIME_INSTALLER)
+    swift = re.findall(r'"([^"]+)"', raw)
+    lines = (REPO / "native" / tracked).read_text(encoding="utf-8").splitlines()
+    assert swift == lines
+    assert lines and lines == sorted(set(lines))
+
+
+def test_runtime_addons_match_services_groups_and_bundled_files():
+    """Service -> `.addons` name -> requirements file -> dependency group."""
+    from onoats.runtime import VALID_STT_SERVICES
+
+    swift = RUNTIME_INSTALLER.read_text(encoding="utf-8")
+    addons = _swift_string_enum_raw_values(swift, "RuntimeAddon")
+    assert '"requirements-\\(rawValue).txt"' in swift
+    assert "-> RuntimeAddon? { RuntimeAddon(rawValue: service) }" in swift
+    assert addons == {"whisper"}
+    assert addons < set(VALID_STT_SERVICES)
+
+    groups = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))[
+        "dependency-groups"
+    ]
+    default = {"runtime-base", "runtime-diarization"}
+    assert {g for g in groups if g.startswith("runtime-")} == default | {
+        f"runtime-{name}" for name in addons
+    }
+    exports = {p.name for p in (REPO / "native").glob("requirements-*.txt")}
+    assert exports == {"requirements-runtime.txt"} | {
+        f"requirements-{name}.txt" for name in addons
+    }
+    makefile = (REPO / "native" / "Makefile").read_text(encoding="utf-8")
+    named = set(re.findall(r'"([\w-]+\.txt)"', swift)) | {
+        f"requirements-{name}.txt" for name in addons
+    }
+    assert named == exports | {
+        "runtime-build-constraints.txt",
+        "runtime-sdist-allow.txt",
+    }
+    for name in named:
+        assert name in makefile
+    for name in addons:
+        head = (REPO / "native" / f"requirements-{name}.txt").read_text()[:400]
+        assert f"--only-group runtime-{name} " in head
+
+
+def test_only_the_debug_build_asks_an_older_cli_for_its_model():
+    swift = (
+        REPO / "native" / "onoats-menubar" / "Sources" / "CommandLineChecks.swift"
+    ).read_text(encoding="utf-8")
+    assert re.findall(r"#if DEBUG_INSTALLER\n(.*?)#else\n(.*?)#endif", swift, re.S) == [
+        tuple(
+            f'    nonisolated static let modelCommandVersion = "{version}"\n    '
+            for version in ("1.8.0", "1.9.0")
+        )
+    ]
+    assert swift.count("static let modelCommandVersion") == 2
+
+
+def test_only_the_debug_build_can_install_a_local_wheel():
+    swift = RUNTIME_INSTALLER.read_text(encoding="utf-8")
+    seam = re.search(r"#if DEBUG_INSTALLER\n(.*?)#endif", swift, re.DOTALL)
+    assert seam is not None
+    outside = swift.replace(seam.group(0), "")
+    for word in ("--no-index", "--find-links", "ONOATS_INSTALL_FIND_LINKS"):
+        assert word in seam.group(1)
+        assert word not in outside
+
+
+def test_the_folder_picker_knows_the_control_socket_limit():
+    from onoats import control_socket
+
+    source = (REPO / "native/onoats-menubar/Sources/RecorderModel.swift").read_text()
+    place = re.search(r'controlSocketPath = "([^"]+)"', source)
+    limit = re.search(r"maxSocketPathBytes = (\d+)", source)
+    assert place and limit
+    folder = Path("/x")
+    assert str(control_socket.control_socket_path(folder)) == f"/x{place[1]}"
+    assert int(limit[1]) == control_socket._DARWIN_SUN_PATH_BYTES

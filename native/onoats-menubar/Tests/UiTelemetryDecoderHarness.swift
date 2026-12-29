@@ -191,6 +191,14 @@ private func runAllAggregatePairs() throws {
             let expected = rank[me]! <= rank[them]! ? me : them
             try require(UiTelemetryDecoder.aggregate(me, them) == expected,
                         "aggregate mismatch for \(me)/\(them)")
+            // Only a ready side next to a silent one is worded as waiting for speech.
+            let waits = Set([me, them]) == Set([.ready, .unknown])
+            let text = sttWaitingForSpeech(me: me, them: them)
+            try require((text != nil) == waits, "waiting text for \(me)/\(them): \(text ?? "none")")
+            if let text {
+                try require(text.hasPrefix(me == .ready ? "Me ready, Them" : "Them ready, Me"),
+                            "the waiting text names the wrong side: \(text)")
+            }
         }
     }
 }

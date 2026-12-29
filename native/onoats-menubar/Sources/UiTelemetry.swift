@@ -52,6 +52,17 @@ struct UiTelemetryTranscript: Equatable {
     let speakerLabel: String?
 }
 
+/// The STT row when one side is ready and the other has reported nothing. That is the Them
+/// side of Deepgram with speaker labels: it sends one request for each line, so it has
+/// nothing to report before the first one. Nil in every other case.
+func sttWaitingForSpeech(me: UiSttState?, them: UiSttState?) -> String? {
+    switch (me, them) {
+    case (.ready?, .unknown?): return "Me ready, Them waits for speech"
+    case (.unknown?, .ready?): return "Them ready, Me waits for speech"
+    default: return nil
+    }
+}
+
 func transcriptDisplayLabel(source: String?, speakerLabel: String?) -> String {
     if let speakerLabel, !speakerLabel.isEmpty { return speakerLabel }
     if source == "me" { return "Me" }

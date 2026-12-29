@@ -1,6 +1,7 @@
 // Recorder state for the menu bar. PID identity is the sole liveness
 // authority; lifecycle status and UI telemetry only decorate that verdict.
 import AppKit
+import Combine
 import CoreAudio
 import Foundation
 import SwiftUI
@@ -70,6 +71,15 @@ final class RecorderModel: ObservableObject {
     @Published var warning: String?
     @Published var schemaDrift = false
     @Published var sttService = "whisper"
+    /// The CLI and the state of the app's own runtime, both from the same read. Every
+    /// spawn and every check before it uses this one record.
+    @Published private(set) var cli: OnoatsCLI?
+    @Published private(set) var runtimeStatus: RuntimeStatus = .notInstalled
+    /// The service and model the recorder would use, from the last refresh.
+    private(set) var sttSelection: SttSelection?
+    /// Whether Deepgram has a key, nil when that is not known.
+    @Published private var deepgramKeySaved: Bool?
+    @Published private var labelsWaiting = false
     @Published var seminarMode = false
     @Published var dataDirDisplay = ""
     @Published private(set) var activeDataDir: URL? {
@@ -117,6 +127,9 @@ final class RecorderModel: ObservableObject {
     private let hop: MainActorHop
     private let defaults: UserDefaults
     private let dataDirResolver: @Sendable () -> URL
+    private let appVersion: String
+    private let installerEnvironment: [String: String]
+    private var forwarded: Set<AnyCancellable> = []
     private var proc: ProcessHandle? {
         didSet { invalidateBackgroundRefresh() }
     }
@@ -224,13 +237,101 @@ final class RecorderModel: ObservableObject {
     }
     private var controlAuthority: ControlAuthority?
 
-    var cliPath: String {
-        if let override = defaults.string(forKey: "cliPath"), !override.isEmpty {
-            return (override as NSString).expandingTildeInPath
-        }
-        return NSHomeDirectory() + "/.local/bin/onoats"
+    var cliPath: String? { cli?.path }
+    var cliAvailable: Bool {
+        cli.map { ops.isExecutable(at: URL(fileURLWithPath: $0.path)) } ?? false
     }
-    var cliAvailable: Bool { ops.isExecutable(at: URL(fileURLWithPath: cliPath)) }
+    /// Why the app itself does not offer Start, beyond the recorder's own state. The app's
+    /// own runtime must fit the app and the service; a CLI that the user chose is theirs
+    /// to keep up to date. A Start that already waits keeps the last answers until newer
+    /// ones are here, so that asking again cannot retire it.
+    private func startRefusal(waiting: Bool) -> StartRefusal? {
+        if installer.isInstalling { return .installing }
+        if permissions.isRunning { return .testing }
+        return runtimeRefusal(waiting: waiting)
+    }
+
+    /// The part of `startRefusal` that lasts until something is installed or downloaded.
+    private func runtimeRefusal(waiting: Bool) -> StartRefusal? {
+        guard let cli else { return .notInstalled }
+        if cli.kind == .managed {
+            switch runtimeStatus {
+            case .notInstalled: return .notInstalled
+            case .outdated: return .outdated
+            case .needsAddon(let addon, _): return .needsAddon(addon)
+            case .ready: break
+            }
+        }
+        let known = waiting
+            ? checks.lastVersion : checks.installedVersion.map { (cli: cli, version: $0) }
+        guard let known else { return .checking }
+        if known.cli.kind == .managed, known.version != .found(appVersion) {
+            return .wrongVersion(known.version)
+        }
+        if cli.kind == .managed, checks.modelStatus == .missing { return .modelMissing }
+        return nil
+    }
+    var startRefusal: StartRefusal? { startRefusal(waiting: false) }
+
+    /// Diagnostics. The folder's name and markers alone cannot tell that it does not work.
+    var runtimeSummary: String {
+        if case .wrongVersion = startRefusal, let refusal = startRefusal { return refusal.message }
+        return installer.state?.summary ?? "Not read yet"
+    }
+
+    /// The install that would let Start work, if that is what it needs. The permissions
+    /// test does not hide it: its capturer can take 2 s to end after a Skip.
+    var neededInstall: RuntimeInstallRequest.Kind? {
+        switch installer.isInstalling ? .installing : runtimeRefusal(waiting: false) {
+        case .notInstalled: return .firstInstall
+        case .outdated: return .update
+        case .needsAddon: return .addon
+        case .wrongVersion: return .reinstall
+        case .installing, .testing, .checking, .modelMissing, nil: return nil
+        }
+    }
+
+    /// Show the setup window with this install, for a choice in Settings. Returns why it
+    /// cannot begin, or nil. Set by `SetupModel`.
+    var runInstall: (@MainActor (RuntimeInstallRequest, @escaping AddonSink.End) -> String?)?
+    /// Forget an install that `runInstall` got and that has not begun or has failed.
+    var dropInstall: (@MainActor () -> Void)?
+
+    /// What a pick of `service` in Settings has to install first. A CLI that the user chose
+    /// has no add-ons to manage.
+    private func addonRequest(for service: String) -> RuntimeInstallRequest? {
+        guard cli?.kind == .managed, let installed = runtimeStatus.installed,
+              let addon = RuntimeAddon.needed(by: service), !installed.addons.contains(addon)
+        else { return nil }
+        return RuntimeInstallRequest(kind: .addon, service: service, installed: installed)
+    }
+
+    /// What the panel says about a CLI that Start does not depend on.
+    var startNotices: [String] {
+        var notices: [String] = []
+        if let cli, cli.kind == .explicit, cliAvailable {
+            switch checks.installedVersion {
+            case .found(let version)? where version != appVersion:
+                notices.append("The onoats at \(cli.path) is version \(version); this app is \(appVersion).")
+            case .unreadable?:
+                notices.append("The onoats at \(cli.path) did not report its version. It may be too old for this app.")
+            default: break
+            }
+            if checks.modelStatus == .missing {
+                notices.append("The Whisper model is not downloaded. The next recording downloads it before it starts.")
+            }
+        }
+        if deepgramKeyMissing { notices.append("Deepgram has no key. Add one in Settings.") }
+        if labelsWaiting {
+            notices.append("Speaker labels turn on once their model is downloaded. A recording that starts now has none.")
+        }
+        return notices
+    }
+
+    /// The recorder's own check decides at Start; this only says it early.
+    var deepgramKeyMissing: Bool {
+        cli != nil && sttSelection?.service == "deepgram" && deepgramKeySaved == false
+    }
     var capturerPath: String { Bundle.main.bundlePath + "/Contents/MacOS/onoats-capturer" }
     var dataDir: URL { nextDataDir }
     var logsDirectory: URL {
@@ -277,12 +378,17 @@ final class RecorderModel: ObservableObject {
         systemOps: SystemOps? = nil,
         userDefaults: UserDefaults = .standard,
         resolveDataDir: (@Sendable () -> URL)? = nil,
+        appVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"]
+            as? String ?? "",
         startPolling: Bool = true,
-        makeAudioMonitor: AudioMonitorFactory? = nil
+        makeAudioMonitor: AudioMonitorFactory? = nil,
+        installerEnvironment: [String: String] = ProcessInfo.processInfo.environment
     ) {
+        self.installerEnvironment = installerEnvironment
         ops = systemOps ?? NativeSystemOps()
         hop = ops.mainActorHop
         defaults = userDefaults
+        self.appVersion = appVersion
         dataDirResolver = resolveDataDir ?? { Self.resolveDataDir() }
         nextDataDir = dataDirResolver()
         transcriptPreviewEnabled = userDefaults.bool(forKey: Self.transcriptPreviewDefaultsKey)
@@ -301,6 +407,12 @@ final class RecorderModel: ObservableObject {
             audioMonitor = monitor
             monitor.start()
         }
+        checks.onSettled = { [weak self] in self?.reconsiderPendingStart() }
+        // The views observe the model only.
+        checks.objectWillChange
+            .merge(with: installer.objectWillChange, permissions.runningWillChange)
+            .sink { [weak self] in self?.objectWillChange.send() }
+            .store(in: &forwarded)
         refresh()
         if startPolling {
             statusPoll = ops.schedule(every: 1.0) { [weak self] in self?.refreshInBackground() }
@@ -369,11 +481,11 @@ final class RecorderModel: ObservableObject {
     nonisolated fileprivate static func probeAlive(
         _ pid: Int32, storedCmdline: String, startEpoch: Double,
         prior: IdentityVerdict?, reader: some RefreshReading
-    ) -> (alive: Bool, verdict: IdentityVerdict?) {
+    ) -> (alive: Bool, verdict: IdentityVerdict?, unproven: Bool) {
         guard !storedCmdline.isEmpty, startEpoch.isFinite, startEpoch > 0 else {
-            return (false, prior)
+            return (false, prior, false)
         }
-        guard reader.isAlive(pid) else { return (false, nil) }
+        guard reader.isAlive(pid) else { return (false, nil, false) }
         // A PID may be recycled while a cached fingerprint is still fresh.
         // Revalidate the live command on every lifecycle refresh; the PID file's
         // positive epoch still keys downstream status and telemetry authority.
@@ -383,18 +495,18 @@ final class RecorderModel: ObservableObject {
         case .command(let live):
             let matches = live == storedCmdline
             return (matches, IdentityVerdict(
-                pid: pid, cmdline: storedCmdline, startEpoch: startEpoch, alive: matches))
+                pid: pid, cmdline: storedCmdline, startEpoch: startEpoch, alive: matches), false)
         case .absent:
-            return (false, nil)
+            return (false, nil, false)
         case .unknown:
             // A stalled probe proves nothing: keep the last proven verdict for
             // this exact generation (so a slow `ps` cannot flip a live recorder
             // to Stopped and invite a second Start). With no prior proof the
             // refresh fails closed.
             if let prior, prior.sameGeneration(as: generation) {
-                return (prior.alive, prior)
+                return (prior.alive, prior, false)
             }
-            return (false, prior)
+            return (false, prior, true)
         }
     }
 
@@ -410,6 +522,11 @@ final class RecorderModel: ObservableObject {
         }
         func command(of pid: Int32) -> CommandLineProbe {
             MainActor.assumeIsolated { ops.commandLine(pid) }
+        }
+        func runtime(appVersion: String, service: String) -> RuntimeStatus {
+            MainActor.assumeIsolated {
+                ops.runtimeStatus(appVersion: appVersion, service: service)
+            }
         }
     }
 
@@ -465,22 +582,33 @@ final class RecorderModel: ObservableObject {
     /// Everything the lifecycle poll reads from disk and the process table.
     fileprivate struct RefreshFacts {
         let sttService: String
+        let selection: SttSelection
+        let cli: OnoatsCLI?
+        let runtime: RuntimeStatus
         let configured: URL
         let directory: URL
         let status: StatusRecordRead
         let pid: RecorderPidRecord?
         var alive: Bool
         var verdict: IdentityVerdict?
+        /// A process has the recorded PID, but `ps` did not say what it is. It shows as no
+        /// recorder; a delete must not rely on that.
+        let unproven: Bool
     }
 
-    /// The blocking half of a refresh: config, status and PID file reads and the
-    /// `ps` identity probe. Takes copies of the model state it needs and touches
+    /// The blocking half of a refresh: config, runtime, status and PID file reads and
+    /// the `ps` identity probe. Takes copies of the model state it needs and touches
     /// none, so it can run on a background queue.
     nonisolated fileprivate static func gatherRefresh(
         resolveDataDir: @Sendable () -> URL, activeDataDir: URL?, prior: IdentityVerdict?,
-        reader: some RefreshReading
+        explicitCLI: String?, appVersion: String, reader: some RefreshReading
     ) -> RefreshFacts {
-        let stt = ConfigStore.readValue(section: "stt", key: "service") ?? "whisper"
+        let config = ConfigStore.snapshot()
+        let stt = config(["stt", "service"]) ?? "whisper"
+        let selection = SttSelection.current(read: config)
+        let runtime = reader.runtime(appVersion: appVersion, service: selection.service)
+        let cli = OnoatsCLI.resolve(
+            explicit: explicitCLI, runtime: runtime, home: NSHomeDirectory())
         let configured = resolveDataDir()
         let directory = activeDataDir ?? configured
         let read = { (url: URL, maxBytes: Int) in reader.read(url, maxBytes: maxBytes) }
@@ -489,14 +617,15 @@ final class RecorderModel: ObservableObject {
         let pid = RecorderRecordReader.pid(under: directory, read: read)
         var verdict = prior
         var alive = false
+        var unproven = false
         if let pid {
-            (alive, verdict) = probeAlive(
+            (alive, verdict, unproven) = probeAlive(
                 pid.pid, storedCmdline: pid.cmdline, startEpoch: pid.startEpoch,
                 prior: prior, reader: reader)
         }
         return RefreshFacts(
-            sttService: stt, configured: configured, directory: directory,
-            status: status, pid: pid, alive: alive, verdict: verdict)
+            sttService: stt, selection: selection, cli: cli, runtime: runtime, configured: configured, directory: directory,
+            status: status, pid: pid, alive: alive, verdict: verdict, unproven: unproven)
     }
 
     /// A background result gathered before a bump is dropped instead of applied
@@ -527,10 +656,13 @@ final class RecorderModel: ObservableObject {
         let resolve = dataDirResolver
         let activeDir = activeDataDir
         let prior = identityVerdict
+        let explicit = defaults.string(forKey: OnoatsCLI.defaultsKey)
+        let appVersion = appVersion
         let hop = hop
         ops.backgroundRunner.submit { [weak self] in
             let facts = Self.gatherRefresh(
-                resolveDataDir: resolve, activeDataDir: activeDir, prior: prior, reader: reader)
+                resolveDataDir: resolve, activeDataDir: activeDir, prior: prior,
+                explicitCLI: explicit, appVersion: appVersion, reader: reader)
             hop.submit { [weak self] in
                 guard let self else { return }
                 self.pollGathers.remove(generation)
@@ -561,11 +693,20 @@ final class RecorderModel: ObservableObject {
         invalidateBackgroundRefresh()
         applyRefresh(Self.gatherRefresh(
             resolveDataDir: dataDirResolver, activeDataDir: activeDataDir,
-            prior: identityVerdict, reader: MainActorRefreshReader(ops: ops)))
+            prior: identityVerdict, explicitCLI: defaults.string(forKey: OnoatsCLI.defaultsKey),
+            appVersion: appVersion, reader: MainActorRefreshReader(ops: ops)))
     }
 
     private func applyRefresh(_ facts: RefreshFacts) {
+        recorderUnproven = facts.unproven
+        // Last, because the installer asks what this refresh found.
+        defer {
+            installer.noteStatus(facts.runtime)
+            permissions.noteRecorder()
+        }
         sttService = facts.sttService
+        if runtimeStatus != facts.runtime { runtimeStatus = facts.runtime }
+        applyCommandLine(facts)
         let configured = facts.configured
         let directory = facts.directory
         refreshDirectoryDisplays(configured: configured)
@@ -654,6 +795,34 @@ final class RecorderModel: ObservableObject {
         }
     }
 
+    /// Which CLI, service and model the next Start would use, and the checks they need.
+    private func applyCommandLine(_ facts: RefreshFacts) {
+        let previous = (cli: cli, selection: sttSelection)
+        if cli != facts.cli { cli = facts.cli }
+        sttSelection = facts.selection
+        // The waiting click was made for another service or model.
+        if let old = previous.selection, old != facts.selection { retirePendingStart() }
+        checks.update(
+            cli: cli, selection: facts.selection,
+            addonInstalled: cli?.kind == .explicit
+                || runtimeStatus.installed?.addons.contains(.whisper) == true)
+        if previous.cli != cli || previous.selection?.service != facts.selection.service {
+            deepgramKeySaved = nil
+            readDeepgramKeyStatus()
+        }
+    }
+
+    private func readDeepgramKeyStatus() {
+        guard cli != nil, sttSelection?.service == "deepgram" else { return }
+        sttChoices.refreshKeyStatus()
+    }
+
+    /// Settings opened, or an install or a download ended.
+    func recheckCommandLine() {
+        checks.recheck()
+        readDeepgramKeyStatus()
+    }
+
     /// Four-hertz display poll. This method deliberately never assigns state.
     func refreshTelemetry() {
         guard let authority = controlAuthority,
@@ -701,11 +870,11 @@ final class RecorderModel: ObservableObject {
     /// A user Start may spawn: also refused while Quit waits for its helpers,
     /// which never asked a new recorder to stop, and while the menu shows a
     /// recorder (the panel offers Start only when it shows none).
-    private var userStartAllowed: Bool {
-        canSpawnRecorder && !automaticRecoveryActive && quitRequestedAt == nil
-            && !state.showsRecorder
+    private func userStartAllowed(waiting: Bool) -> Bool {
+        canSpawnRecorder && startRefusal(waiting: waiting) == nil && !automaticRecoveryActive
+            && quitRequestedAt == nil && !state.showsRecorder
     }
-    var canStart: Bool { userStartAllowed && pendingStart == nil }
+    var canStart: Bool { userStartAllowed(waiting: false) && pendingStart == nil }
 
     func start() {
         guard canStart else { return }
@@ -757,6 +926,12 @@ final class RecorderModel: ObservableObject {
         advancePendingStart()
     }
 
+    /// A check of the CLI answered while a Start waits for the microphone. If the answer
+    /// refuses it, the click is spent and the panel says why.
+    private func reconsiderPendingStart() {
+        if pendingStart != nil, !userStartAllowed(waiting: true) { retirePendingStart() }
+    }
+
     /// The one decision point for a Start: on the click, a wake and the
     /// deadline. It reads no recorder record or process, so it decides from
     /// what the model shows (kept by the 1 s poll): a
@@ -767,7 +942,7 @@ final class RecorderModel: ObservableObject {
     /// old device while the picker shows the new one.
     private func advancePendingStart() {
         guard let pending = pendingStart else { return }
-        guard userStartAllowed else {
+        guard userStartAllowed(waiting: true) else {
             retirePendingStart()
             return
         }
@@ -814,7 +989,7 @@ final class RecorderModel: ObservableObject {
     func refreshAudioDevices() { audioMonitor?.requestRefresh() }
 
     private func beginStart(directory pinned: URL, seminar: Bool, automatic: Bool) {
-        guard canSpawnRecorder else { return }
+        guard canSpawnRecorder, let cliPath else { return }
         userRequestedStop = false
         if !automatic { flushNote = nil }
         prestartDetail = nil
@@ -937,6 +1112,71 @@ final class RecorderModel: ObservableObject {
     }
 
     var isQuitting: Bool { quitRequestedAt != nil }
+    /// Set once the app may exit, so that the exit itself does not start another Quit.
+    private var mayExit = false
+    /// macOS waits for this answer (a log-out, Command-Q, AppleScript).
+    private var quitReply: (@MainActor (Bool) -> Void)?
+
+    /// macOS asks whether the app may exit. True: now. False: `reply` gets the answer when
+    /// the same Quit as in Settings is over.
+    func mayTerminate(
+        quit: @MainActor (@escaping @MainActor () -> Void) -> Void = { $0() },
+        giveUp: @escaping @MainActor () -> Void = {},
+        reply: @escaping @MainActor (Bool) -> Void
+    ) -> Bool {
+        if mayExit { return true }
+        var isAsking = true
+        var answer: Bool?
+        quitReply = { ok in if isAsking { answer = ok } else { reply(ok) } }
+        quitApp(after: quit, giveUp: giveUp)
+        isAsking = false
+        return answer == true
+    }
+
+    /// Quit once `ready` calls back. It can wait for a login item, which has no limit of its
+    /// own: after 15 s `giveUp` drops the wait, and the app stays.
+    func quitApp(
+        after ready: @MainActor (@escaping @MainActor () -> Void) -> Void,
+        giveUp: @escaping @MainActor () -> Void
+    ) {
+        // The wait that is on already ends in the same Quit.
+        guard !isAwaitingQuit else { return }
+        isAwaitingQuit = true
+        ready { [weak self] in
+            guard let self, self.isAwaitingQuit else { return }
+            self.endQuitWait()
+            self.quitApp()
+        }
+        guard isAwaitingQuit else { return }
+        quitLimit = ops.schedule(after: 15) { [weak self] in
+            guard let self, self.isAwaitingQuit else { return }
+            self.endQuitWait()
+            giveUp()
+            self.flushNote = "Quit timed out waiting for the Open at Login change."
+            self.answerQuit(false)
+        }
+    }
+    private var isAwaitingQuit = false
+    private var quitLimit: PollHandle?
+
+    private func endQuitWait() {
+        isAwaitingQuit = false
+        quitLimit?.cancel()
+        quitLimit = nil
+    }
+
+    private func answerQuit(_ ok: Bool) {
+        mayExit = ok
+        if let reply = quitReply {
+            quitReply = nil
+            reply(ok)
+        } else if ok {
+            if ops.terminateApplication() { return }
+            mayExit = false
+            spawnAdmission.reopen()
+            flushNote = "Close the open dialog, then quit again."
+        }
+    }
 
     func quitApp() {
         guard quitRequestedAt == nil else { return }
@@ -944,7 +1184,7 @@ final class RecorderModel: ObservableObject {
         retirePendingStart()
         // Close admission before taking the snapshot. A spawn still in flight
         // ends itself after registering, and Quit waits for it as well.
-        sttAdmission.close()
+        spawnAdmission.close()
         for child in SessionRegistry.shared.snapshot() {
             ops.backgroundRunner.submit { child.terminate(grace: 2) }
         }
@@ -962,19 +1202,21 @@ final class RecorderModel: ObservableObject {
         guard let requested = quitRequestedAt else { return }
         // Only retained children are ours. An external recorder keeps running.
         if proc?.isRunning != true && !auxiliary.values.contains(where: { $0.isRunning })
-            && !sttAdmission.hasPendingSpawns && SessionRegistry.shared.isEmpty {
+            && !spawnAdmission.hasPendingSpawns && SessionRegistry.shared.isEmpty
+            && !installer.isPublishing {
             quitPoll?.cancel()
             quitPoll = nil
             quitRequestedAt = nil
-            ops.terminateApplication()
+            answerQuit(true)
         } else if ops.now().timeIntervalSince(requested) >= 15 {
             // Killing the supervisor would bypass its capturer-group teardown.
             // Keep the app/handles alive and surface a bounded failure instead.
             quitPoll?.cancel()
             quitPoll = nil
             quitRequestedAt = nil
-            sttAdmission.reopen()
+            spawnAdmission.reopen()
             flushNote = "Quit timed out waiting for recorder cleanup. Check the run log and retry."
+            answerQuit(false)
         }
     }
 
@@ -1022,6 +1264,11 @@ final class RecorderModel: ObservableObject {
         arguments: [String], logOwnedOutput: Bool, failureAction: String,
         clearExternalStopOnFailure: Bool = false
     ) {
+        guard let cliPath else {
+            if clearExternalStopOnFailure { clearExternalStopRequest() }
+            flushNote = "\(failureAction) failed: Onoats is not installed yet"
+            return
+        }
         let request = ProcessRequest(
             executable: URL(fileURLWithPath: cliPath), arguments: arguments,
             environment: Self.auxiliaryEnvironment(),
@@ -1198,6 +1445,16 @@ final class RecorderModel: ObservableObject {
             settleAutomaticRecoveryFailure(
                 reason: "automatic-restart-cli-unavailable", detail: nil,
                 note: "Automatic capture recovery failed: the onoats CLI is unavailable")
+            return
+        }
+        // Settings can have changed since the recording began. The replacement would then stop
+        // at once, or wait for a model instead of recording.
+        // A version check that a busy Mac held up is no reason: this runtime just recorded.
+        if let refusal = startRefusal(waiting: true), refusal != .checking,
+           !(refusal == .wrongVersion(.unreadable) && checks.versionTimedOut) {
+            settleAutomaticRecoveryFailure(
+                reason: "automatic-restart-refused", detail: nil,
+                note: "Automatic capture recovery failed: \(refusal.message)")
             return
         }
         heartbeatRecoveryReady = false
@@ -1391,6 +1648,10 @@ final class RecorderModel: ObservableObject {
         startClassifiedHeartbeatRecoveryIfReady()
     }
 
+    /// The one gate before every helper process of the app (`SessionProcess`): the
+    /// `onoats` commands, the runtime installer and the permissions test.
+    let spawnAdmission = AdmissionGate()
+
     /// The runner of `onoats` subcommands for Settings; tests replace it before the
     /// first read of `sttChoices`.
     var sttCommandRunner: any SttCommandRunning = SessionCommandRunner()
@@ -1398,29 +1659,125 @@ final class RecorderModel: ObservableObject {
     /// Settings' speech-to-text choices: each pick is written through `ConfigStore`
     /// at once, and the Deepgram key and the diarizer download run `onoats`
     /// subcommands (the key on standard input only).
-    private let sttAdmission = AdmissionGate()
     private(set) lazy var sttCommands = SttCommands(
         runner: sttCommandRunner, cliPath: { [unowned self] in self.cliPath },
-        background: ops.backgroundRunner, hop: ops.mainActorHop, admission: sttAdmission)
+        background: ops.backgroundRunner, hop: ops.mainActorHop, admission: spawnAdmission)
 
     private(set) lazy var sttChoices: SttChoicesModel = {
         let choices = SttChoicesModel(
-            sink: CommandSink(writer: WriteNowSink(), commands: sttCommands),
+            sink: AddonSink(
+                next: CommandSink(writer: WriteNowSink(), commands: sttCommands),
+                busy: { [weak self] in
+                    self?.installer.isInstalling == true ? StartRefusal.installing.message : nil
+                },
+                drop: { [weak self] in self?.dropInstall?() },
+                request: { [weak self] in self?.addonRequest(for: $0) },
+                install: { [weak self] request, onEnd in
+                    guard let run = self?.runInstall else { return "The setup window is not available." }
+                    return run(request, onEnd)
+                }),
             commands: sttCommands, background: ops.backgroundRunner, hop: ops.mainActorHop)
         // A saved service shows in the panel's STT row at once.
         choices.onServiceSaved = { [weak self] in self?.refresh() }
+        choices.onKeyStatus = { [weak self, weak choices] in
+            guard let choices else { return }
+            self?.deepgramKeySaved = choices.keyFromEnvironment ? true : choices.keySaved
+        }
+        choices.onLabelsWaiting = { [weak self] in self?.labelsWaiting = $0 }
         return choices
     }()
 
-    func chooseDataDir() {
+    /// `--version` and the model status of the CLI the app runs.
+    private(set) lazy var checks: CommandLineChecks = {
+        let ops = ops
+        return CommandLineChecks { [unowned self] arguments, timeout, completion in
+            ops.runCheck(
+                arguments, timeout: timeout, through: { self.sttCommands }, completion: completion)
+        }
+    }()
+
+    /// nil before the first refresh, and while `ps` cannot say what the recorded PID is.
+    private var recorderUnproven: Bool?
+    /// No recorder of ours or anyone else's, and none about to start: the one condition
+    /// for an install and for deleting an old runtime.
+    private var isRecorderFree: Bool? {
+        guard let recorderUnproven, !recorderUnproven else { return nil }
+        return proc == nil && !state.showsRecorder && pendingStart == nil
+            && !automaticRecoveryActive && auxiliary.isEmpty
+    }
+
+    /// Installs, updates and repairs the app's own runtime.
+    private(set) lazy var installer = RuntimeInstaller(
+        store: ops.runtimeStore, appVersion: appVersion,
+        host: .init(
+            isRecorderFree: { [weak self] in self?.isRecorderFree },
+            isCommandRunning: { [weak self] in
+                self?.spawnAdmission.hasPendingSpawns != false || !SessionRegistry.shared.isEmpty
+            },
+            runtimeChanged: { [weak self] _ in
+                // Inline, so a poll that read the old runtime is dropped.
+                self?.refresh()
+                self?.recheckCommandLine()
+            }),
+        admission: spawnAdmission, environment: installerEnvironment, hop: ops.mainActorHop,
+        files: ops.runtimeRunner)
+
+    /// Runs the capturer's level-only mode for the permissions step.
+    private(set) lazy var permissions = PermissionsModel(
+        host: .init(
+            isRecorderFree: { [weak self] in self?.isRecorderFree },
+            isInstalling: { [weak self] in self?.installer.isInstalling == true },
+            capturerPath: { [unowned self] in self.capturerPath },
+            schedule: { [unowned self] in self.ops.schedule(after: $0, $1) },
+            playSound: { NSSound(named: "Ping")?.play() }),
+        admission: spawnAdmission,
+        runner: { [weak self] in self?.sttCommandRunner ?? SessionCommandRunner() },
+        hop: ops.mainActorHop)
+
+    private(set) lazy var modelDownload = ModelDownload(
+        commands: sttCommands, onEnd: { [weak self] in self?.checks.recheck() })
+
+    /// The recorder's control socket is at this place in the recording folder, and macOS
+    /// limits the length of a socket's whole path (104 bytes with the final NUL).
+    nonisolated static let controlSocketPath = "/.active/onoats-control.sock"
+    nonisolated static let maxSocketPathBytes = 104
+
+    /// Why recordings cannot go in this folder, or nil.
+    nonisolated static func dataDirProblem(_ url: URL, store: RuntimeStore = .standard) -> String? {
+        if store.holds(url) {
+            return "Onoats keeps its recorder in this one and deletes files there when it updates."
+        }
+        let files = FileManager.default
+        if files.fileExists(atPath: url.path), !files.isWritableFile(atPath: url.path) {
+            return "Onoats cannot write in this one. It, or the disk it is on, is read-only."
+        }
+        let spare = maxSocketPathBytes - 1 - (url.path + controlSocketPath).utf8.count
+        guard spare < 0 else { return nil }
+        return "The path of this one is \(-spare) characters too long for the recorder. "
+            + "Choose a folder with a shorter name or fewer folders above it."
+    }
+
+    static func askForDataDir(startingAt directory: URL) -> URL? {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.canCreateDirectories = true
-        panel.directoryURL = nextDataDir
+        panel.directoryURL = directory
         panel.message = "Choose the onoats data directory (config.toml [storage].data_dir)"
         NSApp.activate(ignoringOtherApps: true)
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        if let problem = dataDirProblem(url) {
+            let alert = NSAlert()
+            alert.messageText = "Choose another folder"
+            alert.informativeText = problem
+            alert.runModal()
+            return nil
+        }
+        return url
+    }
+
+    func chooseDataDir() {
+        guard let url = Self.askForDataDir(startingAt: nextDataDir) else { return }
         do {
             try ConfigStore.writeValue(section: "storage", key: "data_dir", value: url.path)
         } catch {

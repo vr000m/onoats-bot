@@ -43,13 +43,11 @@ def home(tmp_path, monkeypatch):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("HOME", str(h))
     monkeypatch.setattr(effective, "app_home", lambda: str(h))
-    default_cli = effective.Resolved(
-        str(h / ".local" / "bin" / "onoats"), "app-default"
-    )
+    managed_cli = effective.Resolved(str(h / "runtime" / "onoats"), "managed")
     monkeypatch.setattr(
         status_json._app_view,
         "read_app_cli_path",
-        lambda caller_env=None, **kw: (default_cli, None),
+        lambda caller_env=None, **kw: (managed_cli, None),
     )
     return h
 
@@ -96,9 +94,7 @@ def _probe(home: Path, **kw) -> AppViewProbe:
         env_keys=("HOME",),
         launchctl="ok",
         shadowed=(),
-        app_cli_path=effective.Resolved(
-            "/app/onoats", "defaults:net.varunsingh.onoats[cliPath]"
-        ),
+        app_cli_path=effective.Resolved("/app/onoats", "defaults"),
         cli_path_note=None,
     )
     base.update(kw)
@@ -132,7 +128,7 @@ def test_render_is_one_json_object_with_trailing_newline(home):
     assert text.endswith("\n") and not text.endswith("\n\n")
     obj = json.loads(text)
     assert isinstance(obj, dict)
-    assert obj["schema_version"] == status_json.SCHEMA_VERSION == 1
+    assert obj["schema_version"] == status_json.SCHEMA_VERSION == 2
 
 
 def test_every_contract_key_present_even_when_null(home):
@@ -1471,7 +1467,7 @@ def test_app_cli_path_without_app_view_uses_read_app_cli_path(home, monkeypatch)
 
     def fake(caller_env=None, **kw):
         calls.append(dict(caller_env))
-        return effective.Resolved("/custom/onoats", "defaults:d[cliPath]"), None
+        return effective.Resolved("/custom/onoats", "defaults"), None
 
     monkeypatch.setattr(status_json._app_view, "read_app_cli_path", fake)
     monkeypatch.setattr(
@@ -1482,7 +1478,7 @@ def test_app_cli_path_without_app_view_uses_read_app_cli_path(home, monkeypatch)
     obj = _build(home)
     assert obj["view"]["app_cli_path"] == {
         "value": "/custom/onoats",
-        "source": "defaults:d[cliPath]",
+        "source": "defaults",
     }
     assert calls and calls[0]["HOME"] == str(home)
 
@@ -1537,12 +1533,15 @@ def test_app_cli_path_failure_note_is_an_error(home, monkeypatch):
         status_json._app_view,
         "read_app_cli_path",
         lambda caller_env=None, **kw: (
-            effective.Resolved("/d", "app-default"),
+            None,
             "defaults timed out",
         ),
     )
-    errs = _build(home)["errors"]
-    assert {"where": "view.app_cli_path", "reason": "defaults timed out"} in errs
+    obj = _build(home)
+    assert {"where": "view.app_cli_path", "reason": "defaults timed out"} in obj[
+        "errors"
+    ]
+    assert obj["view"]["app_cli_path"] is None
 
 
 @pytest.mark.parametrize(
@@ -1569,7 +1568,7 @@ def test_app_view_launchctl_vocabulary_and_shadowed(home, monkeypatch, launchctl
     assert view["env_keys"] == ["AUDIO_SOURCE", "HOME", "ONOATS_DATA_DIR"]
     assert view["app_cli_path"] == {
         "value": "/app/onoats",
-        "source": "defaults:net.varunsingh.onoats[cliPath]",
+        "source": "defaults",
     }
 
 
@@ -1748,9 +1747,7 @@ def test_read_app_cli_path_default_off_macos(tmp_path):
     res, note = app_view.read_app_cli_path(
         {"HOME": str(tmp_path)}, home=str(tmp_path), platform="linux"
     )
-    assert res == effective.Resolved(
-        str(tmp_path / ".local" / "bin" / "onoats"), "app-default"
-    )
+    assert res is None
     assert note == "not-macos"
 
 
@@ -1768,7 +1765,7 @@ def test_read_app_cli_path_uses_injected_runner_and_never_spawns(tmp_path):
     )
     assert seen and seen[0][0] == app_view.DEFAULTS_PATH
     assert res.value == "/Users/x/bin/onoats"
-    assert res.source == "defaults:net.varunsingh.onoats[cliPath]"
+    assert res.source == "defaults"
     assert note is None
 
 

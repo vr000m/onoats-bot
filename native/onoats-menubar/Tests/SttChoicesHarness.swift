@@ -490,10 +490,18 @@ private func testDeepgramKeyHandling() throws {
     try check(locations.allSatisfy { $0.environment["XDG_CONFIG_HOME"] == "/elsewhere/settings" },
               "set, status, and remove all resolve the same file")
     let fallback = SttCommands(cliPath: { "/fake/onoats" }, home: "/fake/home", environment: [:])
-    try check(fallback.spec(["deepgram-key", "status"]).environment["XDG_CONFIG_HOME"] == "/fake/home/.config",
+    try check(fallback.spec(["deepgram-key", "status"])?.environment["XDG_CONFIG_HOME"] == "/fake/home/.config",
               "the unset override uses the default config base")
-    try check(commands.spec(["deepgram-key", "status"]).environment["HF_HOME"] == nil,
+    try check(commands.spec(["deepgram-key", "status"])!.environment["HF_HOME"] == nil,
               "the key helper does not inherit the model cache environment")
+    let none = SttCommands(runner: runner, cliPath: { nil }, home: "/fake/home", environment: [:])
+    let before = runner.calls.count
+    var refused: String?
+    let started = none.run(["deepgram-key", "status"], timeout: 1) { result in
+        if case .failure(let error) = result { refused = SttCommands.spawnFailure(error) }
+    }
+    try check(!started && refused == "Onoats is not installed yet." && runner.calls.count == before,
+              "with no CLI a command is refused and nothing runs")
 }
 
 @MainActor
@@ -549,6 +557,29 @@ private func testKeyMutationSerializesAndInvalidatesStatus() throws {
     try check(model.keySaved == true, "a status read before the mutation cannot hide the saved key")
 }
 
+/// A key that was not saved leaves the question whether there is one, which the change had
+/// put aside: it is asked again after each such end, and not after a saved one.
+@MainActor
+private func testKeyStatusAfterAKeyThatWasNotSaved() throws {
+    for (exit, saved) in [(3, false), (4, false), (1, false), (2, false), (0, true)] as [(Int32, Bool)] {
+        let stage = Stage()
+        let runner = FakeCommandRunner()
+        runner.script = { $0.contains("status") ? result(0, "none\n") : result(exit, "no\n") }
+        let commands = SttCommands(
+            runner: runner, cliPath: { "/fake/onoats" }, home: "/fake/home", environment: [:],
+            background: stage.runner, hop: stage.hop)
+        let (model, _) = makeChoices(
+            sink: CommandSink(writer: RecordingSink(), commands: commands), runner: runner, stage: stage)
+        model.refreshKeyStatus()
+        model.keyField = "dg-typed"
+        model.saveKey()
+        try stage.settle()
+        try check(model.keySaved == saved, "exit \(exit): \(String(describing: model.keySaved))")
+        let asked = runner.calls.filter { $0.arguments.contains("status") }.count
+        try check(asked == (saved ? 1 : 2), "exit \(exit): asked \(asked) times")
+    }
+}
+
 @MainActor
 private func testLanguageMenus() throws {
     func codes(_ service: String, _ model: String? = nil, current: String? = nil) -> [String] {
@@ -597,6 +628,70 @@ private func testLanguageMenus() throws {
         try check(SttLanguages.deepgram["nova-3"]!.contains(alias) || SttLanguages.whisperCodes.contains(alias),
                   "alias target \(alias) is in a table")
     }
+}
+
+/// `onoats model`: what its environment holds, and the Download button's states.
+@MainActor
+private func testModelCommands() throws {
+    let stage = Stage()
+    let runner = FakeCommandRunner()
+    let commands = SttCommands(
+        runner: runner, cliPath: { "/fake/onoats" }, home: "/fake/home",
+        environment: [
+            "HF_HOME": "/cache/root", "XDG_CACHE_HOME": "/cache/xdg", "HF_HUB_DISABLE_XET": "0",
+            "HF_TOKEN": "ignore", "HF_ENDPOINT": "ignore", "DEEPGRAM_API_KEY": "ignore",
+            "SSL_CERT_FILE": "ignore", "STT_WS_TOKEN": "ignore", "DYLD_INSERT_LIBRARIES": "ignore",
+            "STT_SERVICE": "whisper", "STT_MODEL": "small", "XDG_CONFIG_HOME": "/settings",
+            "ONOATS_DATA_DIR": "/data", "https_proxy": "http://p:1",
+        ],
+        background: stage.runner, hop: stage.hop)
+    var ends = 0
+    let download = ModelDownload(
+        commands: commands, now: { Date(timeIntervalSince1970: 5) }, onEnd: { ends += 1 })
+    for arguments in [["model", "status", "--json"], ["model", "download"]] {
+        try check(commands.spec(arguments)?.environment == [
+            "HOME": "/fake/home", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8",
+            "HF_HOME": "/cache/root", "XDG_CACHE_HOME": "/cache/xdg", "HF_HUB_DISABLE_XET": "1",
+            "STT_SERVICE": "whisper", "STT_MODEL": "small", "XDG_CONFIG_HOME": "/settings",
+            "ONOATS_DATA_DIR": "/data", "https_proxy": "http://p:1",
+        ], "\(arguments): \(commands.spec(arguments)?.environment ?? [:])")
+    }
+
+    for (answer, state) in [
+        (result(0, "done\n"), CommitState.saved),
+        (result(1, "Could not download the model (TimeoutError).\n"),
+         .failed("Could not download the model (TimeoutError).")),
+        (result(2), .cliTooOld),
+    ] {
+        runner.script = { _ in answer }
+        let before = ends
+        download.start()
+        try check(download.state == .saving && download.startedAt == Date(timeIntervalSince1970: 5), "running")
+        download.start()
+        try stage.settle()
+        try check(download.state == state && download.startedAt == nil && ends == before + 1, "\(download.state)")
+    }
+    try check(runner.calls.map(\.arguments) == Array(repeating: ["model", "download"], count: 3), "one command each")
+
+    // Cancel ends the command, whether it came before or after the start.
+    runner.script = { _ in nil }
+    for early in [true, false] {
+        let before = runner.calls.count
+        download.start()
+        if !early { try stage.settleWhile { runner.calls.count == before } }
+        download.cancel()
+        try stage.settle()
+        try check(download.state == .failed("Download cancelled."), "cancel, early \(early): \(download.state)")
+    }
+    try check(ends == 5, "every end is reported: \(ends)")
+    download.cancel()
+
+    // A download that finished before the Cancel arrived is a finished one.
+    runner.script = { _ in result(0) }
+    download.start()
+    download.cancel()
+    try stage.settle()
+    try check(download.state == .saved, "a finished download was called cancelled")
 }
 
 @MainActor
@@ -671,6 +766,27 @@ private func testSpeakerLabelsSequence() throws {
     try check(!runner.calls.suffix(from: before).contains { $0.arguments == ["diarizer", "download"] },
               "a cached model is not downloaded again")
     try check(writer.choices.last == .speakerLabels(true), "cached model: written")
+
+    // The model alone: fetched, and the setting stays as it was.
+    model.setSpeakerLabels(false)
+    try stage.settle()
+    let choicesBefore = writer.choices.count
+    var waiting: [Bool] = []
+    model.onLabelsWaiting = { waiting.append($0) }
+    model.setSpeakerLabels(true, saves: false)
+    try stage.settle()
+    try check(!model.speakerLabels && model.labelsState == .saved && !waiting.contains(true)
+              && !writer.choices[choicesBefore...].contains(.speakerLabels(true)), "model only: \(writer.choices)")
+    for (value, on) in [("1", true), ("0", false), ("", nil)] as [(String, Bool?)] {
+        let set = SttChoicesModel(
+            sink: sink, commands: commands, readConfig: { _ in nil }, environment: ["ONOATS_DIARIZATION": value])
+        try check(set.labelsFromEnvironment == on, "ONOATS_DIARIZATION=\(value)")
+    }
+    // A pick waits for its model, and says so until it is saved.
+    model.setSpeakerLabels(true)
+    try stage.settle()
+    try check(waiting.contains(true) && waiting.last == false, "waiting: \(waiting)")
+    model.onLabelsWaiting = nil
 
     // A failed download writes nothing.
     let writes = writer.choices.count
@@ -818,6 +934,91 @@ private func testEachChoiceWritesOnlyItsOwnKey() throws {
     try? FileManager.default.removeItem(at: ConfigStore.configURL)
 }
 
+/// Collects the lines a child's reading thread hands over.
+private final class LineLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: [String] = []
+    var lines: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
+    }
+    func add(_ line: String) {
+        lock.lock()
+        stored.append(line)
+        lock.unlock()
+    }
+}
+
+@MainActor
+private func testSessionProcessOutputModes() throws {
+    func run(_ script: String, _ output: SessionOutput, max: Int = 4096) throws -> SessionResult {
+        try SessionProcess.run(
+            SessionSpec(
+                executable: URL(fileURLWithPath: "/bin/sh"), arguments: ["-c", script],
+                environment: ["PATH": "/usr/bin:/bin"], workingDirectory: URL(fileURLWithPath: "/"),
+                maxOutputBytes: max, output: output),
+            timeout: 20)
+    }
+    func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self) }
+
+    // Merged: one stream, nothing in `standardOutput`.
+    let merged = try run("echo out; echo err >&2; echo out2", .merged)
+    try check(text(merged.outputTail) == "out\nerr\nout2\n" && merged.standardOutput.isEmpty, "merged output")
+
+    // Separate: each stream by itself, each with its own bound, neither blocks the other.
+    let split = try run("echo warning >&2; echo onoats 1.9.0; echo late >&2; exit 3", .separate)
+    try check(text(split.standardOutput) == "onoats 1.9.0\n", "stdout alone: \(text(split.standardOutput))")
+    try check(text(split.outputTail) == "warning\nlate\n" && split.status == 3, "stderr alone")
+    try check(!split.standardOutputTruncated && !split.outputTruncated, "nothing was cut")
+    for (script, outCut, errCut) in [
+        ("head -c 300000 /dev/zero | tr '\\0' x; echo E >&2", true, false),
+        ("head -c 300000 /dev/zero | tr '\\0' x >&2; echo O", false, true),
+    ] {
+        let loud = try run(script, .separate)
+        try check(loud.status == 0 && loud.standardOutputTruncated == outCut && loud.outputTruncated == errCut,
+                  "each stream has its own bound: \(script)")
+        try check(loud.standardOutput.count == (outCut ? 4096 : 2) && loud.outputTail.count == (errCut ? 4096 : 2),
+                  "sizes: \(loud.standardOutput.count), \(loud.outputTail.count)")
+    }
+
+    // Lines: in order, split writes joined, empty lines kept, stderr apart; an
+    // unfinished last line and one over the bound are dropped, the next ones are not.
+    for (script, expected) in [
+        ("printf 'a\\nb\\n'", ["a", "b"]),
+        ("printf 'LEVEL 0.'; sleep 0.2; printf '25 0\\n'", ["LEVEL 0.25 0"]),
+        ("printf 'a\\n\\nb\\n'; echo no >&2", ["a", "", "b"]),
+        ("printf 'a\\nLEVEL 0.2'", ["a"]),
+        ("printf '12345678\\n123456789\\nok\\n'", ["12345678", "ok"]),
+        ("head -c 100000 /dev/zero | tr '\\0' x; printf '\\nok\\n'", ["ok"]),
+        ("true", []),
+    ] {
+        let log = LineLog()
+        let result = try run(script, .lines { log.add($0) }, max: script.contains("LEVEL 0.'") ? 64 : 8)
+        try check(result.status == 0 && log.lines == expected, "lines of \(script): \(log.lines)")
+        try check(result.standardOutput.isEmpty, "lines are not kept")
+    }
+
+    // A line arrives while the child still runs, and none after `wait()` returned,
+    // although a helper outside the group keeps the pipe and goes on writing.
+    let log = LineLog()
+    let child = try SessionProcess.start(SessionSpec(
+        executable: URL(fileURLWithPath: "/usr/bin/perl"),
+        arguments: ["-e", """
+            $| = 1; print "first\\n"; sleep 1;
+            if (!fork) { setpgrp(0, 0); for (1..50) { print "helper\\n"; select(undef, undef, undef, 0.1); } }
+            """],
+        environment: [:], workingDirectory: URL(fileURLWithPath: "/"), output: .lines { log.add($0) }))
+    let by = Date().addingTimeInterval(5)
+    while log.lines.isEmpty, Date() < by { Thread.sleep(forTimeInterval: 0.01) }
+    try check(log.lines == ["first"] && child.isRunning, "the first line came before the exit: \(log.lines)")
+    try check(child.wait().status == 0, "the leader ended")
+    let atEnd = log.lines.count
+    try check(atEnd > 1, "the helper's lines were read while wait() drained")
+    Thread.sleep(forTimeInterval: 0.5)
+    try check(log.lines.count == atEnd, "no line after wait() returned")
+}
+
 @MainActor
 private func testSessionProcessRealSpawns() throws {
     let work = URL(fileURLWithPath: NSTemporaryDirectory())
@@ -842,6 +1043,13 @@ private func testSessionProcessRealSpawns() throws {
     try check(lines.contains { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path == work.resolvingSymlinksInPath().path }, "the working directory is the one asked for: \(lines)")
     try check(lines.contains("payload"), "the payload reached standard input")
     try check(lines.contains("[]"), "nothing is inherited from the app's environment")
+
+    let idle = try SessionProcess.start(spec("sleep 60"))
+    try check(getsid(idle.pid) == idle.pid && getsid(0) != idle.pid, "the child leads its own session")
+    _ = idle.terminate(grace: 1)
+    let input = try SessionProcess.run(spec("stat -f %Hr,%Lr; stat -f %Hr,%Lr /dev/null"), timeout: 10)
+    let devices = text(input).split(separator: "\n")
+    try check(devices.count == 2 && devices[0] == devices[1], "standard input is /dev/null: \(text(input))")
 
     // Descriptors above 2 are closed unless named.
     let opened = open("/dev/null", O_RDONLY)  // no O_CLOEXEC: it would be inherited by a plain fork
@@ -1166,9 +1374,12 @@ func runSttChoicesHarness() throws {
     try testPicksWriteOnlyHostAndPort()
     try testDeepgramKeyHandling()
     try testKeyMutationSerializesAndInvalidatesStatus()
+    try testKeyStatusAfterAKeyThatWasNotSaved()
     try testLanguageMenus()
     try testSpeakerLabelsSequence()
+    try testModelCommands()
     try testEachChoiceWritesOnlyItsOwnKey()
+    try testSessionProcessOutputModes()
     try testSessionProcessRealSpawns()
     try testTimeLimitMarksTheResult()
     try testRefreshKeepsHeldChoices()

@@ -1,4 +1,4 @@
-# `onoats status --json` contract (v1)
+# `onoats status --json` contract (v2)
 
 Status: **versioned contract, pinned**. `onoats status --json [--app-view]` prints
 exactly one JSON object on stdout and exits 0, with problems listed inside it. The
@@ -11,7 +11,7 @@ deleted), the command still prints one object with every key the presence rule
 below requires: arrays and dynamic (`*`) objects are empty, a fixed-key object
 keeps every child key with a `null` (or empty) value, every other value is `null`
 whatever its type below, and the children of an `object|null` key are absent (so
-`newest_session_file.value` is `null` with no children). `errors` holds one entry
+`newest_session_file.value` and `view.app_cli_path` are `null` with no children). `errors` holds one entry
 with `where` set to `status_json`.
 `--app-view` without `--json` is an argument error (exit 2). The human-text
 `onoats status` output is unchanged.
@@ -19,14 +19,19 @@ with `where` set to `status_json`.
 ## Versioning policy
 
 `schema_version` is the version of this JSON contract. It is independent of the
-status file's `STATUS_SCHEMA_VERSION` (`src/onoats/status.py`) and starts at `1`.
+status file's `STATUS_SCHEMA_VERSION` (`src/onoats/status.py`) and starts at `1`; the current
+version is `2`.
 
 - Additive-only within a version: new keys may appear, existing keys never change
   meaning.
 - Any removal, rename or meaning change bumps `schema_version`.
+- Version 2 (onoats 1.9.0) changed one key, `view.app_cli_path`. It is now `null` when
+  the app has no CLI to run, and its sources are `defaults` and `managed`. Version 1
+  reported `~/.local/bin/onoats` with the source `app-default` in that case; the app no
+  longer runs that file unless `cliPath` names it.
 - Keys are always present. A missing value is `null`, never an absent key. The one
-  exception: the children of an `object|null` key (today only
-  `newest_session_file.value`) are present exactly when that key is an object.
+  exception: the children of an `object|null` key (`newest_session_file.value` and
+  `view.app_cli_path`) are present exactly when that key is an object.
 - Free text (`stt.endpoint.reason`, `errors[].reason`, `warnings.*.message`) may
   change within a version; match on the structured keys, not on the text.
 
@@ -36,7 +41,7 @@ status file's `STATUS_SCHEMA_VERSION` (`src/onoats/status.py`) and starts at `1`
   `config:<path>[section.key]`, `default`, `default:legacy-socket` (the STT endpoint
   is a live legacy socket), `app-default`, `launchctl:<NAME>` (under `--app-view`, a
   value `launchctl getenv` supplied; the shell's own `env:<NAME>` is not used there),
-  `defaults:<domain>[key]`, `flag:--data-dir`, `env:KODA_DATA_DIR (legacy)`.
+  `defaults` and `managed` (only for `view.app_cli_path`), `flag:--data-dir`, `env:KODA_DATA_DIR (legacy)`.
 - **Timestamps** are `{iso, epoch}` (`iso` is ISO-8601 UTC, `epoch` is float
   seconds) or `null`.
 - **Path comparison rule** (used for every `agree`): `~` expanded, made absolute and
@@ -176,13 +181,23 @@ status file's `STATUS_SCHEMA_VERSION` (`src/onoats/status.py`) and starts at `1`
   read are still used) under `--app-view`, and `not-requested` without it. A value
   longer than 4096 characters counts as a failed read and is not used, never
   shortened.
-- **`view.app_cli_path`** is the CLI the app runs: the `cliPath` default in the app's
-  defaults domain (`net.varunsingh.onoats`), else `~/.local/bin/onoats` (source
-  `app-default`). As in the app, an empty `cliPath` counts as unset and any other
-  value is used verbatim (surrounding spaces are kept); a value longer than 4096
-  characters is not used: the default is reported and the reason is listed in
-  `errors`. A missing `defaults` tool is a skip, not an error: the default is
-  reported and nothing is added to `errors`.
+- **`view.app_cli_path`** is the CLI the app runs, in the app's order:
+  1. the `cliPath` default in the app's defaults domain (`net.varunsingh.onoats`), with
+     the source `defaults`. It is reported whatever is at that path, because the app uses
+     it and shows "Recorder unavailable" itself. An empty `cliPath` counts as unset, and
+     any other value is used verbatim (surrounding spaces are kept).
+  2. the app's own runtime, with the source `managed`:
+     `~/Library/Application Support/Onoats/runtime/current/venv/bin/onoats`, when
+     `current` is a link to a plain `<version>-<8 hex digits>` name and that directory
+     holds the file `.complete`. A file `.addons` there must be a readable regular file of
+     at most 1 MiB. An outdated runtime is still reported.
+  3. otherwise `null`: the app has no CLI and offers to install its own. A
+     `~/.local/bin/onoats` is not reported, because the app does not run it. Always
+     `null` when not on macOS.
+
+  If `cliPath` could not be read, or is longer than 4096 characters, the order goes on
+  with step 2 and the reason is listed in `errors`; the app may then run another CLI than
+  the one reported. A missing `defaults` tool is a skip and adds no error.
 
 ## Key table
 
@@ -192,7 +207,7 @@ informative; `path` is an absolute string, `timestamp` is `{iso, epoch}`.
 
 | Key | Type | Notes |
 |-----|------|-------|
-| `schema_version` | int | JSON contract version, `1` |
+| `schema_version` | int | JSON contract version, `2` |
 | `data_root` | object | |
 | `data_root.cli` | object | CLI rule over the caller's pre-apply env |
 | `data_root.cli.value` | path | |
@@ -255,9 +270,9 @@ informative; `path` is an absolute string, `timestamp` is `{iso, epoch}`.
 | `view.env_keys` | array<string> | keys supplied, never values |
 | `view.launchctl` | ok\|skipped:<reason>\|skipped:partial:<keys-or-deadline>\|not-requested | closed vocabulary |
 | `view.shadowed` | array<string> | |
-| `view.app_cli_path` | object | |
+| `view.app_cli_path` | object\|null | `null` when the app has no CLI |
 | `view.app_cli_path.value` | path | |
-| `view.app_cli_path.source` | string | |
+| `view.app_cli_path.source` | defaults\|managed | |
 | `errors` | array<object> | always present |
 | `errors.*.where` | string | one of the error locations below |
 | `errors.*.reason` | string | |

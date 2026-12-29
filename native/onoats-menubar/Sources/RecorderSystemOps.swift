@@ -81,6 +81,8 @@ protocol RefreshReading {
     func read(_ url: URL, maxBytes: Int) -> Data?
     func isAlive(_ pid: Int32) -> Bool
     func command(of pid: Int32) -> CommandLineProbe
+    /// What the app's own runtime folder holds.
+    func runtime(appVersion: String, service: String) -> RuntimeStatus
 }
 
 /// The reads for the 1 s poll, callable from any thread (the poll's queue), so a
@@ -90,10 +92,14 @@ struct RefreshReader: RefreshReading, Sendable {
     let readData: @Sendable (URL, Int) -> Data?
     let processIsAlive: @Sendable (Int32) -> Bool
     let commandLine: @Sendable (Int32) -> CommandLineProbe
+    let runtimeStatus: @Sendable (_ appVersion: String, _ service: String) -> RuntimeStatus
 
     func read(_ url: URL, maxBytes: Int) -> Data? { readData(url, maxBytes) }
     func isAlive(_ pid: Int32) -> Bool { processIsAlive(pid) }
     func command(of pid: Int32) -> CommandLineProbe { commandLine(pid) }
+    func runtime(appVersion: String, service: String) -> RuntimeStatus {
+        runtimeStatus(appVersion, service)
+    }
 }
 
 /// Hands work to the main actor from any thread, delivered in the order it was
@@ -127,11 +133,21 @@ struct BackgroundRunner: Sendable {
     }
 }
 
+extension BackgroundRunner {
+    /// A thread for each block, for work that waits for minutes: in a queue's pool it
+    /// would hold a thread that short reads need.
+    static let ownThread = BackgroundRunner { work in
+        let thread = Thread(block: work)
+        thread.name = "onoats-waiter"
+        thread.start()
+    }
+}
+
 /// All process, signal, file, clock, polling and main-actor delivery effects
 /// used by the model.
 @MainActor
 protocol SystemOps: AnyObject {
-    /// Off-main-actor versions of `readData`/`processIsAlive`/`commandLine`.
+    /// Off-main-actor versions of `readData`/`processIsAlive`/`commandLine`/`runtimeStatus`.
     var backgroundReader: RefreshReader { get }
     /// Where `backgroundReader` reads run.
     var backgroundRunner: BackgroundRunner { get }
@@ -144,6 +160,15 @@ protocol SystemOps: AnyObject {
     ) throws -> ProcessHandle
     func processIsAlive(_ pid: Int32) -> Bool
     func commandLine(_ pid: Int32) -> CommandLineProbe
+    func runtimeStatus(appVersion: String, service: String) -> RuntimeStatus
+    /// The app's own runtime, for the installer, and where its short file work runs, in
+    /// order.
+    var runtimeStore: RuntimeStore { get }
+    var runtimeRunner: BackgroundRunner { get }
+    /// One short check of the CLI (`CommandLineChecks`), its standard output alone.
+    func runCheck(
+        _ arguments: [String], timeout: TimeInterval, through commands: () -> SttCommands,
+        completion: @escaping SttCommands.Completion)
     /// Every read is bounded and no-follow; there is deliberately no unbounded
     /// read requirement, so a conformer cannot silently regress to one.
     func readData(at url: URL, maxBytes: Int) -> Data?
@@ -157,7 +182,8 @@ protocol SystemOps: AnyObject {
     func isExecutable(at url: URL) -> Bool
     func contentsOfDirectory(at url: URL) -> [URL]
     func open(_ url: URL)
-    func terminateApplication()
+    /// False when macOS refuses, as it does while a dialog is open. Otherwise the app ends.
+    func terminateApplication() -> Bool
     func now() -> Date
     func schedule(every interval: TimeInterval, _ action: @escaping @MainActor () -> Void)
         -> PollHandle
@@ -168,7 +194,10 @@ protocol SystemOps: AnyObject {
 extension SystemOps {
     var backgroundRunner: BackgroundRunner { .concurrent }
     var mainActorHop: MainActorHop { .mainQueue }
-    func terminateApplication() { NSApp.terminate(nil) }
+    func terminateApplication() -> Bool {
+        NSApp.terminate(nil)
+        return false
+    }
     func contentsOfDirectory(at url: URL) -> [URL] {
         (try? FileManager.default.contentsOfDirectory(
             at: url, includingPropertiesForKeys: nil,
@@ -292,6 +321,16 @@ private final class NativePollHandle: PollHandle {
 
 @MainActor
 final class NativeSystemOps: SystemOps {
+    var runtimeStore: RuntimeStore { .standard }
+    let runtimeRunner = BackgroundRunner.serial(label: "net.varunsingh.onoats.runtime")
+
+    func runCheck(
+        _ arguments: [String], timeout: TimeInterval, through commands: () -> SttCommands,
+        completion: @escaping SttCommands.Completion
+    ) {
+        commands().run(arguments, output: .separate, timeout: timeout, completion: completion)
+    }
+
     func spawn(
         _ request: ProcessRequest,
         onExit: @escaping @MainActor (ProcessHandle) -> Void
@@ -339,7 +378,12 @@ final class NativeSystemOps: SystemOps {
             processIsAlive: { pid in Self.signalProbe(pid) },
             commandLine: { pid in
                 Self.probeCommandLine(pid, executable: executable, timeout: timeout)
-            })
+            },
+            runtimeStatus: { RuntimeStore.standard.status(appVersion: $0, service: $1) })
+    }
+
+    func runtimeStatus(appVersion: String, service: String) -> RuntimeStatus {
+        RuntimeStore.standard.status(appVersion: appVersion, service: service)
     }
 
     /// Upper bound on the wait for one `ps` identity probe. A stalled `ps` is
@@ -545,4 +589,182 @@ final class NativeSystemOps: SystemOps {
         RunLoop.main.add(timer, forMode: .common)
         return NativePollHandle(timer)
     }
+}
+
+// MARK: Runtime installer
+
+private final class DescriptorRuntimeLock: RuntimeLock, @unchecked Sendable {
+    let descriptor: Int32
+    private let guardLock = NSLock()
+    private var isOpen = true
+
+    init(descriptor: Int32) { self.descriptor = descriptor }
+    deinit { release() }
+
+    /// Closes and never unlocks: unlocking would also end the hold of a child that
+    /// inherited the descriptor and is still writing.
+    func release() {
+        guardLock.lock()
+        defer { guardLock.unlock() }
+        guard isOpen else { return }
+        isOpen = false
+        Darwin.close(descriptor)
+    }
+}
+
+/// The installer's effects on this Mac. Stateless, so any thread may call it.
+struct NativeRuntimeOps: RuntimeInstallerOps {
+    private func failure(_ step: String) -> RuntimeError {
+        RuntimeError(description: "\(step): \(String(cString: strerror(errno)))")
+    }
+
+    func start(_ spec: SessionSpec) throws -> any SttRunningCommand {
+        try SessionCommandRunner().start(spec)
+    }
+
+    func machine(storageAt url: URL) -> RuntimeMachine {
+        var isARM: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        // Also 1 in a process that Rosetta runs.
+        let known = sysctlbyname("hw.optional.arm64", &isARM, &size, nil, 0) == 0
+        return RuntimeMachine(
+            isAppleSilicon: known && isARM == 1,
+            system: ProcessInfo.processInfo.operatingSystemVersion,
+            freeBytes: Self.freeBytes(at: url))
+    }
+
+    private static func freeBytes(at url: URL) -> Int64? {
+        var place = url
+        while !FileManager.default.fileExists(atPath: place.path), place.path != "/" {
+            place.deleteLastPathComponent()
+        }
+        let values = try? place.resourceValues(forKeys: [
+            .volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey,
+        ])
+        // The first counts space that macOS can free; some volumes report it as 0.
+        if let bytes = values?.volumeAvailableCapacityForImportantUsage, bytes > 0 { return bytes }
+        return values?.volumeAvailableCapacity.map(Int64.init)
+    }
+
+    func kind(of url: URL) throws -> RuntimeFileKind {
+        var metadata = Darwin.stat()
+        guard Darwin.lstat(url.path, &metadata) == 0 else {
+            if errno == ENOENT || errno == ENOTDIR { return .absent }
+            throw failure("Could not read \(url.lastPathComponent)")
+        }
+        switch metadata.st_mode & S_IFMT {
+        case S_IFDIR: return .directory
+        case S_IFREG: return .regular
+        case S_IFLNK: return .symlink
+        default: return .other
+        }
+    }
+
+    func names(in directory: URL) throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: directory.path)
+    }
+
+    func readFile(_ url: URL, maxBytes: Int) throws -> Data {
+        let step = "Could not read \(url.lastPathComponent)"
+        let descriptor = Darwin.open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
+        guard descriptor >= 0 else { throw failure(step) }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var metadata = Darwin.stat()
+        guard Darwin.fstat(descriptor, &metadata) == 0 else { throw failure(step) }
+        guard metadata.st_mode & S_IFMT == S_IFREG, metadata.st_size <= off_t(maxBytes) else {
+            throw RuntimeError(description: "\(step): not a file of the expected size")
+        }
+        return try handle.read(upToCount: maxBytes) ?? Data()
+    }
+
+    func isNamedByProcess(_ text: String) throws -> Bool {
+        let wanted = Data(text.utf8)
+        // Some more than there are now, for processes that start meanwhile.
+        var pids = [pid_t](repeating: 0, count: Int(max(proc_listallpids(nil, 0), 0)) + 256)
+        let count = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.stride))
+        guard count > 0 else { throw failure("Could not list the processes") }
+        var buffer = [UInt8](repeating: 0, count: Int(ARG_MAX))
+        for pid in pids.prefix(Int(count)) where pid > 0 {
+            var size = buffer.count
+            var name = [CTL_KERN, KERN_PROCARGS2, pid]
+            // Fails for another user's process and for one that has just ended.
+            guard sysctl(&name, 3, &buffer, &size, nil, 0) == 0 else { continue }
+            if Data(buffer.prefix(size)).range(of: wanted) != nil { return true }
+        }
+        return false
+    }
+
+    func linkTarget(of url: URL) throws -> String {
+        try FileManager.default.destinationOfSymbolicLink(atPath: url.path)
+    }
+
+    func isRunnable(_ url: URL) -> Bool {
+        access(url.path, X_OK) == 0
+            && getxattr(url.path, "com.apple.quarantine", nil, 0, 0, XATTR_NOFOLLOW) < 0
+    }
+
+    func makeDirectory(_ url: URL) throws {
+        try FileManager.default.createDirectory(
+            at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    }
+
+    func makeNewDirectory(_ url: URL) throws -> Bool {
+        if Darwin.mkdir(url.path, S_IRWXU) == 0 { return true }
+        if errno == EEXIST { return false }
+        throw failure("Could not make a folder for the new runtime")
+    }
+
+    func writeNewFile(_ data: Data, to url: URL, mode: UInt16) throws {
+        let step = "Could not write \(url.lastPathComponent)"
+        let descriptor = Darwin.open(
+            url.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, mode)
+        guard descriptor >= 0 else { throw failure(step) }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? handle.close() }
+        try handle.write(contentsOf: data)
+        // The umask may have taken bits away.
+        guard Darwin.fchmod(descriptor, mode) == 0 else { throw failure(step) }
+        try handle.close()
+    }
+
+    func makeSymlink(at url: URL, to target: String) throws {
+        guard Darwin.symlink(target, url.path) == 0 else {
+            throw failure("Could not write \(url.lastPathComponent)")
+        }
+    }
+
+    func rename(_ source: URL, to destination: URL) throws {
+        guard Darwin.rename(source.path, destination.path) == 0 else {
+            throw failure("Could not write \(destination.lastPathComponent)")
+        }
+    }
+
+    func remove(_ url: URL) throws { try FileManager.default.removeItem(at: url) }
+
+    func lock(_ url: URL) throws -> (any RuntimeLock)? {
+        let step = "Could not lock the runtime folder"
+        let descriptor = Darwin.open(
+            url.path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, S_IRUSR | S_IWUSR)
+        guard descriptor >= 0 else { throw failure(step) }
+        let lock = DescriptorRuntimeLock(descriptor: descriptor)
+        var opened = Darwin.stat()
+        guard Darwin.fstat(descriptor, &opened) == 0 else { throw failure(step) }
+        guard opened.st_mode & S_IFMT == S_IFREG, opened.st_uid == Darwin.geteuid() else {
+            throw RuntimeError(description: "\(step): .lock is not a file of this user")
+        }
+        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+            if errno == EWOULDBLOCK { return nil }
+            throw failure(step)
+        }
+        // A lock on a file that was replaced meanwhile excludes nobody.
+        var named = Darwin.stat()
+        guard Darwin.lstat(url.path, &named) == 0,
+              named.st_dev == opened.st_dev, named.st_ino == opened.st_ino else {
+            throw RuntimeError(description: "\(step): .lock was replaced")
+        }
+        return lock
+    }
+
+    func newInstallID() -> String { String(format: "%08x", UInt32.random(in: .min ... .max)) }
 }

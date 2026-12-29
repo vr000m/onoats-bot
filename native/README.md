@@ -100,8 +100,11 @@ What each kind of change needs:
 
 The CLI is installed with `uv tool install --editable`, giving an isolated venv
 under `~/.local/share/uv/tools/onoats/` and a stable shim at
-`~/.local/bin/onoats` — this fixed path is what the menu-bar app invokes (a
-LaunchServices-launched GUI app inherits no shell PATH). Reinstalling the app
+`~/.local/bin/onoats`. The menu-bar app runs that CLI only because `install-cli` also
+sets its `cliPath` default (a GUI app inherits no shell PATH, and the app never picks
+the shim by itself). Without a `cliPath` it runs its own runtime
+(`~/Library/Application Support/Onoats/runtime/current/venv/bin/onoats`); to go back to
+that, run `defaults delete net.varunsingh.onoats cliPath`. Reinstalling the app
 bundle does **not** re-prompt TCC: grants key on the designated requirement
 (bundle id + cert), not the filesystem path or cdhash.
 
@@ -123,9 +126,10 @@ internals behind that surface:
   LaunchServices makes `Onoats.app` its own TCC responsible process,
   restoring ~200 ms tap creation; terminal launches attribute grants to the
   terminal.
-- **Start** runs `~/.local/bin/onoats bot` with `AUDIO_SOURCE=socket` and
-  `ONOATS_CAPTURER_BIN` pointing at the embedded capturer. Override the CLI
-  path with `defaults write net.varunsingh.onoats cliPath /abs/path`.
+- **Start** runs `onoats bot` with `AUDIO_SOURCE=socket` and `ONOATS_CAPTURER_BIN`
+  pointing at the embedded capturer. The CLI is the one that `cliPath` names
+  (`defaults write net.varunsingh.onoats cliPath /abs/path`), else the app's own
+  runtime.
 - **Stop** asks the supervisor it spawned for a graceful drain — never the
   capturer directly. A verified external session routes Stop and Flush through
   the recorder-owned, generation-authenticated control socket; neither command
@@ -136,6 +140,8 @@ internals behind that surface:
   then waits for the recorder and any in-flight Flush/Stop helper to exit.
   A 15-second timeout keeps the app open with a cleanup error and retained
   process handles. Quitting an external session leaves its recorder running.
+  Log-out, Command-Q and AppleScript run this same Quit. Quit also waits for
+  the last step of a runtime install.
 - The Settings "Mic (me)" picker sets the macOS **default input device** because the
   capturer binds the system default at start — the only selection that
   actually applies. Named device+STT profiles are a follow-up (need capturer
@@ -173,7 +179,8 @@ internals behind that surface:
   creates the tap **before** its sockets exist (announced by `ONOATS-EVENT
   waiting-for-permission`), so the supervisor extends its socket wait
   (+120 s) while the dialog is unanswered and the menu bar shows
-  "waiting for the system-audio permission prompt". Answer the prompt at
+  "waiting for the system-audio permission prompt". The microphone prompt, which
+  comes first, is announced and waited for in the same way. Answer each prompt at
   human speed and the session proceeds — no restart needed.
 - **All-zero watchdog:** if a branch's capture callbacks deliver only zero
   samples for 30 s, the capturer emits a machine-parseable
@@ -395,6 +402,24 @@ only that quoted repository-local path before assembly.
 Release CI runs the full suite on Python 3.12 and a separate recorder-contract
 lane on Python 3.13. PyPI publication depends on both jobs.
 
+### The embedded uv and requirements files
+
+The app carries what its in-app installer needs: `Contents/Helpers/uv` and four files in `Contents/Resources/`.
+
+- `uv-pin.txt` is one line, the `uv` version and the SHA-256 of its arm64 tarball. `make fetch-uv` (run by `make app`) downloads the tarball into `build/uv-<version>/`, checks it and unpacks it; a mismatch stops the build. So the first build for each pinned version needs the network, also through `release_install.sh`. Later builds check and reuse the cached tarball. Offline, pass `UV_TARBALL_URL=file:///path/to/uv-aarch64-apple-darwin.tar.gz`.
+- `requirements-runtime.txt` (the default set) and `requirements-whisper.txt` (the Whisper add-on) are exported from `uv.lock`. Never edit them. After a change of `uv.lock`, run `make fetch-uv` and then, from the repository root:
+
+  ```sh
+  uv=native/build/uv-$(cut -d ' ' -f 1 native/uv-pin.txt)/uv
+  flags=(--no-dev --no-emit-project --hashes --format requirements-txt)
+  $uv export --frozen --only-group runtime-base --only-group runtime-diarization "${flags[@]}" > native/requirements-runtime.txt
+  $uv export --frozen --only-group runtime-whisper "${flags[@]}" > native/requirements-whisper.txt
+  ```
+
+- `runtime-sdist-allow.txt` names the packages that have no wheel for the oldest supported Mac, and `runtime-build-constraints.txt` pins the `setuptools` that builds them, with its hash.
+
+Write `uv.lock` with the same pinned `uv`. To change the pin, edit `uv-pin.txt` and the `version:` of `setup-uv` in the four workflows together. `tests/test_runtime_requirements.py` and `tests/test_release_meta.py` check all of this.
+
 ### Publishing the signed build
 
 The GitHub runners cannot sign, so the zip is built and uploaded from the Mac that holds the "Code Signing" certificate. Build in a clean clone detached at the release tag, then run the script: `--dry-run` runs every gate and builds and verifies the zip without uploading.
@@ -406,7 +431,7 @@ native/release_upload.sh vX.Y.Z --dry-run
 native/release_upload.sh vX.Y.Z
 ```
 
-`native/release_upload.sh` refuses, before anything is uploaded, unless: the tag is `vX.Y.Z`; every tool resolves; `native/Onoats.app` is the tag's version; the tag exists, `HEAD` is its commit and the tree is clean; `codesign --verify --deep --strict` passes; the app's designated requirement equals `native/release-requirement.txt`; and `gh` is logged in and the release is a draft that holds neither asset. It then zips with `ditto`, unpacks the zip and re-verifies the copy (same cdhash, nothing outside `Onoats.app`, no `._*` or `__MACOSX` entry), writes `Onoats-X.Y.Z.zip.sha256`, checks the draft again and uploads both files. It never overwrites an existing asset or deletes a remote one; the output directory is kept on success, on `--dry-run` and after an interrupted or failed upload (inspect the draft before retrying). Create the draft first with `gh release create vX.Y.Z --repo github.com/vr000m/onoats-bot --verify-tag --draft`; a release that is already public is refused, so the app ships with the next version.
+`native/release_upload.sh` refuses, before anything is uploaded, unless: the tag is `vX.Y.Z`; every tool resolves; `native/Onoats.app` is the tag's version, was not built with `DEBUG_INSTALLER=1`, holds `Contents/MacOS/Onoats`, `Contents/MacOS/onoats-capturer`, `Contents/Helpers/uv` and the four package lists in `Contents/Resources`, none of them empty, and each list equals the file of the same name in `native/`; the tag exists, `HEAD` is its commit and the tree is clean; `codesign --verify --deep --strict` passes; `Contents/Helpers/uv --version` is the version in `native/uv-pin.txt`; the app's designated requirement equals `native/release-requirement.txt`; and `gh` is logged in and the release is a draft that holds neither asset. It then zips with `ditto`, unpacks the zip and re-verifies the copy (same cdhash, nothing outside `Onoats.app`, no `._*` or `__MACOSX` entry), writes `Onoats-X.Y.Z.zip.sha256`, checks the draft again and uploads both files. It never overwrites an existing asset or deletes a remote one; the output directory is kept on success, on `--dry-run` and after an interrupted or failed upload (inspect the draft before retrying). Create the draft first with `gh release create vX.Y.Z --repo github.com/vr000m/onoats-bot --verify-tag --draft`; a release that is already public is refused, so the app ships with the next version.
 
 `native/release-requirement.txt` is the one `designated => …` line that `codesign -dr -` prints for the first Mac's installed app. Microphone and system-audio grants key on it, so a build signed with another certificate is refused. To accept a new signing identity, edit that file in a commit before the tag; once the tag exists, use the hand-typed commands below.
 

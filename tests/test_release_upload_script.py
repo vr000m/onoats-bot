@@ -80,6 +80,17 @@ HOSTILE_NAMES = [
 ]
 
 US = "\x1f"
+# What the app cannot install or record without.
+APP_PARTS = [
+    "MacOS/Onoats",
+    "MacOS/onoats-capturer",
+    "Helpers/uv",
+    "Resources/requirements-runtime.txt",
+    "Resources/requirements-whisper.txt",
+    "Resources/runtime-sdist-allow.txt",
+    "Resources/runtime-build-constraints.txt",
+]
+UV_STUB = "#!/bin/sh\necho 'uv 0.14.0 (5fa93ac02 2026-12-17 aarch64-apple-darwin)'\n"
 LISTING_OK = "Onoats.app/\nOnoats.app/Contents/\nOnoats.app/Contents/Info.plist\n"
 
 _PREAMBLE = r"""#!/bin/bash
@@ -278,6 +289,7 @@ class Harness:
             f"#!/bin/bash\necho called >> '{self.log}/release_check.called'\n",
         )
         (self.repo / "tracked.txt").write_text("tracked\n")
+        (self.native / "uv-pin.txt").write_text(f"0.14.0 {'a' * 64}\n")
         if app_dir:
             self._write_app(app_version)
         self._write_stubs()
@@ -291,7 +303,13 @@ class Harness:
             info["CFBundleShortVersionString"] = version
         with open(self.app / "Contents" / "Info.plist", "wb") as fh:
             plistlib.dump(info, fh)
-        (self.app / "Contents" / "MacOS" / "onoats-menubar").write_text("binary\n")
+        for part in APP_PARTS:
+            (self.app / "Contents" / part).parent.mkdir(exist_ok=True)
+            (self.app / "Contents" / part).write_text("binary\n")
+            if part == "Helpers/uv":
+                _write_exec(self.app / "Contents" / part, UV_STUB)
+            if part.startswith("Resources/"):
+                (self.native / Path(part).name).write_text("binary\n")
 
     def _write_stubs(self) -> None:
         _stub(self, "codesign", _CODESIGN)
@@ -1089,6 +1107,74 @@ def test_gate_3_compares_versions_exactly_not_as_numbers(make):
     assert h.calls("codesign") == []
 
 
+def test_gate_3_refuses_the_installer_test_build(make):
+    h = make()
+    binary = h.app / "Contents" / "MacOS" / "Onoats"
+    binary.write_bytes(b"\xcf\xfa\x00ONOATS_INSTALL_FIND_LINKS\x00")
+    res = h.selftest()
+    assert_refused(h, res)
+    assert "DEBUG_INSTALLER" in res.stderr
+    assert_no_early_work(h)
+    assert h.calls("codesign") == []
+
+
+@pytest.mark.parametrize("change", ["missing", "empty", "directory"])
+@pytest.mark.parametrize("part", APP_PARTS)
+def test_gate_3_refuses_an_app_without_a_part(make, part, change):
+    h = make()
+    path = h.app / "Contents" / part
+    path.unlink()
+    if change == "empty":
+        path.touch()
+    elif change == "directory":
+        path.mkdir()
+    res = h.selftest()
+    assert_refused(h, res)
+    assert "missing or empty" in res.stderr and part in res.stderr
+    assert_no_early_work(h)
+    assert h.calls("codesign") == []
+
+
+@pytest.mark.parametrize("part", [p for p in APP_PARTS if p.startswith("Resources/")])
+def test_gate_3_refuses_a_package_list_from_before_the_tag(make, part):
+    h = make(commit=False)
+    (h.native / Path(part).name).write_text("newer\n")
+    h.commit()
+    res = h.selftest()
+    assert_refused(h, res)
+    assert "differs from" in res.stderr and part in res.stderr
+    assert_no_early_work(h)
+
+
+@pytest.mark.parametrize(
+    "says", ["echo 'uv 0.13.9 (x)'", "echo 'uv 0.14.01'", "echo", "exit 1"]
+)
+def test_gate_5_refuses_an_app_with_another_uv(make, says):
+    h = make()
+    _write_exec(h.app / "Contents" / "Helpers" / "uv", f"#!/bin/sh\n{says}\n")
+    res = h.selftest()
+    assert_refused(h, res)
+    assert "gate 5: the app" in res.stderr
+    assert_no_early_work(h)
+
+
+def test_the_app_parts_are_what_the_makefile_puts_in():
+    makefile = (ROOT / "native/Makefile").read_text()
+    names = set(re.findall(r'"\$\(APP\)/Contents/(Resources/[^"]+\.txt)"', makefile))
+    names |= set(re.findall(r"= \$\(APP\)/Contents/((?:MacOS|Helpers)/\S+)", makefile))
+    assert names == set(APP_PARTS)
+
+
+def test_the_installer_test_build_is_known_by_its_environment_name():
+    installer = (
+        ROOT / "native/onoats-menubar/Sources/RuntimeInstaller.swift"
+    ).read_text()
+    seam = installer[installer.index("#if DEBUG_INSTALLER") :]
+    assert "ONOATS_INSTALL_FIND_LINKS" in seam[: seam.index("#e")]
+    script = (ROOT / "native/release_upload.sh").read_text()
+    assert "grep -rqF ONOATS_INSTALL_FIND_LINKS" in script
+
+
 def test_gate_4_head_after_the_tag(make):
     h = make()
     (h.repo / "tracked.txt").write_text("changed\n")
@@ -1778,7 +1864,7 @@ def build_signed_app(app: Path, version: str) -> None:
     with open(app / "Contents" / "Info.plist", "wb") as fh:
         plistlib.dump(
             {
-                "CFBundleExecutable": "onoats-menubar",
+                "CFBundleExecutable": "Onoats",
                 "CFBundleIdentifier": "net.varunsingh.onoats.fixture",
                 "CFBundleName": "Onoats",
                 "CFBundlePackageType": "APPL",
@@ -1787,7 +1873,23 @@ def build_signed_app(app: Path, version: str) -> None:
             },
             fh,
         )
-    shutil.copy("/usr/bin/true", app / "Contents" / "MacOS" / "onoats-menubar")
+    for part in APP_PARTS:
+        path = app / "Contents" / part
+        path.parent.mkdir(exist_ok=True)
+        if path.suffix:
+            path.write_text("binary\n")
+        elif path.name == "uv":
+            # A program, because a script's signature is in attributes that the zip drops.
+            source = 'int puts(const char *); int main(void) { puts("uv 0.14.0"); }'
+            built = subprocess.run(
+                ["/usr/bin/cc", "-x", "c", "-", "-o", str(path)],
+                input=source,
+                capture_output=True,
+                text=True,
+            )
+            assert built.returncode == 0, built.stderr
+        else:
+            shutil.copy("/usr/bin/true", path)
     data = app / "Contents" / "Resources" / "data.txt"
     data.write_text("resource\n")
     assert (

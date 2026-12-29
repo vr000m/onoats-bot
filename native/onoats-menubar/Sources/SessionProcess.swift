@@ -9,9 +9,10 @@
 //     `inheritedDescriptors` (`POSIX_SPAWN_CLOEXEC_DEFAULT` closes the rest, so
 //     a socket, the run log or a lock the app holds never leaks into a child);
 //   - standard input from the caller's payload (a pipe closed after the write)
-//     or /dev/null, and standard output and error on one pipe that is drained
-//     all the time, so a chatty child can never block on a full pipe;
+//     or /dev/null, and its output on pipes that are drained all the time, so a
+//     chatty child can never block on a full pipe;
 //   - an output tail bounded to `maxOutputBytes`: only the last bytes are kept.
+//     `SessionOutput` says whether the two output streams share one pipe.
 //
 // The registry holds every child that is still running, so Quit can signal each
 // group, wait a bounded time, reap them and stay blocked until they are gone.
@@ -24,6 +25,20 @@
 import Darwin
 import Foundation
 
+/// Where a child's standard output goes. Standard error always ends in `outputTail`.
+enum SessionOutput: Sendable {
+    /// Into `outputTail`, in the order it was written with standard error.
+    case merged
+    /// Into `SessionResult.standardOutput` by itself, so a warning on standard error
+    /// cannot break a line that is parsed.
+    case separate
+    /// Each complete line, without its newline, to the handler as it arrives. It is
+    /// called on the reading thread, in order, and never after `wait()` returned. A
+    /// last line without a newline is dropped, because a killed child can cut a
+    /// value short, and so is a line longer than `maxOutputBytes`.
+    case lines(@Sendable (String) -> Void)
+}
+
 struct SessionSpec: Sendable {
     var executable: URL
     var arguments: [String] = []
@@ -35,18 +50,24 @@ struct SessionSpec: Sendable {
     var standardInput: Data? = nil
     /// Descriptors the child keeps beyond 0, 1 and 2, at the same numbers.
     var inheritedDescriptors: [Int32] = []
+    /// The bound of each captured stream.
     var maxOutputBytes: Int = 4096
+    var output: SessionOutput = .merged
 }
 
 struct SessionResult: Sendable, Equatable {
     /// The exit code, or 128 + the signal that ended the child.
     var status: Int32
-    /// The last `maxOutputBytes` of standard output and error together.
+    /// The last `maxOutputBytes` of standard error, and of standard output too when
+    /// the output is `.merged`.
     var outputTail: Data
     /// More output was written than `outputTail` holds.
     var outputTruncated: Bool
     var wasSignaled: Bool
     var timedOut: Bool
+    /// The last `maxOutputBytes` of standard output (`.separate` only).
+    var standardOutput = Data()
+    var standardOutputTruncated = false
 }
 
 enum SessionSpawnError: Error, CustomStringConvertible {
@@ -74,10 +95,13 @@ final class SessionChild: @unchecked Sendable {
     /// Serialises `wait()`: a second caller waits for the first and gets its result.
     private let waitLock = NSLock()
     private let output: BoundedOutputPump
+    /// Standard output, when it has a pipe of its own.
+    private let standardOutput: BoundedOutputPump?
 
-    fileprivate init(pid: pid_t, output: BoundedOutputPump) {
+    fileprivate init(pid: pid_t, output: BoundedOutputPump, standardOutput: BoundedOutputPump?) {
         self.pid = pid
         self.output = output
+        self.standardOutput = standardOutput
     }
 
     /// True until the leader's exit has been seen. The group may still hold
@@ -138,10 +162,14 @@ final class SessionChild: @unchecked Sendable {
         let known = observed == 0 && reaped == pid
         let signaled = known && (raw & 0x7f) != 0 && (raw & 0x7f) != 0x7f
         let code: Int32 = !known ? -1 : (signaled ? 128 + (raw & 0x7f) : (raw >> 8) & 0xff)
-        let tail = output.finish()
+        // One bound for both streams: a helper in the group may still hold a pipe.
+        let drained = DispatchTime.now() + 2
+        let tail = output.finish(by: drained)
+        let own = standardOutput?.finish(by: drained)
         let final = SessionResult(
             status: code, outputTail: tail.data, outputTruncated: tail.truncated,
-            wasSignaled: signaled, timedOut: didTimeOut)
+            wasSignaled: signaled, timedOut: didTimeOut,
+            standardOutput: own?.data ?? Data(), standardOutputTruncated: own?.truncated ?? false)
         state.lock()
         result = final
         state.unlock()
@@ -212,6 +240,67 @@ final class SessionRegistry: @unchecked Sendable {
     }
 }
 
+/// Thrown instead of starting a command once Quit has begun.
+struct SttAppQuitting: Error, CustomStringConvertible {
+    var description: String { "the app is quitting" }
+}
+
+/// The app has no `onoats` to run: no `cliPath` and no runtime of its own.
+struct SttNoCommandLine: Error {}
+
+/// Stands before every `SessionProcess` spawn; the app has one (`RecorderModel.
+/// spawnAdmission`), so Quit closes them all at once. Atomically stops admitting
+/// commands and tracks spawns that are still being registered. A timed-out Quit reopens admission for the next generation.
+final class AdmissionGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var closed = false
+    private var generation = 0
+    private var pending = 0
+
+    var hasPendingSpawns: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return pending > 0
+    }
+
+    var openGeneration: Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        return closed ? nil : generation
+    }
+
+    func beginSpawn(_ requestedGeneration: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed, requestedGeneration == generation else { return false }
+        pending += 1
+        return true
+    }
+
+    /// True if Quit began after this spawn was admitted. That child may have
+    /// missed Quit's snapshot, even if the gate has since reopened.
+    @discardableResult
+    func finishSpawn(_ admittedGeneration: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        pending -= 1
+        return admittedGeneration != generation
+    }
+
+    func close() {
+        lock.lock()
+        closed = true
+        generation += 1
+        lock.unlock()
+    }
+
+    func reopen() {
+        lock.lock()
+        closed = false
+        lock.unlock()
+    }
+}
+
 enum SessionProcess {
     /// Start a child. Throws when it cannot be spawned; nothing is left running.
     static func start(_ spec: SessionSpec) throws -> SessionChild {
@@ -246,14 +335,33 @@ enum SessionProcess {
         // Descriptors the parent keeps: the pipe ends it reads and writes.
         var stdinPipe: [Int32] = [-1, -1]
         var outputPipe: [Int32] = [-1, -1]
+        var standardOutputPipe: [Int32] = [-1, -1]
         var nullInput: Int32 = -1
         func closeAll() {
-            for fd in [stdinPipe[0], stdinPipe[1], outputPipe[0], outputPipe[1], nullInput]
+            for fd in [stdinPipe[0], stdinPipe[1], outputPipe[0], outputPipe[1],
+                       standardOutputPipe[0], standardOutputPipe[1], nullInput]
             where fd >= 0 { Darwin.close(fd) }
         }
         guard pipe(&outputPipe) == 0 else { throw SessionSpawnError.failed("pipe", errno) }
         // Both ends close-on-exec in the parent: only the dup2 copies reach the child.
         for fd in outputPipe { _ = fcntl(fd, F_SETFD, FD_CLOEXEC) }
+        var lineHandler: (@Sendable (String) -> Void)?
+        var separate = false
+        switch spec.output {
+        case .merged: break
+        case .separate: separate = true
+        case .lines(let handler):
+            separate = true
+            lineHandler = handler
+        }
+        if separate {
+            guard pipe(&standardOutputPipe) == 0 else {
+                let code = errno
+                closeAll()
+                throw SessionSpawnError.failed("pipe", code)
+            }
+            for fd in standardOutputPipe { _ = fcntl(fd, F_SETFD, FD_CLOEXEC) }
+        }
         if spec.standardInput != nil {
             guard pipe(&stdinPipe) == 0 else {
                 let code = errno
@@ -271,7 +379,7 @@ enum SessionProcess {
             }
             posix_spawn_file_actions_adddup2(&actions, nullInput, 0)
         }
-        posix_spawn_file_actions_adddup2(&actions, outputPipe[1], 1)
+        posix_spawn_file_actions_adddup2(&actions, separate ? standardOutputPipe[1] : outputPipe[1], 1)
         posix_spawn_file_actions_adddup2(&actions, outputPipe[1], 2)
         // A descriptor kept at its own number needs an explicit inherit: dup2 to
         // the same number clears close-on-exec, which CLOEXEC_DEFAULT would set.
@@ -292,12 +400,17 @@ enum SessionProcess {
         if nullInput >= 0 { Darwin.close(nullInput); nullInput = -1 }
         Darwin.close(outputPipe[1])
         outputPipe[1] = -1
+        if standardOutputPipe[1] >= 0 { Darwin.close(standardOutputPipe[1]); standardOutputPipe[1] = -1 }
         guard rc == 0 else {
             closeAll()
             throw SessionSpawnError.failed("spawn", rc)
         }
 
-        let pump = BoundedOutputPump(descriptor: outputPipe[0], maxBytes: max(1, spec.maxOutputBytes))
+        let bound = max(1, spec.maxOutputBytes)
+        let pump = BoundedOutputPump(descriptor: outputPipe[0], maxBytes: bound)
+        let standardOutput = separate
+            ? BoundedOutputPump(descriptor: standardOutputPipe[0], maxBytes: bound, onLine: lineHandler)
+            : nil
         if let payload = spec.standardInput {
             let fd = stdinPipe[1]
             let thread = Thread {
@@ -318,9 +431,10 @@ enum SessionProcess {
             thread.name = "session-stdin"
             thread.start()
         }
-        let child = SessionChild(pid: pid, output: pump)
+        let child = SessionChild(pid: pid, output: pump, standardOutput: standardOutput)
         SessionRegistry.shared.add(child)
         pump.start()
+        standardOutput?.start()
         return child
     }
 
@@ -341,7 +455,8 @@ enum SessionProcess {
     }
 }
 
-/// Drains one pipe on its own thread and keeps only the last `maxBytes`.
+/// Drains one pipe on its own thread and keeps only the last `maxBytes`, or hands
+/// over each complete line of at most `maxBytes` and keeps nothing.
 final class BoundedOutputPump: @unchecked Sendable {
     private let descriptor: Int32
     private let maxBytes: Int
@@ -350,10 +465,46 @@ final class BoundedOutputPump: @unchecked Sendable {
     private var total = 0
     private let finished = DispatchSemaphore(value: 0)
     private var thread: Thread?
+    private let onLine: (@Sendable (String) -> Void)?
+    /// Serialises line delivery with `finish`, which ends it. Recursive, so a
+    /// handler may call `finish` through `wait()` without a deadlock.
+    private let delivery = NSRecursiveLock()
+    private var closed = false
+    /// The start of a line whose newline has not arrived. Only the thread uses it.
+    private var partial = Data()
+    private var skippingLine = false
 
-    init(descriptor: Int32, maxBytes: Int) {
+    init(descriptor: Int32, maxBytes: Int, onLine: (@Sendable (String) -> Void)? = nil) {
         self.descriptor = descriptor
         self.maxBytes = maxBytes
+        self.onLine = onLine
+    }
+
+    private func deliver(_ bytes: ArraySlice<UInt8>) {
+        var rest = bytes
+        while let end = rest.firstIndex(of: 0x0A) {
+            append(rest[rest.startIndex..<end])
+            if !skippingLine {
+                let line = String(decoding: partial, as: UTF8.self)
+                delivery.lock()
+                if !closed { onLine?(line) }
+                delivery.unlock()
+            }
+            partial.removeAll(keepingCapacity: true)
+            skippingLine = false
+            rest = rest[(end + 1)...]
+        }
+        append(rest)
+    }
+
+    private func append(_ bytes: ArraySlice<UInt8>) {
+        guard !skippingLine else { return }
+        if partial.count + bytes.count > maxBytes {
+            skippingLine = true
+            partial.removeAll(keepingCapacity: true)
+        } else {
+            partial.append(contentsOf: bytes)
+        }
     }
 
     func start() {
@@ -363,6 +514,10 @@ final class BoundedOutputPump: @unchecked Sendable {
                 let n = Darwin.read(descriptor, &chunk, chunk.count)
                 if n < 0 && errno == EINTR { continue }
                 if n <= 0 { break }
+                if onLine != nil {
+                    deliver(chunk[0..<n])
+                    continue
+                }
                 lock.lock()
                 total += n
                 tail.append(chunk, count: n)
@@ -377,11 +532,14 @@ final class BoundedOutputPump: @unchecked Sendable {
         thread.start()
     }
 
-    /// Wait for the end of the stream, at most a bound after the leader exited:
-    /// a helper in the group may still hold the pipe, so the wait is limited
+    /// Wait for the end of the stream, at most until `deadline`: a helper in the
+    /// group may still hold the pipe after the leader exited, so the wait is limited
     /// and what has been read so far is returned.
-    func finish() -> (data: Data, truncated: Bool) {
-        _ = finished.wait(timeout: .now() + 2)
+    func finish(by deadline: DispatchTime) -> (data: Data, truncated: Bool) {
+        _ = finished.wait(timeout: deadline)
+        delivery.lock()
+        closed = true
+        delivery.unlock()
         lock.lock()
         defer { lock.unlock() }
         return (tail, total > maxBytes)

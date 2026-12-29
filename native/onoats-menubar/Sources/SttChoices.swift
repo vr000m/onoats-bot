@@ -31,6 +31,8 @@ enum SttChoice: Equatable {
     case language(String)
     /// `[stt].diarization`, after the model is on disk.
     case speakerLabels(Bool)
+    /// Only the model: something else than this pick turned the labels on.
+    case speakerLabelModel
     /// `DEEPGRAM_API_KEY` in `secrets.env`, through `onoats deepgram-key set`.
     case deepgramKey(SecretText, skipCheck: Bool)
     case deepgramKeyRemoval
@@ -40,7 +42,7 @@ enum SttChoice: Equatable {
         case .service: return "service"
         case .webSocketModel: return "websocket-model"
         case .language: return "language"
-        case .speakerLabels: return "speaker-labels"
+        case .speakerLabels, .speakerLabelModel: return "speaker-labels"
         case .deepgramKey, .deepgramKeyRemoval: return "deepgram-key"
         }
     }
@@ -116,6 +118,8 @@ final class WriteNowSink: SttCommitSink {
             case .deepgramKey, .deepgramKeyRemoval:
                 completion(.failed("The key is saved by the command sink"))
                 return nil
+            case .speakerLabelModel:
+                break
             }
             completion(.saved)
         } catch {
@@ -179,9 +183,53 @@ struct SessionCommandRunner: SttCommandRunning {
     }
 }
 
+/// One command behind the app's admission gate, from the spawn to the reap. It
+/// blocks, so call it off the main actor.
+enum AdmittedCommand {
+    static func run(
+        _ spec: SessionSpec, runner: any SttCommandRunning, admission: AdmissionGate,
+        generation: Int, timeout: TimeInterval?,
+        onStart: (@Sendable (SttRunningCommand) -> Void)? = nil
+    ) -> Result<SessionResult, Error> {
+        // The admission remains pending until start publishes the child in
+        // the registry or fails. Quit checks pending spawns before the registry.
+        guard admission.beginSpawn(generation) else { return .failure(SttAppQuitting()) }
+        let command: any SttRunningCommand
+        do { command = try runner.start(spec) } catch {
+            admission.finishSpawn(generation)
+            return .failure(error)
+        }
+        if admission.finishSpawn(generation) { command.cancel() }
+        onStart?(command)
+        var timer: DispatchWorkItem?
+        let limit = TimeoutFlag()
+        if let timeout {
+            let item = DispatchWorkItem {
+                limit.fire()
+                command.cancel()
+            }
+            timer = item
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: item)
+        }
+        var ended = command.wait()
+        timer?.cancel()
+        // `cancel` only signals the group, so the result says "signaled"; the
+        // flag is what lets `failure` say the command took too long. A command
+        // that ended by itself, even a failing one, is not a timeout.
+        if limit.fired && ended.wasSignaled { ended.timedOut = true }
+        // Quit ended it, so its result says nothing about the command, also when Quit gave
+        // up later and the app goes on.
+        if ended.wasSignaled, !ended.timedOut, admission.openGeneration != generation {
+            return .failure(SttAppQuitting())
+        }
+        return .success(ended)
+    }
+}
+
 /// How the app runs `onoats` subcommands for Settings.
 @MainActor
 final class SttCommands {
+    typealias Completion = @Sendable @MainActor (Result<SessionResult, Error>) -> Void
     static let keyCommandTimeout: TimeInterval = 45
     static let statusTimeout: TimeInterval = 20
     /// Exit codes of `onoats deepgram-key set`.
@@ -198,7 +246,7 @@ final class SttCommands {
     private static let cacheNames = ["HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "XDG_CACHE_HOME"]
 
     private let runner: any SttCommandRunning
-    private let cliPath: @MainActor () -> String
+    private let cliPath: @MainActor () -> String?
     private let home: String
     private let source: [String: String]
     private let background: BackgroundRunner
@@ -207,7 +255,7 @@ final class SttCommands {
 
     init(
         runner: any SttCommandRunning = SessionCommandRunner(),
-        cliPath: @escaping @MainActor () -> String,
+        cliPath: @escaping @MainActor () -> String?,
         home: String = NSHomeDirectory(),
         environment: [String: String] = ProcessInfo.processInfo.environment,
         background: BackgroundRunner = .concurrent,
@@ -223,9 +271,21 @@ final class SttCommands {
         self.hop = hop
     }
 
-    /// Keep the key helper's environment small. Only diarizer commands need
+    /// The service the recorder will use (`OnoatsConfig.stt_service`): `STT_SERVICE`
+    /// outranks the file, and neither means Whisper.
+    nonisolated static func effectiveService(
+        file: String?, environment: [String: String]
+    ) -> String {
+        for value in [environment["STT_SERVICE"], file] {
+            let name = (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !name.isEmpty { return name }
+        }
+        return "whisper"
+    }
+
+    /// Keep the key helper's environment small. Only the model commands need
     /// the Hugging Face cache variables, so a download lands where the recorder looks,
-    /// and the Xet override.
+    /// and the Xet override. `model` also gets what chooses the recorder's model.
     private func environment(for command: String?) -> [String: String] {
         var env = [
             "HOME": source["HOME"] ?? home,
@@ -234,7 +294,7 @@ final class SttCommands {
         for name in Self.proxyNames {
             if let value = source[name], !value.contains("\0") { env[name] = value }
         }
-        if command == "diarizer" {
+        if command == "diarizer" || command == "model" {
             for name in Self.cacheNames {
                 if let value = source[name], !value.contains("\0") {
                     // Model helpers run from HOME, while the recorder inherits
@@ -249,69 +309,56 @@ final class SttCommands {
             // The spike found hf_xet rejects a custom root certificate and
             // stalls; huggingface_hub's own hosts work (plan, requirement 6).
             env["HF_HUB_DISABLE_XET"] = "1"
-        } else {
+        }
+        if command == "model" {
+            for (name, value) in source where !value.contains("\0")
+                && (name == "STT_SERVICE" || name == "STT_MODEL" || name.hasPrefix("ONOATS_")) {
+                env[name] = value
+            }
+        }
+        if command != "diarizer" {
             env["XDG_CONFIG_HOME"] = ConfigStore.configBase(environment: source, home: home).path
         }
         return env
     }
 
-    func spec(_ arguments: [String], input: Data? = nil) -> SessionSpec {
-        SessionSpec(
-            executable: URL(fileURLWithPath: cliPath()), arguments: arguments,
+    /// nil when the app has no `onoats` to run.
+    func spec(
+        _ arguments: [String], input: Data? = nil, output: SessionOutput = .merged
+    ) -> SessionSpec? {
+        guard let path = cliPath() else { return nil }
+        return SessionSpec(
+            executable: URL(fileURLWithPath: path), arguments: arguments,
             environment: environment(for: arguments.first),
             workingDirectory: URL(fileURLWithPath: home),
-            standardInput: input, inheritedDescriptors: [], maxOutputBytes: 4096)
+            standardInput: input, inheritedDescriptors: [], maxOutputBytes: 4096, output: output)
     }
 
     /// Run one command off the main actor and hand its result to the main actor.
     /// `onStart` receives a Cancel for the running command.
     @discardableResult
     func run(
-        _ arguments: [String], input: Data? = nil, timeout: TimeInterval?,
+        _ arguments: [String], input: Data? = nil, output: SessionOutput = .merged,
+        timeout: TimeInterval?,
         onStart: (@Sendable (SttRunningCommand) -> Void)? = nil,
-        completion: @escaping @Sendable @MainActor (Result<SessionResult, Error>) -> Void
+        completion: @escaping Completion
     ) -> Bool {
         guard let generation = admission.openGeneration else {
             completion(.failure(SttAppQuitting()))
             return false
         }
-        let spec = spec(arguments, input: input)
+        guard let spec = spec(arguments, input: input, output: output) else {
+            completion(.failure(SttNoCommandLine()))
+            return false
+        }
         let runner = runner
         let hop = hop
         let admission = admission
         background.submit {
-            // The admission remains pending until start publishes the child in
-            // the registry or fails. Quit checks pending spawns before the registry.
-            guard admission.beginSpawn(generation) else {
-                hop.submit { completion(.failure(SttAppQuitting())) }
-                return
-            }
-            let command: any SttRunningCommand
-            do { command = try runner.start(spec) } catch {
-                admission.finishSpawn(generation)
-                hop.submit { completion(.failure(error)) }
-                return
-            }
-            if admission.finishSpawn(generation) { command.cancel() }
-            onStart?(command)
-            var timer: DispatchWorkItem?
-            let limit = TimeoutFlag()
-            if let timeout {
-                let item = DispatchWorkItem {
-                    limit.fire()
-                    command.cancel()
-                }
-                timer = item
-                DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: item)
-            }
-            var ended = command.wait()
-            timer?.cancel()
-            // `cancel` only signals the group, so the result says "signaled"; the
-            // flag is what lets `failure` say the command took too long. A command
-            // that ended by itself, even a failing one, is not a timeout.
-            if limit.fired && ended.wasSignaled { ended.timedOut = true }
-            let result = ended
-            hop.submit { completion(.success(result)) }
+            let result = AdmittedCommand.run(
+                spec, runner: runner, admission: admission, generation: generation,
+                timeout: timeout, onStart: onStart)
+            hop.submit { completion(result) }
         }
         return true
     }
@@ -384,6 +431,7 @@ final class SttCommands {
 
     static func spawnFailure(_ error: Error) -> String {
         if error is SttAppQuitting { return "The app is quitting." }
+        if error is SttNoCommandLine { return "Onoats is not installed yet." }
         return "Could not run onoats: \(error)"
     }
 
@@ -466,7 +514,9 @@ final class CommandSink: SttCommitSink {
             commands.removeDeepgramKey(completion: completion)
             return nil
         case .speakerLabels(true):
-            return enableSpeakerLabels(completion: completion)
+            return enableSpeakerLabels(.speakerLabels(true), completion: completion)
+        case .speakerLabelModel:
+            return enableSpeakerLabels(.speakerLabelModel, completion: completion)
         default:
             return writer.commit(choice, completion: completion)
         }
@@ -476,6 +526,7 @@ final class CommandSink: SttCommitSink {
     /// only when the model reads cached. A failed or cancelled download writes
     /// nothing.
     private func enableSpeakerLabels(
+        _ choice: SttChoice,
         completion: @escaping @MainActor (CommitState) -> Void
     ) -> SttCommitHandle {
         completion(.saving)
@@ -488,9 +539,9 @@ final class CommandSink: SttCommitSink {
             // downloaded) must not write `true` either.
             if flag.isCancelled { return completion(.failed("Download cancelled.")) }
             if cached {
-                writer.commit(.speakerLabels(true), completion: completion)
+                writer.commit(choice, completion: completion)
             } else {
-                completion(.failed("The speaker-label model is not on this Mac, so labels stay off."))
+                completion(.failed("The speaker-label model is not on this Mac."))
             }
         }
         commands.diarizerStatus { status, tooOld in
@@ -503,7 +554,7 @@ final class CommandSink: SttCommitSink {
             // download and before anything is written.
             if status.extraInstalled == false {
                 return completion(.failed(
-                    "This install of onoats lacks the speaker-label package, so labels stay off."))
+                    "This install of onoats lacks the speaker-label package."))
             }
             if status.cached { return finish(true) }
             if flag.isCancelled { return completion(.failed("Download cancelled.")) }
@@ -526,63 +577,6 @@ final class CommandSink: SttCommitSink {
             }
         }
         return SttCommitHandle { flag.cancel() }
-    }
-}
-
-/// Thrown instead of starting a command once Quit has begun.
-struct SttAppQuitting: Error, CustomStringConvertible {
-    var description: String { "the app is quitting" }
-}
-
-/// Atomically stops admitting commands and tracks spawns that are still being
-/// registered. A timed-out Quit reopens admission for the next generation.
-final class AdmissionGate: @unchecked Sendable {
-    private let lock = NSLock()
-    private var closed = false
-    private var generation = 0
-    private var pending = 0
-
-    var hasPendingSpawns: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return pending > 0
-    }
-
-    var openGeneration: Int? {
-        lock.lock()
-        defer { lock.unlock() }
-        return closed ? nil : generation
-    }
-
-    func beginSpawn(_ requestedGeneration: Int) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !closed, requestedGeneration == generation else { return false }
-        pending += 1
-        return true
-    }
-
-    /// True if Quit began after this spawn was admitted. That child may have
-    /// missed Quit's snapshot, even if the gate has since reopened.
-    @discardableResult
-    func finishSpawn(_ admittedGeneration: Int) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        pending -= 1
-        return admittedGeneration != generation
-    }
-
-    func close() {
-        lock.lock()
-        closed = true
-        generation += 1
-        lock.unlock()
-    }
-
-    func reopen() {
-        lock.lock()
-        closed = false
-        lock.unlock()
     }
 }
 
@@ -612,7 +606,7 @@ private final class TimeoutFlag: @unchecked Sendable {
 }
 
 /// Cancel for a command that may not have started yet.
-private final class CancelFlag: @unchecked Sendable {
+final class CancelFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
     private var command: (any SttRunningCommand)?

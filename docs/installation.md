@@ -39,7 +39,7 @@ make -C native setup
 1. creates or reuses the local signing certificate;
 2. builds and signs the native capturer and **Onoats.app**;
 3. installs the app in `~/Applications`;
-4. installs the CLI in `~/.local/bin`; and
+4. installs the CLI in `~/.local/bin` and points the app at it (its `cliPath` setting); and
 5. runs `onoats init` for guided configuration.
 
 Launch `~/Applications/Onoats.app` through Finder, Spotlight, or
@@ -68,6 +68,29 @@ selected extra removes it. The native installation has no PyAudio; add `portaudi
 to `EXTRAS` if you also use `onoats devices` or record through PortAudio. Do not use
 `uv tool install 'onoats[portaudio]'` for that: it replaces the CLI of your checkout
 with the PyPI release.
+
+### Which `onoats` the app runs
+
+The app runs the `onoats` that its `cliPath` setting names. `make -C native setup`,
+`install` and `install-cli` set it to `~/.local/bin/onoats`. If you installed the CLI
+another way, set it yourself:
+
+~~~bash
+defaults write net.varunsingh.onoats cliPath "$(uv tool dir --bin)/onoats"
+~~~
+
+Without `cliPath` the app installs and runs its own copy, in
+`~/Library/Application Support/Onoats/runtime`, and never looks for
+`~/.local/bin/onoats`. To go back to that copy:
+
+~~~bash
+defaults delete net.varunsingh.onoats cliPath
+~~~
+
+The app's own copy is not on your `PATH`.
+See [Setup](menu-bar.md#setup) for what it installs.
+
+### Signing and configuration
 
 The setup and install targets reuse the signing identity and preserve an
 existing configuration. See the [native build and release guide](../native/README.md)

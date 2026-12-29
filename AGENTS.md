@@ -228,6 +228,10 @@ tag time by `scripts/release_check.sh vX.Y.Z <commit>` (run before pushing
 any release tag). That pre-tag gate also runs the macOS-only capturer heartbeat
 suite, including real STOP/CONT against the production `FrameChunker`; it fails
 on non-macOS rather than silently skipping the native contract.
+It also builds the wheel, installs it over the app's default set as the app does, and
+imports every onoats module (`scripts/check_runtime_imports.py`; only
+`onoats.stt.whisper_service` may fail, on `faster_whisper`). This is the one check that
+sees an import of a pipecat extra the managed runtime drops. It needs the network.
 Increment the numeric `CFBundleVersion` in the same release commit for each
 distributed macOS build. Settings shows this build number alongside the release
 version.
@@ -271,8 +275,10 @@ GitHub renders a newline inside a release body as a line break. So new entries:
   then runs the recorder. The capturer's tap preflight (release-plan Phase 7)
   makes the TCC-prompting tap call **before** binding sockets, announced by
   `ONOATS-EVENT waiting-for-permission`; if the base socket wait expires with
-  that event seen, the supervisor extends the wait once (+120 s) and surfaces
-  the pending prompt in the status file.
+  that event seen, the supervisor extends the wait (+120 s) and surfaces
+  the pending prompt in the status file. The microphone request before it can block on a
+  prompt too, so it sends the same event (`branch=mic`), only when macOS is about to ask.
+  Each announced prompt gets its own extension.
 - **Startup signals are owned before spawn.** Until the recorder installs its
   normal drain handlers, `start_record.run_start` owns SIGINT/SIGTERM and cancels
   startup through the supervisor's authoritative `finally`. Cancellation during spawn
@@ -329,7 +335,8 @@ GitHub renders a newline inside a release body as a line break. So new entries:
   to rearm it. Missing or replaced PID publication cancels that stability
   window and requires a fresh full 60 s; a live external successor cancels the
   app replacement. A manual Start resets the cluster. Stop, Cancel Recovery,
-  Quit, stale timers, missing replacement prerequisites, generic failures, and
+  Quit, stale timers, missing replacement prerequisites (what `startRefusal` refuses, an answer
+  that is still open or a version check that timed out aside), generic failures, and
   external sessions never auto-restart. If recorder EOF wins the process-exit
   race, the supervisor waits within the native hard-exit bound for a mapped
   capturer rc, preserving `capture-heartbeat-stalled` instead of flattening it
@@ -630,7 +637,9 @@ which would hand the abandoned task more turns — and the process hard-exits.
 - **The menu bar edits `config.toml` by line, not as TOML.** `ConfigStore` knows
   `[section]` headers (a trailing comment allowed) and bare dotted keys at the top
   of the file: it adds `stt.service = ...` beside `stt.language = ...`, because a
-  `[stt]` header there is invalid TOML. It refuses `stt = { ... }`.
+  `[stt]` header there is invalid TOML. It refuses `stt = { ... }`. A quoted key
+  (`"service"`, also with an escape in it) is the bare one, because a second `service`
+  beside it is invalid too.
   `effective.read_app_config_value` mirrors the reader; `tests/test_native_contract_parity.py`
   runs both Swift directions over shared vectors.
 - **Status stamps are additive and first-terminal-wins.** `StatusRecord.warning_at`
@@ -979,7 +988,8 @@ which would hand the abandoned task more turns — and the process hard-exits.
   (at most two), the deadline firing (its callback queued, so a cancelled one
   can still arrive), Quit, main-queue deliveries, the poll adopting a CLI
   recorder, Stop Recording on it and that recorder exiting, our recorder exiting
-  and a Flush helper exiting: 311,702 sequences in about three minutes
+  and a Flush helper exiting: 311,702 sequences, and 375,725 more that also step the
+  checks of the CLI (`CommandLineChecks`, below), shared by ten processes, in about two minutes
   (`ONOATS_INTERLEAVING_DEPTH` runs it deeper). After every step it checks the
   monitor's record against an outcome derived from the trace alone (not from
   `PickRecord`'s rule) and the Start against the contract's own account of it: a
@@ -1084,8 +1094,9 @@ which would hand the abandoned task more turns — and the process hard-exits.
   sends each typed choice (service, WebSocket model, language, speaker labels, the
   Deepgram key) to an `SttCommitSink`: `WriteNowSink` (writes `config.toml` through
   `ConfigStore` at once), `CommandSink` (the Deepgram key and the diarizer download
-  run `onoats` subcommands; every other choice goes to the writer) or `HoldSink`
-  (first run keeps it in memory). Each view shows saving, saved, held, failed (reason),
+  run `onoats` subcommands; every other choice goes to the writer), `HoldSink`
+  (first run keeps it in memory) or `AddonSink` (in front of them in Settings: a pick of
+  Whisper on a runtime without it is saved by the install). Each view shows saving, saved, held, failed (reason),
   or "saved but not checked". A toolbar pick writes `[stt].ws_host` and `[stt].ws_port`
   only, in one `ConfigStore.writeValues` commit, so a failure leaves neither; the app shows a note for `ws_socket`, `ws_uri`, `STT_WS_*` and `launchd_label`
   and edits none of them. `SttLanguages.swift` holds the Deepgram and Whisper language
@@ -1112,15 +1123,144 @@ which would hand the abandoned task more turns — and the process hard-exits.
   is the one `posix_spawn` runner: its own session, only the descriptors named, a
   bounded 4 KB output tail, a registry (`SessionRegistry.shared`) so Quit ends each
   group (SIGTERM, then SIGKILL for the group) and waits until the registry is empty
-  before it exits. Quit closes the `AdmissionGate` of `SttCommands` first: a Settings
+  before it exits. Every exit is that Quit: `AppDelegate.applicationShouldTerminate` sends
+  a log-out, Command-Q and AppleScript to `RecorderModel.mayTerminate`, and macOS waits for
+  the answer (no, when Quit gives up after 15 s, also while it still waits for a login item:
+  `quitApp(after:giveUp:)` owns that limit, for Settings' button too).
+  macOS refuses an exit without asking while a dialog is open; `terminateApplication`
+  returns false then, and the app goes on. A command that Quit ended returns
+  `SttAppQuitting` and never a result, also when the app then stays. Quit closes the one
+  `AdmissionGate` first (`RecorderModel.spawnAdmission`; every new spawner must take it): a Settings
   command asked for afterwards is refused ("The app is quitting."), and one that
   registered after Quit's snapshot ends itself. A leader that exits before `terminate()` is called is not
   group-killed; that residual is accepted.
+  `SessionSpec.output` says where standard output goes: `.merged` with standard error,
+  `.separate` for a line that is parsed, or `.lines` for a stream (an unfinished last
+  line is dropped, and none arrives after `wait()` returned).
 - **Native model helpers stay separated by responsibility.** `RecorderModel.swift`
   coordinates observable lifecycle/UI state; `RecorderSystemOps.swift` owns
   process, filesystem, clock, and polling effects; `RecorderRecords.swift` owns
   status/PID schema parsing. Config and audio-device parsing remain in their
   existing `ConfigStore.swift` and `AudioDevices.swift` owners.
+- **The app embeds a pinned `uv` and hashed requirements.** `native/uv-pin.txt` is the
+  one version: the four workflows' `setup-uv` literals equal it, and `uv.lock` and the
+  two `native/requirements-*.txt` exports are written only with that binary
+  (`native/README.md` has the commands). A change of `uv.lock` needs new exports, or
+  `tests/test_runtime_requirements.py` fails. `ONOATS_SKIP_LOCK_EQUALITY` is for
+  `pipecat-drift.yml` alone and skips exactly three comparisons. `DEBUG_INSTALLER=1`
+  works only on the make command line and builds a binary with its own name, so a
+  release build cannot pick it up; `release_upload.sh` (gate 3) also refuses an app whose
+  binary names `ONOATS_INSTALL_FIND_LINKS`, one without a file that the installer or
+  the recorder needs, which the signature does not notice, and one whose package lists differ
+  from the tag's; gate 5 refuses one whose `uv` has another version than the pin. A cached `docopt` build makes `uv` ignore
+  `runtime-build-constraints.txt`: test that pin with a fresh `UV_CACHE_DIR`.
+- **The app has one order for which `onoats` it runs.** `OnoatsCLI.resolve`: an explicit
+  `cliPath` default (whatever is at that path), then the app's own runtime when
+  `current` names a complete one, else none. It never picks `~/.local/bin/onoats` by
+  itself, so `make install-cli` writes `cliPath`, `release_install.sh` sets it for the
+  smoke (and puts the old state back unless the install succeeds), and the smoke fails
+  when it is unset. `gatherRefresh` reads the runtime folder off the main actor into
+  `RecorderModel.cli` and `runtimeStatus`; the checks and the spawn read only those two.
+  `RecorderModel.startRefusal(waiting:)` refuses a user's Start on an outdated runtime or
+  one that lacks the service's add-on, never on an explicit path. `app_view.read_app_cli_path` mirrors
+  the order for `status --json`, and both sides run one table of directory names
+  (`Tests/runtime-directory-names.json`). Pinned by `testCommandLineResolutionStateSpace`,
+  `tests/test_app_view.py` and `tests/test_release_install_script.py`.
+- **`CommandLineChecks` owns what the app asks its CLI before Start.** `--version`
+  always, `model status --json` when the service is Whisper, the add-on is there and the
+  version is at least 1.9.0. Each answer is keyed (CLI path, kind and the runtime that
+  `current` names, because an update keeps the path; for the model also service, model name
+  and config path), only the latest ask may answer, and one that Quit stopped is no answer.
+  A version check that timed out or did not start is asked again after 10 polls, then after
+  twice as many each time, up to 300; a command that finished is not. Such a retry stays due until it has an answer. `RecorderModel.startRefusal(waiting:)` is the one gate, read at
+  the click and again before the spawn. A click needs a settled version. A waiting Start
+  keeps the last answers while a check runs again or another CLI is asked, is retired by
+  an answer that refuses it, and is retired when the service or model changes. The app's
+  own runtime is refused on a wrong or unreadable version and on a model known to be
+  missing; an unknown model status never refuses, and an explicit CLI only gets a notice
+  (`startNotices`). "Deepgram has no key" is a notice too, from `SttChoicesModel`, and so are speaker labels that
+  still wait for their model (`onLabelsWaiting`). The
+  checks run through `SystemOps.runCheck`, which the harness answers. Pinned by
+  `testStartChecksStateSpace`, `testStartCheckLifecycle`, `testDeepgramKeyNotice` and the
+  second half of `testMicPickAndStartInterleavings`.
+- **The runtime installer's file rules live in one place.** `RuntimeStore`
+  (`RuntimeInstaller.swift`) is the only code that changes
+  `~/Library/Application Support/Onoats/runtime`, off the main actor and with
+  `.lock` held; `RuntimeInstaller` is the state machine, and `NativeRuntimeOps` has the
+  effects. The order at the end of an install is fixed: version check, `.addons`,
+  `.complete` and the new link under a temporary name, config keys, `current` (a rename),
+  then the delete of the old directory. A full disk fails before the settings ask for the
+  new runtime. From the
+  markers on, neither Cancel nor Quit stops it, because stopping deletes the new directory
+  (`testQuit`), and the app does not exit before that is done
+  (`RuntimeInstaller.isPublishing`). Add-ons are read again under the lock, so one that
+  another copy of the app added stays. Only a name of the form `<version>-<8 hex>` is ever
+  deleted, and a folder only if it holds nothing but the installer's own files: a recording
+  folder can have such a name. One that the command line of a running process names stays
+  too (`isNamedByProcess`): the app sees only the recorder of its own data folder, and a
+  terminal can have started one for another. `prune` asks this again before each delete. A
+  temporary file is never a folder, so a folder with such a name stays. The folder pickers refuse a folder in here
+  (`RuntimeStore.holds`), one that is read-only and one whose path is too long for the recorder's control socket
+  (`RecorderModel.dataDirProblem`). `RecorderModel` owns the one
+  installer: `isRecorderFree` is the condition for an install and for deleting an old
+  runtime (nil, so neither, while `ps` cannot say what the recorded PID is), and a delete
+  also waits until no command of the app runs, since that one can still read the old
+  runtime. Start is refused during an install (`StartRefusal.installing`), and at its end
+  the model refreshes inline and asks the CLI again, because the path stays the same. The lock is closed and never
+  unlocked, because an install that outlived the app still holds it. Pinned by
+  `native/test_runtime_installer.sh` (by hand, about 30 s, a fake `uv`, no network),
+  which also stops the installer before each change it makes to the disk, and by
+  `testInstallerInTheModel`. Both use the fake `uv` in `Tests/FakeUV.swift`.
+- **`SetupModel` is the setup flow, and it outlives its window.** `SetupWindow` is an
+  AppKit window, because a SwiftUI `Window` scene opens at every launch before macOS 15. It
+  opens by itself only for `StartRefusal.notInstalled`; `RecorderModel.neededInstall` maps
+  each other refusal to its install, and the panel's button (`SetupAction`) opens it. A
+  first install asks for a value only if its key is absent from `config.toml` (an empty
+  value counts as set) and not decided by the environment; the Deepgram key field always
+  shows for `deepgram`. A `config.toml` that the app cannot read or change
+  (`ConfigStore.refusal`: the text and the folder, for the keys that this setup writes) stops
+  the setup before its questions, or before the consent for what the user picked, since the install could not
+  write it at the end. Answers stay in a `HoldSink` until the installer writes them, and
+  the key and the models follow the install through Settings' own `SttChoicesModel`. A
+  Whisper pick in Settings goes through `AddonSink` to `RecorderModel.runInstall`, which
+  returns a refusal or nil for "it began", so never put `??` behind it. It replaces a
+  question or failure that an earlier add-on or update left open, a pick of a service that
+  needs no install drops one (`dropInstall`; a Retry would write the old pick over it), opening the
+  window drops one that nothing needs any more (`isStale`), and while an install runs
+  every service pick is refused, because the install writes its own service at the end. Such a pick waits
+  for an answer: closing the window is a no (`windowClosed`), and a check of the Mac that
+  ends after a cancel changes nothing (`attempt`). `neededInstall` looks past
+  `StartRefusal.testing`, because the test's capturer outlives a Skip by up to 2 s. When a
+  first install ends behind a closed window, the panel offers its last steps
+  (`hasUnseenStep`). Pinned by the `testSetup…` tests
+  and `testSettingsPickInstallsTheAddon` in `RecorderModelHarness.swift`.
+- **AppKit never sizes a window from its SwiftUI content.** The setup window and the
+  permission guide are hosted by `contentSizedHost` (`PanelChrome.swift`): the view reports
+  its size and the window is resized on the next turn of the main queue. With
+  `sizingOptions = [.preferredContentSize]` the window is resized inside a layout pass, and
+  AppKit then throws now and then (macOS 27: 2 of about 40 launches). Host any new window
+  the same way. Pinned by `testWindowsAreNotResizedInsideLayout`, which looks for such a
+  resize, because the crash itself is too rare to test.
+- **The permissions step runs the capturer, never the app's own capture.** The test
+  takes a recording's own path to the audio, so `PermissionsModel` spawns `onoats-capturer --levels`
+  (`LevelMode.swift`, outside the socket contract) as a `SessionProcess` child behind
+  `spawnAdmission`. A refused system tap reads 0, so only heard sound proves that side. In
+  that mode the signal handling comes before the microphone request, because a prompt
+  blocks the calls after it, and the mode's hard exit (1.5 s) comes before the app's
+  SIGKILL (2 s). Start is refused until the capturer is gone (`StartRefusal.testing`), and
+  a recorder that appears ends the test (`noteRecorder`, from the poll, since a prompt stops
+  the readings). The first line waits for a bound microphone (`waitUntilBound`), because
+  `MicCapture.start()` goes on with paced silence, which reads as a microphone that hears
+  nothing. One that starts after that wait goes from `failed` to levels, in both programs.
+  The mode also ends when
+  its parent does, because a force-quit app cannot stop it. The mode's limit before the first line (240 s) covers the longest microphone start and a
+  prompt. The model forwards only `runningWillChange`: ten
+  readings a second must not redraw the panel. Never test the real mode in a harness, since
+  it raises prompts: `native/test_capturer_watchdog.sh` runs it with stub sides. A pass does
+  not last: `openPermissions` asks again. The setup window owns the panel beside System
+  Settings and closes it, because closing an AppKit window runs no SwiftUI `onDisappear`.
+  Pinned by `testPermissionsStepStateSpace`, `testPermissionsInTheApp`,
+  `testPermissionGuideClosesWithTheWindow` and `test_level_only_mode_contract`.
 - **One mandatory release identity.** Staged installation and signed-app smoke
   consume the same immutable `ReleaseIdentity`: canonical bundle identifier,
   designated requirement, cdhash, app-tree hash, main-executable hash, canonical
@@ -1591,7 +1731,7 @@ when unset),
 
 ## `onoats status --json` (public status surface)
 
-`docs/status-json-contract.md` is the versioned (`v1`) contract for
+`docs/status-json-contract.md` is the versioned (`v2`) contract for
 `onoats status --json [--app-view]`; `src/onoats/status_json.py` is the source of
 truth (`CONTRACT_KEYS`, `WARNING_BRANCH_KEYS`, `SCHEMA_VERSION`) and
 `tests/test_status_json_contract_parity.py` fails CI if the page drifts. Rules that
@@ -1738,7 +1878,11 @@ list is a pointer, not the contract itself.
   (`diarization_model`, `whisper_download`, `runtime._whisper_packages_missing`), because
   its own output must not be hidden. Never import `huggingface_hub` in the recorder
   without it, nor a package that needs it after `load_hub()` failed: the second import
-  prints the setting. Its `onoats` imports are the leaves
+  prints the setting. `remove_old_partials()`
+  deletes what a killed download of one model left (`*.incomplete`, unchanged for an
+  hour), before `onoats model download` and `onoats diarizer download` only. A test that
+  runs either in-process must point `huggingface_hub.constants.HF_HUB_CACHE` at a
+  temporary folder. Its `onoats` imports are the leaves
   `_event_loop` and `_redact`. Pinned by `tests/test_hf_hub_output.py`.
 - `src/onoats/stt/whisper_download.py` — `model_folder()`: where the complete Whisper
   model is on this computer. `ensure_whisper_model()`: its download in a child process with a deny-by-default
@@ -2021,6 +2165,20 @@ should NOT re-flag go here, one per line:
 - **[Logic] won't-fix**: the refusal of a section that is not a table is printed with a blank line before and after it. Every other Start refusal has the same shape. (2026-12-26)
 - **[Logic] won't-fix**: the last line of `onoats init` can suggest `onoats bot` when `AUDIO_SOURCE` in a checkout's `src/.env` selects a source that cannot be opened, because `init` does not read that file and the recorder does. Owner decision: only a source checkout has the file, and `onoats bot` then refuses with a line that names what is missing. (2026-12-26)
 - **[Logic] won't-fix**: `onoats diarizer` waits for a FIFO at `src/.env` whose writer never closes it, as `onoats model` and the recorder do. Password managers serve the file that way, and Ctrl+C ends the wait with one line. (2026-12-26)
+- **[Logic] won't-fix**: a recording folder inside `runtime/<version>/venv` that was typed into `config.toml` by hand is deleted with that runtime. The folder pickers refuse such a folder, and the installer does not search a virtual environment for files that are not its own. (2026-12-28)
+- **[Logic] analysis-error**: `make install-cli` for a tool that is installed already does create the command in `~/.local/bin`: `uv tool install` puts it in a new `UV_TOOL_BIN_DIR` also when nothing else changes (tried with uv 0.9.18). (2026-12-28)
+- **[Logic] won't-fix**: a terminal recorder that starts from an old runtime in the moment between `prune`'s last look at the processes and the delete loses its files. Nothing can make the two one step, and that Start fails with an error. (2026-12-28)
+- **[Logic] won't-fix**: `onoats model status` runs from the home folder and the recorder from the app's working directory, so a model folder beside the place where the app was started is not seen. An app that macOS starts runs in `/`; only the app's program started from a terminal differs, and that is not supported. (2026-12-28)
+- **[Logic] won't-fix**: a `uv --version` that hangs outlives a force-quit of the app. The time limit is the app's. The process holds no lock and no file of the runtime, and the next install starts its own. (2026-12-28)
+- **[Security] won't-fix**: a `cliPath` that is set while an install runs gets the Deepgram key at its end. The same user sets it, and Settings hands the key to the same path. (2026-12-28)
+- **[Logic] won't-fix**: a second copy of Onoats.app can delete the old runtime, or publish a newer one, while the first copy starts a recording from it. The Start fails with a message or the next poll finds the new runtime. Two running copies of the app are not a supported setup, and the lock already keeps two installs apart. (2026-12-28)
+- **[Logic] won't-fix**: a Settings write in the few milliseconds in which another copy of the app writes `config.toml` at the end of its install can be lost. Same reason as above. (2026-12-28)
+- **[Logic] won't-fix**: `remove_old_partials` can delete the partial file of a download that is still alive after the Mac slept for more than an hour. The download fails with a message and the next one starts afresh. (2026-12-28)
+- **[Logic] won't-fix**: an install that fails at its very last step, the rename of `current`, leaves the new service in `config.toml` although its add-on is not there. The settings are written first on purpose, so that a full disk fails before the switch. Start then names the missing add-on and offers its install, and a pick of the old service undoes the choice. (2026-12-28)
+- **[Logic] won't-fix**: a power loss or SIGKILL during `release_install.sh` leaves `cliPath` at `~/.local/bin/onoats`. Only the maintainer runs it, that CLI works, and `defaults delete net.varunsingh.onoats cliPath` undoes it. (2026-12-28)
+- **[Logic] won't-fix**: a service picked in Settings while the setup window waits at its install question is not in that install. Start then names the missing add-on and offers it. (2026-12-28)
+- **[Logic] won't-fix**: an automatic restart downloads the Whisper model if, during one recording, the user switches to Whisper without its model, a later version check times out and capture then stalls. The timeout clears the model's answer. Three rare events in a row, and the panel shows the download with Cancel. (2026-12-28)
+- **[Logic] won't-fix**: Start is offered while a first install still checks the Deepgram key. A click in those seconds fails with the recorder's missing-key message, and the next one works. (2026-12-28)
 - **[Security] won't-fix**: a secret that the user pasted into a setting that is not for secrets can be shown, for example by `onoats status`, which prints the configured device names so that a stale one is noticed. Owner decision: onoats does not have to guard against a key pasted in the wrong place, so do not report a new place that shows one. The guards that exist stay, and a key in its own setting (`DEEPGRAM_API_KEY`, `STT_WS_TOKEN`, a proxy password) must still never be shown. (2026-12-27)
 - **[Logic] won't-fix**: a device name with a line break is not remembered as the last used device. No known device has one, and the file, one name per line, would need another format. (2026-12-27)
 - **[Logic] won't-fix**: a device that is connected or removed while `onoats init` waits for an answer can make a number that it saves another device's. That is so for any number, also after `init` has ended, and `init` says so. A device saved by name is not affected. (2026-12-27)

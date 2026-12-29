@@ -68,6 +68,9 @@ final class LaunchState: ObservableObject {
         if pendingQuit == nil { pendingQuit = quit }
     }
 
+    /// The wait took too long: the app stays, and its buttons work again.
+    func cancelQuit() { pendingQuit = nil }
+
     func openLoginItems() {
         SMAppService.openSystemSettingsLoginItems()
     }

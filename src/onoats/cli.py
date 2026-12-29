@@ -207,7 +207,7 @@ def _cmd_bot(rest: list[str]) -> int:
 _SOCKET_WAIT_TIMEOUT_SEC = 10.0
 _SOCKET_WAIT_POLL_SEC = 0.05
 
-# Extra socket wait granted ONCE when the capturer announced
+# Extra socket wait granted once for each permission prompt the capturer announced with
 # `ONOATS-EVENT waiting-for-permission` (release-plan Phase 7): its tap
 # preflight runs the TCC-prompting AudioHardwareCreateProcessTap call BEFORE
 # the sockets exist, and a pending Screen & System Audio Recording prompt
@@ -231,6 +231,10 @@ _PERMISSION_WAIT_NOTE = (
     "capturer still starting — waiting for the system-audio permission prompt "
     "(answer the Screen & System Audio Recording dialog if one is showing, "
     "otherwise macOS audio is slow to respond)"
+)
+# The microphone's is announced only when macOS is about to ask, so it names one cause.
+_MIC_PERMISSION_WAIT_NOTE = (
+    "waiting for the microphone permission prompt (answer the dialog from macOS)"
 )
 
 # Map the capturer's exit-code contract (native/onoats-capturer/Sources/
@@ -391,7 +395,7 @@ def _parse_capturer_event(line: str) -> tuple[str, dict[str, str]] | None:
 
 
 async def _drain_capturer_stderr(
-    stderr, data_dir, logger, device_state=None, permission_event=None
+    stderr, data_dir, logger, device_state=None, prompts=None
 ) -> None:
     """Always-drain reader for the capturer's piped stderr.
 
@@ -415,8 +419,8 @@ async def _drain_capturer_stderr(
        can fire before the recorder's start write, so the live set_devices below
        is a no-op then and the deferred task applies them) and best-effort
        updates the running record (covers mid-session mic rebinds). A
-       ``waiting-for-permission`` event (Phase 7's tap preflight, emitted
-       before the TCC-prompting tap call) sets ``permission_event`` so
+       ``waiting-for-permission`` event (emitted before a call that a TCC
+       prompt can block) adds its branch to ``prompts``, once, so
        _wait_for_sockets can extend its budget while the prompt is pending.
        Unknown event types are tee'd and otherwise ignored
        (forward-compatible).
@@ -507,11 +511,12 @@ async def _drain_capturer_stderr(
                         system_device=desc if branch == "system" else None,
                     )
             elif event_type == "waiting-for-permission":
-                # The capturer is about to make the TCC-prompting tap call; no
+                # The capturer is about to make a TCC-prompting call; no
                 # status write here — _wait_for_sockets surfaces the pending
                 # prompt only if its base budget actually expires.
-                if permission_event is not None:
-                    permission_event.set()
+                prompt = "mic" if branch == "mic" else "system"
+                if prompts is not None and prompt not in prompts:
+                    prompts.append(prompt)
         except Exception as exc:
             logger.warning(
                 f"Socket supervisor: could not update status fields for a "
@@ -721,10 +726,10 @@ async def _supervise_socket_session_inner(
     # deferred task in _run_recorder_with_capturer (the events usually outrun
     # the recorder's start write — see _apply_device_fields_when_recorded).
     device_state: dict[str, str] = {}
-    # Set by the stderr reader when the capturer announces its tap preflight
-    # (`ONOATS-EVENT waiting-for-permission`) — lets _wait_for_sockets extend
-    # its budget while a TCC prompt is pending (release-plan Phase 7).
-    permission_event = asyncio.Event()
+    # The branches whose permission prompt the capturer announced
+    # (`ONOATS-EVENT waiting-for-permission`), in order, added by the stderr reader:
+    # lets _wait_for_sockets extend its budget while a TCC prompt is pending.
+    prompts: list[str] = []
     rc = 0
     startup_cancelled = False
     body_failed = False
@@ -839,7 +844,7 @@ async def _supervise_socket_session_inner(
         # exit is).
         stderr_task = asyncio.create_task(
             _drain_capturer_stderr(
-                capturer_proc.stderr, data_dir, logger, device_state, permission_event
+                capturer_proc.stderr, data_dir, logger, device_state, prompts
             ),
             name="socket_supervisor_capturer_stderr",
         )
@@ -852,7 +857,7 @@ async def _supervise_socket_session_inner(
             (mic_sock, system_sock),
             logger,
             on_wait=start_record.wait,
-            permission_event=permission_event,
+            prompts=prompts,
         )
         if not ready:
             # _wait_for_sockets already logged the cause (capturer death / timeout).
@@ -874,8 +879,13 @@ async def _supervise_socket_session_inner(
             else:
                 exit_reason = "capturer-start-timeout"
                 last_error = "capturer did not create its sockets in time"
-                if permission_event.is_set():
-                    # The wait was already extended once (the event is emitted on
+                if prompts and prompts[-1] == "mic":
+                    last_error += (
+                        " (the microphone permission prompt may still be unanswered — "
+                        "see System Settings ▸ Privacy & Security ▸ Microphone)"
+                    )
+                elif prompts:
+                    # The wait was already extended (the event is emitted on
                     # every start): name both causes, a never-answered TCC prompt
                     # and a coreaudiod too slow to finish the mic start, so
                     # either is diagnosable from the status file.
@@ -1050,7 +1060,7 @@ async def _await_stderr_reader(stderr_task) -> None:
 
 
 async def _wait_for_sockets(
-    capturer_proc, socket_paths, logger, *, on_wait=None, permission_event=None
+    capturer_proc, socket_paths, logger, *, on_wait=None, prompts=None
 ) -> bool:
     """Wait (bounded) for every path in ``socket_paths`` to exist.
 
@@ -1060,27 +1070,28 @@ async def _wait_for_sockets(
     behaviour is identical on macOS / Linux and trivially testable.
 
     Two modes, selected by the keyword args: with ``on_wait`` and
-    ``permission_event`` both ``None`` (the default) this is a pure,
+    ``prompts`` both ``None`` (the default) this is a pure,
     side-effect-free poller; with both supplied it additionally coordinates the
-    Phase 7 permission-wait below (reads the event, may extend the deadline
-    once, and passes the note about it to ``on_wait``). The ``is not None``
-    guards are this interface seam, not defensive checks.
+    permission-wait below (reads the announced prompts, may extend the deadline,
+    and passes the note about it to ``on_wait``).
 
-    Phase 7 (tap preflight): the capturer makes the TCC-prompting tap call
-    BEFORE binding its sockets, announced by ``ONOATS-EVENT
-    waiting-for-permission`` (relayed here via ``permission_event``, set by the
-    stderr reader). A pending Screen & System Audio Recording prompt therefore
-    looks exactly like a pre-socket hang — so when the base budget expires with
-    that event seen, the wait is extended ONCE by ``_PERMISSION_WAIT_EXTRA_SEC``
-    and the pending prompt is surfaced in the status file (a fresh record the
-    recorder's own start write later replaces). Without the event, the base
+    The capturer makes both TCC-prompting calls (the microphone request, then the
+    tap) BEFORE binding its sockets, each announced by ``ONOATS-EVENT
+    waiting-for-permission`` (relayed here via ``prompts``, filled by the stderr
+    reader). A pending prompt therefore looks exactly like a pre-socket hang — so
+    when the base budget expires with a prompt announced, the wait is extended by
+    ``_PERMISSION_WAIT_EXTRA_SEC`` and the pending prompt is surfaced in the status
+    file (a fresh record the recorder's own start write later replaces). A prompt
+    announced during that wait gets its own full extension and note at once: the user
+    may have answered the first one at its last second. Without an event, the base
     ``capturer-start-timeout`` behaviour is unchanged.
     """
     import asyncio
     import time
 
-    deadline = time.monotonic() + _SOCKET_WAIT_TIMEOUT_SEC
-    extended = False
+    started = time.monotonic()
+    deadline = started + _SOCKET_WAIT_TIMEOUT_SEC
+    extended = 0  # how many of the announced prompts have had their extension
     while True:
         if all(os.path.exists(p) for p in socket_paths):
             logger.info("Socket supervisor: both branch sockets are present")
@@ -1097,30 +1108,25 @@ async def _wait_for_sockets(
             )
             return False
 
-        if time.monotonic() >= deadline:
-            if (
-                not extended
-                and permission_event is not None
-                and permission_event.is_set()
-            ):
-                extended = True
-                deadline = time.monotonic() + _PERMISSION_WAIT_EXTRA_SEC
-                logger.info(
-                    "Socket supervisor: capturer announced waiting-for-permission "
-                    "and its sockets have not appeared — the system-audio "
-                    f"permission prompt is likely pending; extending the wait by "
-                    f"{_PERMISSION_WAIT_EXTRA_SEC:.0f}s."
-                )
-                if on_wait is not None:
-                    on_wait(_PERMISSION_WAIT_NOTE)
-                continue
-            missing = [p for p in socket_paths if not os.path.exists(p)]
-            budget = _SOCKET_WAIT_TIMEOUT_SEC + (
-                _PERMISSION_WAIT_EXTRA_SEC if extended else 0.0
+        now = time.monotonic()
+        if prompts and extended < len(prompts) and (extended or now >= deadline):
+            extended = len(prompts)
+            deadline = now + _PERMISSION_WAIT_EXTRA_SEC
+            mic = prompts[-1] == "mic"
+            logger.info(
+                "Socket supervisor: capturer announced waiting-for-permission "
+                "and its sockets have not appeared — the "
+                f"{'microphone' if mic else 'system-audio'} permission prompt is "
+                f"likely pending; waiting up to {_PERMISSION_WAIT_EXTRA_SEC:.0f}s more."
             )
+            if on_wait is not None:
+                on_wait(_MIC_PERMISSION_WAIT_NOTE if mic else _PERMISSION_WAIT_NOTE)
+            continue
+        if now >= deadline:
+            missing = [p for p in socket_paths if not os.path.exists(p)]
             logger.error(
                 "Socket supervisor: capturer did not create "
-                f"{missing} within {budget}s — refusing to start "
+                f"{missing} within {now - started:.1f}s — refusing to start "
                 "the recorder rather than hang on a connect that never succeeds."
             )
             return False
@@ -2015,7 +2021,7 @@ def _run_model(args: argparse.Namespace) -> int:
         return 2
 
     if args.action == "download":
-        return _model_download(whisper_download, model, mlx, note)
+        return _model_download(whisper_download, model, repo_id, mlx, note)
 
     try:
         with quiet_hub():
@@ -2051,15 +2057,18 @@ def _model_failed(what: str, why: str, note: str) -> None:
     print(f"{line}; {note}" if note else line, file=sys.stderr)
 
 
-def _model_download(whisper_download, model: str, mlx: bool, note: str) -> int:
+def _model_download(
+    whisper_download, model: str, repo_id: str, mlx: bool, note: str
+) -> int:
     import asyncio
 
-    from onoats.stt.hf_hub import failure_text, quiet_hub
+    from onoats.stt.hf_hub import failure_text, quiet_hub, remove_old_partials
 
     # No progress line: a failed download writes one line, the error, and nothing
     # else (a progress line is not a failure's one line).
     try:
         with quiet_hub():
+            remove_old_partials(repo_id)
             asyncio.run(
                 whisper_download.ensure_whisper_model(
                     model, mlx=mlx, on_download=lambda: None

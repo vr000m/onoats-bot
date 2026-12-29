@@ -187,7 +187,7 @@ def test_status_json_command_runs_without_heavy_deps(tmp_path):
 import io, contextlib, json, sys
 from onoats import app_view, cli, effective
 app_view.read_app_cli_path = lambda *a, **k: (
-    effective.Resolved("/x/onoats", "app-default"), None
+    effective.Resolved("/x/onoats", "managed"), None
 )
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):

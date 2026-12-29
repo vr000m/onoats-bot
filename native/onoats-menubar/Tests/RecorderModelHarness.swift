@@ -118,6 +118,34 @@ private final class LoginItemServiceProbe: @unchecked Sendable {
     }
 }
 
+/// Lines of text x height that is offered: a notice takes its own height and no more.
+@MainActor
+private func testNoticeTakesItsOwnHeight(_ root: URL) throws {
+    func height(_ lines: Int, offered: CGFloat) -> CGFloat {
+        var seen: CGFloat = -1
+        let view = NSHostingView(rootView: CappedHeight(limit: 128) {
+            ScrollView { Text(Array(repeating: "x", count: lines).joined(separator: "\n")).font(.caption) }
+        }
+        .background(GeometryReader { box in Color.clear.onAppear { seen = box.size.height } })
+        .frame(width: 300, height: offered))
+        view.frame = NSRect(x: 0, y: 0, width: 300, height: offered)
+        let window = NSWindow(
+            contentRect: NSRect(x: -3000, y: -3000, width: 300, height: offered),
+            styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = view
+        view.layoutSubtreeIfNeeded()
+        _ = waitUntil(1) { seen >= 0 }
+        return seen
+    }
+    for offered: CGFloat in [200, 500] {
+        let one = height(1, offered: offered)
+        try require(one > 5 && one < 25, "one line took \(one) points of \(offered)")
+        let three = height(3, offered: offered)
+        try require(three > 2 * one && three < 4 * one, "three lines took \(three) points")
+        try require(height(40, offered: offered) == 128, "a long notice must stop at the limit")
+    }
+}
+
 @MainActor
 private func testLaunchStateRefreshAndQuit(_ root: URL) throws {
     NSApplication.shared.setActivationPolicy(.prohibited)
@@ -165,6 +193,12 @@ private func testLaunchStateRefreshAndQuit(_ root: URL) throws {
     launch.quitWhenReady { quitCount += 1 }
     try require(launch.isQuitPending && quitCount == 0 && !defaults.bool(forKey: ownershipKey),
                 "Quit must wait for the result of a login-item change")
+    launch.cancelQuit()
+    try require(!launch.isQuitPending, "a wait that was given up kept Start and Quit disabled")
+    launch.quitWhenReady {
+        quitCount += 1
+        savedBeforeQuit = defaults.bool(forKey: ownershipKey)
+    }
     probe.finishUnregister.signal()
     try require(waitUntil(2) { quitCount == 1 }, "Quit was not delivered after the login-item change")
     try require(savedBeforeQuit && !launch.isQuitPending && launch.registration?.isRegistered == false,
@@ -196,6 +230,16 @@ private final class FakeProcess: ProcessHandle {
 
 private struct FakeSpawnError: Error {}
 
+private func checkResult(_ output: String, status: Int32 = 0) -> SessionResult {
+    SessionResult(
+        status: status, outputTail: Data("a warning\n".utf8), outputTruncated: false,
+        wasSignaled: false, timedOut: false, standardOutput: Data(output.utf8))
+}
+
+private func modelJSON(cached: Bool) -> String {
+    #"{"schema": 1, "service": "whisper", "repo_id": "mlx-community/x", "cached": \#(cached)}"# + "\n"
+}
+
 @MainActor
 private final class FakeSystemOps: SystemOps {
     var nowValue = Date(timeIntervalSince1970: 1_700_000_000)
@@ -204,6 +248,42 @@ private final class FakeSystemOps: SystemOps {
     var alive: Set<Int32> = []
     var commands: [Int32: String] = [:]
     var executable = true
+    /// What the app's own runtime folder holds, and the arguments of the last read.
+    var runtime = RuntimeStatus.notInstalled
+    var runtimeArguments: [String] = []
+    /// What `onoats` answers to a check, by its arguments. A held check answers when the
+    /// test says so (`answerCheck`).
+    var checkAnswers: ([String]) -> SessionResult = { arguments in
+        checkResult(arguments == ["--version"] ? "onoats 1.9.0\n" : modelJSON(cached: true))
+    }
+    /// The installer's folder: one that does not exist, unless a test sets its own.
+    var runtimeStore = RuntimeStore(
+        root: URL(fileURLWithPath: "/nonexistent/onoats-runtime"),
+        bundle: RuntimeBundle(
+            uv: URL(fileURLWithPath: "/nonexistent/uv"), resources: URL(fileURLWithPath: "/nonexistent")),
+        ops: NativeRuntimeOps(), log: { _ in }) {
+        didSet { usesRuntimeStore = true }
+    }
+    private(set) var usesRuntimeStore = false
+    var runtimeRunner = BackgroundRunner.inline
+    var holdChecks = false
+    private(set) var checks: [[String]] = []
+    private(set) var heldChecks: [(arguments: [String], completion: SttCommands.Completion)] = []
+    func runCheck(
+        _ arguments: [String], timeout: TimeInterval, through commands: () -> SttCommands,
+        completion: @escaping SttCommands.Completion
+    ) {
+        checks.append(arguments)
+        if holdChecks {
+            heldChecks.append((arguments, completion))
+        } else {
+            completion(.success(checkAnswers(arguments)))
+        }
+    }
+    func answerCheck(_ index: Int = 0, _ result: Result<SessionResult, Error>? = nil) {
+        let held = heldChecks.remove(at: index)
+        held.completion(result ?? .success(checkAnswers(held.arguments)))
+    }
     var nextPid: Int32 = 900
     var requests: [ProcessRequest] = []
     var processes: [FakeProcess] = []
@@ -248,7 +328,8 @@ private final class FakeSystemOps: SystemOps {
                     unknownCommands.contains(pid)
                         ? .unknown : commands[pid].map(CommandLineProbe.command) ?? .absent
                 }
-            })
+            },
+            runtimeStatus: { [unowned self] _, _ in MainActor.assumeIsolated { runtime } })
     }
     /// Where the poll's reads run: inline by default (its result still hops),
     /// `.concurrent` for a reader that blocks, or stepped by hand.
@@ -259,6 +340,8 @@ private final class FakeSystemOps: SystemOps {
     func readOffMain(_ reader: RefreshReader, on runner: BackgroundRunner) {
         (background, runOffMain) = (reader, runner)
     }
+    /// For a test that polls nothing, so that Quit's signals do not hold the main actor.
+    func signalOffMain() { runOffMain = .concurrent }
     func readInline() { (background, runOffMain) = (nil, .inline) }
     /// Main-actor calls that can block on the disk or the process table, and
     /// how many had been made at each spawn: a Start's launch step makes none
@@ -269,7 +352,11 @@ private final class FakeSystemOps: SystemOps {
     /// The real main queue unless a test delivers main-actor work by hand.
     var hop = MainActorHop.mainQueue
     var mainActorHop: MainActorHop { hop }
-    func terminateApplication() { applicationTerminations += 1 }
+    var refusesExit = false
+    func terminateApplication() -> Bool {
+        applicationTerminations += 1
+        return !refusesExit
+    }
 
     func spawn(
         _ request: ProcessRequest,
@@ -304,6 +391,12 @@ private final class FakeSystemOps: SystemOps {
         blockingCalls += 1
         if unknownCommands.contains(pid) { return .unknown }
         return commands[pid].map(CommandLineProbe.command) ?? .absent
+    }
+    func runtimeStatus(appVersion: String, service: String) -> RuntimeStatus {
+        blockingCalls += 1
+        runtimeArguments = [appVersion, service]
+        if usesRuntimeStore { return runtimeStore.status(appVersion: appVersion, service: service) }
+        return runtime
     }
     func readData(at url: URL, maxBytes: Int) -> Data? {
         blockingCalls += 1
@@ -483,7 +576,7 @@ private func makeModel(
     defaults.set("/fake/onoats", forKey: "cliPath")
     return RecorderModel(
         systemOps: ops, userDefaults: defaults,
-        resolveDataDir: { directory.url }, startPolling: false)
+        resolveDataDir: { directory.url }, appVersion: "1.9.0", startPolling: false)
 }
 
 @MainActor
@@ -1098,6 +1191,1844 @@ private func testMissingCliDisablesStart(_ root: URL) throws {
     model.start()
     try require(ops.requests.isEmpty, "Start spawned an unresolvable CLI")
     try require(model.state == .stopped, "missing CLI changed recorder state")
+}
+
+@MainActor
+private func pumpMain(until done: () -> Bool) {
+    let deadline = Date().addingTimeInterval(5)
+    while !done(), Date() < deadline {
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+    }
+}
+
+/// Explicit path x runtime state: which `onoats` runs, and whether Start may use it. The
+/// spawn runs what the check saw. A stale `~/.local/bin/onoats` counts for nothing.
+@MainActor
+private func testCommandLineResolutionStateSpace(_ root: URL) throws {
+    let home = NSHomeDirectory()
+    let stale = URL(fileURLWithPath: home + "/.local/bin/onoats")
+    let name = RuntimeDirectoryName(version: "1.9.0", id: "0123abcd")
+    let plain = InstalledRuntime(name: name, addons: [])
+    let managed = home + "/Library/Application Support/Onoats/runtime/current/venv/bin/onoats"
+    let suite = "onoats.harness.cli-resolution"
+    let states: [(RuntimeStatus, installed: Bool, starts: Bool)] = [
+        (.notInstalled, false, false), (.outdated(plain), true, false),
+        (.needsAddon(.whisper, plain), true, false), (.ready(plain), true, true),
+    ]
+    let choices: [(String?, String?)] = [
+        (nil, nil), ("", nil), ("/opt/onoats", "/opt/onoats"), ("~/bin/onoats", home + "/bin/onoats"),
+        (" /opt/onoats", " /opt/onoats"),
+    ]
+    for (runtime, installed, starts) in states {
+        for (explicit, expanded) in choices {
+            for executable in [true, false] {
+                let ops = FakeSystemOps()
+                ops.put("stale", stale)
+                ops.runtime = runtime
+                ops.executable = executable
+                let defaults = UserDefaults(suiteName: suite)!
+                defaults.removePersistentDomain(forName: suite)
+                if let explicit { defaults.set(explicit, forKey: OnoatsCLI.defaultsKey) }
+                let directory = root.appendingPathComponent("cli-resolution")
+                let model = RecorderModel(
+                    systemOps: ops, userDefaults: defaults, resolveDataDir: { directory },
+                    appVersion: "1.9.0", startPolling: false)
+                let cell = "\(runtime), \(explicit ?? "unset"), executable \(executable)"
+                let expected = expanded ?? (installed ? managed : nil)
+                try require(model.cliPath == expected, "\(cell): ran \(model.cliPath ?? "nothing")")
+                try require(ops.runtimeArguments == ["1.9.0", "whisper"], "\(cell): \(ops.runtimeArguments)")
+                let allowed = executable && (expanded != nil || starts)
+                try require(model.canStart == allowed, "\(cell): canStart is \(model.canStart)")
+                model.start()
+                try require(
+                    ops.requests.map(\.executable) == (allowed ? [URL(fileURLWithPath: expected!)] : []),
+                    "\(cell): spawned \(ops.requests.map(\.executable.path))")
+            }
+        }
+    }
+    // The next poll takes over a runtime that was installed or a path that was set.
+    let ops = FakeSystemOps()
+    let defaults = UserDefaults(suiteName: suite)!
+    defaults.removePersistentDomain(forName: suite)
+    let directory = root.appendingPathComponent("cli-resolution")
+    let model = RecorderModel(
+        systemOps: ops, userDefaults: defaults, resolveDataDir: { directory },
+        appVersion: "1.9.0", startPolling: false)
+    try require(model.cliPath == nil && !model.canStart, "an app without a CLI offered Start")
+    ops.runtime = .ready(plain)
+    ops.hop = .mainQueue
+    model.refreshInBackground()
+    pumpMain { model.cliPath == managed }
+    try require(model.cliPath == managed && model.canStart, "the poll did not find the new runtime")
+    defaults.set("/opt/onoats", forKey: OnoatsCLI.defaultsKey)
+    model.refreshInBackground()
+    pumpMain { model.cliPath == "/opt/onoats" }
+    try require(model.cli == OnoatsCLI(path: "/opt/onoats", kind: .explicit), "an explicit path did not win")
+    cleanupSuite(suite)
+}
+
+@MainActor
+private func writeSttConfig(_ text: String?) throws {
+    let url = ConfigStore.configURL
+    try? FileManager.default.removeItem(at: url)
+    guard let text else { return }
+    try FileManager.default.createDirectory(
+        at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data("[stt]\n\(text)\n".utf8).write(to: url)
+}
+
+/// Kind of CLI x service x answer to `--version` x answer to `model status`: which commands
+/// run, whether Start is offered, and what the panel says.
+@MainActor
+private func testStartChecksStateSpace(_ root: URL) throws {
+    let suite = "onoats.harness.start-checks"
+    defer { cleanupSuite(suite) }
+    defer { try? writeSttConfig(nil) }
+    var late = checkResult("onoats 1.9.0\n")
+    late.timedOut = true
+    var cut = checkResult("onoats 1.9.0\n")
+    cut.standardOutputTruncated = true
+    let versions: [(SessionResult, InstalledVersion)] = [
+        (checkResult("onoats 1.9.0\n"), .found("1.9.0")), (checkResult("onoats 1.10.0\n"), .found("1.10.0")),
+        (checkResult("onoats 1.8.0\n"), .found("1.8.0")), (checkResult("Onoats 1.9.0\n"), .unreadable),
+        (checkResult("onoats 1.9.0\nmore\n"), .unreadable), (checkResult(""), .unreadable),
+        (checkResult("onoats 1.9.0\n", status: 2), .unreadable), (late, .unreadable), (cut, .unreadable),
+    ]
+    var slow = checkResult(modelJSON(cached: false))
+    slow.timedOut = true
+    let missing = modelJSON(cached: false)
+    let models: [(SessionResult, WhisperModelStatus)] = [
+        (checkResult(modelJSON(cached: true)), .downloaded), (checkResult(missing), .missing),
+        (checkResult("no JSON\n"), .unknown), (checkResult(missing, status: 1), .unknown), (slow, .unknown),
+        (checkResult(missing.replacingOccurrences(of: "\"schema\": 1", with: "\"schema\": 2")), .unknown),
+        (checkResult(missing.replacingOccurrences(of: "whisper", with: "deepgram")), .unknown),
+        (checkResult("a line\n" + missing), .unknown), (checkResult(""), .unknown),
+    ]
+    let runtime = RuntimeStatus.ready(InstalledRuntime(
+        name: RuntimeDirectoryName(version: "1.9.0", id: "0123abcd"), addons: [.whisper]))
+    for managed in [true, false] {
+        for service in ["whisper", "websocket"] {
+            try writeSttConfig("service = \"\(service)\"")
+            for (versionOutput, version) in versions {
+                for (modelOutput, status) in models {
+                    let ops = FakeSystemOps()
+                    ops.runtime = runtime
+                    ops.checkAnswers = { $0 == ["--version"] ? versionOutput : modelOutput }
+                    let defaults = UserDefaults(suiteName: suite)!
+                    defaults.removePersistentDomain(forName: suite)
+                    if !managed { defaults.set("/opt/onoats", forKey: OnoatsCLI.defaultsKey) }
+                    let directory = root.appendingPathComponent("start-checks")
+                    let model = RecorderModel(
+                        systemOps: ops, userDefaults: defaults, resolveDataDir: { directory },
+                        appVersion: "1.9.0", startPolling: false)
+                    let cell = "managed \(managed), \(service), \(version), \(status)"
+                    let asksModel = service == "whisper"
+                        && (version == .found("1.9.0") || version == .found("1.10.0"))
+                    try require(
+                        ops.checks == [["--version"]] + (asksModel ? [["model", "status", "--json"]] : []),
+                        "\(cell): ran \(ops.checks)")
+                    var refusal: StartRefusal?
+                    var notices = 0
+                    if managed {
+                        if version != .found("1.9.0") {
+                            refusal = .wrongVersion(version)
+                        } else if asksModel, status == .missing {
+                            refusal = .modelMissing
+                        }
+                    } else {
+                        if version != .found("1.9.0") { notices += 1 }
+                        if asksModel, status == .missing { notices += 1 }
+                    }
+                    try require(model.startRefusal == refusal, "\(cell): \(String(describing: model.startRefusal))")
+                    try require(model.startNotices.count == notices, "\(cell): \(model.startNotices)")
+                    try require(model.canStart == (refusal == nil), "\(cell): canStart \(model.canStart)")
+                    model.start()
+                    try require(ops.requests.count == (refusal == nil ? 1 : 0), "\(cell): spawned")
+                    model.refresh()
+                    try require(ops.checks.count == (asksModel ? 2 : 1), "\(cell): the poll asked again")
+                }
+            }
+        }
+    }
+}
+
+/// When a check runs, what counts meanwhile, and which answer is dropped.
+@MainActor
+private func testStartCheckLifecycle(_ root: URL) throws {
+    let suite = "onoats.harness.start-checks"
+    defer { cleanupSuite(suite) }
+    defer { try? writeSttConfig(nil) }
+    try writeSttConfig(nil)
+    let ready = InstalledRuntime(
+        name: RuntimeDirectoryName(version: "1.9.0", id: "0123abcd"), addons: [.whisper])
+    let ops = FakeSystemOps()
+    ops.runtime = .ready(ready)
+    ops.holdChecks = true
+    let defaults = UserDefaults(suiteName: suite)!
+    defaults.removePersistentDomain(forName: suite)
+    let directory = root.appendingPathComponent("start-check-lifecycle")
+    let model = RecorderModel(
+        systemOps: ops, userDefaults: defaults, resolveDataDir: { directory },
+        appVersion: "1.9.0", startPolling: false)
+    // Before the first version answer a click does nothing, and polls do not ask again.
+    model.start()
+    model.refresh()
+    try require(ops.requests.isEmpty && !model.startDeferred && model.startRefusal == .checking, "a click before the first answer")
+    try require(ops.checks == [["--version"]], "\(ops.checks)")
+    // A command that Quit stopped is no answer: the next poll asks again.
+    ops.answerCheck(0, .failure(SttAppQuitting()))
+    try require(model.startRefusal == .checking && ops.heldChecks.isEmpty, "a refused command counted as an answer")
+    model.refresh()
+    try require(ops.heldChecks.count == 1, "the poll did not ask again")
+    // A first model answer that is not here yet does not stop a Start.
+    ops.answerCheck()
+    try require(model.canStart && ops.heldChecks.map(\.arguments) == [["model", "status", "--json"]], "\(ops.heldChecks.map(\.arguments))")
+    ops.answerCheck(0, .success(checkResult(modelJSON(cached: false))))
+    try require(model.startRefusal == .modelMissing, "a missing model")
+    // Asked again: the old answers count until the new ones are here, and a replaced ask is dropped.
+    model.recheckCommandLine()
+    model.recheckCommandLine()
+    try require(model.startRefusal == .modelMissing && ops.heldChecks.count == 4, "\(ops.heldChecks.map(\.arguments))")
+    ops.answerCheck(1, .success(checkResult(modelJSON(cached: true))))
+    try require(model.startRefusal == .modelMissing, "a replaced ask answered")
+    ops.answerCheck(2, .success(checkResult(modelJSON(cached: true))))
+    try require(model.startRefusal == nil && model.checks.modelStatus == .downloaded, "the new answer")
+    ops.answerCheck(0, .success(checkResult("broken\n")))
+    try require(model.startRefusal == nil, "a replaced version ask answered")
+    ops.answerCheck(0, .success(checkResult("broken\n")))
+    try require(model.startRefusal == .wrongVersion(.unreadable) && model.checks.modelStatus == nil, "a broken runtime")
+    // Another CLI: Start waits for its version; the model is asked for only after that.
+    defaults.set("/opt/onoats", forKey: OnoatsCLI.defaultsKey)
+    model.refresh()
+    try require(model.startRefusal == .checking && ops.heldChecks.map(\.arguments) == [["--version"]], "another CLI")
+    ops.answerCheck()
+    try require(model.canStart && ops.heldChecks.count == 1, "the other CLI's version")
+    ops.answerCheck()
+    // Another model or service: the answer for the old one no longer counts.
+    try writeSttConfig("model = \"small\"")
+    model.refresh()
+    try require(model.canStart && model.checks.modelStatus == nil && ops.heldChecks.count == 1, "another model")
+    try writeSttConfig("service = \"websocket\"")
+    model.refresh()
+    ops.answerCheck()
+    try require(model.checks.modelStatus == nil && !model.checks.modelApplies, "a late answer for a service no longer used")
+    // Without the add-on the model is not asked for.
+    try writeSttConfig(nil)
+    defaults.removePersistentDomain(forName: suite)
+    ops.runtime = .needsAddon(.whisper, InstalledRuntime(name: ready.name, addons: []))
+    model.refresh()
+    ops.answerCheck()
+    try require(model.startRefusal == .needsAddon(.whisper) && ops.heldChecks.isEmpty, "a missing add-on")
+    ops.runtime = .ready(ready)
+    model.refresh()
+    try require(model.canStart && ops.heldChecks.count == 1, "the add-on was installed")
+    ops.runtime = .outdated(ready)
+    model.refresh()
+    try require(model.startRefusal == .outdated && !model.canStart, "an app update")
+}
+
+/// A version check that got no answer runs again by itself, less and less often; a command
+/// that finished does not. And an update, which keeps the path, is a new CLI.
+@MainActor
+private func testStartCheckAsksAgain(_ root: URL) throws {
+    let suite = "onoats.harness.start-checks"
+    defer { cleanupSuite(suite) }
+    defer { try? writeSttConfig(nil) }
+    try writeSttConfig("service = \"websocket\"")
+    func runtime(_ id: String) -> RuntimeStatus {
+        .ready(InstalledRuntime(name: RuntimeDirectoryName(version: "1.9.0", id: id), addons: []))
+    }
+    let ops = FakeSystemOps()
+    ops.runtime = runtime("0123abcd")
+    var late = checkResult("")
+    late.timedOut = true
+    var answer = late
+    ops.checkAnswers = { _ in answer }
+    let defaults = UserDefaults(suiteName: suite)!
+    defaults.removePersistentDomain(forName: suite)
+    let directory = root.appendingPathComponent("start-check-again")
+    let model = RecorderModel(
+        systemOps: ops, userDefaults: defaults, resolveDataDir: { directory },
+        appVersion: "1.9.0", startPolling: false)
+    func polls(until count: Int, atMost limit: Int) -> Int {
+        var polls = 0
+        while ops.checks.count < count, polls < limit {
+            model.refresh()
+            polls += 1
+        }
+        return polls
+    }
+    try require(ops.checks.count == 1 && model.startRefusal == .wrongVersion(.unreadable), "\(ops.checks)")
+    try require(model.runtimeSummary == StartRefusal.wrongVersion(.unreadable).message, model.runtimeSummary)
+    var waits: [Int] = []
+    for count in 2...8 { waits.append(polls(until: count, atMost: 1000)) }
+    try require(waits == [10, 20, 40, 80, 160, 300, 300], "\(waits)")
+    answer = checkResult("onoats 1.9.0\n")
+    try require(polls(until: 9, atMost: 1000) == 300 && model.canStart, "\(String(describing: model.startRefusal))")
+    try require(model.runtimeSummary == "Ready", model.runtimeSummary)
+    try require(polls(until: 10, atMost: 700) == 700, "a settled answer was asked for again")
+
+    // A broken runtime is an answer; the one that replaces it is asked at once.
+    answer = checkResult("broken\n")
+    model.recheckCommandLine()
+    try require(model.startRefusal == .wrongVersion(.unreadable), "a broken runtime")
+    try require(polls(until: 11, atMost: 700) == 700, "a broken runtime was asked again")
+    answer = checkResult("onoats 1.9.0\n")
+    ops.runtime = runtime("0123abce")
+    model.refresh()
+    try require(ops.checks.count == 11 && model.canStart, "the answer about the old runtime stayed")
+
+    // To another CLI and back while its check runs: that answer is not about this one.
+    ops.holdChecks = true
+    defaults.set("/opt/onoats", forKey: OnoatsCLI.defaultsKey)
+    model.refresh()
+    ops.runtime = .notInstalled
+    try require(ops.heldChecks.count == 1, "the other CLI was not asked")
+    ops.runtime = runtime("0123abce")
+    defaults.removePersistentDomain(forName: suite)
+    model.refresh()
+    try require(model.canStart && ops.heldChecks.count == 1, "the first CLI's answer was dropped")
+    ops.answerCheck(0, .success(checkResult("broken\n")))
+    try require(model.canStart, "the other CLI's late answer counted: \(String(describing: model.startRefusal))")
+
+    // A retry that ends without an answer, by Quit or by a look at another CLI, stays due.
+    for way in ["quit", "another CLI"] {
+        ops.holdChecks = false
+        answer = late
+        model.recheckCommandLine()
+        try require(model.startRefusal == .wrongVersion(.unreadable), "\(way): \(String(describing: model.startRefusal))")
+        ops.holdChecks = true
+        let held = ops.heldChecks.count
+        var count = 0
+        while ops.heldChecks.count == held, count < 1000 { model.refresh(); count += 1 }
+        try require(ops.heldChecks.count == held + 1, "\(way): no retry")
+        if way == "quit" {
+            ops.answerCheck(held, .failure(SttAppQuitting()))
+        } else {
+            defaults.set("/opt/onoats", forKey: OnoatsCLI.defaultsKey)
+            model.refresh()
+            defaults.removePersistentDomain(forName: suite)
+        }
+        ops.holdChecks = false
+        answer = checkResult("onoats 1.9.0\n")
+        model.refresh()
+        model.refresh()
+        try require(model.canStart, "\(way): the retry was lost: \(String(describing: model.startRefusal))")
+    }
+}
+
+/// A command that Quit ended has no result, also when Quit gave up and the gate is open
+/// again. One that its own limit or somebody else ended has.
+@MainActor
+private func testQuitTakesTheResultOfACommand() throws {
+    for (way, quits, limit) in [("quit", true, nil), ("limit", false, 0.2), ("other", false, nil)] as [(String, Bool, TimeInterval?)] {
+        let gate = AdmissionGate()
+        let generation = gate.openGeneration!
+        let spec = SessionSpec(
+            executable: URL(fileURLWithPath: "/bin/sleep"), arguments: ["30"], environment: [:],
+            workingDirectory: URL(fileURLWithPath: "/"), output: .merged)
+        let result = AdmittedCommand.run(
+            spec, runner: SessionCommandRunner(), admission: gate, generation: generation, timeout: limit,
+            onStart: { command in
+                if quits { gate.close(); gate.reopen() }
+                if limit == nil { command.cancel() }
+            })
+        switch result {
+        case .failure(let error): try require(quits && error is SttAppQuitting, "\(way): \(error)")
+        case .success(let ended): try require(!quits && ended.timedOut == (limit != nil), "\(way): \(ended)")
+        }
+    }
+}
+
+/// A log-out, Command-Q and AppleScript get the Quit of Settings, and macOS its answer.
+@MainActor
+private func testEveryExitRunsQuit(_ root: URL) throws {
+    defer { cleanupSuite("onoats.harness.setup") }
+    defer { try? writeSttConfig(nil) }
+    struct Waits: SttCommandRunning {
+        let script: String
+        func start(_ spec: SessionSpec) throws -> any SttRunningCommand {
+            var spec = spec
+            (spec.executable, spec.arguments) = (URL(fileURLWithPath: "/bin/sh"), ["-c", script])
+            return try SessionCommandRunner().start(spec)
+        }
+    }
+    let ready = InstalledRuntime(name: RuntimeDirectoryName("1.9.0-0000beef")!, addons: [])
+    func world() throws -> SetupWorld {
+        try SetupWorld(root, "exit", config: "[stt]\nservice = \"websocket\"\n", runtime: .ready(ready))
+    }
+    var replies: [Bool] = []
+    // Nothing runs: at once, and the app is not asked to end a second time.
+    let idle = try world()
+    try require(idle.model.mayTerminate { replies.append($0) } && replies.isEmpty, "idle: \(replies)")
+    try require(idle.ops.applicationTerminations == 0, "idle: ended twice")
+    // The exit that Quit itself asked for waits for nothing more.
+    try require(idle.model.mayTerminate(quit: { _ in }) { replies.append($0) }, "asked again")
+
+    // macOS refused the exit that Quit asked for: the app goes on, and asks Quit again.
+    let refused = try world()
+    refused.ops.refusesExit = true
+    refused.model.quitApp()
+    try require(refused.ops.applicationTerminations == 1 && refused.model.spawnAdmission.openGeneration != nil,
+                "refused: commands stay shut")
+    refused.model.sttCommandRunner = Waits(script: "while :; do echo LEVEL 0.5 0.5; sleep 0.1; done")
+    refused.ops.signalOffMain()
+    refused.model.permissions.start()
+    pumpMain { refused.model.permissions.phase == .testing }
+    try require(!refused.model.mayTerminate { replies.append($0) }, "refused: the next exit skipped Quit")
+    pumpMain { !refused.model.permissions.isRunning && SessionRegistry.shared.isEmpty }
+    for action in refused.ops.pollActions { action() }
+    try require(replies == [true], "refused: \(replies)")
+    replies = []
+
+    // Quit waits for a login item that never answers: no after 15 s, and nothing ends later.
+    let login = try world()
+    var pending: [@MainActor () -> Void] = []
+    var dropped = 0
+    try require(!login.model.mayTerminate(quit: { pending.append($0) }, giveUp: { dropped += 1 }) { replies.append($0) },
+                "login: at once")
+    try login.ops.fireNextOneShot()
+    try require(replies == [false] && dropped == 1 && login.model.flushNote != nil, "login: \(replies), \(dropped)")
+    pending[0]()
+    try require(login.ops.applicationTerminations == 0 && !login.model.isQuitting, "login: ended after a no")
+    // It answers in time.
+    try require(!login.model.mayTerminate(quit: { pending.append($0) }) { replies.append($0) }, "login: again")
+    pending[1]()
+    try require(replies == [false, true], "login: \(replies)")
+    // Settings' Quit has the same limit, and macOS can join its wait.
+    let settings = try world()
+    settings.model.quitApp(after: { pending.append($0) }, giveUp: { dropped += 1 })
+    try settings.ops.fireNextOneShot()
+    try require(dropped == 2 && settings.ops.applicationTerminations == 0, "settings: \(dropped)")
+    settings.model.quitApp(after: { pending.append($0) }, giveUp: { dropped += 1 })
+    try require(!settings.model.mayTerminate(quit: { pending.append($0) }) { replies.append($0) }, "settings: at once")
+    try require(pending.count == 4, "settings: a second wait")
+    pending[3]()
+    try require(replies == [false, true, true] && dropped == 2, "settings: \(replies)")
+    replies = []
+
+    // A child runs: later, once, and only when it is gone.
+    for before in [false, true] {
+        let busy = try world()
+        busy.model.sttCommandRunner = Waits(script: "while :; do echo LEVEL 0.5 0.5; sleep 0.1; done")
+        busy.ops.signalOffMain()
+        busy.model.permissions.start()
+        pumpMain { busy.model.permissions.phase == .testing }
+        // Quit in Settings was first.
+        if before { busy.model.quitApp() }
+        try require(!busy.model.mayTerminate { replies.append($0) } && replies.isEmpty, "busy: at once")
+        pumpMain { !busy.model.permissions.isRunning && SessionRegistry.shared.isEmpty }
+        for action in busy.ops.pollActions { action() }
+        try require(replies == [true] && busy.ops.applicationTerminations == 0, "busy, \(before): \(replies)")
+        replies = []
+    }
+
+    // Quit gives up after 15 s: no, and the next request starts afresh.
+    let stuck = try world()
+    stuck.model.sttCommandRunner = Waits(script: "trap '' TERM; while :; do echo LEVEL 0.5 0.5; sleep 0.1; done")
+    stuck.ops.signalOffMain()
+    stuck.model.permissions.start()
+    pumpMain { stuck.model.permissions.phase == .testing }
+    try require(!stuck.model.mayTerminate { replies.append($0) }, "stuck: at once")
+    stuck.ops.nowValue += 16
+    for action in stuck.ops.pollActions { action() }
+    try require(replies == [false] && !stuck.model.isQuitting, "stuck: \(replies)")
+    pumpMain { !stuck.model.permissions.isRunning && SessionRegistry.shared.isEmpty }
+    try require(stuck.model.mayTerminate { replies.append($0) } && replies == [false], "afterwards: \(replies)")
+}
+
+/// "Deepgram has no key" shows only for a settled `none`.
+@MainActor
+private func testDeepgramKeyNotice(_ root: URL) throws {
+    let suite = "onoats.harness.deepgram-notice"
+    defer { cleanupSuite(suite) }
+    defer { try? writeSttConfig(nil) }
+    final class Script: SttCommandRunning, @unchecked Sendable {
+        let output: String
+        let status: Int32
+        init(_ output: String, _ status: Int32) { (self.output, self.status) = (output, status) }
+        final class Done: SttRunningCommand, @unchecked Sendable {
+            let result: SessionResult
+            init(_ result: SessionResult) { self.result = result }
+            func wait() -> SessionResult { result }
+            func cancel() {}
+        }
+        func start(_ spec: SessionSpec) throws -> any SttRunningCommand {
+            Done(SessionResult(
+                status: status, outputTail: Data(output.utf8), outputTruncated: false,
+                wasSignaled: false, timedOut: false))
+        }
+    }
+    defer { unsetenv("DEEPGRAM_API_KEY") }
+    for (output, status, missing, inEnvironment) in [
+        ("none\n", Int32(0), true, false), ("saved\n", 0, false, false), ("?\n", 0, false, false),
+        ("none\n", 1, false, false), ("none\n", 0, false, true),
+    ] {
+        if inEnvironment { setenv("DEEPGRAM_API_KEY", "k", 1) }
+        for service in ["deepgram", "websocket"] {
+            try writeSttConfig("service = \"websocket\"")
+            let ops = FakeSystemOps()
+            let model = makeModel(
+                ops, suite: suite, directory: DirectoryChoice(root.appendingPathComponent(suite)))
+            model.sttCommandRunner = Script(output, status)
+            try writeSttConfig("service = \"\(service)\"")
+            model.refresh()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            let expected = missing && service == "deepgram"
+            pumpMain { model.deepgramKeyMissing == expected }  // on a busy Mac 0.05 s can be too short
+            try require(model.deepgramKeyMissing == expected && model.canStart,
+                        "\(service), \(output), \(status), \(inEnvironment): \(model.startNotices)")
+        }
+    }
+}
+
+/// The installer inside the model: what refuses an install, what an install refuses, and
+/// when a runtime that nothing uses is deleted.
+@MainActor
+private func testInstallerInTheModel(_ root: URL) throws {
+    let suite = "onoats.harness.installer"
+    defer { cleanupSuite(suite) }
+    defer { try? writeSttConfig(nil) }
+    try writeSttConfig("service = \"websocket\"")
+    let home = root.appendingPathComponent("installer home")
+    let native = URL(fileURLWithPath: ProcessInfo.processInfo.environment["ONOATS_NATIVE_DIR"]!)
+    let store = RuntimeStore(
+        root: home.appendingPathComponent(RuntimeStore.rootRelative),
+        bundle: try makeFakeBundle(in: home, native: native), ops: NativeRuntimeOps(), log: { _ in })
+    let directory = root.appendingPathComponent("installer")
+    var versions: Set<String> {
+        Set(((try? FileManager.default.contentsOfDirectory(atPath: store.root.path)) ?? [])
+            .filter { RuntimeDirectoryName($0) != nil })
+    }
+    func plant(_ name: String) throws {
+        try FileManager.default.createDirectory(
+            at: store.root.appendingPathComponent(name), withIntermediateDirectories: true)
+    }
+    func launch(_ prepare: (FakeSystemOps) -> Void = { _ in }) -> (FakeSystemOps, RecorderModel) {
+        let ops = FakeSystemOps()
+        ops.runtimeStore = store
+        prepare(ops)
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        // The fake `uv` finds its control folder through HOME.
+        let model = RecorderModel(
+            systemOps: ops, userDefaults: defaults, resolveDataDir: { directory },
+            appVersion: "1.9.0", startPolling: false,
+            installerEnvironment: ["HOME": home.path])
+        return (ops, model)
+    }
+    func settle() { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+
+    // A leftover is deleted only once nothing can be using it.
+    try plant("1.8.0-0000beef")
+    for reason in ["an external recorder", "a process ps cannot name"] {
+        let (ops, model) = launch { ops in
+            ops.alive.insert(88)
+            putPid(ops, directory: directory, pid: 88, epoch: 40)
+            if reason == "a process ps cannot name" { ops.unknownCommands.insert(88) }
+        }
+        settle()
+        try require(versions == ["1.8.0-0000beef"], "\(reason): the leftover was deleted")
+        try require(model.installer.refusal != nil, "\(reason): an install was offered")
+        ops.alive.remove(88)
+        removePid(ops, directory: directory, pid: 88)
+        ops.unknownCommands = []
+        let generation = model.spawnAdmission.openGeneration!
+        try require(model.spawnAdmission.beginSpawn(generation), "no admission")
+        model.refresh()
+        settle()
+        try require(versions == ["1.8.0-0000beef"], "\(reason): deleted while a command starts")
+        model.spawnAdmission.finishSpawn(generation)
+        model.refresh()
+        pumpMain { versions.isEmpty }
+        try require(versions.isEmpty, "\(reason): the leftover stays for ever")
+        try plant("1.8.0-0000beef")
+    }
+
+    // A first install, with the recorder states that refuse it.
+    let (ops, model) = launch()
+    pumpMain { versions.isEmpty }
+    try require(model.startRefusal == .notInstalled && model.installer.refusal == nil, "a new Mac")
+    let request = RuntimeInstallRequest(kind: .firstInstall, service: "websocket", installed: nil)
+    var published = 0
+    model.installer.begin(request) { if case .published = $0 { published += 1 } }
+    pumpMain { model.installer.state == .needsConsent(request) }
+    model.installer.consent()
+    try require(model.startRefusal == .installing && !model.canStart, "Start during an install")
+    pumpMain { !model.installer.isInstalling }
+    try require(published == 1 && model.runtimeStatus.installed?.name.version == "1.9.0",
+                "\(String(describing: model.installer.state)), \(model.runtimeStatus)")
+    try require(model.canStart && ops.checks.contains(["--version"]), "Start after the install")
+    let first = versions
+
+    // A reinstall while Start is on: refused during it, and the answer about the old
+    // runtime, which has the same path, is asked for again.
+    let asked = ops.checks.count
+    let again = RuntimeInstallRequest(
+        kind: .reinstall, service: "websocket", installed: model.runtimeStatus.installed)
+    model.installer.begin(again)
+    pumpMain { model.installer.state == .needsConsent(again) }
+    try require(model.canStart, "the question alone refused Start")
+    model.installer.consent()
+    model.start()
+    try require(ops.requests.isEmpty && !model.startDeferred, "a click during an install")
+    pumpMain { !model.installer.isInstalling }
+    try require(versions.count == 1 && versions != first, "\(versions)")
+    try require(ops.checks.count > asked && model.canStart, "the new runtime was not checked")
+
+    // With our own recorder, in each of its states, there is no install.
+    model.start()
+    try require(model.installer.refusal != nil, "an install while starting")
+    model.installer.begin(again)
+    settle()
+    try require(model.installer.state == .ready, "\(String(describing: model.installer.state))")
+    ops.finish(ops.processes.last!, status: 1)
+    pumpMain { model.installer.refusal == nil }
+    try require(model.installer.refusal == nil, "a failed recording refused an install: \(model.state)")
+}
+
+/// The setup flow, with the fake `uv` and the fake `onoats` it installs.
+@MainActor
+private final class SetupWorld {
+    let ops = FakeSystemOps()
+    let model: RecorderModel
+    let setup: SetupModel
+    let home: URL
+    let store: RuntimeStore
+    private(set) var shown: () -> Int = { 0 }
+
+    /// `runtime` is what the disk says; nil means the real store, which starts empty.
+    init(
+        _ root: URL, _ name: String, config: String? = nil, runtime: RuntimeStatus? = nil,
+        environment: [String: String] = [:], languages: [String] = ["de-DE"], explicit: Bool = false,
+        toolbar: ToolbarListResult = .unavailable(.notRunning)
+    ) throws {
+        final class Count { var value = 0 }
+        let count = Count()
+        let suite = "onoats.harness.setup"
+        home = root.appendingPathComponent("setup \(name)")
+        try? FileManager.default.removeItem(at: home)
+        let native = URL(fileURLWithPath: ProcessInfo.processInfo.environment["ONOATS_NATIVE_DIR"]!)
+        store = RuntimeStore(
+            root: home.appendingPathComponent(RuntimeStore.rootRelative),
+            bundle: try makeFakeBundle(in: home, native: native), ops: NativeRuntimeOps(), log: { _ in })
+        try? FileManager.default.removeItem(at: ConfigStore.configURL)
+        if let config {
+            try FileManager.default.createDirectory(
+                at: ConfigStore.configURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(config.utf8).write(to: ConfigStore.configURL)
+        }
+        if let runtime { ops.runtime = runtime } else { ops.runtimeStore = store }
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        if explicit { defaults.set("/opt/onoats", forKey: OnoatsCLI.defaultsKey) }
+        let directory = home.appendingPathComponent("data")
+        model = RecorderModel(
+            systemOps: ops, userDefaults: defaults, resolveDataDir: { directory }, appVersion: "1.9.0",
+            startPolling: false, installerEnvironment: ["HOME": home.path])
+        setup = SetupModel(
+            model: model, environment: environment, home: home, preferredLanguages: languages,
+            fetchToolbar: { toolbar }, present: { count.value += 1 })
+        shown = { count.value }
+    }
+
+    /// The model looks for its CLI in the home folder, which is a temporary one here. The
+    /// caller removes the link.
+    func linkHome() throws -> URL {
+        let support = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+        try require(NSHomeDirectory().contains("/onoats-recorder-model."), "not the harness's home: \(NSHomeDirectory())")
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        let link = support.appendingPathComponent("Onoats")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: store.root.deletingLastPathComponent())
+        return link
+    }
+
+    /// What the installed `onoats` does, by its first argument and the next one.
+    func command(_ script: String) throws {
+        try Data(("control=\"$(dirname \"${BASH_SOURCE[0]}\")\"\n" + script).utf8)
+            .write(to: home.appendingPathComponent("control/version.sh"))
+    }
+    func step(_ name: String, _ script: String?) throws {
+        let url = home.appendingPathComponent("control/\(name).sh")
+        if let script { try Data(script.utf8).write(to: url) } else { try FileManager.default.removeItem(at: url) }
+    }
+    var config: String { (try? String(contentsOf: ConfigStore.configURL, encoding: .utf8)) ?? "" }
+    var isAsking: Bool {
+        if case .needsConsent = model.installer.state { return true }
+        return false
+    }
+    func next(to page: SetupModel.Page) throws {
+        setup.next()
+        pumpMain { setup.page == page && (page != .runtime || isAsking) }
+        try require(setup.page == page, "\(setup.page) and not \(page): \(String(describing: model.installer.state))")
+    }
+    func settle() { RunLoop.main.run(until: Date().addingTimeInterval(0.1)) }
+}
+
+/// Set keys x environment: which questions a first install asks. A key that is set, also
+/// with an empty value, is neither asked for nor written.
+@MainActor
+private func testSetupQuestionsStateSpace(_ root: URL) throws {
+    defer { cleanupSuite("onoats.harness.setup") }
+    defer { try? writeSttConfig(nil) }
+    for service in [nil, "whisper", "websocket", "deepgram"] as [String?] {
+        for bits in 0..<16 {
+            let (language, labels, folder, endpoint) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0)
+            for fromEnvironment in [nil, "deepgram"] as [String?] {
+                let text = (folder ? "[storage]\ndata_dir = \"/x\"\n" : "") + "[stt]\n"
+                    + (service.map { "service = \"\($0)\"\n" } ?? "") + (language ? "language = \"fr\"\n" : "")
+                    + (labels ? "diarization = false\n" : "") + (endpoint ? "ws_uri = \"\"\n" : "")
+                let world = try SetupWorld(
+                    root, "questions", config: text,
+                    environment: fromEnvironment.map { ["STT_SERVICE": $0] } ?? [:])
+                let setup = world.setup
+                let label = "\(service ?? "-") \(bits) \(fromEnvironment ?? "-")"
+                let effective = fromEnvironment ?? service ?? "whisper"
+                var parts: SttChoiceParts = [.key]
+                if service == nil, fromEnvironment == nil { parts.insert(.service) }
+                if !endpoint { parts.insert(.endpoint) }
+                if !language { parts.insert(.language) }
+                if !labels { parts.insert(.labels) }
+                try require(world.shown() == 1 && setup.page == .start && setup.parts == parts,
+                            "\(label): \(setup.parts)")
+                try require(setup.service == effective, "\(label): \(setup.service)")
+                let speech = parts.contains(.service) || !language || !labels || effective == "deepgram"
+                    || (effective == "websocket" && !endpoint)
+                var pages: [SetupModel.Page] = []
+                repeat {
+                    let before = setup.page
+                    setup.next()
+                    pumpMain { setup.page != before }
+                    pages.append(setup.page)
+                } while pages.last != .runtime && pages.count < 4
+                try require(pages == (folder ? [] : [.storage]) + (speech ? [.speech] : []) + [.runtime],
+                            "\(label): \(pages)")
+                guard case .needsConsent(let request) = world.model.installer.state else {
+                    throw HarnessFailure(description: "\(label): no question")
+                }
+                let written = Set(request.config.flatMap(\.edits).map { "\($0.section).\($0.key)" })
+                let expected = Set(
+                    (folder ? [] : ["storage.data_dir"]) + (parts.contains(.service) ? ["stt.service"] : [])
+                        + (language ? [] : ["stt.language"]))
+                try require(written == expected && request.service == effective, "\(label): \(written)")
+                try require(!request.config.contains(where: \.replacesExisting), "\(label): replaces a value")
+                try require(world.config == text, "\(label): config.toml changed before the install")
+                let consent = setup.consent.joined(separator: "\n")
+                for host in RuntimeInstaller.consentHosts {
+                    try require(consent.contains(host), "\(label): \(host) is not named")
+                }
+                try require(consent.contains("api.deepgram.com") == (effective == "deepgram"), "\(label): \(consent)")
+                try require(consent.contains("huggingface.co") == (effective == "whisper"), "\(label): \(consent)")
+            }
+        }
+    }
+}
+
+/// What the disk says x kind of CLI: when the window opens by itself, and what it offers.
+@MainActor
+private func testSetupOpening(_ root: URL) throws {
+    defer { cleanupSuite("onoats.harness.setup") }
+    defer { try? writeSttConfig(nil) }
+    let ready = InstalledRuntime(name: RuntimeDirectoryName("1.9.0-0000beef")!, addons: [])
+    let old = InstalledRuntime(name: RuntimeDirectoryName("1.8.0-0000beef")!, addons: [])
+    let table: [(String, RuntimeStatus, Bool, RuntimeInstallRequest.Kind?, String?)] = [
+        ("none", .notInstalled, false, .firstInstall, "Set Up Onoats"),
+        ("old", .outdated(old), false, .update, "Update the Runtime"),
+        ("add-on", .needsAddon(.whisper, ready), false, .addon, "Install Whisper"),
+        ("ready", .ready(ready), false, nil, nil),
+        ("explicit", .notInstalled, true, nil, nil),
+    ]
+    for (name, status, explicit, kind, title) in table {
+        let world = try SetupWorld(
+            root, "opening", config: "[stt]\nservice = \"websocket\"\n", runtime: status, explicit: explicit)
+        try require(world.model.neededInstall == kind, "\(name): \(String(describing: world.model.startRefusal))")
+        try require(world.shown() == (kind == .firstInstall ? 1 : 0), "\(name): opened \(world.shown()) times")
+        try require(SetupAction(world.setup)?.title == title, "\(name): \(String(describing: SetupAction(world.setup)))")
+        world.setup.open()
+        world.settle()
+        switch kind {
+        case .firstInstall:
+            try require(world.setup.page == .start, "\(name): \(world.setup.page)")
+            // "Not Now" stays in front of the check of the Mac and of every question.
+            world.setup.cancel()
+            world.setup.windowClosed()
+            try require(world.setup.page == .start && SetupAction(world.setup)?.title == title,
+                        "\(name): Not Now leads to \(world.setup.page)")
+            world.setup.open()
+            // A second click while the Mac is still being checked is not lost.
+            world.setup.next()
+            try world.next(to: .storage)
+        case nil: try require(world.setup.page == .done, "\(name): \(world.setup.page)")
+        default:
+            try require(world.setup.page == .runtime && world.isAsking && world.setup.kind == kind, "\(name): \(world.setup.page)")
+            // Back, and then Settings makes the install unnecessary.
+            world.setup.cancel()
+            try require(world.setup.page == .start && !world.isAsking, "\(name): Back")
+            world.ops.runtime = .ready(ready)
+            world.model.refresh()
+            world.setup.next()
+            world.settle()
+            try require(world.setup.page == .done && !world.isAsking, "\(name): an install nothing needs")
+        }
+    }
+}
+
+/// What follows from the runtime alone: the size an update names, the words in Diagnostics,
+/// and a path that the user chose, whether or not anything is there.
+@MainActor
+private func testRuntimeStateInTheApp(_ root: URL) throws {
+    defer { cleanupSuite("onoats.harness.setup") }
+    defer { try? writeSttConfig(nil) }
+    for (addons, size) in [([], "0.6 GB"), ([.whisper], "1.4 GB")] as [([RuntimeAddon], String)] {
+        let old = InstalledRuntime(name: RuntimeDirectoryName("1.8.0-0000beef")!, addons: addons)
+        let world = try SetupWorld(root, "size", config: "[stt]\nservice = \"websocket\"\n", runtime: .outdated(old))
+        world.setup.open()
+        pumpMain { world.isAsking }
+        try require(world.setup.consent[0].contains("about \(size),"), "\(addons): \(world.setup.consent[0])")
+    }
+
+    let ready = InstalledRuntime(name: RuntimeDirectoryName("1.9.0-0000beef")!, addons: [])
+    for (status, words) in [
+        (.notInstalled, "Not installed"), (.outdated(ready), "Made for another version of the app"),
+        (.needsAddon(.whisper, ready), "Whisper is not installed"), (.ready(ready), "Ready"),
+    ] as [(RuntimeStatus, String)] {
+        let world = try SetupWorld(root, "words", runtime: status)
+        try require(world.model.installer.state?.summary == words, "\(status): \(String(describing: world.model.installer.state))")
+    }
+    try require(RuntimeInstallerState.unsupported("x").summary == "This Mac is not supported", "unsupported")
+
+    for executable in [true, false] {
+        let world = try SetupWorld(root, "explicit", config: "[stt]\nservice = \"websocket\"\n", runtime: .notInstalled, explicit: true)
+        world.ops.executable = executable
+        world.model.refresh()
+        world.setup.open()
+        world.settle()
+        // The panel says "Recorder unavailable" when nothing else refuses Start.
+        try require(world.model.cliAvailable == executable && world.model.startRefusal == nil
+                    && world.model.canStart == executable, "executable \(executable): \(String(describing: world.model.startRefusal))")
+        try require(world.setup.page == .done && !world.isAsking, "executable \(executable): \(world.setup.page)")
+        let shown = world.shown()
+        world.model.sttChoices.pickService("whisper")
+        try require(ConfigStore.readValue(section: "stt", key: "service") == "whisper"
+                    && world.model.sttChoices.serviceState == .saved && world.shown() == shown,
+                    "executable \(executable): the pick waits: \(world.model.sttChoices.serviceState)")
+        world.model.refresh()
+        try require(world.model.neededInstall == nil, "executable \(executable): an add-on for the user's own CLI")
+    }
+}
+
+/// While a first install runs: a poll that read the disk before it, and a folder picked in
+/// Settings. And a typed key goes nowhere when the install is cancelled.
+@MainActor
+private func testSetupRaces(_ root: URL) throws {
+    defer { cleanupSuite("onoats.harness.setup") }
+    defer { try? writeSttConfig(nil) }
+    for key in ["", "dg-secret-9"] {
+        let world = try SetupWorld(root, "races", config: "# mine\n")
+        let (setup, model) = (world.setup, world.model)
+        let link = try world.linkHome()
+        defer { try? FileManager.default.removeItem(at: link) }
+        let control = world.home.appendingPathComponent("control")
+        try world.command("""
+            echo "$@" >> "$control/commands"
+            case "$1" in deepgram-key) cat > /dev/null; echo saved ;; *) echo "onoats 1.9.0" ;; esac
+            """)
+        try world.step("packages", "touch \"$control/waiting\"; while [ ! -f \"$control/go\" ]; do sleep 0.02; done")
+        try world.next(to: .storage)
+        try world.next(to: .speech)
+        setup.choices!.pickService("deepgram")
+        setup.choices!.keyField = key
+        try world.next(to: .runtime)
+        try require(setup.consent[0].contains("about 0.6 GB,"), "\(setup.consent[0])")
+        model.installer.consent()
+        let waiting = control.appendingPathComponent("waiting").path
+        pumpMain { FileManager.default.fileExists(atPath: waiting) }
+        func commands() -> String {
+            (try? String(contentsOf: control.appendingPathComponent("commands"), encoding: .utf8)) ?? ""
+        }
+        if !key.isEmpty {
+            model.installer.cancel()
+            pumpMain { !model.installer.isInstalling }
+            world.settle()
+            try require(world.config == "# mine\n" && commands().isEmpty && setup.page == .speech,
+                        "Cancel: \(setup.page) \(commands()) \(world.config)")
+            continue
+        }
+        let stale = GatedRefreshReader(pidText: nil)
+        world.ops.readOffMain(stale.reader, on: .concurrent)
+        model.refreshInBackground()
+        try require(waitUntil(5) { stale.entered }, "the poll never started")
+        try ConfigStore.writeValue(section: "storage", key: "data_dir", value: "/picked")
+        try Data().write(to: control.appendingPathComponent("go"))
+        pumpMain { setup.page == .finish }
+        guard case .ready = model.runtimeStatus else { throw HarnessFailure(description: "\(model.runtimeStatus)") }
+        stale.gate.signal()
+        try require(waitUntil(5) { stale.done }, "the poll never finished")
+        world.settle()
+        guard case .ready = model.runtimeStatus else {
+            throw HarnessFailure(description: "a poll from before the install was applied: \(model.runtimeStatus)")
+        }
+        try require(ConfigStore.readValue(section: "storage", key: "data_dir") == "/picked"
+                    && ConfigStore.readValue(section: "stt", key: "service") == "deepgram", world.config)
+        // No key was typed, so one that is saved already stays.
+        try require(setup.finishing == [.key] && !commands().contains("deepgram-key set"), commands())
+    }
+}
+
+/// What a user typed or had set before, on the ways through the setup that lost it.
+@MainActor
+private func testSetupAnswersThatMustNotBeLost(_ root: URL) throws {
+    defer { cleanupSuite("onoats.harness.setup") }
+    defer { try? writeSttConfig(nil) }
+    let all = "[storage]\ndata_dir = \"/x\"\n[stt]\nlanguage = \"en\"\n"
+
+    // A toolbar with no models shows the address fields, so what is typed there counts.
+    let ready = ToolbarModel(id: "a", state: "ready", host: "127.0.0.1", port: 10065, apiStartAvailable: false)
+    for (list, saves) in [
+        (ToolbarListResult.unavailable(.notRunning), true), (.models([]), true), (.models([ready]), false),
+    ] {
+        let world = try SetupWorld(
+            root, "address", config: all + "service = \"websocket\"\ndiarization = false\n", toolbar: list)
+        try world.next(to: .speech)
+        let choices = world.setup.choices!
+        choices.refreshToolbar()
+        pumpMain { choices.toolbar != .loading }
+        (choices.manualHost, choices.manualPort) = ("127.0.0.1", "9000")
+        try world.next(to: .runtime)
+        guard case .needsConsent(let request) = world.model.installer.state else { throw HarnessFailure(description: "no question") }
+        let keys = Set(request.config.flatMap(\.edits).map(\.key))
+        try require(keys.isSuperset(of: ["ws_host", "ws_port"]) == saves, "\(list): \(keys)")
+    }
+
+    // Leaving the permissions step, which Settings opens on any Mac.
+    let runtime = InstalledRuntime(name: RuntimeDirectoryName("1.9.0-0000beef")!, addons: [])
+    for (status, page) in [
+        (.ready(runtime), .done), (.notInstalled, .start), (.outdated(runtime), .runtime),
+    ] as [(RuntimeStatus, SetupModel.Page)] {
+        let world = try SetupWorld(root, "leaving", config: "[stt]\nservice = \"websocket\"\n", runtime: status)
+        world.setup.openPermissions()
+        try world.next(to: page)
+        world.setup.cancel()
+    }
+
+    // Skip while the test runs: its capturer still ends then, and hides no install.
+    struct Listens: SttCommandRunning {
+        func start(_ spec: SessionSpec) throws -> any SttRunningCommand {
+            var spec = spec
+            spec.executable = URL(fileURLWithPath: "/bin/sh")
+            spec.arguments = ["-c", "while :; do echo LEVEL 0.5 0.5; sleep 0.1; done"]
+            return try SessionCommandRunner().start(spec)
+        }
+    }
+    for (status, page) in [(.ready(runtime), .done), (.notInstalled, .start)] as [(RuntimeStatus, SetupModel.Page)] {
+        let world = try SetupWorld(root, "skipping", config: "[stt]\nservice = \"websocket\"\n", runtime: status)
+        world.model.sttCommandRunner = Listens()
+        world.setup.openPermissions()
+        world.model.permissions.start()
+        pumpMain { world.model.permissions.phase == .testing }
+        world.setup.open()
+        try require(world.setup.page == .permissions, "Show the Test: \(world.setup.page)")
+        world.setup.next()
+        try require(world.model.permissions.isRunning && world.setup.page == page, "\(status): \(world.setup.page)")
+        if page == .start {
+            world.setup.next()
+            try require(world.setup.page != .done, "Continue during the end of the test")
+        }
+        pumpMain { !world.model.permissions.isRunning }
+    }
+
+    // A settings file that cannot be read stops the setup before any question.
+    do {
+        let world = try SetupWorld(root, "unreadable", config: "[stt]\nlanguage = \"de\"\n")
+        try Data([0xFF, 0xFE, 0x00]).write(to: ConfigStore.configURL)
+        world.setup.next()
+        world.settle()
+        try require(world.setup.page == .start && world.setup.configProblem != nil, "\(world.setup.page)")
+        try writeSttConfig("service = \"websocket\"")
+        try world.next(to: .storage)
+        try require(world.setup.configProblem == nil && !world.setup.parts.contains(.service), "the repaired file was not read")
+    }
+
+    // Nor does one that can be read and not changed: every form that `writeValues` refuses.
+    for text in ["stt = { service = \"deepgram\" }\n", "storage = { data_dir = \"/x\" }\n[stt]\nservice = \"websocket\"\n"] {
+        let world = try SetupWorld(root, "inline", config: text)
+        world.setup.next()
+        world.settle()
+        try require(world.setup.page == .start && world.setup.configProblem?.contains("one line") == true,
+                    "\(text): \(world.setup.page), \(String(describing: world.setup.configProblem))")
+    }
+
+    // A linked file in a folder that cannot be changed (a dotfile manager): refused before the
+    // questions if setup has something to write, and fine if every key is there.
+    for complete in [false, true] {
+        let world = try SetupWorld(root, "readonly")
+        let store = world.home.appendingPathComponent("store")
+        let file = store.appendingPathComponent("config.toml")
+        try FileManager.default.createDirectory(at: store, withIntermediateDirectories: true)
+        try Data(("[stt]\nservice = \"websocket\"\nlanguage = \"en\"\n"
+            + (complete ? "[storage]\ndata_dir = \"/x\"\n" : "")).utf8).write(to: file)
+        try FileManager.default.createDirectory(
+            at: ConfigStore.configURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? FileManager.default.removeItem(at: ConfigStore.configURL)
+        try FileManager.default.createSymbolicLink(at: ConfigStore.configURL, withDestinationURL: file)
+        chmod(store.path, 0o555)
+        defer {
+            chmod(store.path, 0o755)
+            try? FileManager.default.removeItem(at: ConfigStore.configURL)
+        }
+        world.setup.open()
+        world.setup.next()
+        world.settle()
+        try require((world.setup.page == .start) == !complete
+                    && (world.setup.configProblem?.contains("read-only") == true) == !complete,
+                    "complete \(complete): \(world.setup.page), \(String(describing: world.setup.configProblem))")
+        // Nor may the last question lead to an install that cannot save its answer.
+        guard complete else { continue }
+        try world.next(to: .speech)
+        world.setup.next()
+        world.settle()
+        try require(world.isAsking && world.setup.configProblem == nil, "nothing to save: \(world.setup.page)")
+        world.setup.cancel()
+        world.setup.choices!.setSpeakerLabels(true)
+        world.setup.next()
+        world.settle()
+        try require(world.setup.page == .speech && world.setup.configProblem?.contains("read-only") == true,
+                    "labels: \(world.setup.page)")
+        world.setup.choices!.setSpeakerLabels(false)
+        world.setup.choices!.pickService("websocket")
+        world.setup.choices!.manualHost = "localhost"
+        world.setup.choices!.manualPort = "8766"
+        world.setup.next()
+        world.settle()
+        try require(world.setup.page == .speech && world.setup.configProblem?.contains("read-only") == true,
+                    "address: \(world.setup.page)")
+    }
+
+    // A pick in Settings changes `[stt]` only, so another section does not stop it.
+    do {
+        let bare = InstalledRuntime(name: RuntimeDirectoryName("1.9.0-0000beef")!, addons: [])
+        let world = try SetupWorld(
+            root, "inline", config: "storage = { data_dir = \"/x\" }\n[stt]\nservice = \"websocket\"\n",
+            runtime: .ready(bare))
+        world.model.sttChoices.pickService("whisper")
+        world.settle()
+        try require(world.setup.configProblem == nil && world.isAsking, "the add-on: \(world.setup.page)")
+    }
+
+    // A question that nothing needs any more is not what the window opens with.
+    for permissions in [false, true] {
+        let world = try SetupWorld(
+            root, "stale", config: "[stt]\nservice = \"whisper\"\n", runtime: .needsAddon(.whisper, runtime))
+        world.setup.open()
+        pumpMain { world.isAsking }
+        world.setup.windowClosed()
+        try require(world.isAsking, "closing the window answered the panel's question")
+        world.setup.open()
+        try require(world.isAsking && world.setup.page == .runtime, "still needed")
+        try writeSttConfig("service = \"websocket\"")
+        world.ops.runtime = .ready(runtime)
+        world.model.refresh()
+        if permissions { world.setup.openPermissions() } else { world.setup.open() }
+        try require(!world.isAsking && world.setup.page == (permissions ? .permissions : .done), "\(world.setup.page)")
+    }
+
+    // What the environment decides is not asked.
+    for (environment, part) in [
+        (["STT_LANGUAGE": "de"], .language), (["STT_WS_LANGUAGE": "de"], .language),
+        (["ONOATS_DIARIZATION": "1"], .labels), (["ONOATS_DIARIZATION": "0"], .labels),
+    ] as [([String: String], SttChoiceParts)] {
+        let world = try SetupWorld(root, "environment", environment: environment)
+        try require(!world.setup.parts.contains(part), "\(environment)")
+        try require(world.setup.usesLabels == (environment["ONOATS_DIARIZATION"] == "1"), "\(environment): labels")
+    }
+
+    // Speaker labels that are on already need their model too.
+    let world = try SetupWorld(root, "labels", config: all + "service = \"deepgram\"\ndiarization = true\n")
+    let link = try world.linkHome()
+    defer { try? FileManager.default.removeItem(at: link) }
+    try world.command("""
+        echo "$@" >> "$control/commands"
+        case "$1 $2" in
+          "deepgram-key status") echo none ;;
+          "diarizer status") if [ -f "$control/model" ]; then c=true; else c=false; fi
+            echo "{\\"schema\\":1,\\"repo_id\\":\\"r\\",\\"cached\\":$c,\\"extra_installed\\":true}" ;;
+          "diarizer download") [ ! -f "$control/fails.sh" ] || exit 1; touch "$control/model" ;;
+          *) echo "onoats 1.9.0" ;;
+        esac
+        """)
+    try world.next(to: .speech)
+    try world.next(to: .runtime)
+    try require(world.setup.consent.joined().contains("199 MB"), "\(world.setup.consent)")
+    world.model.installer.consent()
+    pumpMain { world.setup.page == .finish }
+    try require(world.setup.finishing.contains(.labels), "\(world.setup.finishing)")
+    // It ended behind a window that `present` never opened here; opening it is enough.
+    world.setup.windowClosed()
+    // Text in the key field is saved by Continue, which stays to show the answer.
+    let live = world.model.sttChoices
+    pumpMain { !live.keyState.isBusy }
+    live.keyField = "typed-late"
+    world.setup.next()
+    try require(world.setup.page == .finish && live.keyField.isEmpty && live.keyState.isBusy, "\(world.setup.page), \(live.keyState)")
+    pumpMain { !live.keyState.isBusy }
+    pumpMain { world.model.sttChoices.labelsState == .saved }
+    let commands = (try? String(contentsOf: world.home.appendingPathComponent("control/commands"), encoding: .utf8)) ?? ""
+    try require(world.model.sttChoices.labelsState == .saved && commands.contains("diarizer download"),
+                "\(world.model.sttChoices.labelsState): \(commands)")
+    try require(commands.contains("deepgram-key set"), commands)
+
+    // The setting is on: a download that failed must not say that it is off.
+    try FileManager.default.removeItem(at: world.home.appendingPathComponent("control/model"))
+    try world.step("fails", "")
+    live.setSpeakerLabels(true)
+    pumpMain { !live.labelsState.isBusy }
+    guard case .failed(let reason) = live.labelsState, live.speakerLabels, reason.hasSuffix(SttChoicesModel.labelsStillOn)
+    else { throw HarnessFailure(description: "a failed download: \(live.labelsState)") }
+}
+
+/// An install that ends behind a closed window leaves a way to its last steps.
+@MainActor
+private func testUnseenStepsAreOffered(_ root: URL) throws {
+    defer { cleanupSuite("onoats.harness.setup") }
+    defer { try? writeSttConfig(nil) }
+    for closes in [false, true] {
+        let world = try SetupWorld(root, "unseen", config: "[storage]\ndata_dir = \"/x\"\n[stt]\nservice = \"websocket\"\nlanguage = \"en\"\ndiarization = false\nws_port = \"1\"\n")
+        let link = try world.linkHome()
+        defer { try? FileManager.default.removeItem(at: link) }
+        try world.next(to: .runtime)
+        world.model.installer.consent()
+        if closes { world.setup.windowClosed() }
+        pumpMain { world.setup.page == .permissions && world.model.startRefusal == nil }
+        let title = SetupAction(world.setup)?.title
+        try require(title == (closes ? "Continue Setup" : nil), "closes \(closes): \(String(describing: title))")
+        world.setup.open()
+        try require(world.setup.page == .permissions && SetupAction(world.setup) == nil, "closes \(closes): seen")
+    }
+}
+
+/// Between the settings and `current`, no child runs, but the install is not over.
+@MainActor
+private func testQuitWaitsForAPublishingInstall(_ root: URL) throws {
+    defer { cleanupSuite("onoats.harness.setup") }
+    defer { try? writeSttConfig(nil) }
+    let world = try SetupWorld(root, "quit", config: "[storage]\ndata_dir = \"/x\"\n[stt]\nservice = \"websocket\"\nlanguage = \"en\"\ndiarization = false\nws_port = \"1\"\n")
+    let model = world.model
+    try world.next(to: .runtime)
+    var quit = false
+    let phases = model.installer.objectWillChange.sink { _ in
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                guard model.installer.isPublishing, !quit else { return }
+                quit = true
+                model.quitApp()
+            }
+        }
+    }
+    defer { phases.cancel() }
+    model.installer.consent()
+    var early = false
+    pumpMain {
+        if world.ops.applicationTerminations > 0, model.installer.isPublishing { early = true }
+        return !model.installer.isInstalling
+    }
+    try require(quit && !early, "Quit during the publish: asked \(quit), ended early \(early)")
+    guard case .ready = world.store.status(appVersion: "1.9.0", service: "websocket") else {
+        throw HarnessFailure(description: "Quit left \(world.store.status(appVersion: "1.9.0", service: "websocket"))")
+    }
+}
+
+/// The Whisper download, from "not downloaded" to a Start that is allowed, or not.
+@MainActor
+private func testModelDownloadAllowsStart(_ root: URL) throws {
+    defer { cleanupSuite("onoats.harness.setup") }
+    defer { try? writeSttConfig(nil) }
+    struct Ends: SttCommandRunning {
+        let status: Int32
+        final class Done: SttRunningCommand, @unchecked Sendable {
+            let status: Int32
+            init(_ status: Int32) { self.status = status }
+            func wait() -> SessionResult { checkResult("", status: status) }
+            func cancel() {}
+        }
+        func start(_ spec: SessionSpec) throws -> any SttRunningCommand { Done(status) }
+    }
+    let ready = InstalledRuntime(name: RuntimeDirectoryName("1.9.0-0000beef")!, addons: [.whisper])
+    for status in [Int32(0), 1] {
+        let world = try SetupWorld(root, "download", config: "[stt]\nservice = \"whisper\"\n", runtime: .ready(ready))
+        let (ops, model) = (world.ops, world.model)
+        var cached = false
+        ops.checkAnswers = { checkResult($0 == ["--version"] ? "onoats 1.9.0\n" : modelJSON(cached: cached)) }
+        model.recheckCommandLine()
+        try require(model.startRefusal == .modelMissing, "\(String(describing: model.startRefusal))")
+        model.sttCommandRunner = Ends(status: status)
+        model.modelDownload.start()
+        cached = status == 0
+        pumpMain { !model.modelDownload.state.isBusy }
+        world.settle()
+        try require(model.canStart == (status == 0), "exit \(status): \(String(describing: model.startRefusal))")
+    }
+}
+
+/// A first install with Deepgram and speaker labels, from the first page to the last.
+@MainActor
+private func testSetupFirstInstall(_ root: URL) throws {
+    defer { cleanupSuite("onoats.harness.setup") }
+    defer { try? writeSttConfig(nil) }
+    let world = try SetupWorld(root, "first", config: "# mine\n")
+    let (setup, model) = (world.setup, world.model)
+    let link = try world.linkHome()
+    defer { try? FileManager.default.removeItem(at: link) }
+    try world.command("""
+        case "$1 $2" in
+          "deepgram-key set") cat > "$control/key"; echo "$@" > "$control/key.argv"
+            ls "$(dirname "$0")/../../.complete" > "$control/key.complete"
+            exit "$(cat "$control/key.exit")" ;;
+          "deepgram-key status") echo none ;;
+          "diarizer status") if [ -f "$control/model" ]; then c=true; else c=false; fi
+            echo "{\\"schema\\":1,\\"repo_id\\":\\"r\\",\\"cached\\":$c,\\"extra_installed\\":true}" ;;
+          "diarizer download") touch "$control/model" ;;
+          *) echo "onoats 1.9.0" ;;
+        esac
+        """)
+    let control = world.home.appendingPathComponent("control")
+    try Data("4".utf8).write(to: control.appendingPathComponent("key.exit"))
+
+    try world.next(to: .storage)
+    try require(setup.folder == world.home.appendingPathComponent("onoats-transcripts", isDirectory: true),
+                "\(setup.folder)")
+    setup.folder = world.home.appendingPathComponent("my \"notes\"")
+    try world.next(to: .speech)
+    let choices = setup.choices!
+    // The Mac's language follows the service until the user picks one.
+    try require(choices.service == "whisper" && choices.language == "de", "\(choices.language)")
+    choices.pickService("deepgram")
+    choices.pickLanguage("fr")
+    choices.pickService("websocket")
+    choices.pickService("deepgram")
+    try require(choices.language == "fr", "the picked language was replaced: \(choices.language)")
+    choices.setSpeakerLabels(true)
+    choices.keyField = "dg-secret-123"
+    // Close, open, go back and forth: the answers stay, and nothing is written.
+    setup.windowClosed()
+    setup.open()
+    setup.back()
+    setup.back()
+    setup.windowClosed()
+    setup.open()
+    try require(setup.page == .start && setup.choices === choices, "reopening lost the answers")
+    try world.next(to: .storage)
+    try world.next(to: .speech)
+    try world.next(to: .runtime)
+    try require(choices.keyField.isEmpty && setup.usesLabels, "the key stayed in its field")
+    // Back: the page reads its state again when it shows, and there is no `onoats` to ask.
+    setup.cancel()
+    choices.refresh()
+    try require(setup.page == .speech && choices.keyState == .held && choices.keySaved == true,
+                "the entered key does not show: \(String(describing: choices.keySaved))")
+    try world.next(to: .runtime)
+    try require(setup.consent.joined().contains("199 MB") && setup.consent.joined().contains("api.deepgram.com"),
+                "\(setup.consent)")
+    setup.windowClosed()
+    try require(world.isAsking, "closing the window answered a first install")
+    try require(world.config == "# mine\n" && !FileManager.default.fileExists(atPath: world.store.root.path),
+                "written before the consent")
+
+    // A failed install writes no choice; Retry goes on from there.
+    try world.step("packages", "echo no network >&2; exit 1")
+    model.installer.consent()
+    pumpMain { !model.installer.isInstalling }
+    guard case .failed = model.installer.state else {
+        throw HarnessFailure(description: "\(String(describing: model.installer.state))")
+    }
+    try require(setup.page == .runtime && world.config == "# mine\n", "a failed install")
+    try require(!FileManager.default.fileExists(atPath: control.appendingPathComponent("key.argv").path),
+                "a failed install handed the key over")
+    try world.step("packages", nil)
+    model.installer.retry()
+    pumpMain { setup.page == .finish }
+    try require(setup.page == .finish && setup.finishing == [.key, .labels] && !setup.offersModel,
+                "\(setup.page) \(setup.finishing)")
+    let folder = ConfigStore.readValue(section: "storage", key: "data_dir")
+    try require(folder == world.home.appendingPathComponent("my \"notes\"").path, "\(String(describing: folder))")
+    try require(ConfigStore.readValue(section: "stt", key: "service") == "deepgram"
+                && ConfigStore.readValue(section: "stt", key: "language") == "fr", world.config)
+
+    // The key goes over standard input only; one that could not be checked is asked about.
+    let live = model.sttChoices
+    pumpMain { !live.keyState.isBusy && !live.labelsState.isBusy }
+    guard case .notChecked = live.keyState else { throw HarnessFailure(description: "\(live.keyState)") }
+    func read(_ name: String) -> String {
+        (try? String(contentsOf: control.appendingPathComponent(name), encoding: .utf8)) ?? ""
+    }
+    try require(read("key").contains("dg-secret-123") && !read("key.argv").contains("dg-secret"), read("key.argv"))
+    try require(!world.config.contains("dg-secret"), "the key is in config.toml")
+    try require(read("key.complete").contains("/current/"), "the key went out before the install was published")
+    // Refused: the field is back, and the runtime stays ready.
+    try Data("3".utf8).write(to: control.appendingPathComponent("key.exit"))
+    live.checkKeyAgain()
+    pumpMain { !live.keyState.isBusy }
+    guard case .rejected = live.keyState, case .ready = model.runtimeStatus else {
+        throw HarnessFailure(description: "\(live.keyState) \(model.runtimeStatus)")
+    }
+    try Data("4".utf8).write(to: control.appendingPathComponent("key.exit"))
+    live.keyField = "dg-secret-124"
+    live.saveKey()
+    pumpMain { !live.keyState.isBusy }
+    try Data("0".utf8).write(to: control.appendingPathComponent("key.exit"))
+    live.checkKeyAgain()
+    pumpMain { !live.keyState.isBusy }
+    try require(live.keyState == .saved && !read("key.argv").contains("skip"), "\(live.keyState)")
+    try require(live.labelsState == .saved
+                && ConfigStore.readValue(section: "stt", key: "diarization") == "true", "\(live.labelsState)")
+    setup.next()
+    try require(setup.page == .permissions, "\(setup.page)")
+    setup.next()
+    try require(setup.page == .done && !model.permissions.isRunning, "\(setup.page)")
+}
+
+/// Settings picks Whisper on a runtime without it: what each way out leaves behind.
+@MainActor
+private func testSettingsPickInstallsTheAddon(_ root: URL) throws {
+    defer { cleanupSuite("onoats.harness.setup") }
+    defer { try? writeSttConfig(nil) }
+    let world = try SetupWorld(root, "add-on", config: "[storage]\ndata_dir = \"/x\"\n[stt]\nservice = \"websocket\"\nlanguage = \"en\"\ndiarization = false\nws_port = \"1\"\n")
+    let (setup, model) = (world.setup, world.model)
+    try world.next(to: .runtime)
+    model.installer.consent()
+    pumpMain { setup.page == .permissions }
+    try require(model.runtimeStatus.installed?.addons == [], "\(model.runtimeStatus)")
+    let live = model.sttChoices
+    func service() -> String? { ConfigStore.readValue(section: "stt", key: "service") }
+    func pick() { live.pickService("whisper") }
+
+    // Closed while the Mac is still being checked: the late answer moves nothing.
+    pick()
+    try require(live.serviceState == .saving && setup.kind == .addon, "\(live.serviceState)")
+    setup.windowClosed()
+    world.settle()
+    try require(live.serviceState == .idle && setup.page == .start && !world.isAsking,
+                "\(live.serviceState) \(setup.page)")
+
+    // Closed at the question. This pick comes while the check of a closed one still runs.
+    pick()
+    setup.windowClosed()
+    pick()
+    pumpMain { world.isAsking }
+    try require(world.isAsking, "a pick during the check is lost: \(live.serviceState) \(setup.page)")
+    try require(setup.consent.joined().contains("Whisper, about 1.6 GB"), "\(setup.consent)")
+    live.pickService("deepgram")
+    try require(service() == "deepgram" && !world.isAsking && setup.page == .done, "another service answers the question with no")
+    live.pickService("websocket")
+    setup.windowClosed()
+    try require(live.serviceState == .saved && !world.isAsking && service() == "websocket", "\(live.serviceState)")
+
+    // Back and Continue still mean Whisper; a failure is said, and Retry saves the pick.
+    pick()
+    pumpMain { world.isAsking }
+    setup.cancel()
+    try require(live.serviceState == .idle && setup.page == .start, "Back")
+    try world.next(to: .runtime)
+    guard case .needsConsent(let request) = model.installer.state, request.addons == [.whisper] else {
+        throw HarnessFailure(description: "\(String(describing: model.installer.state))")
+    }
+    try world.step("packages", "exit 1")
+    model.installer.consent()
+    pumpMain { !model.installer.isInstalling }
+    guard case .failed = live.serviceState else { throw HarnessFailure(description: "\(live.serviceState)") }
+    live.refresh()
+    try require(live.serviceState == .idle, "Settings opened again shows an old refusal")
+    try require(service() == "websocket" && live.service == "websocket", "a failed add-on changed the service")
+    try world.step("packages", nil)
+    model.installer.retry()
+    pumpMain { setup.page == .finish }
+    try require(service() == "whisper" && live.service == "whisper" && live.serviceState == .saved,
+                "\(String(describing: service())) \(live.serviceState)")
+    try require(setup.offersModel && model.runtimeStatus.installed?.addons == [.whisper], "\(model.runtimeStatus)")
+    try require(ConfigStore.readValue(section: "stt", key: "ws_port") == "1", world.config)
+    setup.next()
+
+    // The add-on is there now, so a later pick is written at once.
+    try testSettingsPickReplacesALeftover(root)
+    let shown = world.shown()
+    live.pickService("websocket")
+    pick()
+    try require(service() == "whisper" && world.shown() == shown, "an install that nothing needs")
+}
+
+/// A pick while the question or the failure of another one is still there, with the window
+/// open or closed, and every pick while an install runs.
+@MainActor
+private func testSettingsPickReplacesALeftover(_ root: URL) throws {
+    let ready = InstalledRuntime(name: RuntimeDirectoryName("1.9.0-0000beef")!, addons: [])
+    let config = "[storage]\ndata_dir = \"/x\"\n[stt]\nservice = \"websocket\"\nlanguage = \"en\"\ndiarization = false\nws_port = \"1\"\n"
+    for closes in [false, true] {
+        let world = try SetupWorld(root, "leftover", config: config)
+        let (setup, installer, live) = (world.setup, world.model.installer, world.model.sttChoices)
+        try world.next(to: .runtime)
+        installer.consent()
+        pumpMain { setup.page == .permissions }
+        setup.next()
+        try world.step("packages", "exit 1")
+        live.pickService("whisper")
+        pumpMain { world.isAsking }
+        // Again at the question: the first pick's end must not take the second's place.
+        live.pickService("whisper")
+        try require(live.serviceState == .saving, "closes \(closes), again: \(live.serviceState)")
+        pumpMain { world.isAsking }
+        installer.consent()
+        // Whatever is picked now would be overwritten at the end.
+        for service in ["deepgram", "whisper"] {
+            live.pickService(service)
+            try require(live.serviceState == .failed(StartRefusal.installing.message)
+                        && ConfigStore.readValue(section: "stt", key: "service") == "websocket",
+                        "closes \(closes), \(service): \(live.serviceState)")
+        }
+        pumpMain { !installer.isInstalling }
+        guard case .failed = installer.state else { throw HarnessFailure(description: "\(String(describing: installer.state))") }
+        if closes { setup.windowClosed() }
+        try world.step("packages", nil)
+        live.pickService("whisper")
+        pumpMain { world.isAsking }
+        try require(world.isAsking && live.serviceState == .saving, "closes \(closes), after a failure: \(live.serviceState)")
+        installer.consent()
+        pumpMain { setup.page == .finish }
+        try require(live.serviceState == .saved && ConfigStore.readValue(section: "stt", key: "service") == "whisper",
+                    "closes \(closes): \(live.serviceState)")
+    }
+    // Another service takes the place of a question or a failure: Retry must not bring
+    // the first one back.
+    for (failed, closes) in [(true, false), (true, true), (false, false)] {
+        let world = try SetupWorld(root, "leftover", config: config)
+        let (setup, installer, live) = (world.setup, world.model.installer, world.model.sttChoices)
+        try world.next(to: .runtime)
+        installer.consent()
+        pumpMain { setup.page == .permissions }
+        setup.next()
+        try world.step("packages", "exit 1")
+        live.pickService("whisper")
+        pumpMain { world.isAsking }
+        if failed {
+            installer.consent()
+            pumpMain { !installer.isInstalling }
+        }
+        if closes { setup.windowClosed() }
+        try world.step("packages", nil)
+        live.pickService("deepgram")
+        try require(live.serviceState == .saved && setup.page == .done, "failed \(failed): \(live.serviceState), \(setup.page)")
+        installer.retry()
+        installer.consent()
+        setup.next()
+        world.settle()
+        try require(!installer.isInstalling && ConfigStore.readValue(section: "stt", key: "service") == "deepgram",
+                    "failed \(failed), closes \(closes): the first pick came back")
+    }
+    // A first install is not replaced, also when another copy of the app has installed the
+    // runtime meanwhile; its window comes to the front.
+    let world = try SetupWorld(root, "leftover", config: "[stt]\nservice = \"websocket\"\n", runtime: .notInstalled)
+    try world.next(to: .storage)
+    world.ops.runtime = .ready(ready)
+    world.model.refresh()
+    let shown = world.shown()
+    world.model.sttChoices.pickService("whisper")
+    guard case .failed = world.model.sttChoices.serviceState else {
+        throw HarnessFailure(description: "a first install was replaced: \(world.model.sttChoices.serviceState)")
+    }
+    try require(world.shown() == shown + 1 && world.setup.page == .storage, "\(world.setup.page)")
+}
+
+/// `LEVEL` lines and other text.
+private func testLevelReadings() throws {
+    for (line, mic, system) in [
+        ("LEVEL 0.0000 1.0000", .level(0), .level(1)), ("LEVEL refused 0.2500", .refused, .level(0.25)),
+        ("LEVEL 0.2500 failed", .level(0.25), .failed), ("LEVEL failed failed", .failed, .failed),
+        ("LEVEL refused failed", .refused, .failed),
+    ] as [(String, LevelReading.Side, LevelReading.Side)] {
+        let reading = LevelReading(line)
+        try require(reading?.mic == mic && reading?.system == system, "\(line): \(String(describing: reading))")
+    }
+    for line in [
+        "", "LEVEL", "LEVEL 0.1", "LEVEL 0.1 ", "LEVEL  0.1 0.1", "LEVEL 0.1 0.1 0.1", " LEVEL 0.1 0.1", "level 0.1 0.1",
+        "LEVEL 1.0001 0.1", "LEVEL -0.1 0.1", "LEVEL nan 0.1", "LEVEL inf 0.1", "LEVEL 1e-1 0.1", "LEVEL 0x0 0.1",
+        "LEVEL 0,1 0.1", "LEVEL . 0.1", "LEVEL 0.1 refused", "LEVEL Refused 0.1", "LEVEL ٠ 0.1", "LEVEL 0.1 0.1\r",
+    ] {
+        try require(LevelReading(line) == nil, "\(line.debugDescription) was read")
+    }
+}
+
+/// A capturer that a test feeds by hand.
+private final class FakeCapturer: SttCommandRunning, SttRunningCommand, @unchecked Sendable {
+    private let ended = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var cancels = 0
+    private var handler: (@Sendable (String) -> Void)?
+    let fails: Bool
+    /// The capturer ends when it is told to, as the real one does.
+    let obeys: Bool
+    init(fails: Bool = false, obeys: Bool = true) { (self.fails, self.obeys) = (fails, obeys) }
+
+    var spec: SessionSpec?
+    var isStarted: Bool { lock.withLock { handler != nil } }
+    var cancelCount: Int { lock.withLock { cancels } }
+    func start(_ spec: SessionSpec) throws -> any SttRunningCommand {
+        if fails { throw SessionSpawnError.failed("spawn", 2) }
+        guard case .lines(let handler) = spec.output else { throw HarnessFailure(description: "no lines") }
+        lock.withLock { (self.spec, self.handler) = (spec, handler) }
+        return self
+    }
+    func say(_ line: String) { lock.withLock { handler }?(line) }
+    func exit() { ended.signal() }
+    func wait() -> SessionResult {
+        ended.wait()
+        return checkResult("")
+    }
+    func cancel() {
+        lock.withLock { cancels += 1 }
+        if obeys { exit() }
+    }
+}
+
+/// How a run ends x when: what the step shows, and that the capturer is told to end.
+@MainActor
+private func testPermissionsStepStateSpace() throws {
+    final class Handle: PollHandle {
+        var isCancelled = false
+        func cancel() { isCancelled = true }
+    }
+    @MainActor final class World {
+        var free: Bool? = true
+        var installing = false
+        var sounds = 0
+        var timers: [(TimeInterval, @MainActor () -> Void, Handle)] = []
+        var capturer = FakeCapturer()
+        let gate = AdmissionGate()
+        lazy var model = PermissionsModel(
+            host: .init(
+                isRecorderFree: { self.free }, isInstalling: { self.installing }, capturerPath: { "/capturer" },
+                schedule: { interval, action in
+                    let handle = Handle()
+                    self.timers.append((interval, action, handle))
+                    return handle
+                },
+                playSound: { self.sounds += 1 }),
+            admission: gate, runner: { self.capturer })
+        func begin() throws {
+            model.start()
+            pumpMain { self.capturer.isStarted }
+            try require(model.isRunning && model.phase == .waiting, "\(model.phase)")
+        }
+        func say(_ line: String, _ count: Int = 1) {
+            for _ in 0..<count { capturer.say(line) }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        func end() throws {
+            pumpMain { !self.model.isRunning }
+            try require(!model.isRunning, "still running")
+        }
+    }
+
+    // What refuses it.
+    for (free, installing, allowed) in [(true, false, true), (true, true, false), (false, false, false), (nil, false, false)] as [(Bool?, Bool, Bool)] {
+        let world = World()
+        (world.free, world.installing) = (free, installing)
+        try require((world.model.refusal == nil) == allowed, "\(String(describing: free)) \(installing)")
+        world.model.start()
+        try require(world.model.isRunning == allowed, "\(String(describing: free)) \(installing): started")
+        if allowed {
+            pumpMain { world.capturer.isStarted }
+            world.model.stop()
+            try world.end()
+        }
+    }
+
+    // Both sides of each constant.
+    let count = PermissionsModel.heardReadings
+    for (line, readings, verdict) in [
+        ("LEVEL 0.0030 0.0030", count + 5, .silent), ("LEVEL 0.0031 0.0031", count - 1, .silent),
+        ("LEVEL 0.0031 0.0031", count, .heard),
+    ] as [(String, Int, PermissionsModel.Side.Verdict)] {
+        let world = World()
+        try world.begin()
+        try require(world.timers.isEmpty && world.sounds == 0, "timed before the first reading")
+        world.say("noise")
+        try require(world.model.phase == .waiting, "text counted as a reading")
+        world.say(line, readings)
+        try require(world.model.phase == .testing && world.sounds == 1 && world.timers.count == 1, "\(world.model.phase)")
+        try require(world.capturer.spec?.arguments == ["--levels"], "\(String(describing: world.capturer.spec))")
+        try require(Set(world.capturer.spec!.environment.keys) == ["HOME", "PATH", "LANG"], "the environment")
+        world.timers[0].1()
+        try world.end()
+        try require(world.model.phase == .done && world.model.mic.verdict == verdict
+                    && world.model.system.verdict == verdict && world.capturer.cancelCount == 1, "\(line) x \(readings)")
+        try require(world.model.passed == (verdict == .heard) && world.model.misses == (verdict == .heard ? 0 : 1), "\(world.model.misses)")
+    }
+
+    // One side with a problem leaves the other alone. A second miss is counted, a pass ends the row.
+    let world = World()
+    for (line, mic, system, misses) in [
+        ("LEVEL refused 0.5", .refused, .heard, 1), ("LEVEL 0.5 failed", .heard, .failed, 2), ("LEVEL 0.5 0.5", .heard, .heard, 0),
+    ] as [(String, PermissionsModel.Side.Verdict, PermissionsModel.Side.Verdict, Int)] {
+        world.capturer = FakeCapturer()
+        try world.begin()
+        world.say(line, count)
+        world.timers.last!.1()
+        try world.end()
+        try require(world.model.mic.verdict == mic && world.model.system.verdict == system
+                    && world.model.misses == misses, "\(line): \(world.model.mic) \(world.model.system)")
+    }
+
+    // Every other end, before and after the first reading.
+    enum End: CaseIterable { case exits, stop, recorder, poll }
+    for end in End.allCases {
+        for hasReading in [false, true] {
+            let label = "\(end), \(hasReading ? "with" : "without") a reading"
+            let world = World()
+            world.capturer = FakeCapturer(obeys: false)
+            try world.begin()
+            if hasReading { world.say("LEVEL 0.5 0.5", count) }
+            switch end {
+            case .exits: break
+            case .stop: world.model.stop()
+            case .recorder:
+                world.free = false
+                world.say("LEVEL 0.5 0.5")
+            case .poll:
+                // The app's poll sees the recorder, also while there are no readings.
+                world.model.noteRecorder()
+                world.free = nil
+                world.model.noteRecorder()
+                try require(world.capturer.cancelCount == 0, "\(label): ended for no recorder")
+                world.free = false
+                world.model.noteRecorder()
+            }
+            if end != .exits {
+                try require(world.capturer.cancelCount == 1 && world.model.phase == .ask, "\(label): \(world.model.phase)")
+                // It has not ended yet: Start stays refused, and late lines count for nothing.
+                try require(world.model.isRunning, "\(label): over before the capturer ended")
+                world.model.stop()
+                world.model.start()
+                world.say("LEVEL 0.5 0.5")
+                try require(world.model.phase == .ask && world.capturer.cancelCount == 1, "\(label): \(world.model.phase)")
+            }
+            world.capturer.exit()
+            try world.end()
+            switch (end, hasReading) {
+            case (.exits, true): try require(world.model.phase == .done, "\(label): \(world.model.phase)")
+            case (.exits, false):
+                guard case .failed = world.model.phase else { throw HarnessFailure(description: "\(label): \(world.model.phase)") }
+            default: try require(world.model.phase == .ask && world.model.misses == 0, "\(label): \(world.model.phase)")
+            }
+            try require(world.timers.allSatisfy { $0.2.isCancelled }, "\(label): a timer is left")
+            // A timer that fires anyway belongs to no later run.
+            let old = world.timers
+            world.free = true
+            world.capturer = FakeCapturer()
+            try world.begin()
+            for timer in old { timer.1() }
+            try require(world.capturer.cancelCount == 0, "\(label): an old timer ended the next run")
+            world.model.stop()
+            try world.end()
+        }
+    }
+
+    // It cannot start.
+    let broken = World()
+    broken.capturer = FakeCapturer(fails: true)
+    broken.model.start()
+    try broken.end()
+    guard case .failed = broken.model.phase else { throw HarnessFailure(description: "\(broken.model.phase)") }
+    let quitting = World()
+    quitting.gate.close()
+    quitting.model.start()
+    try require(quitting.model.phase == .failed("The app is quitting.") && !quitting.model.isRunning, "\(quitting.model.phase)")
+}
+
+/// The step in the app, with a real child that has a helper: Start is refused while it
+/// runs, and a closed window, Skip and Quit each end the whole group.
+@MainActor
+private func testPermissionsInTheApp(_ root: URL) throws {
+    defer { cleanupSuite("onoats.harness.setup") }
+    defer { try? writeSttConfig(nil) }
+    struct Shell: SttCommandRunning {
+        let pids: URL
+        var script = "sleep 60 & echo $$ $! > \"$0\"; while :; do echo LEVEL 0.5 0.5; sleep 0.1; done"
+        func start(_ spec: SessionSpec) throws -> any SttRunningCommand {
+            var spec = spec
+            spec.executable = URL(fileURLWithPath: "/bin/sh")
+            spec.arguments = ["-c", script, pids.path]
+            return try SessionCommandRunner().start(spec)
+        }
+    }
+    let ready = InstalledRuntime(name: RuntimeDirectoryName("1.9.0-0000beef")!, addons: [])
+    for end in ["closed", "skip", "quit"] {
+        let world = try SetupWorld(root, "permissions", config: "[stt]\nservice = \"websocket\"\n", runtime: .ready(ready))
+        let (model, setup) = (world.model, world.setup)
+        let pids = world.home.appendingPathComponent("pids")
+        model.sttCommandRunner = Shell(pids: pids)
+        try require(model.canStart, "\(end): \(String(describing: model.startRefusal))")
+        setup.openPermissions()
+        try require(setup.page == .permissions && world.shown() == 1, "\(end): \(setup.page)")
+        model.permissions.start()
+        pumpMain { model.permissions.phase == .testing }
+        try require(model.permissions.phase == .testing, "\(end): \(model.permissions.phase)")
+        try require(model.startRefusal == .testing && !model.canStart, "\(end): Start is offered")
+        model.start()
+        try require(world.ops.requests.isEmpty && !model.startDeferred, "\(end): a click during the test")
+        let group = try String(contentsOf: pids, encoding: .utf8).split(whereSeparator: \.isWhitespace).map { pid_t($0)! }
+        try require(group.count == 2 && group.allSatisfy { kill($0, 0) == 0 }, "\(end): \(group)")
+        switch end {
+        case "closed": setup.windowClosed()
+        case "skip": setup.next()
+        default: model.quitApp()
+        }
+        pumpMain { !model.permissions.isRunning && group.allSatisfy { kill($0, 0) != 0 } }
+        try require(group.allSatisfy { kill($0, 0) != 0 } && SessionRegistry.shared.isEmpty, "\(end): a process is left")
+        if end != "quit" {
+            try require(model.canStart, "\(end): \(String(describing: model.startRefusal))")
+            try require(setup.page == (end == "skip" ? .done : .permissions), "\(end): \(setup.page)")
+            // A test that passed can be run again from Settings, whatever the window shows.
+            model.sttCommandRunner = Shell(pids: pids, script: "for i in 1 2 3 4; do echo LEVEL 0.5 0.5; done")
+            for closes in [true, false] {
+                setup.openPermissions()
+                try require(model.permissions.phase == .ask, "\(end), from Settings: \(model.permissions.phase)")
+                model.permissions.start()
+                pumpMain { !model.permissions.isRunning }
+                try require(model.permissions.passed, "\(end): \(model.permissions.phase)")
+                if closes { setup.next() }
+            }
+            setup.open()
+            try require(setup.page == .permissions && model.permissions.passed, "\(end): the result went away by itself")
+            if end == "skip" { setup.next() }
+            setup.open()
+            try require(setup.page == (end == "skip" ? .done : .permissions), "\(end), opened again: \(setup.page)")
+            // A microphone that starts late is no failure once it is heard.
+            if end == "skip" {
+                model.sttCommandRunner = Shell(pids: pids, script: "echo LEVEL failed 0.5; for i in 1 2 3; do echo LEVEL 0.5 0.5; done")
+                setup.openPermissions()
+                model.permissions.start()
+                pumpMain { !model.permissions.isRunning }
+                try require(model.permissions.passed, "a late microphone: \(model.permissions.mic)")
+                setup.next()
+            }
+            // A new need goes before a step that waits for nothing.
+            world.ops.runtime = .needsAddon(.whisper, ready)
+            model.refresh()
+            setup.open()
+            try require(setup.kind == .addon && setup.page != .permissions, "\(end): \(setup.page)")
+        }
+    }
+}
+
+/// The small panel beside System Settings must not outlive the setup window: its "Test
+/// again" would listen with no window to show it.
+@MainActor
+private func testPermissionGuideClosesWithTheWindow() throws {
+    let window = SetupWindow()
+    var opened: [String] = []
+    window.guide.openPage = { opened.append($0.absoluteString) }
+    window.guide.show(.systemAudio) {}
+    try require(window.guide.isShown && opened == [PermissionsModel.systemAudioPage], "\(opened)")
+    window.windowWillClose(Notification(name: NSWindow.willCloseNotification))
+    try require(!window.guide.isShown, "the guide stayed open")
+}
+
+/// AppKit throws when a window is resized inside a layout pass, now and then only, so
+/// this looks for such a resize and not for the crash. Both windows still take their
+/// content's size, and the title bar stays where it is.
+@MainActor
+private func testWindowsAreNotResizedInsideLayout(_ root: URL) throws {
+    defer { cleanupSuite("onoats.harness.setup") }
+    defer { try? writeSttConfig(nil) }
+    var resizes = 0
+    var inLayout: [String] = []
+    let observer = NotificationCenter.default.addObserver(
+        forName: NSWindow.didResizeNotification, object: nil, queue: nil) { note in
+        resizes += 1
+        let stack = Thread.callStackSymbols
+        if stack.contains(where: { $0.contains("FromConstraints") || $0.contains("layoutIfNeeded") }) {
+            inLayout.append((note.object as? NSWindow)?.title ?? "?")
+        }
+    }
+    defer { NotificationCenter.default.removeObserver(observer) }
+    func window(_ title: String) throws -> NSWindow {
+        guard let window = NSApplication.shared.windows.first(where: { $0.title == title && $0.isVisible }) else {
+            throw HarnessFailure(description: "no window \(title)")
+        }
+        window.alphaValue = 0
+        return window
+    }
+    func settle() { RunLoop.main.run(until: Date().addingTimeInterval(0.15)) }
+
+    let world = try SetupWorld(root, "window")
+    world.model.refresh()
+    let shown = SetupWindow()
+    shown.guide.openPage = { _ in }
+    shown.show(world.setup)
+    let setup = try window("Onoats Setup")
+    defer { shown.close() }
+    settle()
+    let top = setup.frame.maxY
+    var heights: Set<CGFloat> = []
+    for page in [SetupModel.Page.start, .storage, .speech] {
+        if page != .start { try world.next(to: page) }
+        settle()
+        let content = setup.contentRect(forFrameRect: setup.frame).size
+        try require(content.width == 460 && content.height > 100, "\(page): \(content)")
+        try require(setup.frame.maxY == top, "\(page): the title bar moved")
+        heights.insert(content.height)
+    }
+    // A choice that adds rows to the page on screen.
+    for service in ["deepgram", "whisper", "websocket"] {
+        world.setup.choices?.pickService(service)
+        settle()
+        heights.insert(setup.contentRect(forFrameRect: setup.frame).height)
+    }
+    try require(heights.count >= 4, "the window does not follow its content: \(heights)")
+    for side in [PermissionGuide.Side.microphone, .systemAudio] {
+        shown.guide.show(side) {}
+        let guide = try window("Onoats")
+        settle()
+        let content = guide.contentRect(forFrameRect: guide.frame).size
+        try require(content.width == 300 && content.height > 60, "\(side): \(content)")
+    }
+    try require(resizes > 0, "no resize was seen")
+    try require(inLayout.isEmpty, "resized inside layout: \(inLayout)")
+}
+
+/// The suggested folder: the CLI's own only when it holds sessions.
+@MainActor
+private func testSuggestedFolder(_ root: URL) throws {
+    let home = root.appendingPathComponent("folders")
+    let old = home.appendingPathComponent(".local/share/onoats", isDirectory: true)
+    let new = home.appendingPathComponent("onoats-transcripts", isDirectory: true)
+    try require(SetupModel.suggestedFolder(home: home).path == new.path, "a new Mac")
+    let pending = old.appendingPathComponent("sessions/pending")
+    try FileManager.default.createDirectory(at: pending, withIntermediateDirectories: true)
+    try require(SetupModel.suggestedFolder(home: home).path == new.path, "empty folders")
+    try Data().write(to: pending.appendingPathComponent("a.jsonl"))
+    try require(SetupModel.suggestedFolder(home: home).path == old.path, "a session")
+}
+
+/// With no CLI the app cannot run `stop` or `flush` for a recorder it did not start.
+@MainActor
+private func testExternalControlsWithoutACommandLine(_ root: URL) throws {
+    let directory = root.appendingPathComponent("external-no-cli")
+    let ops = FakeSystemOps()
+    ops.alive.insert(88)
+    ops.commands[88] = "onoats bot"
+    ops.put("88\nonoats-bot\nonoats bot\n40\n", directory.appendingPathComponent(".active/onoats.pid"))
+    let suite = "onoats.harness.cli-resolution"
+    let defaults = UserDefaults(suiteName: suite)!
+    defaults.removePersistentDomain(forName: suite)
+    let model = RecorderModel(
+        systemOps: ops, userDefaults: defaults, resolveDataDir: { directory }, startPolling: false)
+    try require(model.state == .running(ours: false), "the external recorder is not shown: \(model.state)")
+    model.flush()
+    try require(ops.requests.isEmpty && model.flushNote?.contains("not installed") == true, "flush without a CLI")
+    model.stopExternal()
+    try require(
+        ops.requests.isEmpty && !model.stopRequested && model.flushNote?.contains("not installed") == true,
+        "stop without a CLI")
+    cleanupSuite(suite)
 }
 
 @MainActor
@@ -1989,6 +3920,68 @@ private func testHeartbeatRecoveryFailureAndCancellationMatrix(_ root: URL) thro
     }
 
     do {
+        // Whisper was picked during the recording, and its model is not here.
+        let owned = makeCase("model-missing")
+        owned.ops.runtime = .ready(InstalledRuntime(
+            name: RuntimeDirectoryName("1.9.0-0000beef")!, addons: [.whisper]))
+        UserDefaults(suiteName: "onoats.harness.heartbeat-model-missing")!
+            .removeObject(forKey: OnoatsCLI.defaultsKey)
+        try writeSttConfig("service = \"whisper\"")
+        defer { try? writeSttConfig(nil) }
+        owned.ops.checkAnswers = { checkResult($0 == ["--version"] ? "onoats 1.9.0\n" : modelJSON(cached: false)) }
+        owned.model.refresh()
+        owned.model.recheckCommandLine()
+        try finish(owned, reason: RecorderModel.heartbeatStallExitReason)
+        try owned.ops.fireNextOneShot()
+        try require(owned.ops.processes.count == 1 && !owned.model.automaticRecoveryActive
+                    && owned.model.flushNote?.contains("recovery failed") == true,
+                    "recovery without a model: \(owned.ops.processes.count), \(String(describing: owned.model.startRefusal)), \(String(describing: owned.model.flushNote))")
+    }
+
+    // A check that ran out of time does not stop a restart; a wrong version does.
+    for timedOut in [true, false] {
+        let name = "version-\(timedOut)"
+        let owned = makeCase(name)
+        owned.ops.runtime = .ready(InstalledRuntime(name: RuntimeDirectoryName("1.9.0-0000beef")!, addons: []))
+        UserDefaults(suiteName: "onoats.harness.heartbeat-" + name)!.removeObject(forKey: OnoatsCLI.defaultsKey)
+        try writeSttConfig("service = \"websocket\"")
+        defer { try? writeSttConfig(nil) }
+        owned.ops.checkAnswers = { _ in
+            timedOut
+                ? SessionResult(
+                    status: 15, outputTail: Data(), outputTruncated: false, wasSignaled: true, timedOut: true)
+                : checkResult("onoats 1.8.9\n")
+        }
+        owned.model.refresh()
+        owned.model.recheckCommandLine()
+        try finish(owned, reason: RecorderModel.heartbeatStallExitReason)
+        try owned.ops.fireNextOneShot()
+        try require(owned.ops.processes.count == (timedOut ? 2 : 1),
+                    "\(name): \(owned.ops.processes.count), \(String(describing: owned.model.startRefusal))")
+    }
+
+    for writable in [true, false] {
+        let folder = root.appendingPathComponent("chosen-\(writable)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        chmod(folder.path, writable ? 0o755 : 0o555)
+        defer { chmod(folder.path, 0o755) }
+        try require((RecorderModel.dataDirProblem(folder)?.contains("read-only") == true) == !writable,
+                    "writable \(writable): \(String(describing: RecorderModel.dataDirProblem(folder)))")
+    }
+
+    // The recorder refuses a control socket whose path is longer than macOS allows.
+    do {
+        let room = RecorderModel.maxSocketPathBytes - 1 - RecorderModel.controlSocketPath.utf8.count
+        for (path, fits) in [
+            ("/" + String(repeating: "a", count: room - 1), true),
+            ("/" + String(repeating: "a", count: room), false),
+            ("/" + String(repeating: "é", count: room / 2 + 1), false),
+        ] {
+            try require((RecorderModel.dataDirProblem(URL(fileURLWithPath: path)) == nil) == fits, path)
+        }
+    }
+
+    do {
         let owned = makeCase("generic")
         try finish(owned, reason: "capturer-crash")
         try require(!owned.model.automaticRecoveryActive,
@@ -2360,7 +4353,8 @@ private func testModelReadsAudioDevicesOffTheMainActor(_ root: URL) throws {
             if url.lastPathComponent == "onoats.pid" { gathers.note() }  // once per gather
             return nil
         },
-        processIsAlive: { _ in false }, commandLine: { _ in .absent }), on: .concurrent)
+        processIsAlive: { _ in false }, commandLine: { _ in .absent },
+        runtimeStatus: { _, _ in .notInstalled }), on: .concurrent)
     try require(ops.scheduledIntervals.first == 1.0, "the lifecycle poll is not the first timer")
     let before = probe.calls
     let direct = AudioDevices.coreAudioCallCount
@@ -3262,6 +5256,8 @@ private enum InterleavingStep: Equatable, CustomStringConvertible {
     case pick(AudioObjectID), setReturns(accepted: Bool), read(AudioObjectID, overlapped: Bool)
     case deviceChange, start, fireDeadline, quit, deliver, adopt, stopRecording, externalExits
     case exit, helperExits
+    // The checks of the CLI (`CheckSpec`).
+    case recheck, otherModel, otherCLI, answer(Int, good: Bool)
     var description: String {
         switch self {
         case .pick(let id): return "pick(\(id))"
@@ -3277,7 +5273,38 @@ private enum InterleavingStep: Equatable, CustomStringConvertible {
         case .externalExits: return "external-exits"
         case .exit: return "exit"
         case .helperExits: return "helper-exits"
+        case .recheck: return "recheck"
+        case .otherModel: return "other-model"
+        case .otherCLI: return "other-cli"
+        case .answer(let index, let good): return "answer(\(index), \(good ? "good" : "bad"))"
         }
+    }
+}
+
+/// The contract's account of the checks of the app's own runtime: the last answers and the
+/// asks that are open, in order. `current` is false for an ask that a later one replaced.
+private struct CheckSpec {
+    struct Ask { let isVersion: Bool; var current = true }
+    var asks: [Ask] = []
+    var versionFits = true
+    /// nil: not known, which never refuses.
+    var modelHere: Bool? = true
+    /// The user configured a CLI of their own: only its first version answer matters.
+    var explicit = false
+    var versionKnown = true
+    var refusal: StartRefusal? { versionKnown ? waitingRefusal : .checking }
+    /// A waiting Start keeps the last answers while the new CLI is asked.
+    var waitingRefusal: StartRefusal? {
+        if explicit { return nil }
+        if !versionFits { return .wrongVersion(.found("1.9.1")) }
+        return modelHere == false ? .modelMissing : nil
+    }
+    mutating func drop(version: Bool) {
+        for i in asks.indices where asks[i].isVersion == version { asks[i].current = false }
+    }
+    mutating func ask(version: Bool) {
+        drop(version: version)
+        asks.append(Ask(isVersion: version))
     }
 }
 
@@ -3346,6 +5373,10 @@ private final class InterleavingWorld {
     /// Quit finished: the app is gone and the sequence ends.
     var terminated: Bool { ops.applicationTerminations > 0 }
     private(set) var trace: [InterleavingStep] = []
+    /// Not nil when the sequences also step the checks of a managed runtime.
+    private var spec: CheckSpec?
+    private var rechecks = 0, otherModels = 0
+    private let defaults: UserDefaults
 
     /// The latest pick's outcome from the trace alone, not from the monitor's
     /// record or its update rule: sets run in pick order, so the k-th set to
@@ -3395,7 +5426,17 @@ private final class InterleavingWorld {
         ops.oneShotActions.filter { $0.0 == model.micChangeWait && !$0.1.cancelled }
     }
 
-    init(directory: URL, defaults: UserDefaults, maxPicks: Int = 2, maxStarts: Int = 2) throws {
+    init(
+        directory: URL, defaults: UserDefaults, maxPicks: Int = 2, maxStarts: Int = 2,
+        checks: Bool = false
+    ) throws {
+        self.defaults = defaults
+        if checks {
+            spec = CheckSpec()
+            ops.runtime = .ready(InstalledRuntime(
+                name: RuntimeDirectoryName(version: "1.9.0", id: "0123abcd"), addons: [.whisper]))
+            try? FileManager.default.removeItem(at: ConfigStore.configURL)
+        }
         self.directory = directory
         self.maxPicks = maxPicks
         self.maxStarts = maxStarts
@@ -3404,7 +5445,7 @@ private final class InterleavingWorld {
         let (runner, system) = (runner, system)
         model = RecorderModel(
             systemOps: ops, userDefaults: defaults, resolveDataDir: { directory },
-            startPolling: false,
+            appVersion: "1.9.0", startPolling: false,
             makeAudioMonitor: { publish in
                 let monitor = AudioDeviceMonitor(
                     read: { system.read() }, observeSystem: false,
@@ -3415,6 +5456,8 @@ private final class InterleavingWorld {
             })
         guard let monitor = box.monitor else { throw HarnessFailure(description: "no monitor") }
         self.monitor = monitor
+        try require(main.count == 1, "the launch cleanup did not run")
+        main.deliverNext()
         runner.runNext()  // the first read: the old default
         blocks = []
         main.deliverNext()
@@ -3428,11 +5471,26 @@ private final class InterleavingWorld {
         model.refresh()
         try require(model.audioDevicesLoaded && model.canStart && ops.processes.count == 1,
                     "interleaving setup failed")
+        ops.holdChecks = true
     }
 
     var enabled: [InterleavingStep] {
         guard !terminated else { return [] }
         var out: [InterleavingStep] = []
+        if let spec {
+            // The mic's own answers are explored without the checks; here two reads do.
+            if picks < maxPicks { out.append(.pick(Self.usb)) }
+            switch blocks.first {
+            case .set?: out += [.setReturns(accepted: true), .setReturns(accepted: false)]
+            case .read?: out += [.read(Self.usb, overlapped: false), .read(ChosenSystem.old.id, overlapped: false)]
+            case nil: break
+            }
+            if rechecks < 2 { out.append(.recheck) }
+            if otherModels < 1 { out.append(.otherModel) }
+            if !spec.explicit { out.append(.otherCLI) }
+            for index in spec.asks.indices { out += [.answer(index, good: true), .answer(index, good: false)] }
+            return out + lifecycleSteps
+        }
         if picks < maxPicks { out += [.pick(Self.usb), .pick(Self.headset)] }
         switch blocks.first {
         case .set?: out += [.setReturns(accepted: true), .setReturns(accepted: false)]
@@ -3442,6 +5500,11 @@ private final class InterleavingWorld {
         case nil: break
         }
         out.append(.deviceChange)
+        return out + lifecycleSteps
+    }
+
+    private var lifecycleSteps: [InterleavingStep] {
+        var out: [InterleavingStep] = []
         if starts < maxStarts { out.append(.start) }
         if !deadlines.isEmpty { out.append(.fireDeadline) }
         if !quit { out.append(.quit) }
@@ -3542,6 +5605,47 @@ private final class InterleavingWorld {
             ops.finish(recorder!, status: 0)
         case .helperExits:
             ops.finish(helper!, status: 0)
+        case .recheck:
+            rechecks += 1
+            model.recheckCommandLine()
+            spec?.ask(version: true)
+            if spec?.versionKnown == true { spec?.ask(version: false) }
+        case .otherCLI:
+            defaults.set("/opt/onoats", forKey: OnoatsCLI.defaultsKey)
+            model.refresh()
+            spec?.explicit = true
+            spec?.versionKnown = false
+            spec?.modelHere = nil
+            spec?.drop(version: false)
+            spec?.ask(version: true)
+        case .otherModel:
+            otherModels += 1
+            try FileManager.default.createDirectory(
+                at: ConfigStore.configURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("[stt]\nmodel = \"small\"\n".utf8).write(to: ConfigStore.configURL)
+            model.refresh()
+            spec?.modelHere = nil
+            if spec?.versionKnown == true { spec?.ask(version: false) }
+        case .answer(let index, let good):
+            let ask = spec!.asks.remove(at: index)
+            guard ops.heldChecks.indices.contains(index),
+                  (ops.heldChecks[index].arguments == ["--version"]) == ask.isVersion
+            else { throw fail("the open checks are \(ops.heldChecks.map(\.arguments))") }
+            ops.answerCheck(index, .success(checkResult(
+                ask.isVersion ? "onoats 1.9.\(good ? 0 : 1)\n" : modelJSON(cached: good))))
+            if ask.current {
+                if ask.isVersion {
+                    // The model is asked for once the new CLI said what it is.
+                    if spec?.versionKnown == false { spec?.ask(version: false) }
+                    spec?.versionKnown = true
+                    spec?.versionFits = good
+                } else {
+                    spec?.modelHere = good
+                }
+            }
+        }
+        if let spec, spec.asks.count != ops.heldChecks.count {
+            throw fail("\(ops.heldChecks.count) checks are open, not \(spec.asks.count)")
         }
         if main.tags.contains(.untagged) { throw fail("\(step) queued unexpected main-actor work") }
         try check(step, before, delivered)
@@ -3585,6 +5689,11 @@ private final class InterleavingWorld {
         case (.quit, _), (.adopt, _):
             // The model now shows a recorder (or quits): the click is spent.
             if waiting != 0 { expect = .retires }
+        case (.otherModel, _):
+            // The waiting click was made for another model.
+            if waiting != 0 { expect = .retires }
+        case (.answer, _):
+            if waiting != 0, spec?.waitingRefusal != nil { expect = .retires }
         case (.deliver, .wake(let s)?) where s == waiting && s != 0:
             expect = micReady ? .spawn : .waits
         case (.deliver, .deadline(let s)?) where s == waiting && s != 0:
@@ -3673,6 +5782,20 @@ private final class InterleavingWorld {
             owners[ObjectIdentifier(entry.1)] = (entry.1, waiting)
         }
 
+        // The checks refuse exactly what the spec refuses, and a refused Start is not offered.
+        if let spec {
+            guard model.startRefusal == spec.refusal else {
+                throw fail("refusal \(String(describing: model.startRefusal)), "
+                           + "spec \(String(describing: spec.refusal))")
+            }
+            if spec.refusal != nil && model.canStart || spec.waitingRefusal != nil && spawned == 1 {
+                throw fail("a refused Start was offered or recorded")
+            }
+            if spawned == 1, spec.explicit, ops.requests.last?.executable.path != "/opt/onoats" {
+                throw fail("a Start ran the CLI that was configured before")
+            }
+        }
+
         // The model agrees with the spec on whether a Start waits.
         let deferred = model.startDeferred
         guard deferred == (waiting != 0) else {
@@ -3734,17 +5857,42 @@ private final class InterleavingWorld {
     }
 }
 
+/// Its own domain in each part, because the parts run at the same time.
 private let interleavingSuite = "onoats.harness.audio-devices"
+    + (HarnessPart.current.mic.map { ".\($0.index)" } ?? "")
+
+/// Which cases this process runs. `native/test_recorder_model.sh` starts one process for
+/// everything but the mic-pick/Start interleavings and some that share those, because
+/// they take most of the time. With no argument one process runs all of it.
+private struct HarnessPart {
+    var others = true
+    var mic: (index: Int, count: Int)? = (0, 1)
+
+    static let current: HarnessPart = {
+        let text = CommandLine.arguments.count > 2 ? CommandLine.arguments[2] : "all"
+        if text == "others" { return HarnessPart(others: true, mic: nil) }
+        let numbers = text.split(separator: "/").compactMap { Int($0) }
+        if numbers.count == 2, numbers[1] > 0, (0..<numbers[1]).contains(numbers[0]) {
+            return HarnessPart(others: false, mic: (numbers[0], numbers[1]))
+        }
+        precondition(text == "all", "unknown part \(text)")
+        return HarnessPart()
+    }()
+}
 
 @MainActor
 private func makeInterleavingWorld(
-    _ root: URL, defaults: UserDefaults? = nil, maxPicks: Int = 2
+    _ root: URL, defaults: UserDefaults? = nil, maxPicks: Int = 2, checks: Bool = false
 ) throws -> InterleavingWorld {
     let defaults = defaults ?? UserDefaults(suiteName: interleavingSuite)!
-    defaults.set("/fake/onoats", forKey: "cliPath")
+    if checks {
+        defaults.removeObject(forKey: "cliPath")
+    } else {
+        defaults.set("/fake/onoats", forKey: "cliPath")
+    }
     return try InterleavingWorld(
         directory: root.appendingPathComponent("mic-interleavings"), defaults: defaults,
-        maxPicks: maxPicks)
+        maxPicks: maxPicks, checks: checks)
 }
 
 /// Every interleaving, up to `depth` steps after each seed, of mic picks (up
@@ -3758,9 +5906,18 @@ private func makeInterleavingWorld(
 /// helper exiting (until it does, Quit waits and the run log stays held). No
 /// real time and no CoreAudio: the monitor runs on a hand-stepped runner and
 /// the model's main-actor hop is delivered by hand. `InterleavingWorld.check`
-/// holds the invariants after every step.
+/// holds the invariants after every step. One of `part.count` processes takes every
+/// `part.count`-th branch below the second step; a sequence that ends sooner is the
+/// first one's.
+///
+/// With `checks` the app runs its own runtime, and the steps are one mic pick with fewer
+/// answers, the same Start, Quit and recorder events, and the checks of the CLI: asked again
+/// (up to twice), another model and another CLI configured (once each), and each open check answered well or
+/// badly, in any order.
 @MainActor
-private func testMicPickAndStartInterleavings(_ root: URL, depth: Int) throws -> Int {
+private func testMicPickAndStartInterleavings(
+    _ root: URL, depth: Int, part: (index: Int, count: Int), checks: Bool = false
+) throws -> Int {
     let defaults = UserDefaults(suiteName: interleavingSuite)!
     defaults.removePersistentDomain(forName: interleavingSuite)
     defaults.set("/fake/onoats", forKey: "cliPath")
@@ -3775,13 +5932,19 @@ private func testMicPickAndStartInterleavings(_ root: URL, depth: Int) throws ->
         close(devNull)
     }
     var sequences = 0
+    var branches = 0
     func explore(_ seed: [InterleavingStep], _ suffix: [InterleavingStep]) throws {
-        let world = try makeInterleavingWorld(root, defaults: defaults)
+        if suffix.count == 2 {
+            defer { branches += 1 }
+            guard branches % part.count == part.index else { return }
+        }
+        let world = try makeInterleavingWorld(
+            root, defaults: defaults, maxPicks: checks ? 1 : 2, checks: checks)
         for step in seed + suffix { try world.perform(step) }
         let next = world.enabled
         if suffix.count == depth || next.isEmpty {
             try world.finish()
-            sequences += 1
+            if suffix.count >= 2 || part.index == 0 { sequences += 1 }
             return
         }
         for step in next { try explore(seed, suffix + [step]) }
@@ -3988,10 +6151,12 @@ private func testStalledPollDoesNotHoldBackANewGeneration(_ root: URL) throws {
             url.lastPathComponent == "onoats.pid" && published.pid
                 ? Data("900\nonoats-bot\nonoats bot\n1700000000\n".utf8) : nil
         },
-        processIsAlive: { _ in true }, commandLine: { _ in .command("onoats bot") }),
+        processIsAlive: { _ in true }, commandLine: { _ in .command("onoats bot") },
+        runtimeStatus: { _, _ in .notInstalled }),
         on: background.background)
     ops.alive.insert(900)
     let model = makeModel(ops, suite: "onoats.harness.background-poll", directory: DirectoryChoice(directory))
+    main.deliverNext()  // the launch cleanup
     model.refreshInBackground()
     model.refreshInBackground()
     try require(background.count == 1, "ticks during a read of the same generation were not skipped")
@@ -4300,7 +6465,8 @@ private func testLifecycleTimerPollsOffTheMainActor(_ root: URL) throws {
     ops.readOffMain(RefreshReader(
         readData: { _, _ in off.note(); return nil },
         processIsAlive: { _ in off.note(); return false },
-        commandLine: { _ in off.note(); return .absent }), on: .concurrent)
+        commandLine: { _ in off.note(); return .absent },
+        runtimeStatus: { _, _ in off.note(); return .notInstalled }), on: .concurrent)
     let defaults = UserDefaults(suiteName: "onoats.harness.background-poll")!
     defaults.removePersistentDomain(forName: "onoats.harness.background-poll")
     let directory = root.appendingPathComponent("bg-timer")
@@ -4346,7 +6512,8 @@ private final class GatedRefreshReader: @unchecked Sendable {
                 return nil
             },
             processIsAlive: { _ in true },
-            commandLine: { [self] _ in finish(); return .command("onoats bot") })
+            commandLine: { [self] _ in finish(); return .command("onoats bot") },
+            runtimeStatus: { _, _ in .notInstalled })
     }
 }
 
@@ -4447,15 +6614,30 @@ struct RecorderModelHarness {
             FileHandle.standardOutput.write(Data(CommandLine.arguments[3].utf8))
             return
         }
-        guard CommandLine.arguments.count == 2 else {
-            throw HarnessFailure(description: "usage: harness <isolated-home>")
+        guard (2...3).contains(CommandLine.arguments.count) else {
+            throw HarnessFailure(description: "usage: harness <isolated-home> [others|<index>/<count>]")
         }
         let home = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         let root = home.appendingPathComponent("data")
+        if let part = HarnessPart.current.mic {
+            let began = Date()
+            let sequences = try testMicPickAndStartInterleavings(
+                root, depth: interleavingDepth, part: part)
+            cleanupSuite(interleavingSuite)
+            print("RecorderModelHarness: \(sequences) mic-pick/Start interleavings to depth "
+                  + "\(interleavingDepth) in \(Int(Date().timeIntervalSince(began))) s")
+            let checksBegan = Date()
+            let checked = try testMicPickAndStartInterleavings(
+                root, depth: interleavingDepth, part: part, checks: true)
+            print("RecorderModelHarness: \(checked) of them with CLI checks to depth "
+                  + "\(interleavingDepth) in \(Int(Date().timeIntervalSince(checksBegan))) s")
+        }
+        guard HarnessPart.current.others else { return }
         try testMenuBarStatus()
         try testLoginItemRegistration()
         try testLaunchStateRefreshAndQuit(root)
+        try testNoticeTakesItsOwnHeight(root)
         try testAppVersionLabel()
         try testStartAuxiliaryStateSpace(root)
         try testExitDiagnosticIdentityStateSpace(root)
@@ -4472,6 +6654,31 @@ struct RecorderModelHarness {
         try testPanelTelemetryPresentationInputs(root)
         try testOwnedSeminarBadgeSurvivesTelemetryLoss(root)
         try testMissingCliDisablesStart(root)
+        try testCommandLineResolutionStateSpace(root)
+        try testStartChecksStateSpace(root)
+        try testStartCheckLifecycle(root)
+        try testStartCheckAsksAgain(root)
+        try testQuitTakesTheResultOfACommand()
+        try testEveryExitRunsQuit(root)
+        try testUnseenStepsAreOffered(root)
+        try testInstallerInTheModel(root)
+        try testSetupQuestionsStateSpace(root)
+        try testSetupOpening(root)
+        try testRuntimeStateInTheApp(root)
+        try testSetupRaces(root)
+        try testSetupAnswersThatMustNotBeLost(root)
+        try testQuitWaitsForAPublishingInstall(root)
+        try testModelDownloadAllowsStart(root)
+        try testSetupFirstInstall(root)
+        try testSettingsPickInstallsTheAddon(root)
+        try testSuggestedFolder(root)
+        try testLevelReadings()
+        try testPermissionsStepStateSpace()
+        try testPermissionsInTheApp(root)
+        try testPermissionGuideClosesWithTheWindow()
+        try testWindowsAreNotResizedInsideLayout(root)
+        try testDeepgramKeyNotice(root)
+        try testExternalControlsWithoutACommandLine(root)
         try testPerRunLogsPruningAndOwnedRouting(home)
         try testRunLogOwnerOutlivesOverlappingFlush(home)
         try testActiveRunLogSurvivesClockRollback(home)
@@ -4497,10 +6704,6 @@ struct RecorderModelHarness {
         try testDeferredStartStateSpace(root)
         try testDeferredStartLifecycleStateSpace(root)
         try testPickerOptionsAlwaysContainTheSelection(root)
-        let began = Date()
-        let sequences = try testMicPickAndStartInterleavings(root, depth: interleavingDepth)
-        print("RecorderModelHarness: \(sequences) mic-pick/Start interleavings to depth "
-              + "\(interleavingDepth) in \(Int(Date().timeIntervalSince(began))) s")
         try testWaitingStartRereadsTheMicAtLaunch(root)
         try testStoppingAnAdoptedRecorderCannotReviveARetiredStart(root)
         try testStaleTimerCallbacksCannotDecideALaterStart(root)

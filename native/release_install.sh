@@ -19,7 +19,12 @@
 # with LaunchServices, the script unregisters those (only Onoats bundles that are
 # gone or still exist, never the staged bundle or the install destination; no file
 # is touched) and retries once. A failed install exits with make's own status.
-# `--selftest-config [hold]` runs only the config swap/restore (no
+# The app runs its own runtime unless its `cliPath` default names a CLI. The smoke records
+# with the CLI of this checkout, so an unset `cliPath` is set to ~/.local/bin/onoats
+# before the smoke and unset again if the run does not end in an install. Another
+# explicit `cliPath` stops the script.
+# `--selftest-clipath [hold|fail]` runs only that step (ONOATS_DEFAULTS names the
+# `defaults` program, here only). `--selftest-config [hold]` runs only the config swap/restore (no
 # app, no git, no smoke; `hold` waits for a signal or EOF on stdin first) and
 # `--selftest-duplicates LOG` only the stale-copy parse and unregister for an
 # install log; tests/test_release_install_script.py drives both. The script takes
@@ -47,13 +52,69 @@ die() { echo "release_install: $*" >&2; exit 1; }
 
 # An unknown argument (--help, --dry-run) must never fall through to a real
 # smoke and install.
-if [ "$#" -gt 0 ] && [ "$1" != "--selftest-config" ] && [ "$1" != "--selftest-duplicates" ]; then
+if [ "$#" -gt 0 ] && [ "$1" != "--selftest-config" ] && [ "$1" != "--selftest-duplicates" ] \
+  && [ "$1" != "--selftest-clipath" ]; then
   die "unknown argument '$1': this script takes no arguments (see the comment at the top)"
 fi
 
 lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 if [ "${1:-}" = "--selftest-duplicates" ]; then lsregister="${ONOATS_LSREGISTER:-$lsregister}"; fi
 install_dir="${ONOATS_INSTALL_DIR:-$HOME/Applications}"
+
+defaults_tool=/usr/bin/defaults
+if [ "${1:-}" = "--selftest-clipath" ]; then
+  defaults_tool="${ONOATS_DEFAULTS:?the self-test needs a stand-in for defaults}"
+elif [ -n "${ONOATS_DEFAULTS:-}" ]; then
+  die "ONOATS_DEFAULTS is for --selftest-clipath only"
+fi
+bundle_id=net.varunsingh.onoats
+canonical_cli="$HOME/.local/bin/onoats"
+cli_path_before="" # the state to put back: "unset" or "empty"; "" when nothing was written
+
+# Prints "unset", "empty" or "set:<value>". `export` tells an unset key from a failed
+# read, which `defaults read` does only in words that differ between macOS versions.
+read_cli_path() {
+  local plist
+  plist=$("$defaults_tool" export "$bundle_id" -) || return 1
+  printf '%s' "$plist" | python3 -I -c '
+import plistlib, sys
+value = plistlib.loads(sys.stdin.buffer.read()).get("cliPath")
+if value is not None and not isinstance(value, str):
+    sys.exit("cliPath is not text")
+print("unset" if value is None else "set:" + value if value else "empty")'
+}
+
+ensure_cli_path() {
+  local found value
+  found=$(read_cli_path) || die "could not read the app's cliPath default"
+  case "$found" in
+    unset | empty)
+      # Before the write: a signal during it must put the old state back.
+      cli_path_before="$found"
+      "$defaults_tool" write "$bundle_id" cliPath -string "$canonical_cli"
+      echo "cliPath -> $canonical_cli (it was $found)" ;;
+    set:*)
+      value="${found#set:}"
+      # The app expands a leading "~/" and nothing else of interest here.
+      case "$value" in "~/"*) value="$HOME/${value#"~/"}" ;; esac
+      [ "$value" = "$canonical_cli" ] || die "the app's cliPath is $value, but this release is tested with $canonical_cli. Point cliPath at it, or remove it with: defaults delete $bundle_id cliPath" ;;
+    *) die "could not read the app's cliPath default" ;;
+  esac
+}
+
+restore_cli_path() {
+  [ -n "$cli_path_before" ] || return 0
+  # Only our own value: a path that somebody set meanwhile stays.
+  if [ "$(read_cli_path)" = "set:$canonical_cli" ]; then
+    if [ "$cli_path_before" = empty ]; then
+      "$defaults_tool" write "$bundle_id" cliPath -string "" || return 1
+    else
+      "$defaults_tool" delete "$bundle_id" cliPath || return 1
+    fi
+    echo "cliPath restored ($cli_path_before)"
+  fi
+  cli_path_before=""
+}
 
 # Stale copies of the app (an old backup, a deleted worktree's build) stay
 # registered with LaunchServices, and install-staged refuses while any other
@@ -257,6 +318,7 @@ cleanup() {
   trap '' INT TERM HUP
   trap - EXIT
   restore_config || rc=1
+  restore_cli_path || { echo "release_install: could not restore the app's cliPath default; it was $cli_path_before" >&2; rc=1; }
   [ -z "$install_log" ] || rm -f -- "$install_log"
   # We own the backup file from reservation to restore. config_swapped is set
   # before the first edit and cleared only by a finished restore, so 0 here
@@ -304,6 +366,15 @@ if [ "${1:-}" = "--selftest-duplicates" ]; then
   exit 0
 fi
 
+if [ "${1:-}" = "--selftest-clipath" ]; then
+  ensure_cli_path
+  echo "SELFTEST_CLIPATH"
+  if [ "${2:-}" = "hold" ]; then read -r _ || true; fi
+  if [ "${2:-}" = "fail" ]; then exit 3; fi
+  cli_path_before=""
+  exit 0
+fi
+
 if [ "${1:-}" = "--selftest-config" ]; then
   swap_config
   grep -q "^data_dir *= *\"$smoke_dir\"" "$config" || die "selftest: data_dir not swapped"
@@ -335,6 +406,8 @@ tree_hash=$(make -s -C "$script_dir" app-tree-hash)
 [ "${#tree_hash}" -eq 64 ] || die "unexpected app-tree-hash output"
 python3 "$script_dir/install_staged.py" release-identity "$app" --cli-git-identity "$head_sha" --output "$identity"
 
+ensure_cli_path
+
 # ---- smoke (config swapped only for this block) -------------------------
 swap_config
 echo "Speak when the smoke prompts."
@@ -363,4 +436,5 @@ if [ "$install_rc" -ne 0 ]; then
   unregister_duplicates "$install_log" || exit "$install_rc"
   run_install
 fi
+cli_path_before="" # installed: keep it
 echo "installed Onoats $version (build $build). Open $install_dir/Onoats.app."

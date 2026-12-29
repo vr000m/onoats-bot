@@ -3,6 +3,7 @@ always put the user's config back. `--selftest-config` runs only that part."""
 
 from __future__ import annotations
 
+import json
 import plistlib
 import signal
 import subprocess
@@ -386,3 +387,206 @@ def test_a_refused_bundle_is_named_on_stderr_with_the_reason(short_tmp):
     )
     assert "it is the staged bundle or the install destination" in seen[0]
     assert "the path is not normalised" in seen[0]
+
+
+# ---- the app's cliPath default ------------------------------------------
+
+DOMAIN = "net.varunsingh.onoats"
+# A stand-in for `defaults` that keeps its values in one JSON file and records what it
+# was asked to do. `broken` makes every read fail.
+DEFAULTS_STUB = """#!/usr/bin/env python3
+import json, os, plistlib, sys
+from pathlib import Path
+
+root = Path(__file__).parent
+store = root / "store.json"
+values = json.loads(store.read_text())
+with open(root / "calls.jsonl", "a") as fh:
+    fh.write(json.dumps(sys.argv[1:]) + "\\n")
+verb, domain, *rest = sys.argv[1:]
+if (root / "broken").exists() or domain != "net.varunsingh.onoats":
+    sys.exit("the stand-in refuses")
+if verb == "export":
+    sys.stdout.buffer.write(plistlib.dumps(values))
+elif verb == "write":
+    key, kind, value = rest
+    assert kind == "-string"
+    values[key] = value
+elif verb == "delete":
+    del values[rest[0]]
+else:
+    sys.exit("unknown verb " + verb)
+store.write_text(json.dumps(values))
+"""
+
+
+class _Defaults:
+    def __init__(self, root: Path, cli_path: str | None) -> None:
+        self.root = root / "d"
+        self.root.mkdir()
+        self.program = self.root / "defaults"
+        self.program.write_text(DEFAULTS_STUB)
+        self.program.chmod(0o755)
+        self.before = {"panelAppearance": "dark"}
+        if cli_path is not None:
+            self.before["cliPath"] = cli_path
+        (self.root / "store.json").write_text(json.dumps(self.before))
+
+    @property
+    def values(self) -> dict[str, str]:
+        return json.loads((self.root / "store.json").read_text())
+
+    @property
+    def changes(self) -> list[list[str]]:
+        lines = (self.root / "calls.jsonl").read_text().splitlines()
+        return [call for call in map(json.loads, lines) if call[0] != "export"]
+
+
+def _cli_env(home: Path, defaults: _Defaults) -> dict[str, str]:
+    env = _env(home, home / "config.toml")
+    return {**env, "ONOATS_DEFAULTS": str(defaults.program)}
+
+
+@pytest.mark.parametrize("end", ["", "fail", "SIGINT", "SIGTERM"])
+@pytest.mark.parametrize("before", ["unset", "empty", "equal", "tilde", "other"])
+def test_the_app_cli_path_state_space(short_tmp, before, end):
+    home, config = _setup(short_tmp)
+    canonical = f"{home}/.local/bin/onoats"
+    value = {
+        "unset": None,
+        "empty": "",
+        "equal": canonical,
+        "tilde": "~/.local/bin/onoats",
+        "other": "/opt/mine/onoats",
+    }[before]
+    defaults = _Defaults(short_tmp, value)
+    mode = "hold" if end.startswith("SIG") else end
+    proc = subprocess.Popen(
+        ["bash", str(SCRIPT), "--selftest-clipath", *([mode] if mode else [])],
+        env=_cli_env(home, defaults),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if mode == "hold" and before != "other":
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            if line.strip() == "SELFTEST_CLIPATH":
+                break
+        proc.send_signal(getattr(signal, end))
+    out, err = proc.communicate(timeout=60)
+
+    if before == "other":
+        assert proc.returncode == 1 and "SELFTEST_CLIPATH" not in out
+        assert "/opt/mine/onoats" in err and canonical in err
+        assert defaults.values == defaults.before and defaults.changes == []
+        return
+    expected_rc = {"": 0, "fail": 3, "SIGINT": 130, "SIGTERM": 143}[end]
+    assert proc.returncode == expected_rc, err
+    if before in ("equal", "tilde"):
+        assert defaults.values == defaults.before and defaults.changes == []
+    elif end:
+        assert defaults.values == defaults.before
+    else:
+        assert defaults.values == {**defaults.before, "cliPath": canonical}
+        assert defaults.changes == [["write", DOMAIN, "cliPath", "-string", canonical]]
+    assert config.read_text() == CONFIG
+
+
+def test_an_unreadable_app_cli_path_is_not_taken_for_unset(short_tmp):
+    home, config = _setup(short_tmp)
+    defaults = _Defaults(short_tmp, "/opt/mine/onoats")
+    (defaults.root / "broken").touch()
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "--selftest-clipath"],
+        env=_cli_env(home, defaults),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 1 and "could not read" in result.stderr
+    assert defaults.changes == []
+
+
+def test_a_cli_path_set_during_the_run_is_kept(short_tmp):
+    home, config = _setup(short_tmp)
+    defaults = _Defaults(short_tmp, None)
+    proc = subprocess.Popen(
+        ["bash", str(SCRIPT), "--selftest-clipath", "hold"],
+        env=_cli_env(home, defaults),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        if line.strip() == "SELFTEST_CLIPATH":
+            break
+    (defaults.root / "store.json").write_text('{"cliPath": "/opt/new/onoats"}')
+    proc.send_signal(signal.SIGTERM)
+    proc.communicate(timeout=60)
+    assert proc.returncode == 143
+    assert defaults.values == {"cliPath": "/opt/new/onoats"}
+
+
+def test_a_real_run_refuses_the_defaults_stand_in(short_tmp):
+    home, config = _setup(short_tmp)
+    defaults = _Defaults(short_tmp, None)
+    result = subprocess.run(
+        ["bash", str(SCRIPT)],
+        env=_cli_env(home, defaults),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 1 and "ONOATS_DEFAULTS" in result.stderr
+    assert not (defaults.root / "calls.jsonl").exists()
+
+
+def test_the_app_cli_path_step_stands_between_the_preflight_and_the_smoke():
+    text = SCRIPT.read_text(encoding="utf-8")
+    real = text[text.index("# ---- preflight") :]
+    order = [
+        "\nensure_cli_path\n",
+        "\nswap_config\n",
+        "installed_recording_smoke.py",
+        '\ncli_path_before=""',
+        'echo "installed Onoats',
+    ]
+    positions = [real.index(part) for part in order]
+    assert positions == sorted(positions)
+    assert real.index("release-identity") < positions[0]
+
+
+@pytest.mark.parametrize("uv_rc", [0, 1])
+def test_make_install_cli_names_its_cli_in_the_app(short_tmp, uv_rc):
+    home, _config = _setup(short_tmp)
+    defaults = _Defaults(short_tmp, "/opt/old/onoats")
+    tools = short_tmp / "bin"
+    tools.mkdir()
+    uv = tools / "uv"
+    uv.write_text(f'#!/bin/sh\necho "$@" > "{short_tmp}/uv-args"\nexit {uv_rc}\n')
+    uv.chmod(0o755)
+    result = subprocess.run(
+        [
+            "make",
+            "-C",
+            str(SCRIPT.parent),
+            "install-cli",
+            f"DEFAULTS={defaults.program}",
+        ],
+        env={"HOME": str(home), "PATH": f"{tools}:/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert "tool install --editable" in (short_tmp / "uv-args").read_text()
+    if uv_rc:
+        assert result.returncode != 0
+        assert defaults.values == defaults.before
+    else:
+        assert result.returncode == 0, result.stderr
+        cli = f"{home}/.local/bin/onoats"
+        assert defaults.changes == [["write", DOMAIN, "cliPath", "-string", cli]]

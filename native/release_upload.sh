@@ -7,8 +7,9 @@
 #   native/release_upload.sh vX.Y.Z               # the same, then uploads the zip + .sha256
 #
 # Gates, cheapest first, each with its own message (nothing is uploaded before
-# all pass): 1 tag shape, 2 tools resolve, 3 app version equals the tag,
-# 4 the tag is HEAD and the tree is clean, 5 codesign --verify, 6 the designated
+# all pass): 1 tag shape, 2 tools resolve, 3 app version equals the tag, and the app
+# has no DEBUG_INSTALLER seam, lacks no file and has the package lists of native/,
+# 4 the tag is HEAD and the tree is clean, 5 codesign --verify and the pinned uv inside, 6 the designated
 # requirement equals native/release-requirement.txt, 7 gh is logged in and the
 # release is a draft holding neither asset. It then zips with ditto, unpacks the
 # zip and re-verifies the copy (same cdhash, no AppleDouble entries), writes the
@@ -142,6 +143,25 @@ app_version=$("$plistbuddy" -c 'Print :CFBundleShortVersionString' "$app/Content
   die "gate 3: $app/Contents/Info.plist has no CFBundleShortVersionString"
 [ "$app_version" = "$version" ] ||
   die "gate 3: the app is version '$app_version' but the tag is $tag: rebuild at the tag"
+seam=0
+LC_ALL=C grep -rqF ONOATS_INSTALL_FIND_LINKS "$app/Contents/MacOS" || seam=$?
+[ "$seam" -ne 0 ] || die "gate 3: the app was built with DEBUG_INSTALLER=1: run make -C native rebuild"
+[ "$seam" -eq 1 ] || die "gate 3: cannot read $app/Contents/MacOS"
+# The signature covers what is there, so it does not notice a file that never was.
+for part in MacOS/Onoats MacOS/onoats-capturer Helpers/uv Resources/requirements-runtime.txt \
+  Resources/requirements-whisper.txt Resources/runtime-sdist-allow.txt Resources/runtime-build-constraints.txt; do
+  if [ ! -f "$app/Contents/$part" ] || [ ! -s "$app/Contents/$part" ]; then
+    die "gate 3: $app/Contents/$part is missing or empty: run make -C native rebuild"
+  fi
+  # A package list from before the tag would install other packages. Gate 4 then shows
+  # that these files are the tag's.
+  case "$part" in
+    Resources/*)
+      /usr/bin/cmp -s "$app/Contents/$part" "$repo_root/native/${part#Resources/}" ||
+        die "gate 3: $app/Contents/$part differs from native/${part#Resources/}: run make -C native rebuild"
+      ;;
+  esac
+done
 
 # Gate 4: the tag exists, HEAD is its commit, and the tree is clean.
 tag_commit=$("$git" -C "$repo_root" rev-parse --verify --quiet "$tag^{commit}") ||
@@ -156,6 +176,16 @@ $dirty"
 
 # Gate 5: the signature verifies.
 "$codesign" --verify --deep --strict "$app" || die "gate 5: codesign --verify --deep --strict failed on $app"
+
+# Still gate 5: the uv inside, which runs only now that its signature is known to be good.
+# Signing changes its bytes, so the pinned checksum cannot be compared.
+read -r uv_pin _ < "$repo_root/native/uv-pin.txt" || die "gate 5: cannot read native/uv-pin.txt"
+uv_line=$(/usr/bin/env -i PATH="$PATH" HOME=/var/empty "$app/Contents/Helpers/uv" --version) ||
+  die "gate 5: the app's uv does not run"
+case "$uv_line" in
+  "uv $uv_pin" | "uv $uv_pin "*) ;;
+  *) die "gate 5: the app holds '$uv_line', but native/uv-pin.txt says $uv_pin: run make -C native rebuild" ;;
+esac
 
 # Gate 6: the designated requirement is the pinned one, byte for byte.
 req_file="$repo_root/native/release-requirement.txt"

@@ -125,10 +125,20 @@ enum ConfigStore {
         return out
     }
 
-    /// `stt.service` as its parts. A quoted part keeps its quotes, so it never
-    /// matches a managed key.
+    /// `stt.service` as its parts. `"service"` and `'service'` are the same key in TOML, and
+    /// a second one beside it would make the file invalid.
     private static func keyPath(_ text: String) -> [String] {
-        text.components(separatedBy: ".").map { $0.trimmingCharacters(in: .whitespaces) }
+        text.components(separatedBy: ".").map { part in
+            let name = part.trimmingCharacters(in: .whitespaces)
+            guard name.count > 2, let quote = name.first, quote == "\"" || quote == "'", name.last == quote
+            else { return name }
+            // TOML writes most escapes of a "..." key as JSON does.
+            if quote == "\"", name.contains("\\"),
+                let plain = try? JSONDecoder().decode(String.self, from: Data(name.utf8)) {
+                return plain
+            }
+            return String(name.dropFirst().dropLast())
+        }
     }
 
     /// The table a trimmed `[section]` line opens, or nil for any other line. A
@@ -169,6 +179,9 @@ enum ConfigStore {
         guard case .text(let text) = readConfigText() else {
             return .absent
         }
+        return readValuePresence(path: wanted, in: text)
+    }
+    private static func readValuePresence(path wanted: [String], in text: String) -> ReadResult {
         var current: [String] = []
         for rawLine in text.components(separatedBy: "\n") {
             // .whitespacesAndNewlines (NOT .whitespaces, which excludes \r):
@@ -223,6 +236,14 @@ enum ConfigStore {
         readValue(path: [section, key])
     }
 
+    /// `readValue(path:)` over one read of the file, for several values that belong together.
+    static func snapshot() -> ([String]) -> String? {
+        guard case .text(let text) = readConfigText() else { return { _ in nil } }
+        return { path in
+            guard case .value(let value) = readValuePresence(path: path, in: text) else { return nil }
+            return value
+        }
+    }
     static func readValue(path: [String]) -> String? {
         switch readValuePresence(path: path) {
         case .value(let v): return v
@@ -237,7 +258,7 @@ enum ConfigStore {
     /// serializer): plain `[section]` headers, single-line `key = "basic
     /// string"` values with `\\`/`\"` escapes, bare dotted keys at the top of
     /// the file, `#` comments. A section written with dotted keys gets another
-    /// one, because TOML rejects a `[section]` header for it. NO quoted keys,
+    /// one, because TOML rejects a `[section]` header for it. NO
     /// arrays, multi-line strings, or literal ('…') strings — the Python side
     /// reads with full tomllib, so anything this writer emits must stay
     /// inside the subset both agree on (tests/test_native_contract_parity.py
@@ -283,6 +304,27 @@ enum ConfigStore {
         // durability contract holds for every shared file.
         try text
             .write(to: configURL, atomically: true, encoding: .utf8)
+    }
+
+    /// Why `writeValues` would refuse to set one of `keys`, or nil. Writes nothing.
+    static func refusal(toSet keys: [(section: String, key: String)]) -> String? {
+        let text: String
+        switch readConfigText() {
+        case .absent: text = ""
+        case .unreadable: return "It cannot be read."
+        case .text(let existing): text = existing
+        }
+        guard !keys.isEmpty else { return nil }
+        // `writeValues` puts a new file in the folder of the one that a link names.
+        var folder = configURL.resolvingSymlinksInPath().deletingLastPathComponent()
+        while access(folder.path, F_OK) != 0, folder.path != "/" { folder.deleteLastPathComponent() }
+        guard access(folder.path, W_OK) == 0 else { return "The folder \(folder.path) is read-only." }
+        do {
+            for (section, key) in keys { _ = try edited(text, section: section, key: key, value: "x") }
+            return nil
+        } catch {
+            return "\(error)."
+        }
     }
 
     /// `text` with `section.key` set to `value`. Pure: nothing is read or written.

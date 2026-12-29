@@ -6,7 +6,8 @@
 //
 // Startup sequence (the order is load-bearing; reordered by release-plan
 // Phase 7 — tap preflight BEFORE the sockets):
-//   1. mic TCC grant (fail loud before any socket exists)
+//   1. mic TCC grant (fail loud before any socket exists), announced by the same event
+//      as step 2 when macOS is about to ask
 //   2. system tap preflight: emit `ONOATS-EVENT waiting-for-permission`, then
 //      start the FULL system capture chain (tap → aggregate → IOProc). The
 //      tap creation is the system-audio TCC-prompting call, and a pending
@@ -351,6 +352,42 @@ if cliArgs.contains("--selftest-concurrent") {
     exit(sysFrames > Int(seconds * 40) ? 0 : 1)
 }
 
+// The app's permissions test: levels on standard output, no sockets (LevelMode.swift). Its
+// signal handling comes before the microphone request, unlike the recording path below,
+// where the supervisor ends the whole group.
+if cliArgs.contains(LevelMode.flag) {
+    LevelMode(
+        startMic: { meter in
+            guard requestMicGrantBlocking() else { return .refused }
+            let capture = MicCapture { pcm, _ in meter.add(pcm) }
+            Teardown.shared.registerMic(capture)
+            do { try capture.start() } catch {
+                logLine("ERROR: mic capture: \(error)")
+                return .failed
+            }
+            // `start()` goes on without a slow microphone. Here its silence would read as
+            // a microphone that hears nothing.
+            guard capture.waitUntilBound(seconds: LevelMode.micWaitSec) else {
+                logLine("ERROR: mic capture: no microphone after \(Int(LevelMode.micWaitSec))s")
+                return .failed
+            }
+            return .running
+        },
+        startSystem: { meter in
+            emitEvent("waiting-for-permission", "branch=system hint=creating the system-audio tap")
+            let capture = SystemCapture { pcm, _ in meter.add(pcm) }
+            Teardown.shared.registerSystem(capture)
+            do { try capture.start() } catch {
+                logLine("ERROR: system capture: \(error)")
+                return .failed
+            }
+            return .running
+        },
+        // A start that a prompt blocks can block its own cleanup too.
+        finish: { Teardown.shared.trigger(rc: $0, reason: $1, hardExitAfterSeconds: 1.5) }
+    ).run()
+}
+
 guard let micSocketPath, let systemSocketPath else {
     logLine(
         "usage: onoats-capturer --mic-socket <path> --system-socket <path> "
@@ -361,6 +398,11 @@ guard let micSocketPath, let systemSocketPath else {
 // MARK: - 1. mic grant (system-audio TCC surfaces at tap creation, step 2)
 
 StartupClock.mark("mic grant check begins")
+// Without this the supervisor gives up after its base socket wait while the user still
+// reads the prompt. Only when macOS will ask: a settled grant blocks nothing.
+if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+    emitEvent("waiting-for-permission", "branch=mic hint=asking for the microphone")
+}
 if !requestMicGrantBlocking() {
     logLine(
         "ERROR: microphone permission denied — the 'me' branch cannot capture. "
