@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import gc
+import linecache
 import os
 import signal
 import subprocess
@@ -236,6 +237,77 @@ def test_an_interrupt_just_before_the_handler_is_given_back(monkeypatch):
         assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
     finally:
         real(signal.SIGINT, signal.default_int_handler)
+
+
+def test_a_second_interrupt_ends_a_setup_that_hangs(monkeypatch):
+    went_on_after = []
+
+    def hangs():
+        for number in (1, 2):
+            signal.raise_signal(signal.SIGINT)
+            went_on_after.append(number)
+        raise AssertionError("still hangs")
+
+    async def work():
+        raise AssertionError("it started")
+
+    monkeypatch.setattr(asyncio.events, "new_event_loop", hangs)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            _event_loop.run_command_coroutine(work)
+        assert went_on_after == [1]
+        assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+    finally:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+
+
+def test_the_handler_is_given_back_when_the_coroutine_cannot_be_made():
+    failed = []
+
+    def trace(frame, event, _arg):
+        if frame.f_code is not _event_loop.run_command_coroutine.__code__:
+            return None
+        line = linecache.getline(frame.f_code.co_filename, frame.f_lineno)
+        if event == "line" and line.strip() == "coroutine = started()":
+            failed.append(signal.getsignal(signal.SIGINT))
+            raise MemoryError
+        return trace
+
+    before = sys.gettrace()
+    sys.settrace(trace)
+    try:
+        with pytest.raises(MemoryError):
+            _event_loop.run_command_coroutine(_returns)
+        assert len(failed) == 1
+        assert failed[0] is not signal.default_int_handler
+        assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+    finally:
+        sys.settrace(before)
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+
+
+def test_the_handler_is_given_back_when_the_close_is_cancelled(monkeypatch):
+    async def work():
+        try:
+            await asyncio.sleep(60)
+        finally:
+            raise asyncio.CancelledError
+
+    def run(coroutine):
+        loop = asyncio.new_event_loop()
+        task = loop.create_task(coroutine)
+        task._log_destroy_pending = False
+        loop.run_until_complete(asyncio.sleep(0))
+        loop.close()
+        raise OSError
+
+    monkeypatch.setattr(asyncio, "run", run)
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            _event_loop.run_command_coroutine(work)
+        assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+    finally:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
 
 
 @pytest.mark.parametrize("interrupts", [1, 2])

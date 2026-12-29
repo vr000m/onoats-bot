@@ -250,13 +250,14 @@ def run_command_coroutine(make: Callable[[], Coroutine[Any, Any, T]]) -> T:
     ===========================  ================================================
     interrupt                    what it does
     ===========================  ================================================
-    before the coroutine starts  noted; ``make`` is not called
-    the first one, while the     noted; cancels the coroutine
-      coroutine runs
+    the first one, before the    noted; ``make`` is not called
+      coroutine starts
+    the first one, while the     noted; cancels the coroutine, which can take its
+      coroutine runs             first step before the cancel arrives
     the first one, after the     noted; asyncio closes its loop first
       coroutine has ended
-    a later one, once the        KeyboardInterrupt at once, so that a cleanup that
-      coroutine has started      hangs can be ended
+    a later one, at any time     KeyboardInterrupt at once, so that a setup or a
+                                 cleanup that hangs can be ended
     ===========================  ================================================
 
     After a noted interrupt this function always raises KeyboardInterrupt, whatever the
@@ -274,13 +275,11 @@ def run_command_coroutine(make: Callable[[], Coroutine[Any, Any, T]]) -> T:
     def on_sigint(_signum, _frame) -> None:
         nonlocal interrupts
         interrupts += 1
-        if task is None:
-            return
         if interrupts > 1:
             # First: the exception can come up in the cleanup below and skip its restore.
             signal.signal(signal.SIGINT, signal.default_int_handler)
             raise KeyboardInterrupt
-        if not task.done():
+        if task is not None and not task.done():
             task.cancel()
             # The loop can be waiting in select().
             task.get_loop().call_soon_threadsafe(lambda: None)
@@ -296,20 +295,25 @@ def run_command_coroutine(make: Callable[[], Coroutine[Any, Any, T]]) -> T:
         threading.current_thread() is threading.main_thread()
         and signal.getsignal(signal.SIGINT) is signal.default_int_handler
     )
-    if owns_sigint:
-        signal.signal(signal.SIGINT, on_sigint)
-    coroutine = started()
+    coroutine = None
     try:
         try:
+            if owns_sigint:
+                signal.signal(signal.SIGINT, on_sigint)
+            coroutine = started()
             result = asyncio.run(coroutine)
         finally:
-            with contextlib.suppress(Exception):
-                coroutine.close()
-            # Python drops an interrupt that is raised while an object is freed, and
-            # freeing the task and its loop runs asyncio's code. So before the restore.
-            task = None
-            if owns_sigint:
-                signal.signal(signal.SIGINT, signal.default_int_handler)
+            try:
+                if coroutine is not None:
+                    with contextlib.suppress(Exception):
+                        coroutine.close()
+            finally:
+                # Python drops an interrupt that is raised while an object is freed, and
+                # freeing the task and its loop runs asyncio's code. So before the
+                # restore.
+                task = None
+                if owns_sigint:
+                    signal.signal(signal.SIGINT, signal.default_int_handler)
     except BaseException:
         if not interrupts:
             raise
