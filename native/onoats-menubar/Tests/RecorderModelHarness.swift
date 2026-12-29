@@ -1979,7 +1979,7 @@ private func testSetupOpening(_ root: URL) throws {
 private func testRuntimeStateInTheApp(_ root: URL) throws {
     defer { cleanupSuite("onoats.harness.setup") }
     defer { try? writeSttConfig(nil) }
-    for (addons, size) in [([], "0.6 GB"), ([.whisper], "1.2 GB")] as [([RuntimeAddon], String)] {
+    for (addons, size) in [([], "0.6 GB"), ([.whisper], "1.4 GB")] as [([RuntimeAddon], String)] {
         let old = InstalledRuntime(name: RuntimeDirectoryName("1.8.0-0000beef")!, addons: addons)
         let world = try SetupWorld(root, "size", config: "[stt]\nservice = \"websocket\"\n", runtime: .outdated(old))
         world.setup.open()

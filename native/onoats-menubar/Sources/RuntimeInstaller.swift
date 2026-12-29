@@ -562,8 +562,8 @@ enum RuntimePreflight: Equatable, Sendable {
     case lowSpace(String)
 
     /// Twice the largest footprint (every add-on, the interpreter and `uv`'s cache:
-    /// 2.3 GB in the spike). The pre-tag run measures it again.
-    static let requiredBytes: Int64 = 4_600_000_000
+    /// 2.68 GB after a clean install with Whisper, measured 2026-12-28), rounded up.
+    static let requiredBytes: Int64 = 5_400_000_000
 
     init(_ machine: RuntimeMachine) {
         let version = (machine.system.majorVersion, machine.system.minorVersion)

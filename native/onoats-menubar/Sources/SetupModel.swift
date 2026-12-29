@@ -461,7 +461,7 @@ final class SetupModel: ObservableObject {
         let request = request
         var lines = [
             "Onoats installs its recorder on this Mac, in ~/\(RuntimeStore.rootRelative). It takes "
-                + "\(request.installSize), and up to 1.1 GB more for downloads that a later install uses again.",
+                + "\(request.installSize), and up to 1.3 GB more for downloads that a later install uses again.",
             "The downloads come from \(RuntimeInstaller.consentHosts.joined(separator: ", ")). "
                 + "These hosts can redirect to others.",
         ]
@@ -487,7 +487,7 @@ final class SetupModel: ObservableObject {
 }
 
 extension RuntimeInstallRequest {
-    /// The new version directory and the interpreter, as the spike measured them. The
-    /// pre-tag run measures them again.
-    var installSize: String { addons.contains(.whisper) ? "about 1.2 GB" : "about 0.6 GB" }
+    /// The new version directory and the interpreter, in GB of 10^9 bytes as Finder
+    /// shows them (0.63 and 1.35, measured in the spike and on 2026-12-28).
+    var installSize: String { addons.contains(.whisper) ? "about 1.4 GB" : "about 0.6 GB" }
 }

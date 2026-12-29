@@ -59,7 +59,7 @@ struct SttChoicesView: View {
                 .disabled(choices.serviceState.isBusy)
             }
             if choices.serviceState == .saving {
-                caption("Whisper needs an extra install (about 0.6 GB). Go on in the setup window.")
+                caption("Whisper needs an extra install (about 0.7 GB). Go on in the setup window.")
             } else {
                 stateLine(choices.serviceState)
             }
