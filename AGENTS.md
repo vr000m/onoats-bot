@@ -19,10 +19,10 @@ non-obvious parts; the code and `docs/` cover the rest.
 - **CI runs the suite as three shards** (`ci.yml` job `tests`; one `lint` job beside it).
   `scripts/ci_shard.py` lists the slowest files for shards 1 and 2; shard 3 runs every file
   not listed, so a new test file runs by default. `tests/test_ci_shards.py` pins that each
-  file runs once. The shards are balanced from the `Tests` step on CI (about 220/240/215 s
-  per shard; the job's setup adds anything from 30 s to 6 minutes, because the apt mirror
-  varies): when one file grows slow, move it in that script. The step prints the 25 slowest
-  tests (`--durations=25`). `ci.yml` must not name test
+  file runs once. The shards are balanced from the `Tests` step on CI (measured times are
+  in the script's docstring; the job's setup adds anything from 30 s to 6 minutes, because
+  the apt mirror varies): when one file grows slow, move it in that script. The step prints
+  the 25 slowest tests (`--durations=25`). `ci.yml` must not name test
   files (`test_python313_contract_lane_has_one_reusable_workflow_owner`). `release.yml` still
   runs the whole suite in one job before it publishes.
 - Prefer the **pipecat-context-hub MCP** tools for Pipecat framework questions

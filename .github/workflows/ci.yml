@@ -81,5 +81,9 @@ jobs:
       - name: Sync dependencies
         run: uv sync --dev --extra portaudio
 
+      # The assignment is a line of its own so that a failed selector fails the step:
+      # inside the pytest command its status is lost and pytest runs the whole suite.
       - name: Tests
-        run: uv run pytest -q --durations=25 $(python3 scripts/ci_shard.py ${{ matrix.shard }})
+        run: |
+          shard_args=$(python3 scripts/ci_shard.py ${{ matrix.shard }})
+          uv run pytest -q --durations=25 $shard_args

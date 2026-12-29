@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Print the pytest arguments of one CI shard (stdlib only).
 
-``ci.yml`` runs the suite as ``COUNT`` parallel jobs; each calls::
-
-    uv run pytest -q $(python3 scripts/ci_shard.py <shard>)
-
+``ci.yml`` runs the suite as ``COUNT`` parallel jobs; each passes this script's output
+to pytest.
 Shards 1 and 2 run the files listed below, the slowest ones. The last shard runs
 everything else, as ``--ignore`` arguments, so a new test file is run by default and no
-file can be left out. The sizes in the comments are the ``Tests`` step on CI (PR #84,
-2026-12-29); the setup before it varies by minutes with the apt mirror, so judge a
-shard by that step, not by the job time.
+file can be left out.
+
+pytest time on CI for shards 1, 2 and 3, measured 2026-12-29 (run 52598455901):
+232, 228 and 180 s. The setup before the tests varies by minutes with the apt mirror,
+so judge a shard by the ``Tests`` step, not by the job time.
+
 ``tests/test_ci_shards.py`` pins that every file runs in exactly one shard.
 
 To rebalance, move a file between the tuples; keep the two release-script files
@@ -23,7 +24,6 @@ import sys
 COUNT = 3
 
 SHARDS: dict[int, tuple[str, ...]] = {
-    # CI: 108 s before whisper_model_command and hf_hub_output moved in
     1: (
         "test_release_upload_script.py",
         "test_release_install_script.py",
@@ -32,8 +32,6 @@ SHARDS: dict[int, tuple[str, ...]] = {
         "test_whisper_model_command.py",
         "test_hf_hub_output.py",
     ),
-    # CI: 241 s
-    # The last shard (every other file) was 328 s on CI before those two moved out.
     2: (
         "test_deepgram_stamping.py",
         "test_speech_open_at_stop.py",
