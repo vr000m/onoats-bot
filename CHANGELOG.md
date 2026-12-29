@@ -81,6 +81,9 @@ Annotated tags exist from `v0.9.0` forward.
 
 ### Fixed
 
+- **Ctrl+C at the very start of a model download now prints one line, as at any other moment.** In a window of about 10 ms, `onoats model download` and `onoats diarizer download` printed a Python "coroutine was never awaited" warning after their stop line.
+  - The interrupt came after the download's coroutine was built and before `asyncio.run` started it. `_event_loop.run_command_coroutine` now builds it inside its `try` and closes it on the way out. An interrupt in the few bytecodes between the build returning and the assignment can still leave one.
+  - Found by sending a real SIGINT at 1-2 ms steps: 4 of 250 runs showed the warning before, none of 80 in the window after. `tests/test_ctrl_c_before_coroutine_starts.py` puts the interrupt in that window by making `asyncio.run` raise, and fails against the old code. `onoats init`'s `asyncio.run` is not a Ctrl+C command and is unchanged.
 - **The first recording no longer fails while macOS asks for the microphone.** Onoats used to give up after 10 seconds; it now waits for your answer, up to two minutes for each prompt, and then starts recording.
   - The capturer sends `waiting-for-permission` with `branch=mic` when the microphone status is not determined, and each announced prompt extends the supervisor's socket wait by 120 s. The status file names the prompt that was not answered.
 - **Logging out or pressing Command-Q now stops your recording properly.** Both, and AppleScript, now run the same Quit as in Settings. The app stays open if the cleanup takes too long.

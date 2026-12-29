@@ -1,7 +1,8 @@
 """One bounded event-loop owner for recorder process boundaries.
 
-Also :func:`run_in_own_thread`, for a blocking call that a Stop may abandon, and
-:func:`exit_code_of`, which keeps such a call from delaying the exit of the process.
+Also :func:`run_in_own_thread`, for a blocking call that a Stop may abandon,
+:func:`exit_code_of`, which keeps such a call from delaying the exit of the process,
+and :func:`run_command_coroutine`, for a command that ends on Ctrl+C.
 """
 
 from __future__ import annotations
@@ -15,8 +16,8 @@ import socket
 import sys
 import threading
 import time
-from collections.abc import Awaitable, Callable
-from typing import TypeVar
+from collections.abc import Awaitable, Callable, Coroutine
+from typing import Any, TypeVar
 
 T = TypeVar("T")
 
@@ -233,6 +234,25 @@ async def run_in_own_thread(function: Callable[..., T], *args, **kwargs) -> T:
     _own_threads.add(thread)
     thread.start()
     return await future
+
+
+def run_command_coroutine(make: Callable[[], Coroutine[Any, Any, T]]) -> T:
+    """``asyncio.run(make())`` for a command that Ctrl+C ends with one line.
+
+    The interrupt can land after the coroutine exists and before ``asyncio.run`` has
+    started it (about 10 ms at the start of a download, measured). The coroutine is
+    then never awaited, and Python adds a "was never awaited" warning to the command's
+    one line. So the coroutine is made here, inside the ``try``, and closed on the way
+    out, which is harmless once it has run. An interrupt in the few bytecodes between
+    ``make()`` returning and the assignment can still leave one; that is not closed.
+    """
+    coroutine = None
+    try:
+        coroutine = make()
+        return asyncio.run(coroutine)
+    finally:
+        if coroutine is not None:
+            coroutine.close()
 
 
 def own_calls() -> frozenset[threading.Thread]:

@@ -2060,8 +2060,7 @@ def _model_failed(what: str, why: str, note: str) -> None:
 def _model_download(
     whisper_download, model: str, repo_id: str, mlx: bool, note: str
 ) -> int:
-    import asyncio
-
+    from onoats._event_loop import run_command_coroutine
     from onoats.stt.hf_hub import failure_text, quiet_hub, remove_old_partials
 
     # No progress line: a failed download writes one line, the error, and nothing
@@ -2069,8 +2068,8 @@ def _model_download(
     try:
         with quiet_hub():
             remove_old_partials(repo_id)
-            asyncio.run(
-                whisper_download.ensure_whisper_model(
+            run_command_coroutine(
+                lambda: whisper_download.ensure_whisper_model(
                     model, mlx=mlx, on_download=lambda: None
                 )
             )

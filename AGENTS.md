@@ -1936,7 +1936,10 @@ list is a pointer, not the contract itself.
   no further loop turns (see the recorder-control bullet above). Also
   `run_in_own_thread()`, for a blocking call a Stop may abandon: in the default executor
   it would outlast the finalizer budget and turn a clean Stop into rc 1. And
-  `exit_code_of()`, which ends the process despite such a call.
+  `exit_code_of()`, which ends the process despite such a call. And
+  `run_command_coroutine()`, which `onoats model download` and `onoats diarizer download`
+  use instead of `asyncio.run`, so that Ctrl+C before the coroutine starts adds no "never
+  awaited" warning to the one stop line.
 - `src/onoats/ui_telemetry.py` — the stdlib-only, display-only live snapshot
   contract and its in-memory state/publisher. Telemetry is fail-open: producer,
   persistence, and cleanup failures may degrade the menu-bar panel but must not
