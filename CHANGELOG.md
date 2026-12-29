@@ -81,6 +81,8 @@ Annotated tags exist from `v0.9.0` forward.
 
 ### Fixed
 
+- **The first recording no longer fails while macOS asks for the microphone.** Onoats used to give up after 10 seconds; it now waits for your answer, up to two minutes for each prompt, and then starts recording.
+  - The capturer sends `waiting-for-permission` with `branch=mic` when the microphone status is not determined, and each announced prompt extends the supervisor's socket wait by 120 s. The status file names the prompt that was not answered.
 - **Logging out or pressing Command-Q now stops your recording properly.** Both, and AppleScript, now run the same Quit as in Settings. The app stays open if the cleanup takes too long.
 - **With two audio inputs of the same name, the one you choose is the one recorded.** Choosing the second one in `onoats init`, or when `onoats bot` asks, saved its name, and the next recording used the first. `onoats init` now saves its number, and `onoats bot` asks again.
   - `audio_devices.name_leads_to` decides it, and also catches a name that is a number. All other devices are still saved by name. A number can change when a device is connected or removed, so `onoats init` says that it saved one, and `onoats bot` does not remember such a device as last used.
