@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import importlib.util
 import os
-import re
 import subprocess
 import sys
-import textwrap
 from pathlib import Path
 
 import pytest
+import yaml  # a dependency of pipecat-ai
 
 ROOT = Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location("ci_shard", ROOT / "scripts/ci_shard.py")
@@ -90,33 +89,68 @@ def test_a_shard_outside_the_range_is_refused():
     assert (run.returncode, run.stdout) == (2, "")
 
 
-def ci_yml() -> str:
-    return (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+def ci_workflow() -> dict:
+    return yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text("utf-8"))
 
 
-def test_the_ci_matrix_has_every_shard():
-    matrix = re.search(r"^\s+shard: \[([0-9, ]+)\]$", ci_yml(), re.MULTILINE)
-    assert matrix, "ci.yml has no shard matrix"
-    assert [int(n) for n in matrix[1].split(",")] == list(range(1, ci_shard.COUNT + 1))
+def test_ci_runs_every_shard_and_a_failure_counts():
+    """The workflow around the Tests script is compared whole, so a key that skips a
+    shard or hides its failure (``if``, ``exclude``, ``continue-on-error``) fails here
+    without being named."""
+    workflow = ci_workflow()
+    job = workflow.pop("jobs")["tests"]
+    # YAML reads the key `on` as true.
+    assert workflow == {
+        "name": "CI",
+        True: {"push": {"branches": ["main"]}, "pull_request": None},
+    }
+
+    for step in job["steps"]:
+        if "uses" in step:
+            step["uses"] = step["uses"].partition("@")[0]
+    # The next test runs this script.
+    assert job["steps"][-1].pop("run")
+    uv_version = (ROOT / "native/uv-pin.txt").read_text("utf-8").split()[0]
+    assert job == {
+        "name": "tests (shard ${{ matrix.shard }})",
+        "runs-on": "ubuntu-latest",
+        "strategy": {
+            "fail-fast": False,
+            "matrix": {"shard": list(range(1, ci_shard.COUNT + 1))},
+        },
+        "env": {"ONOATS_REQUIRE_PORTAUDIO": "1"},
+        "steps": [
+            {"uses": "actions/checkout"},
+            {
+                "name": "Install system deps (PortAudio for pyaudio)",
+                "run": "sudo apt-get update && sudo apt-get install -y portaudio19-dev",
+            },
+            {
+                "name": "Install uv",
+                "uses": "astral-sh/setup-uv",
+                "with": {"version": uv_version, "python-version": "3.12"},
+            },
+            {
+                "name": "Sync dependencies",
+                "run": "uv sync --dev --extra portaudio",
+            },
+            {"name": "Tests"},
+        ],
+    }
 
 
-# The last case is a shard that the selector refuses.
+# The last shard is one that the selector refuses.
+@pytest.mark.parametrize("pytest_status", [0, 1, 5])
 @pytest.mark.parametrize("shard", range(1, ci_shard.COUNT + 2))
-def test_the_ci_tests_step_runs_the_shard(shard, tmp_path):
+def test_the_ci_tests_step_runs_the_shard(shard, pytest_status, tmp_path):
     """Runs the step's own script as GitHub does (``bash -e``), with a stub ``uv``."""
-    steps = re.findall(
-        r"^ +- name: Tests\n +run: (?:\|\n((?: {10}.*\n)+)|(.+\n))",
-        ci_yml(),
-        re.MULTILINE,
-    )
-    assert len(steps) == 1, "ci.yml has not exactly one Tests step"
-    block, line = steps[0]
     script = tmp_path / "step.sh"
-    script.write_text(
-        (textwrap.dedent(block) or line).replace("${{ matrix.shard }}", str(shard))
-    )
+    run_text = ci_workflow()["jobs"]["tests"]["steps"][-1]["run"]
+    script.write_text(run_text.replace("${{ matrix.shard }}", str(shard)))
     uv = tmp_path / "uv"
-    uv.write_text('#!/bin/sh\nprintf \'%s\\n\' "$@" >> "$UV_CALLS"\n')
+    uv.write_text(
+        f'#!/bin/sh\nprintf \'%s\\n\' "$@" >> "$UV_CALLS"\nexit {pytest_status}\n'
+    )
     uv.chmod(0o755)
     calls = tmp_path / "calls"
 
@@ -136,7 +170,7 @@ def test_the_ci_tests_step_runs_the_shard(shard, tmp_path):
         assert run.returncode != 0
         assert not calls.exists(), "pytest ran although the selector failed"
     else:
-        assert run.returncode == 0, run.stderr
+        assert run.returncode == pytest_status, run.stderr
         assert calls.read_text().splitlines() == [
             "run",
             "pytest",

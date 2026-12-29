@@ -12,6 +12,7 @@ import importlib.util
 import json
 import os
 import plistlib
+import shlex
 import shutil
 import stat
 import subprocess
@@ -21,6 +22,7 @@ import warnings
 from pathlib import Path
 
 import pytest
+import yaml  # a dependency of pipecat-ai
 from packaging.requirements import Requirement
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -2105,14 +2107,14 @@ def test_python313_contract_lane_has_one_reusable_workflow_owner():
     workflow = REPO_ROOT / ".github/workflows/python-313-contracts.yml"
     ci = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     release = (REPO_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
-    authority = workflow.read_text(encoding="utf-8")
-    call = "uses: ./.github/workflows/python-313-contracts.yml"
+    call = {"uses": "./.github/workflows/python-313-contracts.yml"}
 
-    assert call in ci
-    assert call in release
+    # Whole jobs and steps: an added `if` or `continue-on-error` would switch them off.
+    for caller in (ci, release):
+        assert yaml.safe_load(caller)["jobs"]["python-313-contracts"] == call
     assert 'python-version: "3.13"' not in ci
     assert 'python-version: "3.13"' not in release
-    for test_file in (
+    test_files = (
         "test_control_socket.py",
         "test_control_socket_contract_parity.py",
         "test_recorder_lifecycle.py",
@@ -2120,8 +2122,18 @@ def test_python313_contract_lane_has_one_reusable_workflow_owner():
         "test_status_file.py",
         "test_stt_config_wiring.py",
         "test_runtime_preflight.py",
-    ):
-        assert authority.count(test_file) == 1
+        # Its other home is a shard, and a dropped shard would take the check along.
+        "test_ci_shards.py",
+    )
+    (job,) = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"].values()
+    assert set(job) == {"runs-on", "env", "steps"}
+    step = job["steps"][-1]
+    assert set(step) == {"name", "run"}
+    assert shlex.split(step["run"]) == [
+        *("uv", "run", "--python", "3.13", "pytest", "-q"),
+        *(f"tests/{name}" for name in test_files),
+    ]
+    for test_file in test_files:
         assert test_file not in ci
         assert test_file not in release
     assert "needs: [build, python-313-contracts]" in release
