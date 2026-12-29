@@ -16,6 +16,13 @@ non-obvious parts; the code and `docs/` cover the rest.
   On Apple Silicon, run
   `uv run --locked --extra portaudio --extra macos --extra diarization pytest`
   to include the Whisper and diarization checks.
+- **CI runs the suite as three shards** (`ci.yml` job `tests`; one `lint` job beside it).
+  `scripts/ci_shard.py` lists the slowest files for shards 1 and 2; shard 3 runs every file
+  not listed, so a new test file runs by default. `tests/test_ci_shards.py` pins that each
+  file runs once. The shards are balanced from a full run (about 715 s of tests, 240/225/250 s
+  per shard): when one file grows slow, move it in that script. `ci.yml` must not name test
+  files (`test_python313_contract_lane_has_one_reusable_workflow_owner`). `release.yml` still
+  runs the whole suite in one job before it publishes.
 - Prefer the **pipecat-context-hub MCP** tools for Pipecat framework questions
   over reading `.venv` source.
 - **Dev-plan review markers are CI-gated.** `python3 scripts/check_review_markers.py`

@@ -9,7 +9,7 @@ jobs:
   python-313-contracts:
     uses: ./.github/workflows/python-313-contracts.yml
 
-  lint-and-test:
+  lint:
     runs-on: ubuntu-latest
     # A missing PyAudio must fail the suite, not skip the PortAudio cases.
     env:
@@ -50,8 +50,36 @@ jobs:
       - name: Ruff lint
         run: uv run ruff check src/onoats tests
 
-      - name: Tests
-        run: uv run pytest -q
-
       - name: CLI help smoke
         run: uv run onoats --help
+
+  # The suite takes about 12 minutes in one job, so it runs as three. Which files each
+  # shard runs is in scripts/ci_shard.py; the last shard takes every file not listed.
+  tests:
+    name: tests (shard ${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    # A missing PyAudio must fail the suite, not skip the PortAudio cases.
+    env:
+      ONOATS_REQUIRE_PORTAUDIO: "1"
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install system deps (PortAudio for pyaudio)
+        run: sudo apt-get update && sudo apt-get install -y portaudio19-dev
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          # Equal to native/uv-pin.txt (tests/test_release_meta.py).
+          version: "0.14.0"
+          python-version: "3.12"
+
+      - name: Sync dependencies
+        run: uv sync --dev --extra portaudio
+
+      - name: Tests
+        run: uv run pytest -q $(python3 scripts/ci_shard.py ${{ matrix.shard }})
