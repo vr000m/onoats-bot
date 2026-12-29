@@ -1936,7 +1936,13 @@ list is a pointer, not the contract itself.
   no further loop turns (see the recorder-control bullet above). Also
   `run_in_own_thread()`, for a blocking call a Stop may abandon: in the default executor
   it would outlast the finalizer budget and turn a clean Stop into rc 1. And
-  `exit_code_of()`, which ends the process despite such a call.
+  `exit_code_of()`, which ends the process despite such a call. And
+  `run_command_coroutine()`, which `onoats model download` and `onoats diarizer download`
+  use instead of `asyncio.run`: it handles SIGINT itself, because an interrupt while
+  asyncio builds its loop or task, or closes the loop, would add a warning or a traceback
+  to the one stop line. Once an interrupt is noted it always raises KeyboardInterrupt,
+  and Python's own handler is back whenever control leaves it. Pinned by
+  `tests/test_ctrl_c_before_coroutine_starts.py`.
 - `src/onoats/ui_telemetry.py` — the stdlib-only, display-only live snapshot
   contract and its in-memory state/publisher. Telemetry is fail-open: producer,
   persistence, and cleanup failures may degrade the menu-bar panel but must not
@@ -2182,3 +2188,5 @@ should NOT re-flag go here, one per line:
 - **[Security] won't-fix**: a secret that the user pasted into a setting that is not for secrets can be shown, for example by `onoats status`, which prints the configured device names so that a stale one is noticed. Owner decision: onoats does not have to guard against a key pasted in the wrong place, so do not report a new place that shows one. The guards that exist stay, and a key in its own setting (`DEEPGRAM_API_KEY`, `STT_WS_TOKEN`, a proxy password) must still never be shown. (2026-12-27)
 - **[Logic] won't-fix**: a device name with a line break is not remembered as the last used device. No known device has one, and the file, one name per line, would need another format. (2026-12-27)
 - **[Logic] won't-fix**: a device that is connected or removed while `onoats init` waits for an answer can make a number that it saves another device's. That is so for any number, also after `init` has ended, and `init` says so. A device saved by name is not affected. (2026-12-27)
+- **[Logic] won't-fix**: in `run_command_coroutine`, one Ctrl+C does not end an event-loop setup that hangs; a second one does. An interrupt raised inside asyncio's setup is what printed the extra warning or traceback, so the first is only noted there. The setup takes about 0.1 ms and nothing in it is known to hang. (2026-12-29)
+- **[Logic] won't-fix**: `run_command_coroutine` lets the `ValueError` of `signal.signal` out if Python 3.12 takes a worker thread for the main one, which needs a raw `_thread` worker that imports `threading` first. Both download commands run in the main thread of the `onoats` command. (2026-12-29)

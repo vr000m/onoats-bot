@@ -15,11 +15,10 @@ installed, so the app does not download a model that this install cannot use.
 from __future__ import annotations
 
 import argparse
-import asyncio
 import json
 import sys
 
-from onoats._event_loop import run_in_own_thread
+from onoats._event_loop import run_command_coroutine, run_in_own_thread
 from onoats.config import load_dev_env_for_command
 from onoats.stt import diarization_model
 from onoats.stt.hf_hub import failure_text, quiet_hub, remove_old_partials
@@ -57,7 +56,7 @@ def _download(_args: argparse.Namespace) -> int:
             remove_old_partials(diarization_model.REPO_ID)
             # huggingface_hub fetches in threads that Python waits for, at Ctrl+C too:
             # called directly, the command would go on until the file is complete.
-            asyncio.run(run_in_own_thread(diarization_model.download))
+            run_command_coroutine(lambda: run_in_own_thread(diarization_model.download))
             cached = diarization_model.weights_cached()
     except Exception as exc:  # noqa: BLE001 - every failure is one line
         print(f"diarizer: download failed ({failure_text(exc)})", file=sys.stderr)

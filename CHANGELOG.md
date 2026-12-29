@@ -81,6 +81,9 @@ Annotated tags exist from `v0.9.0` forward.
 
 ### Fixed
 
+- **Ctrl+C at the very start or end of a model download no longer prints a Python warning or traceback.** `onoats model download` and `onoats diarizer download` could print one after their stop line, or instead of it.
+  - The interrupt came while `asyncio.run` built its loop and its task, before it handles SIGINT, or while it closed the loop. `_event_loop.run_command_coroutine` now handles SIGINT itself for that whole time: an interrupt during the setup is noted, and the download does not start; one after the download has ended is noted until the loop is closed. One in the last instant before the download can still let it begin, and then stops it. Then the command always stops as interrupted, also when asyncio failed or the download had just finished. A second Ctrl+C ends a setup or a cleanup that hangs.
+  - Found by sending a real SIGINT at random moments of the start. `tests/test_ctrl_c_before_coroutine_starts.py` sends one at steps of asyncio's own setup, in both commands, and one at every line that the helper and asyncio run. `onoats init`'s `asyncio.run` is not a Ctrl+C command and is unchanged.
 - **The first recording no longer fails while macOS asks for the microphone.** Onoats used to give up after 10 seconds; it now waits for your answer, up to two minutes for each prompt, and then starts recording.
   - The capturer sends `waiting-for-permission` with `branch=mic` when the microphone status is not determined, and each announced prompt extends the supervisor's socket wait by 120 s. The status file names the prompt that was not answered.
 - **Logging out or pressing Command-Q now stops your recording properly.** Both, and AppleScript, now run the same Quit as in Settings. The app stays open if the cleanup takes too long.
