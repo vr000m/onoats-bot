@@ -22,7 +22,8 @@ non-obvious parts; the code and `docs/` cover the rest.
   file runs once. The shards are balanced from the `Tests` step on CI (measured times are
   in the script's docstring; the job's setup adds anything from 30 s to 6 minutes, because
   the apt mirror varies): when one file grows slow, move it in that script. The step prints
-  the 25 slowest tests (`--durations=25`). `ci.yml` must not name test
+  the 25 slowest tests (`--durations=25`). The `lint` job installs neither PortAudio nor
+  the `portaudio` extra. `ci.yml` must not name test
   files (`test_python313_contract_lane_has_one_reusable_workflow_owner`). `release.yml` still
   runs the whole suite in one job before it publishes.
 - Prefer the **pipecat-context-hub MCP** tools for Pipecat framework questions
