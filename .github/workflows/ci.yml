@@ -82,4 +82,4 @@ jobs:
         run: uv sync --dev --extra portaudio
 
       - name: Tests
-        run: uv run pytest -q $(python3 scripts/ci_shard.py ${{ matrix.shard }})
+        run: uv run pytest -q --durations=25 $(python3 scripts/ci_shard.py ${{ matrix.shard }})
