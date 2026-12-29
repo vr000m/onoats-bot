@@ -261,6 +261,29 @@ def test_a_second_interrupt_ends_a_setup_that_hangs(monkeypatch):
         signal.signal(signal.SIGINT, signal.default_int_handler)
 
 
+def test_a_second_interrupt_ends_a_cleanup_that_hangs():
+    steps = []
+
+    async def work():
+        loop = asyncio.get_running_loop()
+        loop.call_soon(signal.raise_signal, signal.SIGINT)
+        try:
+            await asyncio.sleep(60)
+        finally:
+            steps.append("cleanup")
+            loop.call_soon(signal.raise_signal, signal.SIGINT)
+            await asyncio.sleep(1)
+            steps.append("waited to its end")
+
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            _event_loop.run_command_coroutine(work)
+        assert steps == ["cleanup"]
+        assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+    finally:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+
+
 def test_the_handler_is_given_back_when_the_coroutine_cannot_be_made():
     failed = []
 
