@@ -4,7 +4,7 @@
 
 Choose the path that matches the platform and interface you want:
 
-| Path | Command after cloning | Works on |
+| Path | How to install | Works on |
 |---|---|---|
 | Downloaded app (installs its own recorder) | download `Onoats-X.Y.Z.zip` from the [release](#downloaded-app-installs-its-own-recorder) | Apple Silicon, macOS 14.4+ |
 | Menu bar + native capture (recommended) | `make -C native setup` | Apple Silicon, macOS 14.4+ |
@@ -26,9 +26,14 @@ run the app installs the recorder for you.
 
 ### Download and check
 
-Two files are attached to the release, `Onoats-X.Y.Z.zip` and
-`Onoats-X.Y.Z.zip.sha256`. Download both into an empty folder with either `gh` or
-`curl`, then check them (the examples use 1.9.0):
+Download `Onoats-X.Y.Z.zip` and `Onoats-X.Y.Z.zip.sha256` from **Assets** on the
+[Onoats release page](https://github.com/vr000m/onoats-bot/releases/latest). In
+Terminal, change to the folder containing both files. For 1.9.0, run
+`shasum -a 256 -c Onoats-1.9.0.zip.sha256`. Use the version you downloaded.
+Continue only if it prints `Onoats-1.9.0.zip: OK` for your version.
+
+To download from Terminal instead, run one of these in an empty folder. These
+examples use 1.9.0.
 
 ~~~bash
 gh release download v1.9.0 --repo github.com/vr000m/onoats-bot \
@@ -40,20 +45,25 @@ curl -LO https://github.com/vr000m/onoats-bot/releases/download/v1.9.0/Onoats-1.
 shasum -a 256 -c Onoats-1.9.0.zip.sha256
 ~~~
 
-Both downloads gave the same bytes as the uploaded files.
-
 ### Open it
+
+In Finder, open the verified ZIP, then move **Onoats.app** to **Applications**.
+If you already have a copy, quit Onoats before replacing it. For an install into
+your own `~/Applications` folder from Terminal, run the following next to the ZIP.
 
 ~~~bash
 ditto -x -k Onoats-1.9.0.zip .
+mkdir -p ~/Applications
 mv Onoats.app ~/Applications/
 ~~~
 
-Then open it from `~/Applications`. The app is signed with a self-made certificate and
-is not notarized. A zip downloaded with `gh` or `curl` carries no macOS quarantine mark
-(checked on macOS 27.2.1), and a copy without the mark opened and ran in the 1.9.0 check
-without extra steps. A zip downloaded in a browser carries the mark, so macOS may
-refuse the first open. The steps that macOS then needs were not tested.
+Open Onoats from the folder where you moved it. Its signature uses a self-signed
+certificate, and Apple has not notarized the app. If macOS says it can't verify
+the developer or check the app, confirm you downloaded it from the official
+release and the checksum passed. After the first open attempt, go to **System
+Settings → Privacy & Security**. If **Open Anyway** is available, follow
+[Apple’s first-open instructions](https://support.apple.com/en-us/102445). Stop
+if macOS reports that the app is damaged or will harm your Mac.
 
 ### What the first run does
 
@@ -74,6 +84,9 @@ The app ZIP, recorder, and models come from these hosts.
 The recorder goes into `~/Library/Application Support/Onoats/runtime`, which is not on
 your `PATH`. **Settings → Diagnostics → Command line** shows the executable path.
 To remove the runtime, quit the app and delete that folder.
+
+Speaker labels with Whisper require MLX Whisper. With CPU Whisper, leave
+**Speaker labels** off. See [speaker diarization](configuration.md#speaker-diarization-opt-in).
 
 The app and its recorder have the same version. An app update installs the new recorder,
 then deletes the old one, so going back means installing the older app.
@@ -97,11 +110,15 @@ app unless `cliPath` names it. See [Which `onoats` the app runs](#which-onoats-t
 
 ### Not tested
 
-For 1.9.0 these were not tested: an install on a Mac without Homebrew, PortAudio and
-the Command Line Tools (the Mac used already had them), a download in a browser and the
-macOS steps for a first open with the quarantine mark, the Whisper and Deepgram first runs, the
-Deepgram key field, a cancelled install followed by a retry, and the manual `uv tool
-install` line above.
+On macOS 27.2.1, the 1.9.0 ZIP downloaded in Chrome passed the checksum. The
+app retained its quarantine mark after extraction, and Gatekeeper rejected it
+in a policy assessment. A first launch via **Open Anyway** on a clean Mac
+remains unverified.
+
+The original release check used a Mac that already had Homebrew, PortAudio and
+the Command Line Tools. It did not cover the Whisper or Deepgram first runs, the
+Deepgram key field, a cancelled install followed by a retry, or the manual
+`uv tool install` line above.
 
 ## Menu bar and native capture
 
