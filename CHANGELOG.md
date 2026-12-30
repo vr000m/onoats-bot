@@ -15,6 +15,8 @@ Annotated tags exist from `v0.9.0` forward.
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-29
+
 ### Added
 
 - **Onoats.app installs its own recorder.** The app no longer needs a separate command-line install: a setup window asks where to keep recordings and which speech-to-text service to use, installs the recorder after you agree, and then tests your microphone and the sound of your Mac.
