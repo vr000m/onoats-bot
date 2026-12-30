@@ -12,6 +12,7 @@ import importlib.util
 import json
 import os
 import plistlib
+import shlex
 import shutil
 import stat
 import subprocess
@@ -21,6 +22,7 @@ import warnings
 from pathlib import Path
 
 import pytest
+import yaml  # a dependency of pipecat-ai
 from packaging.requirements import Requirement
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -255,22 +257,24 @@ def test_workflow_installs_the_pinned_uv(name):
 
 @pytest.mark.parametrize("name", PORTAUDIO_WORKFLOWS)
 def test_workflow_syncs_the_portaudio_extra_and_requires_it(name):
-    """These install PortAudio on ubuntu; the extra keeps its path tested, and the
-    variable makes a missing PyAudio fail the suite instead of skipping its cases."""
+    """A job that runs tests installs PortAudio on ubuntu; the extra keeps its path
+    tested, and the variable makes a missing PyAudio fail the suite instead of skipping
+    its cases. Each such job needs both: another job's copy does not reach it."""
     text = (REPO_ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8")
-    syncs = [
-        line.strip()
-        for line in text.splitlines()
-        if re.search(r"\buv sync\b", line) and not line.lstrip().startswith("#")
-    ]
-    assert syncs, f"{name} has no `uv sync`"
-    for line in syncs:
-        if "--dev" in line:
-            assert "--extra portaudio" in line, f"{name}: {line}"
-    assert any("--extra portaudio" in line for line in syncs), name
-    assert re.search(r'^\s+ONOATS_REQUIRE_PORTAUDIO: "1"\s*$', text, re.M), (
-        f'{name} does not set ONOATS_REQUIRE_PORTAUDIO: "1"'
+    text = "\n".join(
+        line for line in text.splitlines() if not line.lstrip().startswith("#")
     )
+    jobs = re.split(r"(?m)^  (?=[\w-]+:$)", text.split("\njobs:\n", 1)[1])
+    test_jobs = [job for job in jobs if re.search(r"\bpytest\b", job)]
+    assert test_jobs, f"{name} has no job that runs pytest"
+    for job in test_jobs:
+        syncs = [line for line in job.splitlines() if re.search(r"\buv sync\b", line)]
+        assert syncs, f"{name}: no `uv sync` in {job}"
+        for line in syncs:
+            assert "--extra portaudio" in line, f"{name}: {line}"
+        assert re.search(r'(?m)^      ONOATS_REQUIRE_PORTAUDIO: "1"$', job), (
+            f'{name} does not set ONOATS_REQUIRE_PORTAUDIO: "1" in {job}'
+        )
 
 
 # --- native bundle resources and staged installation (menu-bar Phase 5) ---
@@ -2103,14 +2107,14 @@ def test_python313_contract_lane_has_one_reusable_workflow_owner():
     workflow = REPO_ROOT / ".github/workflows/python-313-contracts.yml"
     ci = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     release = (REPO_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
-    authority = workflow.read_text(encoding="utf-8")
-    call = "uses: ./.github/workflows/python-313-contracts.yml"
+    call = {"uses": "./.github/workflows/python-313-contracts.yml"}
 
-    assert call in ci
-    assert call in release
+    # Whole jobs and steps: an added `if` or `continue-on-error` would switch them off.
+    for caller in (ci, release):
+        assert yaml.safe_load(caller)["jobs"]["python-313-contracts"] == call
     assert 'python-version: "3.13"' not in ci
     assert 'python-version: "3.13"' not in release
-    for test_file in (
+    test_files = (
         "test_control_socket.py",
         "test_control_socket_contract_parity.py",
         "test_recorder_lifecycle.py",
@@ -2118,8 +2122,18 @@ def test_python313_contract_lane_has_one_reusable_workflow_owner():
         "test_status_file.py",
         "test_stt_config_wiring.py",
         "test_runtime_preflight.py",
-    ):
-        assert authority.count(test_file) == 1
+        # Its other home is a shard, and a dropped shard would take the check along.
+        "test_ci_shards.py",
+    )
+    (job,) = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"].values()
+    assert set(job) == {"runs-on", "env", "steps"}
+    step = job["steps"][-1]
+    assert set(step) == {"name", "run"}
+    assert shlex.split(step["run"]) == [
+        *("uv", "run", "--python", "3.13", "pytest", "-q"),
+        *(f"tests/{name}" for name in test_files),
+    ]
+    for test_file in test_files:
         assert test_file not in ci
         assert test_file not in release
     assert "needs: [build, python-313-contracts]" in release

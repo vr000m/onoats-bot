@@ -9,17 +9,14 @@ jobs:
   python-313-contracts:
     uses: ./.github/workflows/python-313-contracts.yml
 
-  lint-and-test:
+  lint:
     runs-on: ubuntu-latest
-    # A missing PyAudio must fail the suite, not skip the PortAudio cases.
-    env:
-      ONOATS_REQUIRE_PORTAUDIO: "1"
     steps:
       - uses: actions/checkout@v5
 
       # Cheap, dependency-free gate (stdlib + git only) — fail fast before the
-      # heavy portaudio/uv install if a dev-plan's reviewed contract section was
-      # edited without refreshing its review marker.
+      # uv install if a dev-plan's reviewed contract section was edited without
+      # refreshing its review marker.
       - name: Dev-plan review-marker check
         run: python3 scripts/check_review_markers.py
 
@@ -28,9 +25,40 @@ jobs:
           python3 site/scripts/build_prompts.py --check
           python3 site/scripts/check_site.py
 
-      # pyaudio (via pipecat-ai[local]) builds a C extension against PortAudio,
-      # whose dev headers ship with macOS/Homebrew but not ubuntu-latest. This
-      # is the off-mac system dep the cross-platform baseline assumes.
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          # Equal to native/uv-pin.txt (tests/test_release_meta.py).
+          version: "0.14.0"
+          python-version: "3.12"
+
+      - name: Sync dependencies
+        run: uv sync --dev
+
+      - name: Ruff format check
+        run: uv run ruff format --check src/onoats tests
+
+      - name: Ruff lint
+        run: uv run ruff check src/onoats tests
+
+      - name: CLI help smoke
+        run: uv run onoats --help
+
+  # As one job, the `Tests` step took 696 s, so the suite runs as three. Which files each
+  # shard runs is in scripts/ci_shard.py; the last shard takes every file not listed.
+  tests:
+    name: tests (shard ${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    # A missing PyAudio must fail the suite, not skip the PortAudio cases.
+    env:
+      ONOATS_REQUIRE_PORTAUDIO: "1"
+    steps:
+      - uses: actions/checkout@v5
+
       - name: Install system deps (PortAudio for pyaudio)
         run: sudo apt-get update && sudo apt-get install -y portaudio19-dev
 
@@ -44,14 +72,9 @@ jobs:
       - name: Sync dependencies
         run: uv sync --dev --extra portaudio
 
-      - name: Ruff format check
-        run: uv run ruff format --check src/onoats tests
-
-      - name: Ruff lint
-        run: uv run ruff check src/onoats tests
-
+      # The assignment is a line of its own so that a failed selector fails the step:
+      # inside the pytest command its status is lost and pytest runs the whole suite.
       - name: Tests
-        run: uv run pytest -q
-
-      - name: CLI help smoke
-        run: uv run onoats --help
+        run: |
+          shard_args=$(python3 scripts/ci_shard.py ${{ matrix.shard }})
+          uv run pytest -q --durations=25 $shard_args

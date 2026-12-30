@@ -21,6 +21,8 @@ jobs:
           python-version: "3.13"
       - name: Sync dependencies
         run: uv sync --dev --extra portaudio --python 3.13
+      # The last file is no recorder contract. It checks that ci.yml runs every shard,
+      # and in a shard alone it would be dropped together with that shard.
       - name: Supported-runtime recorder contracts
         run: >-
           uv run --python 3.13 pytest -q
@@ -31,3 +33,4 @@ jobs:
           tests/test_status_file.py
           tests/test_stt_config_wiring.py
           tests/test_runtime_preflight.py
+          tests/test_ci_shards.py
