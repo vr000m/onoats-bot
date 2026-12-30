@@ -15,6 +15,12 @@ Annotated tags exist from `v0.9.0` forward.
 
 ## [Unreleased]
 
+### Added
+
+- **The install docs cover the downloaded app.** `docs/installation.md` has a "Downloaded app" section: requirements, how to download and check the zip, what the first run does and contacts, and what to do when an older command-line install is set as `cliPath`. The README links to it.
+  - `AGENTS.md` and `native/README.md` now describe the release sequence for maintainers: a draft first, the upload script, the clean-machine smoke, then publish and verify the public downloads.
+  - Not tested for 1.9.0 and stated as such in the docs: a first open of a browser download (quarantine), an install on a Mac without Homebrew, PortAudio and the Command Line Tools, and the Whisper and Deepgram first runs.
+
 ### Fixed
 
 - **Installing `onoats[macos]` with uv works again.** The install stopped with "Failed to build `llvmlite`". The recorder that Onoats.app installs for itself was not affected.
@@ -59,6 +65,7 @@ Annotated tags exist from `v0.9.0` forward.
 - **A script that attaches the signed app to a draft release.** `native/release_upload.sh vX.Y.Z` checks that the tree is at the tag and that the app you built has the tag's version and the pinned signature, zips it with a SHA-256 file and uploads both to a draft GitHub release; `--dry-run` does everything but upload.
   - Gates, in order: tag shape, tools resolve, app version equals the tag and the app holds every file and the tag's package lists, `HEAD` is the tag and the tree is clean, `codesign --verify --deep --strict` and the pinned `uv` inside, the designated requirement equals the tracked `native/release-requirement.txt`, and `gh` is logged in with a draft release holding neither asset. The zip is unpacked and re-verified (same cdhash, nothing outside `Onoats.app`, no `._*` or `__MACOSX` entry) before the checksum is written, and the draft is checked again right before upload.
   - It ignores the caller's `PATH`, calls tools by absolute path, never overwrites or deletes an asset. `--selftest` (first argument only) is the one way to swap tools, and `gh` then comes only from a recording `fake-gh` fixture. `native/README.md` ("Publishing the signed build") holds the hand-typed fallback commands.
+- **Install steps for the downloaded app.** [Downloaded app](docs/installation.md#downloaded-app-installs-its-own-recorder) says how to get `Onoats.app` from the release, check it and open it, and what the first run does.
 
 ### Changed
 

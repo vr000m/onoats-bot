@@ -449,6 +449,8 @@ gh release upload vX.Y.Z "$out/Onoats-X.Y.Z.zip" "$out/Onoats-X.Y.Z.zip.sha256" 
 
 Both draft queries must print neither asset name, and the unpacked copy must verify, before the upload line.
 
+After the draft's assets pass the clean-machine smoke, publish with `gh release edit vX.Y.Z --repo github.com/vr000m/onoats-bot --draft=false`, then download the public pair with `gh release download` and `curl -L` and compare it byte for byte with the originals you kept from the upload. The 1.9.0 run kept the pair in a folder beside the build clone; it built on the Mac that holds the certificate, so no key was exported. Users install from the zip as `docs/installation.md` ("Downloaded app") describes.
+
 ## Phase 4: production capturer (`onoats-capturer/`)
 
 Build + sign from `native/`:

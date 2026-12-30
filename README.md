@@ -15,18 +15,22 @@ consume the same filesystem queue without depending on onoats internals.
       <img src="https://raw.githubusercontent.com/vr000m/onoats-bot/main/assets/screenshots/onoats-compact-recording-dark.png" alt="Onoats menu-bar panel recording in dark appearance, with Me and Them levels">
     </td>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/vr000m/onoats-bot/main/assets/screenshots/onoats-compact-settings-dark.png" alt="Onoats settings in dark appearance, with Appearance and Open at Login">
+      <img width="360" src="https://raw.githubusercontent.com/vr000m/onoats-bot/main/assets/screenshots/onoats-1.9.0-settings-whisper.png" alt="Onoats Settings with Local Whisper selected, the model downloaded, and speaker labels enabled">
     </td>
   </tr>
   <tr>
     <td align="center"><em>Watch both channels live, then Flush or Stop.</em></td>
-    <td align="center"><em>Manage app preferences and recorder settings.</em></td>
+    <td align="center"><em>Choose a speech-to-text service, set a language, and turn on speaker labels.</em></td>
   </tr>
 </table>
 
 ## Quickstart
 
 ### macOS 14.4+ — menu bar + native capture (recommended)
+
+Prefer no build? Download the signed `Onoats.app` zip from the
+[latest release](https://github.com/vr000m/onoats-bot/releases/latest) and follow
+[Downloaded app](https://github.com/vr000m/onoats-bot/blob/main/docs/installation.md#downloaded-app-installs-its-own-recorder).
 
 Install the Xcode Command Line Tools and [uv](https://docs.astral.sh/uv/), then:
 

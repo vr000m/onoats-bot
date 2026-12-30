@@ -20,17 +20,49 @@ If the app has no recorder to run, it opens a setup window. The window:
 1. asks where to keep recordings and which speech-to-text service to use, unless
    `config.toml` or the environment already says so;
 2. says what it will download, and installs the recorder after you agree;
-3. saves a Deepgram key, or downloads a model, if your choices need one; and
+3. saves a Deepgram key and offers model downloads as needed for your choices; and
 4. tests the microphone and the sound of your Mac (see
    [First-run permissions](#first-run-permissions)). You can skip this.
+
+### What each speech-to-text option downloads
+
+The menu-bar app sends microphone and system audio to the recorder over two
+local Unix sockets. Your speech-to-text choice determines where transcription runs.
+
+| Setup choice | Where transcription runs | What a fresh Onoats install needs |
+|---|---|---|
+| **Local Whisper** | In the recorder on your Mac | About 1.4 GB for the recorder with the Whisper add-on. Download the default Whisper model separately, about 1.6 GB, if it isn't cached. |
+| **WebSocket server** | On the WebSocket server you choose. Pipecat Service Toolbar runs models on your Mac. | About 0.6 GB for the recorder. Download and start the model in the toolbar, then pick it in Onoats. Other WebSocket servers manage their own models. |
+| **Deepgram** | On Deepgram's servers | About 0.6 GB for the recorder and a Deepgram API key. Deepgram hosts the speech-to-text model. |
+
+The recorder sizes include Python. The package downloads can use up to another
+1.3 GB in cache. Setup checks for 5.4 GB of free disk space before installing.
+
+**Speaker labels** are optional for all three choices. The recorder already
+includes the diarizer's packages. Enabling labels downloads its 199 MB model
+once if it isn't cached. The model runs on your Mac and labels the **Them**
+channel. See [Deepgram with diarization](configuration.md#deepgram-with-diarization)
+for how labels change the requests sent to Deepgram.
+
+The confirmation below shows what setup downloads when you choose **Local Whisper**
+and turn on **Speaker labels**.
+
+<img width="492" src="../assets/screenshots/onoats-1.9.0-setup-consent.png" alt="The setup confirmation lists the recorder, Whisper, and speaker-label downloads before you click Install">
 
 The recorder goes into `~/Library/Application Support/Onoats/runtime`. The app does not
 use a recorder that you installed yourself unless its `cliPath` setting names it; see
 [Which `onoats` the app runs](installation.md#which-onoats-the-app-runs).
 
-The panel has a button for each later need: a new app version needs a new recorder, and
-Whisper needs an extra install. The old recorder is deleted once the new one works. You
-cannot install while recording, or start a recording during an install.
+### Updating the recorder
+
+When you update the app, the panel offers to install a matching recorder. The old
+recorder is deleted once the new one works. You cannot install while recording,
+or start a recording during an install.
+
+If switching to **Local Whisper** requires the add-on, the
+**Install Whisper** window shows what it will download and how much space it needs.
+
+<img width="492" src="../assets/screenshots/onoats-1.9.0-install-whisper.png" alt="The Install Whisper window lists the download sources and sizes before you click Install">
 
 A cancelled model download starts over. The app does not use `HF_ENDPOINT`; to download
 the Whisper model from a Hugging Face mirror, run `onoats model download` in a terminal.
@@ -71,14 +103,15 @@ missing, the failed-Start panel explains the problem and offers **Open Config**.
 
 ## Settings
 
-<img width="360" src="../assets/screenshots/onoats-compact-settings-light.png" alt="Settings panel in light appearance">
+<img width="360" src="../assets/screenshots/onoats-1.9.0-settings-whisper.png" alt="Onoats Settings in light appearance with Local Whisper selected, the model downloaded, and speaker labels enabled">
 
 The gear opens:
 
 - **Appearance** and **Open at Login**;
 - the microphone picker, and a test of the microphone and the sound of your Mac;
-- the configured STT service and, for Whisper, whether its model is downloaded,
-  with a button to download it;
+- **Speech to text**, where you choose Local Whisper, a WebSocket server, or
+  Deepgram, set the language, and enable speaker labels. For Whisper, this
+  section also shows whether its model is downloaded and offers to download it;
 - the data-directory chooser;
 - the latest-transcript preview preference;
 - **Open Config**; and
@@ -282,6 +315,10 @@ The last step of setup asks for both permissions and then listens for five secon
 a level bar for each side. Say something meanwhile; Onoats plays a short sound for the
 other side. Nothing is saved. **Test Microphone and Mac Sound…** in Settings opens the
 step again. You cannot record during the test, or test during a recording.
+
+When the test shows **Both sides work.**, click **Continue** to finish setup.
+
+<img width="492" src="../assets/screenshots/onoats-1.9.0-permissions-check.png" alt="The Microphone and sound test marks both Microphone and Mac sound as Heard">
 
 macOS does not report that system audio was refused: it delivers silence. So a side that
 stayed silent gets a button that opens System Settings, and a small panel that says which

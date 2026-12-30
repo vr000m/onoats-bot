@@ -196,7 +196,8 @@ uv run python -m tts_server serve --backend kokoro \
     <div class="wrap">
       <h2 class="t">Use them with onoats</h2>
       <div class="prose">
-        <p>onoats can send each channel to a local speech-to-text server over WebSocket. With no endpoint set, onoats uses a live legacy cache socket when available; otherwise, it connects to <code>127.0.0.1:9565</code>, the Whisper port above. To use another model, set its port in <code>config.toml</code>:</p>
+        <p>Start a speech-to-text model in Pipecat Service Toolbar. In Onoats setup or Settings, choose <b>WebSocket server</b> and pick the model once it shows as ready.</p>
+        <p>For the CLI, set the endpoint in <code>config.toml</code>. When no endpoint is set, onoats uses a live legacy cache socket if available, then falls back to <code>127.0.0.1:9565</code>, the toolbar's Whisper port.</p>
       </div>
 <pre style="max-width:34em">[stt]
 service = "websocket"
