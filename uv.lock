@@ -2296,6 +2296,7 @@ macos = [
     { name = "kokoro-onnx" },
     { name = "mlx" },
     { name = "mlx-whisper" },
+    { name = "numba" },
 ]
 portaudio = [
     { name = "pipecat-ai", extra = ["local"] },
@@ -2334,6 +2335,7 @@ requires-dist = [
     { name = "mlx", marker = "extra == 'macos'", specifier = ">=0.32.1" },
     { name = "mlx-audio", marker = "extra == 'diarization'", specifier = ">=0.5.8,<0.6" },
     { name = "mlx-whisper", marker = "extra == 'macos'", specifier = ">=0.4.0" },
+    { name = "numba", marker = "extra == 'macos'", specifier = ">=0.61.0" },
     { name = "numpy", specifier = ">=1.26.4,<3" },
     { name = "pipecat-ai", extras = ["deepgram", "google", "runner", "silero", "soundfile", "webrtc", "whisper"], specifier = ">=1.19.0,<2.0.0" },
     { name = "pipecat-ai", extras = ["local"], marker = "extra == 'portaudio'", specifier = ">=1.19.0,<2.0.0" },

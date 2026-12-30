@@ -200,3 +200,14 @@ def test_no_module_imports_a_dropped_extra_at_the_top():
         "imported at module level, but the managed runtime installs no such extra: "
         f"{offenders}"
     )
+
+
+def test_the_macos_extra_refuses_a_numba_without_wheels_for_our_pythons():
+    """uv goes back to a numba with no numpy cap when numpy is newer than the cap of
+    the current one, and 0.53.1 does not build on Python 3.12."""
+    extra = _pyproject()["project"]["optional-dependencies"]["macos"]
+    numba = [r for r in _requirements(extra) if canonicalize_name(r.name) == "numba"]
+    assert len(numba) == 1, "the macos extra must give numba a floor"
+    for too_old in ("0.53.1", "0.60.0"):  # 0.60 has no wheel for Python 3.13
+        assert not numba[0].specifier.contains(too_old)
+    assert numba[0].specifier.contains("0.61.0")

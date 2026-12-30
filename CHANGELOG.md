@@ -15,6 +15,11 @@ Annotated tags exist from `v0.9.0` forward.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Installing `onoats[macos]` with uv works again.** The install stopped with "Failed to build `llvmlite`". The recorder that Onoats.app installs for itself was not affected.
+  - The `macos` extra now asks for `numba>=0.61.0`. `mlx-whisper` names no version, so with numpy 2.6 uv chose numba 0.53.1, which does not build on Python 3.12. For 1.9.0, add `--with 'numba>=0.61'` to the command.
+
 ## [1.9.0] - 2026-12-29
 
 ### Added
