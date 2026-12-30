@@ -47,7 +47,7 @@ for how labels change the requests sent to Deepgram.
 The confirmation below shows what setup downloads when you choose **Local Whisper**
 and turn on **Speaker labels**.
 
-<img width="580" src="../assets/screenshots/onoats-1.9.0-setup-consent.png" alt="The setup confirmation lists the recorder, Whisper, and speaker-label downloads before you click Install">
+<img width="492" src="../assets/screenshots/onoats-1.9.0-setup-consent.png" alt="The setup confirmation lists the recorder, Whisper, and speaker-label downloads before you click Install">
 
 The recorder goes into `~/Library/Application Support/Onoats/runtime`. The app does not
 use a recorder that you installed yourself unless its `cliPath` setting names it; see
@@ -62,7 +62,7 @@ or start a recording during an install.
 If switching to **Local Whisper** requires the add-on, the
 **Install Whisper** window shows what it will download and how much space it needs.
 
-<img width="502" src="../assets/screenshots/onoats-1.9.0-install-whisper.png" alt="The Install Whisper window lists the download sources and sizes before you click Install">
+<img width="492" src="../assets/screenshots/onoats-1.9.0-install-whisper.png" alt="The Install Whisper window lists the download sources and sizes before you click Install">
 
 A cancelled model download starts over. The app does not use `HF_ENDPOINT`; to download
 the Whisper model from a Hugging Face mirror, run `onoats model download` in a terminal.
@@ -318,7 +318,7 @@ step again. You cannot record during the test, or test during a recording.
 
 When the test shows **Both sides work.**, click **Continue** to finish setup.
 
-<img width="580" src="../assets/screenshots/onoats-1.9.0-permissions-check.png" alt="The Microphone and sound test marks both Microphone and Mac sound as Heard">
+<img width="492" src="../assets/screenshots/onoats-1.9.0-permissions-check.png" alt="The Microphone and sound test marks both Microphone and Mac sound as Heard">
 
 macOS does not report that system audio was refused: it delivers silence. So a side that
 stayed silent gets a button that opens System Settings, and a small panel that says which

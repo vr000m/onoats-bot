@@ -59,8 +59,8 @@ ASSET_COPIES = {
     Path("site/public/img/onoats-1.7.2-compact-settings.png"): Path(
         "assets/screenshots/onoats-compact-settings-light.png"
     ),
-    Path("site/public/img/onoats-1.9.0-settings-whisper.png"): Path(
-        "assets/screenshots/onoats-1.9.0-settings-whisper.png"
+    Path("site/public/img/onoats-1.9.0-settings-whisper-stt.png"): Path(
+        "assets/screenshots/onoats-1.9.0-settings-whisper-stt.png"
     ),
 }
 VERSIONED_IMAGE = re.compile(

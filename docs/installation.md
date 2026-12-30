@@ -61,7 +61,7 @@ On first launch, click **Continue** in the **Set up Onoats** window. The
 [setup guide](menu-bar.md#setup) walks through permissions and shows
 [what each speech-to-text option downloads](menu-bar.md#what-each-speech-to-text-option-downloads).
 
-<img width="580" src="../assets/screenshots/onoats-1.9.0-setup-welcome.png" alt="Set up Onoats shows Continue to begin setup and Not Now to defer it">
+<img width="492" src="../assets/screenshots/onoats-1.9.0-setup-welcome.png" alt="Set up Onoats shows Continue to begin setup and Not Now to defer it">
 
 The app ZIP, recorder, and models come from these hosts.
 
