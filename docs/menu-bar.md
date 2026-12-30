@@ -28,9 +28,14 @@ The recorder goes into `~/Library/Application Support/Onoats/runtime`. The app d
 use a recorder that you installed yourself unless its `cliPath` setting names it; see
 [Which `onoats` the app runs](installation.md#which-onoats-the-app-runs).
 
-The panel has a button for each later need: a new app version needs a new recorder, and
-Whisper needs an extra install. The old recorder is deleted once the new one works. You
-cannot install while recording, or start a recording during an install.
+When you update the app, the panel offers to install a matching recorder. The old
+recorder is deleted once the new one works. You cannot install while recording,
+or start a recording during an install.
+
+If switching to **Local Whisper** requires the add-on, the
+**Install Whisper** window shows what it will download and how much space it needs.
+
+<img width="502" src="../assets/screenshots/onoats-1.9.0-install-whisper.png" alt="The Install Whisper window lists the download sources and sizes before you click Install">
 
 A cancelled model download starts over. The app does not use `HF_ENDPOINT`; to download
 the Whisper model from a Hugging Face mirror, run `onoats model download` in a terminal.
@@ -71,14 +76,15 @@ missing, the failed-Start panel explains the problem and offers **Open Config**.
 
 ## Settings
 
-<img width="360" src="../assets/screenshots/onoats-compact-settings-light.png" alt="Settings panel in light appearance">
+<img width="360" src="../assets/screenshots/onoats-1.9.0-settings-whisper.png" alt="Onoats Settings in light appearance with Local Whisper selected, the model downloaded, and speaker labels enabled">
 
 The gear opens:
 
 - **Appearance** and **Open at Login**;
 - the microphone picker, and a test of the microphone and the sound of your Mac;
-- the configured STT service and, for Whisper, whether its model is downloaded,
-  with a button to download it;
+- **Speech to text**, where you choose Local Whisper, a WebSocket server, or
+  Deepgram, set the language, and enable speaker labels. For Whisper, this
+  section also shows whether its model is downloaded and offers to download it;
 - the data-directory chooser;
 - the latest-transcript preview preference;
 - **Open Config**; and
