@@ -75,6 +75,11 @@ macos = [
     # and the diarizer are two such threads. mlx-whisper and mlx-audio allow older
     # releases, so each extra states the floor. Pinned by tests/test_mlx_threads.py.
     "mlx>=0.32.1",
+    # mlx-whisper asks for any numba, and new releases cap numpy. With a numpy newer
+    # than that cap, uv goes back to numba 0.53.1, which has no cap and does not build
+    # on Python 3.12. 0.61 is the first release with wheels for both 3.12 and 3.13.
+    # Pinned by tests/test_runtime_groups.py.
+    "numba>=0.61.0",
     "kokoro-onnx>=0.4.0",
 ]
 # Optional them-channel speaker diarization (mlx-audio). macOS / Apple-Silicon

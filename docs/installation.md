@@ -194,7 +194,17 @@ Without `cliPath` the app installs and runs its own copy, in
 defaults delete net.varunsingh.onoats cliPath
 ~~~
 
-The app's own copy is not on your `PATH`.
+The app's own copy is not on your `PATH`. To use it in a terminal, for example for
+`onoats status`, `onoats stop` or `onoats flush`, link it once. The link follows app
+updates:
+
+~~~bash
+mkdir -p ~/.local/bin
+ln -s "$HOME/Library/Application Support/Onoats/runtime/current/venv/bin/onoats" ~/.local/bin/onoats
+~~~
+
+Remove the link before you install a CLI with `uv tool install` or `make`.
+
 See [Setup](menu-bar.md#setup) for what it installs.
 
 ### Signing and configuration

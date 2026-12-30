@@ -21,6 +21,11 @@ Annotated tags exist from `v0.9.0` forward.
   - `AGENTS.md` and `native/README.md` now describe the release sequence for maintainers: a draft first, the upload script, the clean-machine smoke, then publish and verify the public downloads.
   - Not tested for 1.9.0 and stated as such in the docs: a first open of a browser download (quarantine), an install on a Mac without Homebrew, PortAudio and the Command Line Tools, and the Whisper and Deepgram first runs.
 
+### Fixed
+
+- **Installing `onoats[macos]` with uv works again.** The install stopped with "Failed to build `llvmlite`". The recorder that Onoats.app installs for itself was not affected.
+  - The `macos` extra now asks for `numba>=0.61.0`. `mlx-whisper` names no version, so with numpy 2.6 uv chose numba 0.53.1, which does not build on Python 3.12. For 1.9.0, add `--with 'numba>=0.61'` to the command.
+
 ## [1.9.0] - 2026-12-29
 
 ### Added
