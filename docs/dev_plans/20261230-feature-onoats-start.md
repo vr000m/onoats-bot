@@ -19,7 +19,7 @@ Add `onoats start`, which asks Onoats.app to start a recording, so that the pane
 - `status`, `flush` and `stop` already work from a terminal against the app's recording. Starting one does not: the app has no URL scheme, AppIntent, AppleScript command or socket.
 - `onoats bot` is a different workflow. The terminal runs the recorder and needs its own microphone and system-audio grants. It stays as it is. The CLI that the app installs has no PyAudio, so a plain `onoats bot` fails there.
 - The app holds the grants, picks the microphone, checks the runtime and shows the state. A Start from a terminal has to go through it, not around it.
-- This plan needs `SetupModel.installApproved` from Phase 4 of `20261230-feature-dmg-and-updater.md`. That plan is built first.
+- This plan needs `SetupModel.installApproved` from [Phase 4 of the updater plan](20261230-feature-dmg-and-updater.md). The terminal supplies its own explicit approval for the requested managed runtime update.
 
 ### Decisions made with the owner (2026-12-30)
 
@@ -82,7 +82,7 @@ Native Swift is not `/conduct`-runnable here. Run the phases in order by hand, o
 - `StartRefusal` gets a stable `code` for each case. The refusals that have no case today get one too: a recorder is shown, recovery is active, a Start waits already, the app quits.
 - A request that arrives before the first settled poll, or while the version check runs, waits up to 20 s. Before that poll the app cannot tell "not installed" from "not read yet".
 - `--seminar` sets the choice of this Start only. The toggle resets after each recording already.
-- `update`: only for `.outdated`, through `installApproved`. After the install and the new version check, the Start is requested again from the beginning.
+- `update`: only for `.outdated`, through `installApproved` with the terminal user's explicit approval for that request. Revalidate after installer preflight. After the install and the new version check, request Start again from the beginning.
 
 ### Phase 3: The socket and the switch
 
@@ -160,7 +160,7 @@ Request: `{"version":1,"command":"start","seminar":false,"update":false}`
 |------|--------|--------|----------|
 | App socket | `AppControlServer` | `app_control.py` | `docs/app-control-contract.md`, both directions pinned |
 | Ticket | `RecorderModel` | `AppControlServer` | Ends exactly once, on the main actor; dropping it changes nothing |
-| Recorder update | `SetupModel.installApproved` | `RecorderModel.requestStart` | `.update` only; its end is reported once |
+| Recorder update | `SetupModel.installApproved` | `RecorderModel.requestStart` | Request-scoped terminal approval for `.update` only. Report its end once |
 | Refusal codes | `StartRefusal.code` | CLI text and scripts | Stable strings, listed in the contract |
 
 ## Architecture & Call Flow
