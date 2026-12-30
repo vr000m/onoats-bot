@@ -222,10 +222,10 @@
   <section class="band install" id="install">
     <div class="wrap">
       <h2 class="t">Install</h2>
-      <div class="prose"><p>Apple Silicon with macOS 14.4 or later gets the menu-bar app and native system-audio capture. The first run asks for microphone and system-audio permission.</p></div>
+      <div class="prose"><p>Apple Silicon with macOS 14.4 or later gets the menu-bar app and native system-audio capture. <a href="https://github.com/vr000m/onoats-bot/releases/latest">Download Onoats.app from the latest release</a>: it installs its own recorder the first time you open it, with no build step. The app is signed with a self-made certificate and is not notarised, so macOS may ask for extra steps on the first open; the <a href="https://github.com/vr000m/onoats-bot/blob/main/docs/installation.md#downloaded-app-installs-its-own-recorder">installation guide</a> has the steps. The first run asks for microphone and system-audio permission.</p></div>
       <div class="cols">
         <div>
-          <h3>macOS app and native capture</h3>
+          <h3>macOS app, built from source</h3>
 <pre>git clone https://github.com/vr000m/onoats-bot.git
 cd onoats-bot
 make -C native setup</pre>
