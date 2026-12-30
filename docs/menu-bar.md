@@ -24,6 +24,11 @@ If the app has no recorder to run, it opens a setup window. The window:
 4. tests the microphone and the sound of your Mac (see
    [First-run permissions](#first-run-permissions)). You can skip this.
 
+The confirmation below shows what setup downloads when you choose **Local Whisper**
+and turn on **Speaker labels**.
+
+<img width="580" src="../assets/screenshots/onoats-1.9.0-setup-consent.png" alt="The setup confirmation lists the recorder, Whisper, and speaker-label downloads before you click Install">
+
 The recorder goes into `~/Library/Application Support/Onoats/runtime`. The app does not
 use a recorder that you installed yourself unless its `cliPath` setting names it; see
 [Which `onoats` the app runs](installation.md#which-onoats-the-app-runs).
@@ -288,6 +293,10 @@ The last step of setup asks for both permissions and then listens for five secon
 a level bar for each side. Say something meanwhile; Onoats plays a short sound for the
 other side. Nothing is saved. **Test Microphone and Mac Sound…** in Settings opens the
 step again. You cannot record during the test, or test during a recording.
+
+When the test shows **Both sides work.**, click **Continue** to finish setup.
+
+<img width="580" src="../assets/screenshots/onoats-1.9.0-permissions-check.png" alt="The Microphone and sound test marks both Microphone and Mac sound as Heard">
 
 macOS does not report that system audio was refused: it delivers silence. So a side that
 stayed silent gets a button that opens System Settings, and a small panel that says which

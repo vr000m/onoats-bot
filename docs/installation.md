@@ -57,8 +57,12 @@ refuse the first open. The steps that macOS then needs were not tested.
 
 ### What the first run does
 
-The app opens its setup window; [Setup](menu-bar.md#setup) lists the steps. It contacts
-these hosts:
+On first launch, click **Continue** in the **Set up Onoats** window. The
+[setup guide](menu-bar.md#setup) walks through the recorder install and permissions.
+
+<img width="580" src="../assets/screenshots/onoats-1.9.0-setup-welcome.png" alt="Set up Onoats shows Continue to begin setup and Not Now to defer it">
+
+The app ZIP, recorder, and models come from these hosts.
 
 - To install the recorder: `pypi.org`, `files.pythonhosted.org` and
   `releases.astral.sh` (the list is `native/runtime-hosts.txt`).
