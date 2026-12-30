@@ -80,12 +80,14 @@ behaviour.
 
 `[stt].service` supports:
 
-- `websocket`: local `pipecat-local-stt-server`;
+- `websocket`: a WebSocket speech-to-text server, such as a local model served by Pipecat Service Toolbar;
 - `deepgram`: hosted Deepgram; and
 - `whisper`: local Whisper-MLX on Apple Silicon.
 
-The menu bar's speech-to-text picker changes only the service. Deepgram and
-Whisper each keep their own model, so switching between them is safe:
+The menu-bar app's **Speech to text** settings cover the service, WebSocket
+endpoint, Deepgram key, language, and speaker labels. See [what each option
+downloads](menu-bar.md#what-each-speech-to-text-option-downloads) if the app
+manages its own recorder. Deepgram and Whisper each keep their own model setting.
 
 ~~~toml
 [stt]
@@ -313,7 +315,7 @@ uv tool install 'onoats[macos,diarization]'
 Both commands remove the extras they do not name, so add any other you use, such as
 `portaudio`.
 
-For the native app:
+For the native app built from source with an explicit CLI:
 
 ~~~bash
 make -C native install EXTRAS=macos,diarization
@@ -322,8 +324,11 @@ make -C native install EXTRAS=macos,diarization
 A later plain `make -C native install` resets the installed extras to
 `macos`.
 
-Download the weights explicitly; a recording never downloads them. Settings in the
-menu-bar app does it when you switch speaker labels on, and this is the same download:
+The app-managed recorder includes the diarizer packages. Turn on **Speaker labels**
+in setup or Settings to download the model if it isn't cached.
+
+For a CLI install, download the weights before recording with speaker labels.
+This fetches the same model as the app.
 
 ~~~bash
 onoats diarizer download

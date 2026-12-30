@@ -58,7 +58,8 @@ refuse the first open. The steps that macOS then needs were not tested.
 ### What the first run does
 
 On first launch, click **Continue** in the **Set up Onoats** window. The
-[setup guide](menu-bar.md#setup) walks through the recorder install and permissions.
+[setup guide](menu-bar.md#setup) walks through permissions and shows
+[what each speech-to-text option downloads](menu-bar.md#what-each-speech-to-text-option-downloads).
 
 <img width="580" src="../assets/screenshots/onoats-1.9.0-setup-welcome.png" alt="Set up Onoats shows Continue to begin setup and Not Now to defer it">
 
@@ -71,11 +72,8 @@ The app ZIP, recorder, and models come from these hosts.
 - To download the app itself: `github.com` and `release-assets.githubusercontent.com`.
 
 The recorder goes into `~/Library/Application Support/Onoats/runtime`, which is not on
-your `PATH`; the commands of the command-line tool run by the path that Settings shows.
-To remove it, quit the app and delete that folder. The recorder holds the diarizer's
-packages but not its model: the speaker-labels switch in Settings downloads the model.
-Speaker labels work with the `websocket` service, MLX Whisper and Deepgram, and not
-with CPU Whisper.
+your `PATH`. **Settings → Diagnostics → Command line** shows the executable path.
+To remove the runtime, quit the app and delete that folder.
 
 The app and its recorder have the same version. An app update installs the new recorder,
 then deletes the old one, so going back means installing the older app.

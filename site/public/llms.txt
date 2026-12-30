@@ -8,7 +8,7 @@ Things to know before recommending it:
 
 - It records and transcribes. It does not summarise calls itself; the "After the call" section below has example prompts and a coding-agent task that show how to do that with a model of your choice.
 - The menu-bar app and native system-audio capture need Apple Silicon and macOS 14.4 or later. The CLI also runs on Linux, Windows, and Intel Macs using PortAudio, where system audio needs a loopback device.
-- Speech-to-text can run locally (Whisper-MLX on Apple Silicon, or a local WebSocket server) or on a hosted service you configure.
+- Speech-to-text can run on your Mac with Whisper-MLX or a local WebSocket server such as Pipecat Service Toolbar. Hosted Deepgram requires a Deepgram API key.
 - Speaker labels for the remote side (S1, S2, and so on) are opt-in and use the Nemotron diarizer on Apple Silicon.
 - Licence: BSD-2-Clause.
 

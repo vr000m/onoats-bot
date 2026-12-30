@@ -20,9 +20,29 @@ If the app has no recorder to run, it opens a setup window. The window:
 1. asks where to keep recordings and which speech-to-text service to use, unless
    `config.toml` or the environment already says so;
 2. says what it will download, and installs the recorder after you agree;
-3. saves a Deepgram key, or downloads a model, if your choices need one; and
+3. saves a Deepgram key and offers model downloads as needed for your choices; and
 4. tests the microphone and the sound of your Mac (see
    [First-run permissions](#first-run-permissions)). You can skip this.
+
+### What each speech-to-text option downloads
+
+The menu-bar app sends microphone and system audio to the recorder over two
+local Unix sockets. Your speech-to-text choice determines where transcription runs.
+
+| Setup choice | Where transcription runs | What a fresh Onoats install needs |
+|---|---|---|
+| **Local Whisper** | In the recorder on your Mac | About 1.4 GB for the recorder with the Whisper add-on. Download the default Whisper model separately, about 1.6 GB, if it isn't cached. |
+| **WebSocket server** | On the WebSocket server you choose. Pipecat Service Toolbar runs models on your Mac. | About 0.6 GB for the recorder. Download and start the model in the toolbar, then pick it in Onoats. Other WebSocket servers manage their own models. |
+| **Deepgram** | On Deepgram's servers | About 0.6 GB for the recorder and a Deepgram API key. Deepgram hosts the speech-to-text model. |
+
+The recorder sizes include Python. The package downloads can use up to another
+1.3 GB in cache. Setup checks for 5.4 GB of free disk space before installing.
+
+**Speaker labels** are optional for all three choices. The recorder already
+includes the diarizer's packages. Enabling labels downloads its 199 MB model
+once if it isn't cached. The model runs on your Mac and labels the **Them**
+channel. See [Deepgram with diarization](configuration.md#deepgram-with-diarization)
+for how labels change the requests sent to Deepgram.
 
 The confirmation below shows what setup downloads when you choose **Local Whisper**
 and turn on **Speaker labels**.
@@ -32,6 +52,8 @@ and turn on **Speaker labels**.
 The recorder goes into `~/Library/Application Support/Onoats/runtime`. The app does not
 use a recorder that you installed yourself unless its `cliPath` setting names it; see
 [Which `onoats` the app runs](installation.md#which-onoats-the-app-runs).
+
+### Updating the recorder
 
 When you update the app, the panel offers to install a matching recorder. The old
 recorder is deleted once the new one works. You cannot install while recording,
