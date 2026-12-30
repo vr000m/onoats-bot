@@ -16,7 +16,14 @@ _spec = importlib.util.spec_from_file_location("ci_shard", ROOT / "scripts/ci_sh
 ci_shard = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ci_shard)
 
-ALL_FILES = sorted(p.name for p in (ROOT / "tests").glob("test_*.py"))
+# All that pytest collects by default, in subfolders too, as paths below tests/.
+ALL_FILES = sorted(
+    {
+        path.relative_to(ROOT / "tests").as_posix()
+        for pattern in ("test_*.py", "*_test.py")
+        for path in (ROOT / "tests").rglob(pattern)
+    }
+)
 
 
 def files_run(args: list[str]) -> set[str]:
@@ -94,9 +101,9 @@ def ci_workflow() -> dict:
 
 
 def test_ci_runs_every_shard_and_a_failure_counts():
-    """The workflow around the Tests script is compared whole, so a key that skips a
-    shard or hides its failure (``if``, ``exclude``, ``continue-on-error``) fails here
-    without being named."""
+    """The workflow and the tests job are compared whole, so whatever skips a shard, hides
+    its failure or changes what pytest collects (``if``, ``exclude``, an exported
+    ``PYTEST_ADDOPTS``) fails here without being named."""
     workflow = ci_workflow()
     job = workflow.pop("jobs")["tests"]
     # YAML reads the key `on` as true.
@@ -108,8 +115,6 @@ def test_ci_runs_every_shard_and_a_failure_counts():
     for step in job["steps"]:
         if "uses" in step:
             step["uses"] = step["uses"].partition("@")[0]
-    # The next test runs this script.
-    assert job["steps"][-1].pop("run")
     uv_version = (ROOT / "native/uv-pin.txt").read_text("utf-8").split()[0]
     assert job == {
         "name": "tests (shard ${{ matrix.shard }})",
@@ -134,12 +139,16 @@ def test_ci_runs_every_shard_and_a_failure_counts():
                 "name": "Sync dependencies",
                 "run": "uv sync --dev --extra portaudio",
             },
-            {"name": "Tests"},
+            {
+                "name": "Tests",
+                "run": "shard_args=$(python3 scripts/ci_shard.py ${{ matrix.shard }})\n"
+                "uv run pytest -q --durations=25 $shard_args\n",
+            },
         ],
     }
 
 
-# The last shard is one that the selector refuses.
+# The range goes one past the last shard, to a number that the selector refuses.
 @pytest.mark.parametrize("pytest_status", [0, 1, 5])
 @pytest.mark.parametrize("shard", range(1, ci_shard.COUNT + 2))
 def test_the_ci_tests_step_runs_the_shard(shard, pytest_status, tmp_path):
