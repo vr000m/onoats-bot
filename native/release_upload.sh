@@ -1,77 +1,98 @@
 #!/bin/bash
-# Stage the signed native/Onoats.app on a DRAFT GitHub release (native/README.md,
-# "Publishing the signed build").
-#
-#   git switch --detach vX.Y.Z && make -C native rebuild
-#   native/release_upload.sh vX.Y.Z --dry-run     # every gate, builds the zip, uploads nothing
-#   native/release_upload.sh vX.Y.Z               # the same, then uploads the zip + .sha256
-#
-# Gates, cheapest first, each with its own message (nothing is uploaded before
-# all pass): 1 tag shape, 2 tools resolve, 3 app version equals the tag, and the app
-# has no DEBUG_INSTALLER seam, lacks no file and has the package lists of native/,
-# 4 the tag is HEAD and the tree is clean, 5 codesign --verify and the pinned uv inside, 6 the designated
-# requirement equals native/release-requirement.txt, 7 gh is logged in and the
-# release is a draft holding neither asset. It then zips with ditto, unpacks the
-# zip and re-verifies the copy (same cdhash, no AppleDouble entries), writes the
-# checksum, re-checks the draft and uploads. It never overwrites an asset and never
-# deletes a remote asset.
-#
-# Tools are called by absolute path with a script-set PATH; gh is found only in
-# /opt/homebrew/bin or /usr/local/bin. `--selftest` (first argument only) is the
-# one way to replace tools: tests/test_release_upload_script.py drives it.
+# Build or resume the signed DMG, checksum and Sparkle appcast for a GitHub draft.
 set -euo pipefail
+umask 077
+
+usage="usage: release_upload.sh [--selftest] vX.Y.Z [--resume DIR] [--dry-run]"
+die() { echo "release_upload: $*" >&2; exit 1; }
+selftest=0
+if [ "${1:-}" = "--selftest" ]; then selftest=1; shift; fi
+[ "$#" -ge 1 ] || die "missing tag; $usage"
+case "$1" in --*) die "unknown argument '$1'; $usage" ;; esac
+tag=$1
+shift
+dry_run=0
+resume=""
+if [ "${1:-}" = "--resume" ]; then
+  [ "$#" -ge 2 ] && [ -n "$2" ] || die "resume needs a directory; $usage"
+  resume=$2
+  shift 2
+fi
+if [ "${1:-}" = "--dry-run" ]; then dry_run=1; shift; fi
+[ "$#" = 0 ] || die "unknown argument '$1'; $usage"
 
 PATH=/usr/bin:/bin
-export PATH
+export PATH GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1
 unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
   GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE GH_HOST GH_REPO CDPATH
 
-case "$0" in */*) script_dir=$(cd "${0%/*}" && pwd) ;; *) script_dir=$(pwd) ;; esac
-repo_root=$(cd "$script_dir/.." && pwd)
-
-readonly repo_flag=github.com/vr000m/onoats-bot
-# Held in one place: the tests run this exact text with real jq and the
-# rehearsal runs it through the real gh (embedded gojq), so keep to constructs
-# both implement.
-readonly GATE7_FILTER='if .isDraft == true and (.assets | type == "array") and all(.assets[]; (.name | type) == "string") then .assets[].name else error("expected a draft release with assets metadata") end'
+script_dir=$(cd -P -- "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+repo_root=$(cd -P -- "$script_dir/.." && pwd -P)
+helper="$script_dir/make_appcast.py"
+account=onoats
 
 codesign=/usr/bin/codesign
-ditto=/usr/bin/ditto
 shasum=/usr/bin/shasum
 git=/usr/bin/git
-zipinfo=/usr/bin/zipinfo
 plistbuddy=/usr/libexec/PlistBuddy
-mktemp=/usr/bin/mktemp
-rm=/bin/rm
+hdiutil=/usr/bin/hdiutil
+stat=/usr/bin/stat
+python=/usr/bin/python3
+builder="$script_dir/build_release_dmg.sh"
+app="$script_dir/Onoats.app"
+out_parent="${TMPDIR:-/tmp}"
 gh=""
 for candidate in /opt/homebrew/bin/gh /usr/local/bin/gh; do
   if [ -f "$candidate" ] && [ -x "$candidate" ]; then gh=$candidate; break; fi
 done
-app="$repo_root/native/Onoats.app"
-out_parent="${TMPDIR:-/tmp}"
 
 work=""
+asset_dir=""
+mount_attempted=0
 out_dir=""
-keep_out=0
-upload_started=0
 upload_in_flight=0
-selftest=0
+keep_out=0
 
-die() { echo "release_upload: $*" >&2; exit 1; }
+release() { TMPDIR="$work" "$python" -I "$helper" "$@"; }
+
+mount_is_clear() {
+  local device
+  device=$("$stat" -f '%d' "$mountpoint") || return 1
+  [ "$device" = "$unmounted_device" ]
+}
+
+detach_image() {
+  mount_is_clear || "$hdiutil" detach "$mountpoint" >&2 || return 1
+  mount_is_clear || return 1
+  mount_attempted=0
+}
 
 cleanup() {
   local rc=$?
   trap - EXIT
-  if [ -n "$work" ]; then "$rm" -rf -- "$work"; fi
-  if [ "$upload_started" = 1 ]; then
-    if [ "$rc" -ne 0 ] && [ -n "$out_dir" ]; then
+  if [ "$mount_attempted" = 1 ] && ! detach_image; then
+    echo "release_upload: cannot confirm detach; kept workspace: $work" >&2
+    [ "$rc" != 0 ] || rc=1
+  fi
+  if [ "$rc" != 0 ] && [ -n "$out_dir" ]; then
+    if [ "$keep_out" = 0 ] && [ -z "$resume" ]; then
+      /bin/rm -rf -- "$out_dir"
+    else
       echo "release_upload: output directory kept: $out_dir" >&2
-      if [ "$upload_in_flight" = 1 ]; then
-        echo "release_upload: the upload was interrupted: inspect the draft release before retrying" >&2
-      fi
     fi
-  elif [ "$keep_out" != 1 ] && [ -n "$out_dir" ]; then
-    "$rm" -rf -- "$out_dir"
+    if [ "$upload_in_flight" = 1 ]; then
+      echo "release_upload: upload did not complete: inspect the draft before retrying" >&2
+      release snapshot "$gh" "$tag" "$tag_commit" --resume --report >&2 ||
+        echo "release_upload: could not list the draft assets" >&2
+    fi
+  fi
+  if [ "$mount_attempted" = 0 ] && [ -n "$work" ]; then
+    # A builder that could not detach leaves its mount under the snapshot.
+    if [ -n "$asset_dir" ] && compgen -G "$asset_dir/.onoats-dmg.*" >/dev/null; then
+      echo "release_upload: kept builder workspace under: $asset_dir" >&2
+    else
+      /bin/rm -rf -- "$work"
+    fi
   fi
   exit "$rc"
 }
@@ -79,62 +100,68 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 
-usage="usage: release_upload.sh [--selftest] vX.Y.Z [--dry-run]"
-if [ "${1:-}" = "--selftest" ]; then selftest=1; shift; fi
-[ "$#" -ge 1 ] || die "missing tag; $usage"
-tag=$1
-dry_run=0
-case "$#" in
-  1) ;;
-  2) [ "$2" = "--dry-run" ] || die "unknown argument '$2'; $usage"; dry_run=1 ;;
-  *) die "too many arguments; $usage" ;;
-esac
-case "$tag" in
-  --*) die "unknown argument '$tag' (the tag comes first); $usage" ;;
-esac
-
 if [ "$selftest" = 1 ]; then
-  for name in ONOATS_UPLOAD_CODESIGN ONOATS_UPLOAD_DITTO ONOATS_UPLOAD_SHASUM \
-    ONOATS_UPLOAD_GIT ONOATS_UPLOAD_PLISTBUDDY ONOATS_UPLOAD_ZIPINFO \
-    ONOATS_UPLOAD_APP ONOATS_UPLOAD_OUT; do
+  for name in ONOATS_UPLOAD_CODESIGN ONOATS_UPLOAD_SHASUM ONOATS_UPLOAD_GIT \
+    ONOATS_UPLOAD_PLISTBUDDY ONOATS_UPLOAD_APP ONOATS_UPLOAD_OUT \
+    ONOATS_UPLOAD_BUILDER ONOATS_UPLOAD_HDIUTIL ONOATS_UPLOAD_STAT \
+    ONOATS_UPLOAD_GENERATE_KEYS ONOATS_UPLOAD_SIGN_UPDATE; do
     [ -n "${!name:-}" ] || die "--selftest requires $name to be set"
   done
-  if [ -n "${ONOATS_UPLOAD_GH+set}" ]; then
-    die "--selftest never accepts ONOATS_UPLOAD_GH: gh comes only from the fake-gh fixture"
-  fi
+  [ -z "${ONOATS_UPLOAD_GH+set}" ] ||
+    die "--selftest never accepts ONOATS_UPLOAD_GH: use the fake-gh fixture"
   out_parent=$(cd -P -- "$ONOATS_UPLOAD_OUT" 2>/dev/null && pwd -P) ||
-    die "ONOATS_UPLOAD_OUT is not an existing directory: $ONOATS_UPLOAD_OUT"
-  fixture_dir=${out_parent%/*}
-  [ -n "$fixture_dir" ] || fixture_dir=/
-  gh="$fixture_dir/fake-gh"
-  if [ -L "$gh" ] || [ ! -f "$gh" ] || [ ! -x "$gh" ]; then
-    die "--selftest needs a regular executable fake-gh next to ONOATS_UPLOAD_OUT: $gh"
-  fi
+    die "ONOATS_UPLOAD_OUT is not an existing directory"
+  gh="${out_parent%/*}/fake-gh"
+  [ ! -L "$gh" ] && [ -f "$gh" ] && [ -x "$gh" ] ||
+    die "--selftest needs a regular executable fake-gh next to ONOATS_UPLOAD_OUT"
   codesign=$ONOATS_UPLOAD_CODESIGN
-  ditto=$ONOATS_UPLOAD_DITTO
   shasum=$ONOATS_UPLOAD_SHASUM
-  git=$ONOATS_UPLOAD_GIT
+  git=${ONOATS_UPLOAD_GIT:?}
   plistbuddy=$ONOATS_UPLOAD_PLISTBUDDY
-  zipinfo=$ONOATS_UPLOAD_ZIPINFO
+  builder=$ONOATS_UPLOAD_BUILDER
+  hdiutil=$ONOATS_UPLOAD_HDIUTIL
+  stat=$ONOATS_UPLOAD_STAT
+  generate_keys=$ONOATS_UPLOAD_GENERATE_KEYS
+  sign_update=$ONOATS_UPLOAD_SIGN_UPDATE
   app=$ONOATS_UPLOAD_APP
 fi
 
 # Gate 1: the tag shape.
 tag_re='^v[0-9]+\.[0-9]+\.[0-9]+$'
-[[ $tag =~ $tag_re ]] || die "gate 1: '$tag' is not a release tag (expected vX.Y.Z, e.g. v1.9.0)"
+[[ $tag =~ $tag_re ]] || die "gate 1: '$tag' is not a release tag (expected vX.Y.Z)"
 version=${tag#v}
-zip_name="Onoats-$version.zip"
-sum_name="$zip_name.sha256"
+dmg_name="Onoats-$version.dmg"
+sum_name="$dmg_name.sha256"
+appcast_name=appcast.xml
 
-# Gate 2: every tool resolves to an executable file.
-missing=""
-for tool in "$codesign" "$ditto" "$shasum" "$git" "$zipinfo" "$plistbuddy" "$mktemp" "$rm"; do
-  if [ ! -f "$tool" ] || [ ! -x "$tool" ]; then missing="$missing $tool"; fi
+# Gate 2: trusted executable paths and the pinned Sparkle archive.
+for tool in "$codesign" "$shasum" "$git" "$plistbuddy" "$builder" "$hdiutil" "$stat" "$python" /usr/bin/tar "$gh"; do
+  [[ "$tool" = /* && -f "$tool" && -x "$tool" ]] ||
+    die "gate 2: tool not found or not executable: ${tool:-gh}"
 done
-if [ -z "$gh" ] || [ ! -f "$gh" ] || [ ! -x "$gh" ]; then
-  missing="$missing gh(/opt/homebrew/bin/gh or /usr/local/bin/gh)"
+[ -f "$helper" ] || die "gate 2: cannot read appcast helper"
+work=$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/onoats-upload-work.XXXXXX")
+read -r sparkle_version sparkle_hash extra < "$script_dir/sparkle-pin.txt" ||
+  die "gate 2: cannot read native/sparkle-pin.txt"
+[[ "$sparkle_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$sparkle_hash" =~ ^[0-9a-f]{64}$ && -z "$extra" ]] ||
+  die "gate 2: invalid Sparkle pin"
+if [ "$selftest" = 0 ]; then
+  archive="$script_dir/build/sparkle-$sparkle_version/Sparkle.tar.xz"
+  [ -f "$archive" ] && [ ! -L "$archive" ] ||
+    die "gate 2: pinned Sparkle archive missing; run make -C native fetch-sparkle"
+  /bin/cp "$archive" "$work/Sparkle.tar.xz"
+  actual_hash=$("$shasum" -a 256 < "$work/Sparkle.tar.xz") ||
+    die "gate 2: cannot hash Sparkle archive"
+  [ "${actual_hash%% *}" = "$sparkle_hash" ] || die "gate 2: Sparkle archive digest mismatch"
+  /usr/bin/tar -xJf "$work/Sparkle.tar.xz" -C "$work" ./bin/generate_keys ./bin/sign_update ./LICENSE ||
+    die "gate 2: could not extract Sparkle signing tools"
+  generate_keys="$work/bin/generate_keys"
+  sign_update="$work/bin/sign_update"
 fi
-[ -z "$missing" ] || die "gate 2: tool not found or not executable:$missing"
+for tool in "$generate_keys" "$sign_update"; do
+  [[ "$tool" = /* && -f "$tool" && ! -L "$tool" && -x "$tool" ]] ||
+    die "gate 2: pinned Sparkle tool not executable: $tool"
+done
 
 # Gate 3: the built app exists and is the tag's version.
 [ -d "$app" ] || die "gate 3: native/Onoats.app not found ($app): run make -C native rebuild"
@@ -163,16 +190,20 @@ for part in MacOS/Onoats MacOS/onoats-capturer Helpers/uv Resources/requirements
   esac
 done
 
-# Gate 4: the tag exists, HEAD is its commit, and the tree is clean.
-tag_commit=$("$git" -C "$repo_root" rev-parse --verify --quiet "$tag^{commit}") ||
-  die "gate 4: tag $tag does not exist in $repo_root"
-head_commit=$("$git" -C "$repo_root" rev-parse HEAD) || die "gate 4: cannot read HEAD of $repo_root"
-[ "$tag_commit" = "$head_commit" ] ||
-  die "gate 4: HEAD ($head_commit) is not $tag ($tag_commit): git switch --detach $tag"
-dirty=$("$git" -C "$repo_root" status --porcelain --untracked-files=all) ||
-  die "gate 4: git status failed in $repo_root"
-[ -z "$dirty" ] || die "gate 4: the working tree is not clean:
-$dirty"
+license="$app/Contents/Resources/Sparkle-LICENSE.txt"
+[ -f "$license" ] && [ ! -L "$license" ] && [ -s "$license" ] ||
+  die "gate 3: $license is missing or empty: run make -C native rebuild"
+if [ "$selftest" = 0 ]; then
+  /usr/bin/cmp -s "$license" "$work/LICENSE" ||
+    die "gate 3: the Sparkle license differs from the pinned archive"
+fi
+
+# Gate 4: the clean checkout is exactly the GitHub tag on merged main.
+tag_commit=$(release target "$git" "$repo_root" "$tag") ||
+  die "gate 4: release target verification failed"
+tagged_plist="$work/Info.plist"
+"$git" -C "$repo_root" show "$tag_commit:native/onoats-menubar/Info.plist" > "$tagged_plist" ||
+  die "gate 4: cannot read the tagged Info.plist"
 
 # Gate 5: the signature verifies.
 "$codesign" --verify --deep --strict "$app" || die "gate 5: codesign --verify --deep --strict failed on $app"
@@ -188,169 +219,166 @@ case "$uv_line" in
 esac
 
 # Gate 6: the designated requirement is the pinned one, byte for byte.
-req_file="$repo_root/native/release-requirement.txt"
-req_out=$("$codesign" -dr - "$app" 2>&1) || die "gate 6: codesign -dr - failed on $app"
-req_count=0
-app_req=""
-req_lines=""
-while IFS= read -r line; do
-  case "$line" in
-    "designated => "*)
-      req_count=$((req_count + 1))
-      if [ "$req_count" -eq 1 ]; then app_req=$line; fi
-      req_lines="$req_lines
-  $line"
-      ;;
-  esac
-done <<< "$req_out"
-[ -f "$req_file" ] || die "gate 6: $req_file is missing.
-app:  $app_req"
-req_content=""
-# With -d '' read succeeds only when it meets a NUL byte; a clean file ends at EOF and fails.
-if IFS= read -r -d '' req_content < "$req_file"; then
-  die "gate 6: $req_file holds a NUL byte.
-app:  $app_req"
-fi
-[ "$req_count" -eq 1 ] ||
-  die "gate 6: codesign -dr - printed $req_count 'designated =>' lines, expected exactly one.
-app lines:$req_lines
-file: $req_content"
-want_content="$app_req"$'\n'
-[ "$req_content" = "$want_content" ] ||
-  die "gate 6: the app's designated requirement differs from native/release-requirement.txt (the file must be that one line plus a single LF).
-app:  $app_req
-file: $req_content"
-
-# Gate 7: gh is logged in and the release is a draft holding neither asset.
-ensure_work() {
-  if [ -z "$work" ]; then work=$("$mktemp" -d "${TMPDIR:-/tmp}/onoats-upload-work.XXXXXX"); fi
-}
-
-list_err=""
-asset_names=""
-list_assets() {
-  local rc=0 first=""
-  ensure_work
-  asset_names=$("$gh" release view "$tag" --repo "$repo_flag" --json isDraft,assets --jq "$GATE7_FILTER" 2>"$work/gh.err") || rc=$?
-  if [ "$rc" -ne 0 ]; then
-    IFS= read -r first < "$work/gh.err" || true
-    list_err=$first
-    return 1
-  fi
-  return 0
-}
-
-has_asset() {
-  local line
-  while IFS= read -r line; do
-    if [ "$line" = "$1" ]; then return 0; fi
-  done <<< "$asset_names"
-  return 1
-}
-
-check_draft() {
-  list_assets || die "could not verify the draft release $tag: $list_err"
-  if has_asset "$zip_name"; then
-    die "the draft release $tag already holds $zip_name: refusing to upload over it"
-  fi
-  if has_asset "$sum_name"; then
-    die "the draft release $tag already holds $sum_name: refusing to upload over it"
-  fi
-}
-
-"$gh" auth status --hostname github.com || die "gate 7: gh is not logged in to github.com: gh auth login"
-check_draft
-
-# Read a CDHash from codesign -dvvv; it must be 40 lowercase hex characters so
-# two empty values can never compare equal.
-read_cdhash() {
-  local out line value="" hash_re='^[0-9a-f]{40}$'
-  out=$("$codesign" -dvvv "$1" 2>&1) || die "codesign -dvvv failed on $1"
+check_requirement() {
+  local subject=$1
+  local req_file="$repo_root/native/release-requirement.txt"
+  req_out=$("$codesign" -dr - "$subject" 2>&1) || die "gate 6: codesign -dr - failed on $subject"
+  req_count=0
+  app_req=""
+  req_lines=""
   while IFS= read -r line; do
     case "$line" in
-      CDHash=*) value=${line#CDHash=}; break ;;
+      "designated => "*)
+        req_count=$((req_count + 1))
+        if [ "$req_count" -eq 1 ]; then app_req=$line; fi
+        req_lines="$req_lines
+    $line"
+        ;;
     esac
-  done <<< "$out"
-  [[ $value =~ $hash_re ]] || die "no valid CDHash (40 hex characters) in codesign -dvvv output for $1"
-  cdhash_result=$value
+  done <<< "$req_out"
+  [ -f "$req_file" ] || die "gate 6: $req_file is missing.
+  app:  $app_req"
+  req_content=""
+  # With -d '' read succeeds only when it meets a NUL byte; a clean file ends at EOF and fails.
+  if IFS= read -r -d '' req_content < "$req_file"; then
+    die "gate 6: $req_file holds a NUL byte.
+  app:  $app_req"
+  fi
+  [ "$req_count" -eq 1 ] ||
+    die "gate 6: codesign -dr - printed $req_count 'designated =>' lines, expected exactly one.
+  app lines:$req_lines
+  file: $req_content"
+  want_content="$app_req"$'\n'
+  [ "$req_content" = "$want_content" ] ||
+    die "gate 6: the app's designated requirement differs from native/release-requirement.txt (the file must be that one line plus a single LF).
+  app:  $app_req
+  file: $req_content"
+
 }
-cdhash_result=""
+check_requirement "$app"
 
-read_cdhash "$app"
-app_cdhash=$cdhash_result
+# Verify source identity, the committed settings and the release Keychain account.
+bundle_key() {
+  "$codesign" --verify --deep --strict "$1/Contents/Frameworks/Sparkle.framework" ||
+    die "gate 5: Sparkle framework signature failed"
+  release bundle "$1" "$tag" "$tagged_plist" "$sparkle_version"
+}
+app_key=$(bundle_key "$app") || die "gate 5: app updater identity verification failed"
+account_key=$("$generate_keys" --account "$account" -p 2>/dev/null) ||
+  die "gate 5: cannot read the Sparkle public key for the onoats account"
+[ "$app_key" = "$account_key" ] ||
+  die "gate 5: app Sparkle public key differs from the onoats account"
 
-out_dir=$("$mktemp" -d "$out_parent/onoats-upload.XXXXXX")
-zip_path="$out_dir/$zip_name"
-sum_path="$out_dir/$sum_name"
+# Gate 7: canonical, authenticated draft and asset identities.
+"$gh" auth status --hostname github.com || die "gate 7: gh is not logged in to github.com"
+resume_arg=()
+if [ -n "$resume" ]; then resume_arg=(--resume); fi
+draft_id=$(release snapshot "$gh" "$tag" "$tag_commit" ${resume_arg[@]+"${resume_arg[@]}"}) ||
+  die "gate 7: could not verify the draft release $tag"
 
-"$ditto" -c -k --keepParent --norsrc --noextattr --noqtn "$app" "$zip_path" || die "ditto -c failed"
+read_cdhash() {
+  local out value
+  out=$("$codesign" -dvvv "$1" 2>&1) || die "codesign -dvvv failed on $1"
+  value=$(printf '%s\n' "$out" | /usr/bin/sed -n 's/^CDHash=//p')
+  [[ $value =~ ^[0-9a-f]{40}$ ]] || die "expected one valid CDHash from codesign for $1"
+  printf '%s\n' "$value"
+}
 
-# Round trip: the zip must hold the bundle that was verified.
-ensure_work
-rt_dir=$("$mktemp" -d "$work/rt.XXXXXX")
-"$ditto" -x -k "$zip_path" "$rt_dir" || die "ditto -x failed on $zip_path"
-copy="$rt_dir/Onoats.app"
-[ -d "$copy" ] || die "the zip does not unpack to a single Onoats.app"
-"$codesign" --verify --deep --strict "$copy" || die "codesign --verify --deep --strict failed on the unpacked copy of the zip"
-read_cdhash "$copy"
-[ "$cdhash_result" = "$app_cdhash" ] ||
-  die "the unpacked zip has cdhash $cdhash_result but the app has $app_cdhash"
-"$zipinfo" -1 "$zip_path" > "$work/zip.list" || die "zipinfo -1 failed on $zip_path"
-while IFS= read -r entry; do
-  case "$entry" in
-    __MACOSX | __MACOSX/* | */__MACOSX/* | ._* | */._*)
-      die "the zip holds an AppleDouble entry: $entry"
-      ;;
-    Onoats.app | Onoats.app/*) ;;
-    *)
-      die "the zip holds an entry outside Onoats.app: $entry"
-      ;;
-  esac
-done < "$work/zip.list"
+app_cdhash=$(read_cdhash "$app")
+# All validation and uploads use the same private files, even if retained
+# originals are replaced while this process runs.
+asset_dir="$work/assets"
+/bin/mkdir "$asset_dir"
+dmg_path="$asset_dir/$dmg_name"
+sum_path="$asset_dir/$sum_name"
+appcast_path="$asset_dir/$appcast_name"
+if [ -n "$resume" ]; then
+  out_dir=$(cd -P -- "$resume" && pwd -P) || die "resume directory does not exist"
+  release copy-assets "$tag" "$out_dir" "$asset_dir" || die "cannot snapshot retained assets"
+else
+  "$builder" "$app" "$dmg_path" >/dev/null || die "DMG build and round-trip verification failed"
+fi
+[ -f "$dmg_path" ] && [ ! -L "$dmg_path" ] && [ -s "$dmg_path" ] ||
+  die "missing regular DMG: $dmg_path"
 
-# The checksum is written from the output directory so it names the file
-# without a path and verifies wherever the pair is copied.
-(cd "$out_dir" && "$shasum" -a 256 "$zip_name") > "$sum_path" || die "shasum -a 256 failed on $zip_path"
-sha_line=""
-IFS= read -r sha_line < "$sum_path" || true
-sha_hex=${sha_line%% *}
-sha_re='^[0-9a-f]{64}$'
-[[ $sha_hex =~ $sha_re ]] || die "shasum wrote no 64-hex checksum for $zip_name"
-(cd "$out_dir" && "$shasum" -a 256 -c "$sum_name" > /dev/null) || die "the checksum file does not verify the zip"
+# The builder detached its verified output. Reopen those exact bytes read-only
+# to check the mounted production identity and read the appcast fields.
+mountpoint="$work/mount"
+/bin/mkdir "$mountpoint"
+unmounted_device=$("$stat" -f '%d' "$mountpoint") || die "cannot identify private mount point"
+[[ "$unmounted_device" =~ ^[0-9]+$ ]] || die "invalid device number for private mount point"
+mount_attempted=1
+"$hdiutil" attach -readonly -nobrowse -noautoopen -mountpoint "$mountpoint" "$dmg_path" >/dev/null ||
+  die "cannot mount DMG"
+mounted_device=$("$stat" -f '%d' "$mountpoint") || die "cannot identify mounted DMG"
+[[ "$mounted_device" =~ ^[0-9]+$ && "$mounted_device" != "$unmounted_device" ]] ||
+  die "DMG did not mount at the requested path"
+(
+  shopt -s dotglob nullglob
+  for entry in "$mountpoint"/*; do
+    case "${entry##*/}" in
+      Onoats.app|Applications|.DS_Store) ;;
+      *) die "unexpected image entry: ${entry##*/}" ;;
+    esac
+  done
+)
+copy="$mountpoint/Onoats.app"
+[ -d "$copy" ] && [ ! -L "$copy" ] || die "mounted app must be a directory"
+[ -f "$mountpoint/.DS_Store" ] && [ ! -L "$mountpoint/.DS_Store" ] ||
+  die "mounted Finder layout is missing or is not a regular file"
+/usr/bin/cmp -s "$script_dir/dmg/DS_Store" "$mountpoint/.DS_Store" ||
+  die "mounted Finder layout differs"
+[ -L "$mountpoint/Applications" ] &&
+  [ "$(/usr/bin/readlink "$mountpoint/Applications")" = /Applications ] ||
+  die "mounted Applications link must point to /Applications"
+"$codesign" --verify --deep --strict "$copy" || die "mounted app signature failed"
+check_requirement "$copy"
+mounted_key=$(bundle_key "$copy") || die "mounted app updater identity verification failed"
+[ "$mounted_key" = "$account_key" ] || die "mounted app Sparkle public key differs from onoats account"
+[ "$(read_cdhash "$copy")" = "$app_cdhash" ] || die "mounted app CDHash differs from built app"
 
-echo "zip: $zip_path"
-echo "sha256: $sha_hex"
-echo "cdhash: $app_cdhash"
-echo "requirement: $app_req"
-echo "output directory: $out_dir"
+if [ -z "$resume" ]; then
+  (cd "$asset_dir" && "$shasum" -a 256 "$dmg_name") > "$sum_path" ||
+    die "could not write the DMG checksum"
+  signature=$("$sign_update" --account "$account" -p "$dmg_path" 2>/dev/null) ||
+    die "could not sign the DMG with the onoats account"
+  release write "$tag" "$copy" "$dmg_path" "$sum_path" "$appcast_path" --signature "$signature" ||
+    die "appcast generation or readback failed"
+fi
+signature=$(release verify "$tag" "$copy" "$dmg_path" "$sum_path" "$appcast_path") ||
+  die "retained appcast or DMG checksum verification failed"
+"$sign_update" --account "$account" --verify "$dmg_path" "$signature" >/dev/null 2>&1 ||
+  die "DMG signature verification failed for the onoats account"
+detach_image || die "DMG detach failed"
 
-# The draft can change while the zip is built.
-check_draft
+[ "$(release target "$git" "$repo_root" "$tag")" = "$tag_commit" ] ||
+  die "gate 4: release target changed during packaging"
+
+upload_state=$(release upload "$gh" "$tag" "$tag_commit" "$draft_id" "$asset_dir" \
+  ${resume_arg[@]+"${resume_arg[@]}"} --dry-run) || die "draft upload verification failed"
+if [ -z "$resume" ]; then
+  out_dir=$(/usr/bin/mktemp -d "$out_parent/onoats-upload.XXXXXX")
+  release copy-assets "$tag" "$asset_dir" "$out_dir" || die "cannot retain verified assets"
+  keep_out=1
+fi
+read -r sha_hex _ < "$sum_path"
+printf 'DMG: %s\nchecksum: %s\nappcast: %s\nsha256: %s\ncdhash: %s\nrequirement: %s\noutput directory: %s\n' \
+  "$out_dir/$dmg_name" "$out_dir/$sum_name" "$out_dir/$appcast_name" "$sha_hex" "$app_cdhash" \
+  "$(/bin/cat "$script_dir/release-requirement.txt")" "$out_dir"
 
 if [ "$dry_run" = 1 ]; then
-  keep_out=1
   echo "release_upload: dry run: all gates passed, nothing uploaded"
   exit 0
 fi
 
-upload_started=1
+# Give each network write its own foreground command. Bash can observe a
+# signal between commands and report which exact assets GitHub received.
 upload_in_flight=1
-upload_rc=0
-"$gh" release upload "$tag" "$zip_path" "$sum_path" --repo "$repo_flag" || upload_rc=$?
+for name in "$dmg_name" "$sum_name" "$appcast_name"; do
+  upload_state=$(release upload "$gh" "$tag" "$tag_commit" "$draft_id" "$asset_dir" \
+    ${resume_arg[@]+"${resume_arg[@]}"} --asset "$name" --expected "$upload_state") ||
+    die "draft upload failed for $name"
+  resume_arg=(--resume)
+done
 upload_in_flight=0
-if [ "$upload_rc" -ne 0 ]; then
-  echo "release_upload: gh release upload failed (exit $upload_rc)" >&2
-  if list_assets; then
-    for name in "$zip_name" "$sum_name"; do
-      if has_asset "$name"; then
-        echo "release_upload: $name is present on the draft" >&2
-      else
-        echo "release_upload: $name is not present on the draft" >&2
-      fi
-    done
-  else
-    echo "release_upload: could not list the draft ($list_err): inspect the draft release before retrying" >&2
-  fi
-  exit 1
-fi
-echo "release_upload: uploaded $zip_name and $sum_name to the draft $tag"
+echo "release_upload: all three verified assets are on the draft $tag"

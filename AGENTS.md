@@ -268,22 +268,22 @@ release without the app in public before the smoke. Create the draft with
 and the title and notes the skill prepared. v1.7.2 shipped to PyPI without a
 release for that reason.
 
-The signed app is a manual step on the Mac that holds the "Code Signing"
-certificate (`native/README.md`, "Publishing the signed build"): in a clean clone
-detached at the tag, run `make -C native rebuild`, then
-`native/release_upload.sh vX.Y.Z --dry-run`, then the same without `--dry-run`. It
-attaches `Onoats-X.Y.Z.zip` and `Onoats-X.Y.Z.zip.sha256` to the draft, and gate 6
-refuses an app whose designated requirement differs from
-`native/release-requirement.txt`. Publish only after the clean-machine smoke of the
-draft's assets passes (or the maintainer waives it and the Findings say so), then
-verify the public downloads against the retained originals. A release that is
-published first, for example through the skill's create path, is refused by gate 7,
-so the app ships with the next version; never convert a published release back to a
-draft. Nothing triggers this sequence and `scripts/release_check.sh` does not warn
-when it is missing, so a release without the app is the silent default. The
-script is locked to the tag it uploads, and its Darwin-only test cases have no CI
-runner: the first Mac runs them by hand before the PR merges. The install steps for
-users are in `docs/installation.md`.
+The signed app is built on the Mac that holds the **Code Signing** certificate
+and the Sparkle `onoats` Keychain account. Start the release run only after the
+updater and `feature/onoats-start` PRs are both tested and merged. The pre-tag
+gate checks the preceding stable build and the merged target. Follow
+[native/README.md](native/README.md#publishing-the-signed-build) for the release
+sequence, including the two smoke baselines and tested feed recovery.
+
+In a clean checkout of the tag, `make -C native rebuild` builds the app.
+`native/release_upload.sh vX.Y.Z` verifies the mounted app and stages the DMG,
+checksum and appcast on the draft. Use `--resume` with retained outputs for a
+partial upload. No mode deletes or overwrites remote assets. After the draft
+smoke, record the exact draft and assets and select Latest through
+`native/release_publish.sh`. Verify the live route and production update before
+changing the site's download guidance. The scripts do not run automatically.
+The upload gate tests that exercise macOS tools run on the release Mac before
+merge. User install steps are in [docs/installation.md](docs/installation.md).
 
 ## Changelog entries
 

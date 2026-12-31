@@ -6,7 +6,7 @@ Choose the path that matches the platform and interface you want:
 
 | Path | How to install | Works on |
 |---|---|---|
-| Downloaded app (installs its own recorder) | download `Onoats-X.Y.Z.zip` from the [release](#downloaded-app-installs-its-own-recorder) | Apple Silicon, macOS 14.4+ |
+| Downloaded app (installs its own recorder) | download the signed app package from the [release](#downloaded-app-installs-its-own-recorder) | Apple Silicon, macOS 14.4+ |
 | Menu bar + native capture (recommended) | `make -C native setup` | Apple Silicon, macOS 14.4+ |
 | CLI + native capture | `make -C native setup-cli` | Apple Silicon, macOS 14.4+ |
 | CLI + PortAudio | `uv tool install 'onoats[portaudio]'` | Linux, Windows, Intel Mac, and older macOS |
@@ -17,45 +17,32 @@ source.
 
 ## Downloaded app (installs its own recorder)
 
-Each release from 1.9.0 can attach `Onoats.app` as a zip. It needs no checkout, no
-Homebrew, no compiler and no PortAudio by design (see "Not tested" below). On first
-run the app installs the recorder for you.
+The signed app ships as a drag-to-Applications disk image starting with the first
+release that includes automatic update checks. Version 1.9.0 ships as a ZIP and
+needs one final manual download and copy to move to the newer app. On first run,
+the app offers to install the recorder for you. The downloaded app is designed to
+work without a checkout, Homebrew, a compiler or PortAudio.
 
 **Needs:** an Apple Silicon Mac on macOS 14.4 or later. The 1.9.0 check ran on macOS
 27.2.1; 14.4 was not tested.
 
 ### Download and check
 
-Download `Onoats-X.Y.Z.zip` and `Onoats-X.Y.Z.zip.sha256` from **Assets** on the
+Download `Onoats-X.Y.Z.dmg` and `Onoats-X.Y.Z.dmg.sha256` from **Assets** on the
 [Onoats release page](https://github.com/vr000m/onoats-bot/releases/latest). In
-Terminal, change to the folder containing both files. For 1.9.0, run
-`shasum -a 256 -c Onoats-1.9.0.zip.sha256`. Use the version you downloaded.
-Continue only if it prints `Onoats-1.9.0.zip: OK` for your version.
-
-To download from Terminal instead, run one of these in an empty folder. These
-examples use 1.9.0.
-
-~~~bash
-gh release download v1.9.0 --repo github.com/vr000m/onoats-bot \
-  --pattern 'Onoats-1.9.0.zip' --pattern 'Onoats-1.9.0.zip.sha256'
-# or
-curl -LO https://github.com/vr000m/onoats-bot/releases/download/v1.9.0/Onoats-1.9.0.zip
-curl -LO https://github.com/vr000m/onoats-bot/releases/download/v1.9.0/Onoats-1.9.0.zip.sha256
-
-shasum -a 256 -c Onoats-1.9.0.zip.sha256
-~~~
+Terminal, change to the folder containing both files. Run
+`shasum -a 256 -c Onoats-X.Y.Z.dmg.sha256`, using the version you downloaded.
+Continue once it prints `Onoats-X.Y.Z.dmg: OK` for that version. To verify an
+older release such as 1.9.0, download its ZIP and ZIP checksum and run
+`shasum -a 256 -c Onoats-1.9.0.zip.sha256`.
 
 ### Open it
 
-In Finder, open the verified ZIP, then move **Onoats.app** to **Applications**.
-If you already have a copy, quit Onoats before replacing it. For an install into
-your own `~/Applications` folder from Terminal, run the following next to the ZIP.
-
-~~~bash
-ditto -x -k Onoats-1.9.0.zip .
-mkdir -p ~/Applications
-mv Onoats.app ~/Applications/
-~~~
+Quit your installed copy of Onoats before replacing it. Open the verified DMG
+in Finder and drag **Onoats.app** to its **Applications** shortcut. If you use
+your own `~/Applications` folder, drag the app there instead. For the older
+ZIP, unpack it in Finder and move **Onoats.app** to the same chosen folder.
+Keep one copy so it is clear which app Finder and Spotlight will open.
 
 Open Onoats from the folder where you moved it. Its signature uses a self-signed
 certificate, and Apple has not notarized the app. If macOS says it can't verify
@@ -73,13 +60,14 @@ On first launch, click **Continue** in the **Set up Onoats** window. The
 
 <img width="492" src="../assets/screenshots/onoats-1.9.0-setup-welcome.png" alt="Set up Onoats shows Continue to begin setup and Not Now to defer it">
 
-The app ZIP, recorder, and models come from these hosts.
+The app, recorder, and models come from these hosts.
 
 - To install the recorder: `pypi.org`, `files.pythonhosted.org` and
   `releases.astral.sh` (the list is `native/runtime-hosts.txt`).
 - To download the models for Whisper and for speaker labels: `huggingface.co` and
   `us.aws.cdn.hf.co` (the list is `native/model-hosts.txt`).
-- To download the app itself: `github.com` and `release-assets.githubusercontent.com`.
+- For app updates and downloads: `onoats.dev`, `github.com` and
+  `release-assets.githubusercontent.com`.
 
 The recorder goes into `~/Library/Application Support/Onoats/runtime`, which is not on
 your `PATH`. **Settings → Diagnostics → Command line** shows the executable path.
@@ -88,8 +76,9 @@ To remove the runtime, quit the app and delete that folder.
 Speaker labels with Whisper require MLX Whisper. With CPU Whisper, leave
 **Speaker labels** off. See [speaker diarization](configuration.md#speaker-diarization-opt-in).
 
-The app and its recorder have the same version. An app update installs the new recorder,
-then deletes the old one, so going back means installing the older app.
+After the app is updated, Onoats asks before installing a matching recorder
+when needed. Once the new recorder works, it replaces the old one. See
+[App updates](menu-bar.md#app-updates) for check preferences and installation.
 
 ### If you already run a command-line install
 

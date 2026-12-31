@@ -28,6 +28,8 @@
 #      no extras), imports every onoats module except the Whisper add-on's.
 #      Needs the network: uv's cache starts empty, because a cached docopt
 #      build would hide a wrong setuptools pin.
+#   8. the committed build advances from the preceding stable version; the
+#      target is on refreshed origin/main with the updater and Start integration.
 set -euo pipefail
 
 tag="${1:?usage: release_check.sh vX.Y.Z [commit-ish]}"
@@ -88,12 +90,81 @@ else
     check "CHANGELOG.md entry for $version" 0 "no '## [$version] - YYYY-MM-DD' heading"
 fi
 
-# Unlike checks 1-4 this runs against the working tree (it imports the
-# installed mlx-audio), so it only vouches for <commit-ish> from a clean
-# checkout of exactly that commit; anything else fails rather than passing
-# on code that is not the one being tagged.
+# These checks read the target commit and its preceding stable tag.
 target_sha=$(git rev-parse --verify "${commit}^{commit}")
 head_sha=$(git rev-parse --verify HEAD)
+if python3 -I - "$tag" "$target_sha" <<'PYTHON'
+import plistlib
+import re
+import subprocess
+import sys
+from xml.parsers.expat import ExpatError
+
+tag, target = sys.argv[1:]
+path = "native/onoats-menubar/Info.plist"
+stable = re.compile(r"v([0-9]+)\.([0-9]+)\.([0-9]+)")
+
+
+def git(*args):
+    return subprocess.check_output(("git", *args), stderr=subprocess.DEVNULL)
+
+
+def build(ref):
+    info = plistlib.loads(git("show", f"{ref}:{path}"))
+    value = info.get("CFBundleVersion") if isinstance(info, dict) else None
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]+", value):
+        raise ValueError(f"{ref} has a malformed CFBundleVersion")
+    return int(value)
+
+
+try:
+    wanted = tuple(map(int, stable.fullmatch(tag).groups()))
+    tags = git("tag", "--merged", target, "--list", "v*").decode().splitlines()
+    previous = []
+    for name in tags:
+        match = stable.fullmatch(name)
+        if match and name != tag:
+            version = tuple(map(int, match.groups()))
+            if version < wanted:
+                previous.append((version, name))
+    if not previous:
+        raise ValueError("preceding stable release tag is missing")
+    _, baseline = max(previous)
+    if build(target) <= build(f"refs/tags/{baseline}"):
+        raise ValueError(f"CFBundleVersion must increase from {baseline}")
+    tag_ref = f"refs/tags/{tag}"
+    existing = subprocess.run(("git", "show-ref", "--verify", "--quiet", tag_ref))
+    if existing.returncode == 0:
+        if git("rev-parse", f"{tag_ref}^{{commit}}").decode().strip() != target:
+            raise ValueError("existing target tag points at another commit")
+    elif existing.returncode != 1:
+        raise ValueError("could not determine whether the target tag already exists")
+except (ValueError, subprocess.CalledProcessError, plistlib.InvalidFileException, ExpatError) as error:
+    sys.exit(f"FAIL: release build number — {error}")
+PYTHON
+then
+    check "build increased from preceding stable release" 1 ""
+else
+    fail=1
+fi
+
+if git merge-base --is-ancestor "$target_sha" refs/remotes/origin/main; then
+    check "target reachable from origin/main" 1 ""
+else
+    check "target reachable from origin/main" 0 "refresh origin/main and verify both feature merges"
+fi
+
+for required in native/onoats-menubar/Sources/SparkleUpdater.swift \
+    native/onoats-menubar/Sources/AppControlServer.swift src/onoats/app_control.py; do
+    if git cat-file -e "$target_sha:$required"; then
+        check "target includes $required" 1 ""
+    else
+        check "target includes $required" 0 "merge and test both the updater and onoats Start features"
+    fi
+done
+
+# The remaining checks run against the working tree and vouch only for a
+# clean checkout of exactly the target commit.
 if [ "$head_sha" != "$target_sha" ]; then
     check "mlx_audio diarization contract" 0 "working tree HEAD ($head_sha) is not ${commit} ($target_sha); run release_check.sh from a clean checkout of ${commit}"
 elif [ -n "$(git status --porcelain)" ]; then

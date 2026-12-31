@@ -20,6 +20,10 @@
 	<string>14.4</string>
 	<key>LSUIElement</key>
 	<true/>
+	<key>SUFeedURL</key>
+	<string>https://onoats.dev/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>13mhmmSmoua5UPapmgOrAyq4msutF1fNtn3qbaxWOi8=</string>
 	<key>SUScheduledCheckInterval</key>
 	<integer>86400</integer>
 	<key>SUEnableAutomaticChecks</key>

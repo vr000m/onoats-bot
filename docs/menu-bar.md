@@ -55,9 +55,11 @@ use a recorder that you installed yourself unless its `cliPath` setting names it
 
 ### Updating the recorder
 
-When you update the app, the panel offers to install a matching recorder. The old
-recorder is deleted once the new one works. You cannot install while recording,
-or start a recording during an install.
+When the updated app needs a matching managed recorder, the panel offers
+recorder setup. Click **Install** there to approve its download separately.
+Start remains unavailable until setup finishes. The old recorder is deleted
+once the new one works. An explicit `cliPath` still uses its own version checks
+and [update steps](installation.md#if-you-already-run-a-command-line-install).
 
 If switching to **Local Whisper** requires the add-on, the
 **Install Whisper** window shows what it will download and how much space it needs.
@@ -66,6 +68,20 @@ If switching to **Local Whisper** requires the add-on, the
 
 A cancelled model download starts over. The app does not use `HF_ENDPOINT`; to download
 the Whisper model from a Hugging Face mirror, run `onoats model download` in a terminal.
+
+## App updates
+
+Onoats checks for updates daily while idle by default. **Settings → General**
+lets you change automatic checks, see the last check time, or choose **Check
+for Updates…**. When the panel offers a version, open that offer and choose
+**Install** to download it. A recording or other work can postpone the restart.
+When the app relaunches, it may ask you to approve the recorder update separately.
+
+The app updates the installed copy in `/Applications` or `~/Applications`.
+If it is running from the disk image or a translocated path, move it to an
+Applications folder first. The panel identifies a second copy in the other
+Applications folder when it finds one. If you use version 1.9.0, download and
+copy the new app manually once to get the updater.
 
 ## Primary controls
 

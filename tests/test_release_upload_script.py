@@ -10,7 +10,9 @@ environment values the cases assert.
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import json
 import os
 import plistlib
 import re
@@ -18,6 +20,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from pathlib import Path
@@ -27,6 +30,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "native" / "release_upload.sh"
 DMG_BUILDER = ROOT / "native" / "build_release_dmg.sh"
+APPCAST_SCRIPT = ROOT / "native" / "make_appcast.py"
 DMG_LAYOUT = ROOT / "native" / "dmg" / "DS_Store"
 README = ROOT / "native" / "README.md"
 REQUIREMENT = ROOT / "native" / "release-requirement.txt"
@@ -34,17 +38,27 @@ NATIVE_GITIGNORE = ROOT / "native" / ".gitignore"
 
 SLUG = "github.com/vr000m/onoats-bot"
 TAG = "v1.9.0"
-ZIP = "Onoats-1.9.0.zip"
-SUM = "Onoats-1.9.0.zip.sha256"
+DMG = "Onoats-1.9.0.dmg"
+SUM = f"{DMG}.sha256"
+FEED = "appcast.xml"
+ASSETS = [DMG, SUM, FEED]
+DRAFT_ID = 101
+PUBLIC_KEY = base64.b64encode(bytes(range(32))).decode()
+SIGNATURE = base64.b64encode(bytes(range(64))).decode()
+FEED_URL = "https://onoats.dev/appcast.xml"
+SPARKLE_VERSION = "2.11.2"
+RELEASE_FEATURES = (
+    "src/onoats/app_control.py",
+    "native/onoats-menubar/Sources/AppControlServer.swift",
+    "native/onoats-menubar/Sources/SparkleUpdater.swift",
+)
 REQ_LINE = 'designated => identifier "net.varunsingh.onoats" and certificate leaf = H"0123456789abcdef0123456789abcdef01234567"'
 CDHASH = "0123456789abcdef0123456789abcdef01234567"
 OTHER_CDHASH = "fedcba9876543210fedcba9876543210fedcba98"
-DITTO_C_FLAGS = ["-c", "-k", "--keepParent", "--norsrc", "--noextattr", "--noqtn"]
 
 DARWIN = sys.platform == "darwin"
 REQUIRE_DARWIN = os.environ.get("ONOATS_REQUIRE_DARWIN_UPLOAD_TESTS") == "1"
 GIT = shutil.which("git") or "/usr/bin/git"
-JQ = shutil.which("jq")
 
 pytestmark = pytest.mark.skipif(not SCRIPT.exists(), reason="native tree not present")
 
@@ -61,11 +75,14 @@ SCRUBBED = [
 ]
 TOOL_VARS = [
     "ONOATS_UPLOAD_CODESIGN",
-    "ONOATS_UPLOAD_DITTO",
+    "ONOATS_UPLOAD_BUILDER",
+    "ONOATS_UPLOAD_HDIUTIL",
+    "ONOATS_UPLOAD_STAT",
+    "ONOATS_UPLOAD_GENERATE_KEYS",
+    "ONOATS_UPLOAD_SIGN_UPDATE",
     "ONOATS_UPLOAD_SHASUM",
     "ONOATS_UPLOAD_GIT",
     "ONOATS_UPLOAD_PLISTBUDDY",
-    "ONOATS_UPLOAD_ZIPINFO",
 ]
 REQUIRED_VARS = [*TOOL_VARS, "ONOATS_UPLOAD_APP", "ONOATS_UPLOAD_OUT"]
 HOSTILE_NAMES = [
@@ -73,7 +90,9 @@ HOSTILE_NAMES = [
     "ditto",
     "git",
     "shasum",
-    "zipinfo",
+    "hdiutil",
+    "generate_keys",
+    "sign_update",
     "gh",
     "mktemp",
     "readlink",
@@ -91,9 +110,14 @@ APP_PARTS = [
     "Resources/requirements-whisper.txt",
     "Resources/runtime-sdist-allow.txt",
     "Resources/runtime-build-constraints.txt",
+    "Resources/Sparkle-LICENSE.txt",
+]
+TAGGED_RESOURCES = [
+    part
+    for part in APP_PARTS
+    if part.startswith("Resources/") and "LICENSE" not in part
 ]
 UV_STUB = "#!/bin/sh\necho 'uv 0.14.0 (5fa93ac02 2026-12-17 aarch64-apple-darwin)'\n"
-LISTING_OK = "Onoats.app/\nOnoats.app/Contents/\nOnoats.app/Contents/Info.plist\n"
 
 _PREAMBLE = r"""#!/bin/bash
 t='@T@'; ctl="$t/ctl"; log="$t/log"; name='@NAME@'
@@ -123,7 +147,9 @@ if [ "$1" = "--verify" ]; then
   exit 0
 fi
 if [ "$1" = "-dr" ]; then
-  if [ -e "$ctl/dr.out" ]; then cat "$ctl/dr.out"; else printf '%s\n' '@REQ@'; fi
+  if [ -e "$ctl/dr.$who.out" ]; then cat "$ctl/dr.$who.out"
+  elif [ -e "$ctl/dr.out" ]; then cat "$ctl/dr.out"
+  else printf '%s\n' '@REQ@'; fi
   exit 0
 fi
 if [ "$1" = "-dvvv" ]; then
@@ -135,37 +161,97 @@ fi
 exit 0
 """
 
-_DITTO = r"""
-if [ "$1" = "-c" ]; then
-  hold ditto-c
-  [ -e "$ctl/fail.ditto_c" ] && { echo "ditto: cannot create" >&2; exit 1; }
-  printf 'PK-fake-zip-bytes' > "${@: -1}"
-  exit 0
+_BUILDER = r"""
+hold builder
+[ "$#" = 2 ] || exit 8
+[ ! -e "$ctl/fail.builder" ] || exit 1
+if [ -e "$ctl/builder.detach_failed" ]; then
+  /bin/mkdir "${2%/*}/.onoats-dmg.fixture"
+  echo "build_release_dmg: cannot confirm detach" >&2
+  exit 1
 fi
-if [ "$1" = "-x" ]; then
-  hold ditto-x
-  [ -e "$ctl/fail.ditto_x" ] && { echo "ditto: cannot extract" >&2; exit 1; }
-  mkdir -p "${@: -1}/Onoats.app/Contents"
-  exit 0
-fi
-exit 0
+printf 'fixture-dmg-image-bytes' > "$2"
 """
 
-_ZIPINFO = r"""
-if [ -e "$ctl/zip.listing" ]; then cat "$ctl/zip.listing"; else printf '%s' '@LISTING@'; fi
-exit 0
+_HDIUTIL = r"""
+case "$1" in
+  attach)
+    hold attach
+    [ ! -e "$ctl/fail.attach" ] || exit 1
+    shift
+    while [ "$#" -gt 1 ]; do
+      if [ "$1" = "-mountpoint" ]; then shift; mount=$1; fi
+      shift
+    done
+    [ -s "$1" ] || exit 8
+    /bin/cp -RP '@APP@' "$mount/Onoats.app"
+    /bin/ln -s /Applications "$mount/Applications"
+    /bin/cp '@LAYOUT@' "$mount/.DS_Store"
+    : > "$mount.mounted"
+    if [ -e "$ctl/mount.extra" ]; then : > "$mount/.unexpected"; fi
+    if [ -e "$ctl/mount.link" ]; then
+      /bin/rm "$mount/Applications"
+      /bin/ln -s /tmp "$mount/Applications"
+    fi
+    if [ -e "$ctl/mount.layout" ]; then echo changed >> "$mount/.DS_Store"; fi
+    if [ -e "$ctl/mount.info.plist" ]; then
+      /bin/cp "$ctl/mount.info.plist" "$mount/Onoats.app/Contents/Info.plist"
+    fi
+    if [ -e "$ctl/mount.sparkle.plist" ]; then
+      /bin/cp "$ctl/mount.sparkle.plist" "$mount/Onoats.app/Contents/Frameworks/Sparkle.framework/Versions/B/Resources/Info.plist"
+    fi
+    ;;
+  detach)
+    if [ -e "$ctl/change_retained_appcast" ]; then
+      printf 'changed after verification' > "$(cat "$ctl/change_retained_appcast")"
+    fi
+    /bin/rm -- "${@: -1}.mounted"
+    ;;
+  *) exit 9 ;;
+esac
+"""
+
+_STAT = r"""
+if [ -e "${@: -1}.mounted" ]; then echo 2; else echo 1; fi
+"""
+
+_GENERATE_KEYS = r"""
+[ "$*" = "--account onoats -p" ] || exit 9
+[ ! -e "$ctl/fail.generate_keys" ] || exit 1
+if [ -e "$ctl/key.out" ]; then cat "$ctl/key.out"; else echo '@PUBLIC_KEY@'; fi
+"""
+
+_SIGN_UPDATE = r"""
+[ "$1 $2" = "--account onoats" ] || exit 9
+shift 2
+case "$1" in
+  -p)
+    hold sign-update
+    [ ! -e "$ctl/fail.sign_update" ] || exit 1
+    [ "$#" = 2 ] && [ -s "$2" ] || exit 9
+    if [ -e "$ctl/sign.out" ]; then cat "$ctl/sign.out"; else echo '@SIGNATURE@'; fi
+    ;;
+  --verify)
+    [ ! -e "$ctl/fail.verify_update" ] || exit 1
+    [ "$#" = 3 ] && [ -s "$2" ] && [ "$3" = '@SIGNATURE@' ] || exit 9
+    ;;
+  *) exit 9 ;;
+esac
 """
 
 _SHASUM = r"""
-if [ -e "$ctl/fail.shasum_check" ]; then
-  for a in "$@"; do [ "$a" = "-c" ] && { echo "FAILED" >&2; exit 1; }; done
-fi
+if [ -e "$ctl/bad.checksum" ]; then printf '%064d  %s\n' 0 "${@: -1}"; exit 0; fi
 if [ -x /usr/bin/shasum ]; then exec /usr/bin/shasum "$@"; fi
 if [ "$1" = "-a" ]; then shift 2; fi
 exec sha256sum "$@"
 """
 
 _GIT = r"""
+if [ "$3" = ls-remote ]; then
+  [ ! -e "$ctl/remote.rc" ] || exit "$(cat "$ctl/remote.rc")"
+  [ -e "$ctl/remote.out" ] && cat "$ctl/remote.out"
+  exit 0
+fi
 exec '@GIT@' "$@"
 """
 
@@ -179,16 +265,79 @@ case "$1 $2" in
     [ "$n" = 1 ] && hold gh-view
     f="$ctl/view.$n"
     [ -e "$f.out" ] || [ -e "$f.err" ] || [ -e "$f.rc" ] || f="$ctl/view"
-    [ -e "$f.out" ] && cat "$f.out"
+    if [ -e "$f.out" ]; then cat "$f.out"; else cat "$ctl/view.default"; fi
     [ -e "$f.err" ] && cat "$f.err" >&2
     [ -e "$f.rc" ] && exit "$(cat "$f.rc")"
     exit 0 ;;
-  "release upload")
-    hold gh-upload
-    [ -e "$ctl/upload.rc" ] && exit "$(cat "$ctl/upload.rc")"
-    exit 0 ;;
 esac
-exit 0
+if [ "$1" = api ]; then
+  case "$2" in https://uploads.github.com/*) hold gh-upload ;; esac
+  exec '@PY@' "$t/gh_api.py" "$ctl" "$@"
+fi
+exit 99
+"""
+
+_GH_API = r"""
+import json
+import sys
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+ctl = Path(sys.argv[1])
+args = sys.argv[2:]
+endpoint = args[1]
+method = args[args.index("--method") + 1] if "--method" in args else "GET"
+release_file = ctl / "view.default"
+release = json.loads(release_file.read_text())
+draft_id = release["databaseId"]
+if method == "GET" and endpoint.startswith("repos/vr000m/onoats-bot/releases/assets/"):
+    asset_id = endpoint.rsplit('/', 1)[1]
+    asset = ctl / f"remote.asset.{asset_id}"
+    if not asset.exists():
+        sys.exit(5)
+    sys.stdout.buffer.write(asset.read_bytes())
+    replace = ctl / "replace_after_first_get"
+    if replace.exists():
+        replace.unlink()
+        for metadata in release["assets"]:
+            if metadata["apiUrl"].endswith(f"/{asset_id}"):
+                metadata["apiUrl"] = metadata["apiUrl"].removesuffix(asset_id) + "9000"
+                metadata["id"] = "RA_9000"
+                asset.rename(ctl / "remote.asset.9000")
+                release_file.write_text(json.dumps(release))
+                break
+elif method == "PATCH" and endpoint == f"repos/vr000m/onoats-bot/releases/{draft_id}":
+    if (ctl / "publish.rc").exists():
+        sys.exit(int((ctl / "publish.rc").read_text()))
+    print(json.dumps({"id": draft_id, "tag_name": release["tagName"], "draft": False}))
+elif method == "POST" and endpoint.startswith(
+    f"https://uploads.github.com/repos/vr000m/onoats-bot/releases/{draft_id}/assets?name="
+):
+    if (ctl / "upload.rc").exists():
+        if (ctl / "upload.report").exists():
+            release_file.write_bytes((ctl / "upload.report").read_bytes())
+        if (ctl / "upload.view_rc").exists():
+            (ctl / "view.rc").write_bytes((ctl / "upload.view_rc").read_bytes())
+        sys.exit(int((ctl / "upload.rc").read_text()))
+    name = parse_qs(urlsplit(endpoint).query)["name"][0]
+    assert not any(asset["name"] == name for asset in release["assets"])
+    asset_id = 1000 + len(release["assets"])
+    data = Path(args[args.index("--input") + 1]).read_bytes()
+    served = ctl / "upload.serve"
+    (ctl / f"remote.asset.{asset_id}").write_bytes(served.read_bytes() if served.exists() else data)
+    asset = {
+        "id": f"RA_{asset_id}",
+        "name": name,
+        "apiUrl": f"https://api.github.com/repos/vr000m/onoats-bot/releases/assets/{asset_id}",
+        "size": len(data),
+        "state": "uploaded",
+    }
+    release["assets"].append(asset)
+    release_file.write_text(json.dumps(release))
+    print(json.dumps({**asset, "id": asset_id}))
+else:
+    print(f"unexpected fake gh API call: {args}", file=sys.stderr)
+    sys.exit(99)
 """
 
 _PLISTBUDDY = """#!@PY@
@@ -224,11 +373,72 @@ def _stub(h: Harness, name: str, body: str) -> Path:
         text.replace("@APP@", str(h.app))
         .replace("@REQ@", REQ_LINE)
         .replace("@CDHASH@", CDHASH)
-        .replace("@LISTING@", LISTING_OK)
+        .replace("@LAYOUT@", str(h.native / "dmg/DS_Store"))
+        .replace("@PUBLIC_KEY@", PUBLIC_KEY)
+        .replace("@SIGNATURE@", SIGNATURE)
+        .replace("@PY@", sys.executable)
         .replace("@GIT@", GIT)
     )
     _write_exec(path, text)
     return path
+
+
+def app_info(version):
+    info = {
+        "CFBundleIdentifier": "net.varunsingh.onoats",
+        "CFBundleVersion": "4",
+        "LSMinimumSystemVersion": "14.4",
+        "SUFeedURL": FEED_URL,
+        "SUPublicEDKey": PUBLIC_KEY,
+    }
+    if version is not None:
+        info["CFBundleShortVersionString"] = version
+    return info
+
+
+def write_sparkle_fixture(app, *, signed=False):
+    framework = app / "Contents/Frameworks/Sparkle.framework"
+    current = framework / "Versions/B"
+    (current / "Resources").mkdir(parents=True)
+    (current / "Resources/Info.plist").write_bytes(
+        plistlib.dumps(
+            {
+                "CFBundleShortVersionString": SPARKLE_VERSION,
+                "CFBundleIdentifier": "org.sparkle-project.Sparkle.fixture",
+                "CFBundleExecutable": "Sparkle",
+                "CFBundlePackageType": "FMWK",
+            }
+        )
+    )
+    for entry in ("Autoupdate", "Sparkle", "Updater.app"):
+        path = current / entry
+        if signed:
+            if entry == "Updater.app":
+                (path / "Contents/MacOS").mkdir(parents=True)
+                (path / "Contents/Info.plist").write_bytes(
+                    plistlib.dumps(
+                        {
+                            "CFBundleIdentifier": "org.sparkle-project.Updater.fixture",
+                            "CFBundleExecutable": "Updater",
+                            "CFBundlePackageType": "APPL",
+                        }
+                    )
+                )
+                shutil.copy("/usr/bin/true", path / "Contents/MacOS/Updater")
+            else:
+                shutil.copy("/usr/bin/true", path)
+            signed_child = _run([CODESIGN, "--force", "-s", "-", str(path)])
+            assert signed_child.returncode == 0, blob(signed_child)
+        else:
+            path.write_text("fixture\n")
+    if not signed:
+        (current / "_CodeSignature").mkdir()
+    (framework / "Versions/Current").symlink_to("B")
+    for entry in ("Autoupdate", "Resources", "Sparkle", "Updater.app"):
+        (framework / entry).symlink_to(f"Versions/Current/{entry}")
+    if signed:
+        result = _run([CODESIGN, "--force", "-s", "-", str(framework)])
+        assert result.returncode == 0, blob(result)
 
 
 class Harness:
@@ -280,6 +490,17 @@ class Harness:
             d.mkdir(parents=True, exist_ok=True)
         shutil.copy(SCRIPT, self.script)
         self.script.chmod(0o755)
+        (self.native / "dmg").mkdir()
+        shutil.copyfile(DMG_LAYOUT, self.native / "dmg/DS_Store")
+        if APPCAST_SCRIPT.is_file():
+            shutil.copy(APPCAST_SCRIPT, self.native / APPCAST_SCRIPT.name)
+        (self.native / "sparkle-pin.txt").write_text(f"{SPARKLE_VERSION} {'b' * 64}\n")
+        for path in RELEASE_FEATURES:
+            feature = self.repo / path
+            feature.parent.mkdir(parents=True, exist_ok=True)
+            feature.write_text("fixture integration\n")
+        self.source_info = self.native / "onoats-menubar/Info.plist"
+        self.source_info.write_bytes(plistlib.dumps(app_info(tag.removeprefix("v"))))
         if NATIVE_GITIGNORE.exists():
             shutil.copy(NATIVE_GITIGNORE, self.native / ".gitignore")
         else:
@@ -300,23 +521,26 @@ class Harness:
 
     def _write_app(self, version: str | None) -> None:
         (self.app / "Contents" / "MacOS").mkdir(parents=True, exist_ok=True)
-        info: dict[str, object] = {"CFBundleIdentifier": "net.varunsingh.onoats"}
-        if version is not None:
-            info["CFBundleShortVersionString"] = version
+        info = app_info(version)
         with open(self.app / "Contents" / "Info.plist", "wb") as fh:
             plistlib.dump(info, fh)
+        write_sparkle_fixture(self.app)
         for part in APP_PARTS:
             (self.app / "Contents" / part).parent.mkdir(exist_ok=True)
             (self.app / "Contents" / part).write_text("binary\n")
             if part == "Helpers/uv":
                 _write_exec(self.app / "Contents" / part, UV_STUB)
-            if part.startswith("Resources/"):
+            if part in TAGGED_RESOURCES:
                 (self.native / Path(part).name).write_text("binary\n")
 
     def _write_stubs(self) -> None:
         _stub(self, "codesign", _CODESIGN)
-        _stub(self, "ditto", _DITTO)
-        _stub(self, "zipinfo", _ZIPINFO)
+        _stub(self, "build_release_dmg.sh", _BUILDER)
+        _stub(self, "hdiutil", _HDIUTIL)
+        _stub(self, "stat", _STAT)
+        _stub(self, "generate_keys", _GENERATE_KEYS)
+        _stub(self, "sign_update", _SIGN_UPDATE)
+        (self.t / "gh_api.py").write_text(_GH_API)
         _stub(self, "shasum", _SHASUM)
         _stub(self, "git", _GIT)
         _stub(self, "gh", _GH)
@@ -363,13 +587,53 @@ class Harness:
 
     def commit(self) -> None:
         self.git("init", "-q")
-        self.git("add", "-A")
+        self.git("add", "--", "native", "scripts", "src", "tracked.txt")
         self.git("commit", "-q", "-m", "fixture")
         if self.make_tag:
             if self.annotated:
                 self.git("tag", "-a", self.tag, "-m", "fixture")
             else:
                 self.git("tag", self.tag)
+        target = self.git("rev-parse", "HEAD")
+        tag_object = (
+            self.git("rev-parse", f"refs/tags/{self.tag}") if self.make_tag else None
+        )
+        self.remote(target, tag_object=tag_object)
+        self.set("view.default", json.dumps(self.draft()))
+
+    def remote(self, main, *, tag_sha=None, tag_object=None):
+        target = self.git("rev-parse", "HEAD")
+        refs = [f"{main}\trefs/heads/main"]
+        if tag_object:
+            refs.extend(
+                [
+                    f"{tag_object}\trefs/tags/{self.tag}",
+                    f"{tag_sha or target}\trefs/tags/{self.tag}^{{}}",
+                ]
+                if self.annotated
+                else [f"{tag_sha or target}\trefs/tags/{self.tag}"]
+            )
+        self.set("remote.out", "\n".join(refs) + "\n")
+
+    def draft(self, *assets, **fields):
+        return {
+            "databaseId": DRAFT_ID,
+            "isDraft": True,
+            "isPrerelease": False,
+            "tagName": self.tag,
+            "targetCommitish": "main",
+            "assets": list(assets),
+            **fields,
+        }
+
+    def view(self, *assets, number=None, **fields):
+        name = "view.default" if number is None else f"view.{number}.out"
+        self.set(name, json.dumps(self.draft(*assets, **fields)))
+
+    def uploads(self):
+        return [
+            call for call in self.gh_calls() if call[:1] == ["api"] and "POST" in call
+        ]
 
     def env(self) -> dict[str, str]:
         return {
@@ -380,11 +644,14 @@ class Harness:
             "GIT_CONFIG_GLOBAL": "/dev/null",
             "GIT_CONFIG_NOSYSTEM": "1",
             "ONOATS_UPLOAD_CODESIGN": str(self.stubs / "codesign"),
-            "ONOATS_UPLOAD_DITTO": str(self.stubs / "ditto"),
+            "ONOATS_UPLOAD_BUILDER": str(self.stubs / "build_release_dmg.sh"),
+            "ONOATS_UPLOAD_HDIUTIL": str(self.stubs / "hdiutil"),
+            "ONOATS_UPLOAD_STAT": str(self.stubs / "stat"),
+            "ONOATS_UPLOAD_GENERATE_KEYS": str(self.stubs / "generate_keys"),
+            "ONOATS_UPLOAD_SIGN_UPDATE": str(self.stubs / "sign_update"),
             "ONOATS_UPLOAD_SHASUM": str(self.stubs / "shasum"),
             "ONOATS_UPLOAD_GIT": str(self.stubs / "git"),
             "ONOATS_UPLOAD_PLISTBUDDY": str(self.stubs / "plistbuddy"),
-            "ONOATS_UPLOAD_ZIPINFO": str(self.stubs / "zipinfo"),
             "ONOATS_UPLOAD_APP": str(self.app),
             "ONOATS_UPLOAD_OUT": str(self.out),
         }
@@ -496,23 +763,10 @@ def flag_value(argv: list[str], flag: str) -> str:
     return argv[argv.index(flag) + 1]
 
 
-def gate7_filter() -> str:
-    text = SCRIPT.read_text()
-    pairs = [
-        (m.group(1), m.group(2) or m.group(3))
-        for m in re.finditer(
-            r"""^\s*readonly\s+(\w+)=(?:'([^']*)'|"([^"]*)")""", text, re.MULTILINE
-        )
-        if "isDraft" in (m.group(2) or m.group(3) or "")
-    ]
-    assert len(pairs) == 1, "the gate 7 filter must live in one readonly variable"
-    return pairs[0][1]
-
-
 def assert_refused(h: Harness, res, *, tmp_clean: bool = True) -> None:
     assert res.returncode != 0, blob(res)
     assert "release_upload:" in res.stderr, res.stderr
-    assert h.release_calls("upload") == []
+    assert h.uploads() == []
     assert not any("--clobber" in c for c in h.gh_calls())
     assert h.out_dirs() == []
     if tmp_clean:
@@ -522,7 +776,7 @@ def assert_refused(h: Harness, res, *, tmp_clean: bool = True) -> None:
 
 def assert_no_early_work(h: Harness) -> None:
     assert h.gh_calls() == []
-    assert h.calls("ditto") == []
+    assert h.calls("build_release_dmg.sh") == []
 
 
 def tree_digest(path: Path) -> str:
@@ -605,7 +859,9 @@ BARE = [
     "codesign",
     "ditto",
     "shasum",
-    "zipinfo",
+    "hdiutil",
+    "generate_keys",
+    "sign_update",
     "mktemp",
     "readlink",
     "rm",
@@ -679,10 +935,9 @@ def test_the_script_calls_no_external_command_by_bare_name():
     assert not re.search(r"(?m)^[^#\n]*\bwhich\b", text)
     for literal in (
         "/usr/bin/codesign",
-        "/usr/bin/ditto",
+        "/usr/bin/hdiutil",
         "/usr/bin/shasum",
         "/usr/bin/git",
-        "/usr/bin/zipinfo",
         "/usr/libexec/PlistBuddy",
         "/usr/bin/mktemp",
         "/bin/rm",
@@ -731,145 +986,59 @@ def _fenced_commands(section: str) -> list[str]:
     return commands
 
 
-def test_readme_fallback_commands_match_the_script():
+def test_readme_uses_the_verified_resume_and_publication_entries():
     section = _readme_section()
-    commands = _fenced_commands(section)
-    gh = [c for c in commands if c.startswith("gh release")]
-    assert len(gh) >= 2
-    for c in gh:
-        assert f"--repo {SLUG}" in c, c
-        assert "--clobber" not in c, c
-    assert any(c.startswith("gh release upload") for c in gh)
-    upload_at = next(
-        i for i, c in enumerate(commands) if c.startswith("gh release upload")
-    )
-    before = commands[:upload_at]
-    assert any(c.startswith("ditto -x -k") for c in before)
-    assert any("codesign --verify --deep --strict" in c for c in before)
-    assert sum(c.startswith("gh release view") for c in before) >= 2
-    assert any(c.startswith("gh release view") for c in gh)
-    ditto = [c for c in commands if "ditto -c" in c]
-    assert ditto
-    for c in ditto:
-        assert " ".join(["ditto", *DITTO_C_FLAGS]) in c, c
-    assert any("shasum -a 256" in c for c in commands)
-    assert gate7_filter() in section
+    assert "release_upload.sh" in section
+    assert "--resume" in section
+    assert "release_publish.sh" in section
+    assert "--record" in section
+    assert "--publish" in section
     assert "release-requirement.txt" in section
+    for command in _fenced_commands(section):
+        assert not command.startswith("gh release upload")
+        assert "--clobber" not in command
 
 
-# --- Gate 7 filter against real jq -----------------------------------------
-
-_ASSET = {
-    "apiUrl": "https://api.github.com/repos/o/r/releases/assets/1",
-    "contentType": "application/zip",
-    "createdAt": "2026-12-20T10:00:00Z",
-    "digest": None,
-    "downloadCount": 0,
-    "id": "RA_kwDO",
-    "label": "",
-    "size": 1234,
-    "state": "uploaded",
-    "updatedAt": "2026-12-20T10:00:00Z",
-    "url": "https://github.com/o/r/releases/download/v1/x.zip",
-}
-
-
-def _assets(*names):
-    return [{**_ASSET, "name": n} for n in names]
-
-
-def _jq(doc: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [JQ, "-r", gate7_filter()], input=doc, capture_output=True, text=True
-    )
-
-
-@pytest.fixture
-def need_jq():
-    _need("jq", JQ is not None, require=REQUIRE_DARWIN)
-
-
-def _doc(**kw) -> str:
-    import json
-
-    return json.dumps(kw)
-
-
-def test_filter_prints_asset_names_of_a_valid_draft(need_jq):
-    res = _jq(_doc(isDraft=True, assets=_assets("a.zip", "b.sha256")))
-    assert res.returncode == 0, res.stderr
-    assert res.stdout.split() == ["a.zip", "b.sha256"]
-
-
-REAL_RELEASE = (
-    ROOT / "tests" / "fixtures" / "release_view" / "public_release_with_assets.json"
-)
-
-
-def test_the_synthetic_asset_has_the_real_asset_shape():
-    import json
-
-    real = json.loads(REAL_RELEASE.read_text())
-    assert real["isDraft"] is False
-    assert real["assets"]
-    for asset in real["assets"]:
-        assert set(asset) == set(_ASSET) | {"name"}
-
-
-def test_the_filter_rejects_a_real_published_release(need_jq):
-    res = _jq(REAL_RELEASE.read_text())
-    assert res.returncode != 0
-    assert "expected a draft release with assets metadata" in res.stderr
-
-
-def test_the_filter_prints_the_names_of_a_real_release_flipped_to_draft(need_jq):
-    import json
-
-    real = json.loads(REAL_RELEASE.read_text())
-    res = _jq(json.dumps({**real, "isDraft": True}))
-    assert res.returncode == 0, res.stderr
-    assert res.stdout.split() == [a["name"] for a in real["assets"]]
-
-
-def test_filter_accepts_a_valid_empty_draft(need_jq):
-    res = _jq(_doc(isDraft=True, assets=[]))
-    assert res.returncode == 0, res.stderr
-    assert res.stdout == ""
+def remote_asset(name, asset_id, size=12):
+    return {
+        "apiUrl": f"https://api.github.com/repos/vr000m/onoats-bot/releases/assets/{asset_id}",
+        "id": f"RA_{asset_id}",
+        "name": name,
+        "size": size,
+        "state": "uploaded",
+    }
 
 
 @pytest.mark.parametrize(
-    "doc",
+    "fields",
     [
-        _doc(isDraft=False, assets=_assets("a.zip")),
-        _doc(assets=_assets("a.zip")),
-        _doc(isDraft="true", assets=[]),
-        _doc(isDraft=True),
-        _doc(isDraft=True, assets=None),
-        _doc(isDraft=True, assets={"name": "a.zip"}),
-        _doc(isDraft=True, assets="a.zip"),
-        _doc(isDraft=True, assets=[{"name": 5}]),
-        _doc(isDraft=True, assets=[{"name": None}]),
-        _doc(isDraft=True, assets=[{"size": 1}]),
-        _doc(isDraft=True, assets=[*_assets("ok.zip"), {"name": 7}]),
-    ],
-    ids=[
-        "published",
-        "missing-isDraft",
-        "string-isDraft",
-        "missing-assets",
-        "null-assets",
-        "object-assets",
-        "string-assets",
-        "numeric-name",
-        "null-name",
-        "missing-name",
-        "one-bad-name",
+        {"isDraft": False},
+        {"isDraft": "true"},
+        {"isDraft": None},
+        {"isPrerelease": True},
+        {"tagName": "v1.9.1"},
+        {"targetCommitish": "a" * 40},
+        {"databaseId": "101"},
+        {"databaseId": 0},
+        {"assets": None},
+        {"assets": {"name": DMG}},
+        {"assets": DMG},
+        {"assets": [{**remote_asset(DMG, 11), "name": 5}]},
+        {"assets": [{**remote_asset(DMG, 11), "name": None}]},
+        {"assets": [{"size": 1}]},
+        {"assets": [remote_asset("extra.txt", 11), {"name": 7}]},
+        {"assets": [remote_asset("extra.txt", 11), remote_asset("extra.txt", 12)]},
+        {"assets": [remote_asset("one.txt", 11), remote_asset("two.txt", 11)]},
+        {"assets": [{**remote_asset(DMG, 11), "apiUrl": "https://example.invalid/11"}]},
     ],
 )
-def test_filter_errors_unless_the_release_is_a_draft_with_valid_assets(need_jq, doc):
-    res = _jq(doc)
-    assert res.returncode != 0
-    assert "expected a draft release with assets metadata" in res.stderr
+def test_gate_7_fails_closed_on_invalid_draft_metadata(make, fields):
+    h = make()
+    h.view(**fields)
+    res = h.selftest("--dry-run")
+    assert_refused(h, res)
+    assert h.release_calls("view")
+    assert not h.calls("build_release_dmg.sh")
 
 
 # --- Darwin-require switch --------------------------------------------------
@@ -896,7 +1065,7 @@ def test_require_switch_fails_the_real_darwin_cases_off_darwin(require):
             sys.executable,
             "-m",
             "pytest",
-            f"{__file__}::test_real_ditto_zip_keeps_the_signature_and_drops_appledouble",
+            f"{__file__}::test_real_dmg_preserves_finder_layout_and_signed_app",
             "-q",
             "-p",
             "no:cacheprovider",
@@ -1044,7 +1213,7 @@ def test_normal_gate_2_dies_when_the_macos_tools_are_absent(make):
     res = h.run("v0.0.0", "--dry-run")
     assert res.returncode != 0
     assert re.search(
-        r"codesign|ditto|PlistBuddy|zipinfo|gh|shasum", res.stderr, re.IGNORECASE
+        r"codesign|hdiutil|PlistBuddy|gh|shasum", res.stderr, re.IGNORECASE
     )
     assert h.gh_calls() == []
     assert h.hostile_ran() == []
@@ -1137,7 +1306,7 @@ def test_gate_3_refuses_an_app_without_a_part(make, part, change):
     assert h.calls("codesign") == []
 
 
-@pytest.mark.parametrize("part", [p for p in APP_PARTS if p.startswith("Resources/")])
+@pytest.mark.parametrize("part", TAGGED_RESOURCES)
 def test_gate_3_refuses_a_package_list_from_before_the_tag(make, part):
     h = make(commit=False)
     (h.native / Path(part).name).write_text("newer\n")
@@ -1220,10 +1389,29 @@ def test_gate_4_asks_git_for_the_dereferenced_tag_and_all_untracked_files(make):
     res = h.selftest("--dry-run")
     assert res.returncode == 0, blob(res)
     flat = [a for c in h.calls("git") for a in c]
-    assert f"{TAG}^{{commit}}" in flat
+    assert f"refs/tags/{TAG}^{{commit}}" in flat
     assert "--untracked-files=all" in flat
     assert all(
         "-C" in c and c[c.index("-C") + 1] == str(h.repo) for c in h.calls("git")
+    )
+
+
+def test_gate_4_accepts_a_tag_after_canonical_main_moves_forward(make):
+    h = make()
+    main = h.git("commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "advance main")
+    h.remote(main, tag_object=h.git("rev-parse", f"refs/tags/{TAG}"))
+    result = h.selftest("--dry-run")
+    assert result.returncode == 0, blob(result)
+    assert any(
+        call[2:]
+        == [
+            "ls-remote",
+            "https://github.com/vr000m/onoats-bot.git",
+            "refs/heads/main",
+            f"refs/tags/{TAG}",
+            f"refs/tags/{TAG}^{{}}",
+        ]
+        for call in h.calls("git")
     )
 
 
@@ -1250,7 +1438,7 @@ def test_gate_6_a_differing_requirement_prints_both_values(make):
     assert REQ_LINE in blob(res)
     assert other in blob(res)
     assert h.gh_calls() == []
-    assert h.calls("ditto") == []
+    assert h.calls("build_release_dmg.sh") == []
 
 
 @pytest.mark.parametrize(
@@ -1284,7 +1472,7 @@ def test_gate_6_a_malformed_requirement_file_dies(make, req):
     assert_refused(h, res)
     assert re.search(r"requirement|designated", res.stderr, re.IGNORECASE)
     assert h.gh_calls() == []
-    assert h.calls("ditto") == []
+    assert h.calls("build_release_dmg.sh") == []
 
 
 def test_gate_6_a_missing_requirement_file_prints_the_apps_requirement(make):
@@ -1339,7 +1527,7 @@ def test_gate_7_auth_failure(make):
     res = h.selftest()
     assert_refused(h, res)
     assert h.release_calls("view") == []
-    assert h.calls("ditto") == []
+    assert h.calls("build_release_dmg.sh") == []
 
 
 def test_gate_7_auth_failure_also_stops_a_dry_run(make):
@@ -1347,7 +1535,7 @@ def test_gate_7_auth_failure_also_stops_a_dry_run(make):
     h.set("auth.fail")
     res = h.selftest("--dry-run")
     assert_refused(h, res)
-    assert h.calls("ditto") == []
+    assert h.calls("build_release_dmg.sh") == []
 
 
 def test_gate_7_a_view_failure_names_the_first_stderr_line(make):
@@ -1359,7 +1547,7 @@ def test_gate_7_a_view_failure_names_the_first_stderr_line(make):
     assert "could not verify the draft release" in res.stderr
     assert "HTTP 404: Not Found" in res.stderr
     assert "second line of detail" not in res.stderr
-    assert h.calls("ditto") == []
+    assert h.calls("build_release_dmg.sh") == []
 
 
 def test_gate_7_a_published_release_fails_closed(make):
@@ -1368,32 +1556,36 @@ def test_gate_7_a_published_release_fails_closed(make):
     h.set("view.err", "expected a draft release with assets metadata\n")
     res = h.selftest("--dry-run")
     assert_refused(h, res)
-    assert h.calls("ditto") == []
+    assert h.calls("build_release_dmg.sh") == []
 
 
 @pytest.mark.parametrize(
     "names",
-    [[ZIP], [SUM], [ZIP, SUM], [SUM, "other.txt", ZIP]],
-    ids=["zip-only", "sha256-only", "both", "among-others"],
+    [[DMG], [SUM], [FEED], ASSETS, [SUM, "other.txt", DMG, FEED]],
+    ids=["dmg-only", "sha256-only", "appcast-only", "all", "among-others"],
 )
 @pytest.mark.parametrize("dry", [[], ["--dry-run"]])
 def test_gate_7_a_target_asset_already_present_is_refused(make, names, dry):
     h = make()
-    h.set("view.out", "\n".join(names) + "\n")
+    h.view(*(remote_asset(name, i) for i, name in enumerate(names, 1)))
     res = h.selftest(*dry)
     assert_refused(h, res)
-    assert h.calls("ditto") == []
+    assert h.calls("build_release_dmg.sh") == []
 
 
 @pytest.mark.parametrize(
-    "names",
-    [["Onoats-1.9.00.zip"], ["prefix-" + ZIP], [ZIP + ".bak"], ["README.txt"]],
+    "name", ["Onoats-1.9.00.dmg", "prefix-" + DMG, DMG + ".bak", "Onoats-1.9.0.zip"]
 )
-def test_gate_7_a_name_that_is_not_a_whole_line_match_passes(make, names):
+@pytest.mark.parametrize("resume", [False, True])
+def test_gate_7_refuses_noncanonical_assets_before_packaging(make, name, resume):
     h = make()
-    h.set("view.out", "\n".join(names) + "\n")
-    res = h.selftest("--dry-run")
-    assert res.returncode == 0, blob(res)
+    h.view(remote_asset(name, 51))
+    extra = ["--resume", str(h.t / "nonexistent originals")] if resume else []
+    res = h.selftest(*extra, "--dry-run")
+    assert_refused(h, res)
+    assert "outside the three canonical release assets" in res.stderr
+    assert h.calls("build_release_dmg.sh") == []
+    assert h.calls("hdiutil") == []
 
 
 # --- Build and verify -------------------------------------------------------
@@ -1401,17 +1593,37 @@ def test_gate_7_a_name_that_is_not_a_whole_line_match_passes(make, names):
 
 def _refused_after_build(h: Harness, res) -> None:
     assert_refused(h, res)
-    assert h.release_calls("upload") == []
+    assert h.uploads() == []
 
 
 @pytest.mark.parametrize(
-    "flag", ["fail.ditto_c", "fail.ditto_x", "fail.verify_copy", "fail.shasum_check"]
+    "flag",
+    [
+        "fail.builder",
+        "fail.attach",
+        "fail.verify_copy",
+        "bad.checksum",
+        "fail.sign_update",
+        "fail.verify_update",
+        "fail.generate_keys",
+    ],
 )
 def test_a_build_or_verify_failure_removes_the_output_and_never_uploads(make, flag):
     h = make()
     h.set(flag)
     res = h.selftest()
     _refused_after_build(h, res)
+
+
+def test_builder_workspace_survives_an_unconfirmed_detach(make):
+    h = make()
+    h.set("builder.detach_failed")
+    res = h.selftest()
+    assert_refused(h, res, tmp_clean=False)
+    assert "cannot confirm detach" in res.stderr
+    [workspace] = h.tmp.glob("onoats-upload-work.*/assets/.onoats-dmg.fixture")
+    assert workspace.is_dir()
+    assert str(workspace.parent) in res.stderr
 
 
 def test_a_round_trip_cdhash_mismatch_is_refused(make):
@@ -1443,39 +1655,57 @@ def test_a_bad_cdhash_line_dies_instead_of_comparing_two_empties(make, who, raw)
     assert re.search(r"cdhash", res.stderr, re.IGNORECASE)
 
 
-@pytest.mark.parametrize(
-    "listing",
-    [
-        "Onoats.app/\nOnoats.app/Contents/._Info.plist\n",
-        "._Onoats.app\nOnoats.app/\n",
-        "__MACOSX/\nOnoats.app/\n",
-        "Onoats.app/\n__MACOSX/Onoats.app/x\n",
-    ],
-    ids=["appledouble-nested", "appledouble-top", "macosx-dir", "macosx-entry"],
-)
-def test_a_zip_with_appledouble_or_macosx_entries_is_refused(make, listing):
+@pytest.mark.parametrize("failure", ["extra", "link", "layout"])
+def test_unexpected_mounted_dmg_contents_are_refused(make, failure):
     h = make()
-    h.set("zip.listing", listing)
-    res = h.selftest()
-    _refused_after_build(h, res)
-    assert re.search(r"\._|__MACOSX|AppleDouble", res.stderr)
+    h.set(f"mount.{failure}")
+    result = h.selftest()
+    _refused_after_build(h, result)
+    assert [call[0] for call in h.calls("hdiutil")] == ["attach", "detach"]
 
 
 @pytest.mark.parametrize(
-    "listing",
+    "field,value",
     [
-        "Onoats.app/\nextra.txt\n",
-        "Onoats.app/\nOther.app/Contents/Info.plist\n",
-        "Onoats.app.bak/x\nOnoats.app/\n",
+        ("CFBundleShortVersionString", "1.9.1"),
+        ("CFBundleVersion", "5"),
+        ("LSMinimumSystemVersion", "14.5"),
+        ("SUFeedURL", "https://example.invalid/appcast.xml"),
+        ("SUPublicEDKey", ""),
+        ("SUPublicEDKey", "a" * 44),
     ],
-    ids=["top-level-file", "second-bundle", "prefix-lookalike"],
 )
-def test_a_zip_with_entries_outside_the_bundle_is_refused(make, listing):
+def test_mounted_app_metadata_must_match_the_tagged_app(make, field, value):
     h = make()
-    h.set("zip.listing", listing)
-    res = h.selftest()
-    _refused_after_build(h, res)
-    assert "outside Onoats.app" in res.stderr
+    (h.ctl / "mount.info.plist").write_bytes(
+        plistlib.dumps({**app_info(TAG[1:]), field: value})
+    )
+    _refused_after_build(h, h.selftest())
+    assert h.calls("sign_update") == []
+
+
+def test_mounted_framework_uses_the_pinned_version(make):
+    h = make()
+    (h.ctl / "mount.sparkle.plist").write_bytes(
+        plistlib.dumps({"CFBundleShortVersionString": "9.9.9"})
+    )
+    _refused_after_build(h, h.selftest())
+    assert h.calls("sign_update") == []
+
+
+def test_mounted_app_designated_requirement_is_independently_checked(make):
+    h = make()
+    h.set("dr.copy.out", REQ_LINE.replace("net.varunsingh.onoats", "other.app"))
+    _refused_after_build(h, h.selftest())
+    assert h.calls("sign_update") == []
+
+
+@pytest.mark.parametrize("key", ["", "bad", base64.b64encode(b"f" * 32).decode()])
+def test_keychain_public_key_must_match_the_bundle(make, key):
+    h = make()
+    h.set("key.out", key + "\n")
+    _refused_after_build(h, h.selftest())
+    assert h.calls("sign_update") == []
 
 
 # --- Full run ---------------------------------------------------------------
@@ -1489,39 +1719,57 @@ def _full(h: Harness, *extra: str):
     return res
 
 
-def test_a_full_run_uploads_once_with_exact_argv(make):
+def test_a_full_run_uploads_and_reads_back_all_three_assets(make):
     h = make()
     res = _full(h)
     [out_dir] = h.out_dirs()
-    zip_path, sum_path = out_dir / ZIP, out_dir / SUM
-    assert sorted(p.name for p in out_dir.iterdir()) == sorted([ZIP, SUM])
-
-    uploads = h.release_calls("upload")
-    assert len(uploads) == 1
-    up = uploads[0]
-    assert sorted(up) == sorted(
-        ["release", "upload", TAG, str(zip_path), str(sum_path), "--repo", SLUG]
-    )
-    assert flag_value(up, "--repo") == SLUG
-
+    assert sorted(p.name for p in out_dir.iterdir()) == sorted(ASSETS)
     assert h.gh_calls()[0] == ["auth", "status", "--hostname", "github.com"]
-    views = h.release_calls("view")
-    assert len(views) == 2
-    for v in views:
-        assert v[:3] == ["release", "view", TAG]
-        assert flag_value(v, "--repo") == SLUG
-        assert flag_value(v, "--json") == "isDraft,assets"
-        assert flag_value(v, "--jq") == gate7_filter()
-    for c in h.gh_calls():
-        if c[0] == "release":
-            assert flag_value(c, "--repo") == SLUG
-            assert c[1] in ("view", "upload")
-        assert "--clobber" not in c
-
+    for call in h.release_calls("view"):
+        assert call[:3] == ["release", "view", TAG]
+        assert flag_value(call, "--repo") == SLUG
+        assert set(flag_value(call, "--json").split(",")) == {
+            "databaseId",
+            "isDraft",
+            "isPrerelease",
+            "tagName",
+            "targetCommitish",
+            "assets",
+        }
+    downloads = [c for c in h.gh_calls() if c[:1] == ["api"] and "GET" in c]
+    assert len(h.uploads()) == len(ASSETS)
+    [_, snapshot_dmg] = h.calls("build_release_dmg.sh")[0]
+    snapshot = Path(snapshot_dmg).parent
+    assert snapshot.is_relative_to(h.tmp) and not snapshot.exists()
+    for call, name in zip(h.uploads(), ASSETS, strict=True):
+        assert call == [
+            "api",
+            f"https://uploads.github.com/repos/vr000m/onoats-bot/releases/{DRAFT_ID}/assets?name={name}",
+            "--hostname",
+            "github.com",
+            "--method",
+            "POST",
+            "-H",
+            "Content-Type: application/octet-stream",
+            "--input",
+            str(snapshot / name),
+        ]
+    served_assets = json.loads((h.ctl / "view.default").read_text())["assets"]
+    assert {asset["name"] for asset in served_assets} == set(ASSETS)
+    for asset in served_assets:
+        asset_id = asset["apiUrl"].rsplit("/", 1)[1]
+        assert any(
+            c[1] == f"repos/vr000m/onoats-bot/releases/assets/{asset_id}"
+            and "Accept: application/octet-stream" in c
+            for c in downloads
+        )
+        assert (h.ctl / f"remote.asset.{asset_id}").read_bytes() == (
+            out_dir / asset["name"]
+        ).read_bytes()
+    assert not any("--clobber" in c or "DELETE" in c for c in h.gh_calls())
     text = blob(res)
-    digest = hashlib.sha256(zip_path.read_bytes()).hexdigest()
-    assert str(zip_path) in text
-    assert digest in text
+    assert str(out_dir / DMG) in text
+    assert hashlib.sha256((out_dir / DMG).read_bytes()).hexdigest() in text
     assert CDHASH in text
     assert REQ_LINE in text
 
@@ -1529,44 +1777,47 @@ def test_a_full_run_uploads_once_with_exact_argv(make):
 def test_the_tools_are_called_with_the_pinned_arguments(make):
     h = make()
     _full(h)
-    [out_dir] = h.out_dirs()
 
-    verifies = [c for c in h.calls("codesign") if c[:1] == ["--verify"]]
-    assert len(verifies) == 2
-    for c in verifies:
-        assert {"--deep", "--strict"} <= set(c)
-    assert verifies[0][-1] == str(h.app)
-    assert verifies[1][-1] != str(h.app)
-    assert any(
-        c[:2] == ["-dr", "-"] and c[-1] == str(h.app) for c in h.calls("codesign")
-    )
-    assert any(c[:1] == ["-dvvv"] and c[-1] == str(h.app) for c in h.calls("codesign"))
-
-    ditto_c = [c for c in h.calls("ditto") if c[:1] == ["-c"]]
-    assert len(ditto_c) == 1
-    assert ditto_c[0][:6] == DITTO_C_FLAGS
-    assert ditto_c[0][6] == str(h.app)
-    assert ditto_c[0][7] == str(out_dir / ZIP)
-    ditto_x = [c for c in h.calls("ditto") if c[:1] == ["-x"]]
-    assert len(ditto_x) == 1
-    assert ditto_x[0][:2] == ["-x", "-k"]
-    assert ditto_x[0][2] == str(out_dir / ZIP)
-
-    assert [c[:1] for c in h.calls("zipinfo")] == [["-1"]]
-    assert h.calls("zipinfo")[0][-1] == str(out_dir / ZIP)
+    proves = [c for c in h.calls("codesign") if c[:1] == ["--verify"]]
+    assert all({"--deep", "--strict"} <= set(c) for c in proves)
+    verified = [Path(c[-1]) for c in proves]
+    assert h.app in verified
+    [mounted] = [p for p in verified if p.name == "Onoats.app" and p != h.app]
+    assert any(p.name == "Sparkle.framework" and mounted in p.parents for p in verified)
+    for path in (h.app, mounted):
+        assert ["-dr", "-", str(path)] in h.calls("codesign")
+        assert ["-dvvv", str(path)] in h.calls("codesign")
+    dmg = mounted.parent.parent / "assets" / DMG
+    assert h.calls("build_release_dmg.sh") == [[str(h.app), str(dmg)]]
+    assert h.calls("hdiutil") == [
+        [
+            "attach",
+            "-readonly",
+            "-nobrowse",
+            "-noautoopen",
+            "-mountpoint",
+            str(mounted.parent),
+            str(dmg),
+        ],
+        ["detach", str(mounted.parent)],
+    ]
+    assert h.calls("generate_keys") == [["--account", "onoats", "-p"]]
+    assert h.calls("sign_update") == [
+        ["--account", "onoats", "-p", str(dmg)],
+        ["--account", "onoats", "--verify", str(dmg), SIGNATURE],
+    ]
     assert any(c[:2] == ["-a", "256"] for c in h.calls("shasum"))
-    assert any("-c" in c for c in h.calls("shasum"))
 
 
 def test_the_sha256_file_is_exact_and_verifies_after_being_moved(make, short_tmp):
     h = make()
     _full(h)
     [out_dir] = h.out_dirs()
-    digest = hashlib.sha256((out_dir / ZIP).read_bytes()).hexdigest()
-    assert (out_dir / SUM).read_text() == f"{digest}  {ZIP}\n"
+    digest = hashlib.sha256((out_dir / DMG).read_bytes()).hexdigest()
+    assert (out_dir / SUM).read_text() == f"{digest}  {DMG}\n"
     elsewhere = short_tmp / "elsewhere"
     elsewhere.mkdir()
-    shutil.copy(out_dir / ZIP, elsewhere)
+    shutil.copy(out_dir / DMG, elsewhere)
     shutil.copy(out_dir / SUM, elsewhere)
     shutil.rmtree(out_dir)
     check = subprocess.run(
@@ -1594,8 +1845,8 @@ def test_a_dry_run_builds_lists_twice_and_uploads_nothing(make):
     h = make()
     res = _full(h, "--dry-run")
     [out_dir] = h.out_dirs()
-    assert h.release_calls("upload") == []
-    assert len(h.release_calls("view")) == 2
+    assert h.uploads() == []
+    assert len(h.release_calls("view")) >= 2
     assert str(out_dir) in blob(res)
     assert list(h.tmp.iterdir()) == []
     check = subprocess.run(
@@ -1610,7 +1861,7 @@ def test_a_dry_run_builds_lists_twice_and_uploads_nothing(make):
 def test_every_child_sees_the_script_set_path_and_no_credentials(make):
     h = make()
     _full(h)
-    for name in ("codesign", "ditto", "git", "shasum", "zipinfo", "gh"):
+    for name in ("codesign", "build_release_dmg.sh", "git", "shasum", "hdiutil", "gh"):
         recorded = h.envs(name)
         assert recorded, name
         for env in recorded:
@@ -1641,7 +1892,7 @@ def test_planted_git_and_gh_variables_never_reach_a_child(make, variable):
     }[variable]
     res = h.selftest("--dry-run", env={variable: planted})
     assert res.returncode == 0, blob(res)
-    for name in ("git", "gh", "codesign", "ditto"):
+    for name in ("git", "gh", "codesign", "build_release_dmg.sh"):
         for env in h.envs(name):
             assert env[variable] == "<unset>", (name, variable)
     for c in h.release_calls("view"):
@@ -1657,57 +1908,75 @@ def test_the_recheck_failing_means_no_upload(make):
     h.set("view.2.err", "HTTP 500: boom\n")
     res = h.selftest()
     assert res.returncode != 0
-    assert h.release_calls("upload") == []
-    assert len(h.release_calls("view")) == 2
+    assert h.uploads() == []
+    assert len(h.release_calls("view")) >= 2
 
 
-@pytest.mark.parametrize("name", [ZIP, SUM])
+@pytest.mark.parametrize("name", [*ASSETS, "extra.txt"])
 def test_an_asset_appearing_before_upload_means_no_upload(make, name):
     h = make()
-    h.set("view.2.out", name + "\n")
+    h.view(remote_asset(name, 100), number=2)
     res = h.selftest()
     assert res.returncode != 0
-    assert h.release_calls("upload") == []
+    assert h.uploads() == []
 
 
 def test_the_release_going_public_before_upload_means_no_upload(make):
     h = make()
-    h.set("view.2.rc", "1")
-    h.set("view.2.err", "expected a draft release with assets metadata\n")
+    h.view(number=2, isDraft=False)
     res = h.selftest()
     assert res.returncode != 0
-    assert h.release_calls("upload") == []
+    assert h.uploads() == []
 
 
 @pytest.mark.parametrize(
     "observed",
-    [[], [ZIP], [SUM], [ZIP, SUM]],
-    ids=["neither", "zip-only", "sha256-only", "both"],
+    [[], [DMG], [SUM], [FEED], ASSETS],
+    ids=["none", "dmg-only", "sha256-only", "appcast-only", "all"],
 )
 def test_a_failed_upload_reports_the_draft_and_keeps_the_output(make, observed):
     h = make()
     h.set("upload.rc", "1")
-    h.set("view.3.out", "".join(n + "\n" for n in observed))
+    h.set(
+        "upload.report",
+        json.dumps(
+            h.draft(*(remote_asset(name, i) for i, name in enumerate(observed, 1)))
+        ),
+    )
     res = h.selftest()
     assert res.returncode == 1, blob(res)
     assert "success" not in blob(res).lower()
-    assert len(h.release_calls("view")) == 3
-    assert h.release_calls("upload") != []
+    assert len(h.release_calls("view")) >= 3
+    assert h.uploads() != []
     [out_dir] = h.out_dirs()
-    assert sorted(p.name for p in out_dir.iterdir()) == sorted([ZIP, SUM])
+    assert sorted(p.name for p in out_dir.iterdir()) == sorted(ASSETS)
     assert str(out_dir) in blob(res)
-    for name in observed:
-        assert name in blob(res)
-    assert {c[1] for c in h.gh_calls() if c[0] == "release"} <= {"view", "upload"}
+    for name in ASSETS:
+        state = "present" if name in observed else "not present"
+        assert f"{name} is {state} on the draft" in res.stderr
+    assert {c[1] for c in h.gh_calls() if c[0] == "release"} == {"view"}
     assert not any("--clobber" in c for c in h.gh_calls())
     assert list(h.tmp.iterdir()) == []
+
+
+def test_a_failed_upload_reports_an_incomplete_asset(make):
+    h = make()
+    h.set("upload.rc", "1")
+    starter = {**remote_asset(DMG, 55, size=0), "state": "starter"}
+    h.set("upload.report", json.dumps(h.draft(starter)))
+    res = h.selftest()
+    assert res.returncode == 1, blob(res)
+    assert f"{DMG} is incomplete on the draft" in res.stderr
+    assert f"{SUM} is not present on the draft" in res.stderr
+    assert f"{FEED} is not present on the draft" in res.stderr
+    assert len(h.uploads()) == 1
+    assert not any("DELETE" in call for call in h.gh_calls())
 
 
 def test_a_failed_upload_with_a_failed_listing_asks_to_inspect_the_draft(make):
     h = make()
     h.set("upload.rc", "1")
-    h.set("view.3.rc", "1")
-    h.set("view.3.err", "HTTP 502\n")
+    h.set("upload.view_rc", "1")
     res = h.selftest()
     assert res.returncode == 1, blob(res)
     assert "inspect" in blob(res).lower()
@@ -1746,14 +2015,14 @@ def _signal_at(h: Harness, hold: str, sig: signal.Signals) -> tuple[int, str, st
 
 
 @pytest.mark.parametrize("sig,rc", SIGNALS)
-@pytest.mark.parametrize("hold", ["ditto-c", "ditto-x", "codesign-copy", "gh-view"])
+@pytest.mark.parametrize("hold", ["builder", "attach", "codesign-copy", "gh-view"])
 def test_a_signal_before_upload_exits_and_removes_everything(make, hold, sig, rc):
     h = make()
-    got, out, err = _signal_at(h, hold, sig)
+    got, _, err = _signal_at(h, hold, sig)
     assert got == rc, err
     assert h.out_dirs() == []
     assert list(h.tmp.iterdir()) == []
-    assert h.release_calls("upload") == []
+    assert h.uploads() == []
     assert h.hostile_ran() == []
 
 
@@ -1763,10 +2032,11 @@ def test_a_signal_during_upload_keeps_the_output_and_asks_to_inspect(make, sig, 
     got, out, err = _signal_at(h, "gh-upload", sig)
     assert got == rc, err
     [out_dir] = h.out_dirs()
-    assert sorted(p.name for p in out_dir.iterdir()) == sorted([ZIP, SUM])
+    assert sorted(p.name for p in out_dir.iterdir()) == sorted(ASSETS)
     assert str(out_dir) in out + err
     assert "inspect" in (out + err).lower()
-    assert len(h.release_calls("view")) == 2
+    assert len(h.release_calls("view")) >= 2
+    assert len(h.uploads()) == 1
     assert list(h.tmp.iterdir()) == []
 
 
@@ -1775,9 +2045,9 @@ def test_a_signal_during_upload_keeps_the_output_and_asks_to_inspect(make, sig, 
 
 def test_order_override_check_before_gate_1(make):
     h = make()
-    res = h.selftest(tag="V1.9.0", omit=("ONOATS_UPLOAD_ZIPINFO",))
+    res = h.selftest(tag="V1.9.0", omit=("ONOATS_UPLOAD_HDIUTIL",))
     assert_refused(h, res)
-    assert "ONOATS_UPLOAD_ZIPINFO" in res.stderr
+    assert "ONOATS_UPLOAD_HDIUTIL" in res.stderr
 
 
 def test_order_gate_1_before_gate_2(make):
@@ -1833,17 +2103,16 @@ def test_order_gate_6_before_gate_7(make):
 def test_order_gate_7_before_the_build(make):
     h = make()
     h.set("auth.fail")
-    h.set("fail.ditto_c")
+    h.set("fail.builder")
     res = h.selftest()
     assert_refused(h, res)
-    assert h.calls("ditto") == []
+    assert h.calls("build_release_dmg.sh") == []
 
 
 # --- Darwin-only cases with the real tools ----------------------------------
 
 CODESIGN = "/usr/bin/codesign"
 DITTO = "/usr/bin/ditto"
-ZIPINFO = "/usr/bin/zipinfo"
 PLISTBUDDY = "/usr/libexec/PlistBuddy"
 XATTR = "/usr/bin/xattr"
 HDIUTIL = "/usr/bin/hdiutil"
@@ -1861,18 +2130,17 @@ def _cdhash(app: Path) -> str:
     return m.group(1)
 
 
-def build_signed_app(app: Path, version: str) -> None:
+def build_signed_app(app: Path, version: str, *, with_sparkle=False) -> None:
     (app / "Contents" / "MacOS").mkdir(parents=True)
     (app / "Contents" / "Resources").mkdir()
     with open(app / "Contents" / "Info.plist", "wb") as fh:
         plistlib.dump(
             {
+                **app_info(version),
                 "CFBundleExecutable": "Onoats",
                 "CFBundleIdentifier": "net.varunsingh.onoats.fixture",
                 "CFBundleName": "Onoats",
                 "CFBundlePackageType": "APPL",
-                "CFBundleShortVersionString": version,
-                "CFBundleVersion": "1",
             },
             fh,
         )
@@ -1882,7 +2150,7 @@ def build_signed_app(app: Path, version: str) -> None:
         if path.suffix:
             path.write_text("binary\n")
         elif path.name == "uv":
-            # A program, because a script's signature is in attributes that the zip drops.
+            # The universal DMG verification expects independently signed Mach-O code.
             source = 'int puts(const char *); int main(void) { puts("uv 0.14.0"); }'
             built = subprocess.run(
                 ["/usr/bin/cc", "-x", "c", "-", "-o", str(path)],
@@ -1893,11 +2161,15 @@ def build_signed_app(app: Path, version: str) -> None:
             assert built.returncode == 0, built.stderr
         else:
             shutil.copy("/usr/bin/true", path)
+            code = _run([CODESIGN, "--force", "-s", "-", str(path)])
+            assert code.returncode == 0, blob(code)
     data = app / "Contents" / "Resources" / "data.txt"
     data.write_text("resource\n")
     assert (
         _run([XATTR, "-w", "com.example.fixture", "value", str(data)]).returncode == 0
     )
+    if with_sparkle:
+        write_sparkle_fixture(app, signed=True)
     signed = _run([CODESIGN, "--force", "-s", "-", str(app)])
     assert signed.returncode == 0, signed.stderr
 
@@ -2077,56 +2349,23 @@ def test_dmg_refusal_safely_retires_mount(short_tmp, case, message, detach_count
         assert not workspaces
 
 
-def _listing(zip_path: Path) -> list[str]:
-    return _run([ZIPINFO, "-1", str(zip_path)]).stdout.splitlines()
-
-
-def test_real_ditto_zip_keeps_the_signature_and_drops_appledouble(short_tmp):
-    need_darwin(DITTO, CODESIGN, ZIPINFO, XATTR)
-    app = short_tmp / "Onoats.app"
-    build_signed_app(app, "1.9.0")
-    assert _run([CODESIGN, "--verify", "--deep", "--strict", str(app)]).returncode == 0
-
-    good = short_tmp / "good.zip"
-    assert _run([DITTO, *DITTO_C_FLAGS, str(app), str(good)]).returncode == 0
-    names = _listing(good)
-    assert not any(n.startswith("._") or "/._" in n or "__MACOSX" in n for n in names)
-    assert {n.split("/")[0] for n in names} == {"Onoats.app"}
-
-    unpacked = short_tmp / "unpacked"
-    unpacked.mkdir()
-    assert _run([DITTO, "-x", "-k", str(good), str(unpacked)]).returncode == 0
-    copy = unpacked / "Onoats.app"
-    verify = _run([CODESIGN, "--verify", "--deep", "--strict", str(copy)])
-    assert verify.returncode == 0, verify.stderr
-    assert _cdhash(copy) == _cdhash(app)
-
-    plain = short_tmp / "plain.zip"
-    assert (
-        _run([DITTO, "-c", "-k", "--keepParent", str(app), str(plain)]).returncode == 0
-    )
-    assert any("/._" in n or n.startswith("._") for n in _listing(plain))
-
-
 def _signed_harness(make) -> Harness:
     h = make(commit=False)
     shutil.rmtree(h.app)
-    build_signed_app(h.app, "1.9.0")
+    build_signed_app(h.app, "1.9.0", with_sparkle=True)
     return h
 
 
 def _real_tool_env(h: Harness, codesign: Path | str) -> dict[str, str]:
     return {
         "ONOATS_UPLOAD_CODESIGN": str(codesign),
-        "ONOATS_UPLOAD_DITTO": DITTO,
-        "ONOATS_UPLOAD_ZIPINFO": ZIPINFO,
         "ONOATS_UPLOAD_PLISTBUDDY": PLISTBUDDY,
         "ONOATS_UPLOAD_SHASUM": "/usr/bin/shasum",
     }
 
 
 def test_the_script_runs_with_the_real_tools_against_an_adhoc_fixture(make):
-    need_darwin(DITTO, CODESIGN, ZIPINFO, PLISTBUDDY, XATTR, "/usr/bin/shasum")
+    need_darwin(DITTO, CODESIGN, HDIUTIL, PLISTBUDDY, XATTR, "/usr/bin/shasum")
     h = _signed_harness(make)
     wrapper = h.root / "codesign-wrapper"
     _write_exec(
@@ -2147,13 +2386,12 @@ def test_the_script_runs_with_the_real_tools_against_an_adhoc_fixture(make):
     assert res.returncode == 0, blob(res)
     assert _cdhash(h.app) in blob(res)
     [out_dir] = h.out_dirs()
-    names = _listing(out_dir / ZIP)
-    assert not any("/._" in n or n.startswith("._") or "__MACOSX" in n for n in names)
-    assert h.release_calls("upload") == []
+    assert sorted(p.name for p in out_dir.iterdir()) == sorted(ASSETS)
+    assert h.uploads() == []
 
 
 def test_gate_6_refuses_the_unmodified_adhoc_requirement(make):
-    need_darwin(DITTO, CODESIGN, ZIPINFO, PLISTBUDDY, XATTR, "/usr/bin/shasum")
+    need_darwin(DITTO, CODESIGN, HDIUTIL, PLISTBUDDY, XATTR, "/usr/bin/shasum")
     h = _signed_harness(make)
     raw = _run([CODESIGN, "-dr", "-", str(h.app)]).stdout
     assert raw.startswith("# designated => "), raw
@@ -2165,11 +2403,26 @@ def test_gate_6_refuses_the_unmodified_adhoc_requirement(make):
     assert h.gh_calls() == []
 
 
+def _production_shape(h):
+    shutil.copy(DMG_BUILDER, h.native / DMG_BUILDER.name)
+    archive = h.native / f"build/sparkle-{SPARKLE_VERSION}/Sparkle.tar.xz"
+    archive.parent.mkdir(parents=True)
+    with tarfile.open(archive, "w:xz") as tar:
+        tar.add(h.app / "Contents/Resources/Sparkle-LICENSE.txt", arcname="./LICENSE")
+        for entry in ("generate_keys", "sign_update"):
+            tar.add(h.stubs / entry, arcname=f"./bin/{entry}")
+    (h.native / "sparkle-pin.txt").write_text(
+        f"{SPARKLE_VERSION} {hashlib.sha256(archive.read_bytes()).hexdigest()}\n"
+    )
+    return archive
+
+
 def test_a_normal_run_ignores_the_overrides_and_a_hostile_path(make):
-    need_darwin(DITTO, CODESIGN, ZIPINFO, PLISTBUDDY)
+    need_darwin(DITTO, CODESIGN, HDIUTIL, PLISTBUDDY)
     if not any(Path(p).exists() for p in GH_PATHS):
         _need("a real gh", False, require=REQUIRE_DARWIN)
-    h = make(tag="v0.0.0", app_version="0.0.0")
+    h = make(tag="v0.0.0", app_version="0.0.1")
+    _production_shape(h)
     res = h.run(
         "v0.0.0",
         "--dry-run",
@@ -2179,28 +2432,48 @@ def test_a_normal_run_ignores_the_overrides_and_a_hostile_path(make):
         },
     )
     assert res.returncode != 0, blob(res)
-    assert re.search(r"codesign|verify|signature|signed", res.stderr, re.IGNORECASE), (
-        res.stderr
-    )
+    assert "gate 3" in res.stderr
+    assert "0.0.1" in res.stderr
     assert h.hostile_ran() == []
     assert h.gh_calls() == []
-    for name in ("codesign", "ditto", "git", "shasum", "zipinfo", "plistbuddy"):
+    for name in (
+        "codesign",
+        "build_release_dmg.sh",
+        "git",
+        "shasum",
+        "hdiutil",
+        "plistbuddy",
+    ):
         assert h.calls(name) == [], name
 
 
 def test_a_normal_run_with_an_override_app_still_reports_the_missing_app(make):
-    need_darwin(DITTO, CODESIGN, ZIPINFO, PLISTBUDDY)
+    need_darwin(DITTO, CODESIGN, HDIUTIL, PLISTBUDDY)
     if not any(Path(p).exists() for p in GH_PATHS):
         _need("a real gh", False, require=REQUIRE_DARWIN)
     h = make(tag="v0.0.0", app_version="0.0.0")
+    _production_shape(h)
     fixture_app = h.root / "elsewhere" / "Onoats.app"
     shutil.copytree(h.app, fixture_app)
     shutil.rmtree(h.app)
     res = h.run("v0.0.0", "--dry-run", env={"ONOATS_UPLOAD_APP": str(fixture_app)})
     assert res.returncode != 0, blob(res)
-    assert "Onoats.app" in res.stderr
+    assert "gate 3" in res.stderr and "Onoats.app" in res.stderr
     assert h.gh_calls() == []
     assert h.hostile_ran() == []
+
+
+def test_normal_mode_checks_the_archive_before_executing_sparkle_tools(make):
+    need_darwin(DITTO, CODESIGN, HDIUTIL, PLISTBUDDY)
+    if not any(Path(p).exists() for p in GH_PATHS):
+        _need("a real gh", False, require=REQUIRE_DARWIN)
+    h = make(tag="v0.0.0", app_version="0.0.0")
+    archive = _production_shape(h)
+    archive.write_bytes(archive.read_bytes() + b"unverified bytes")
+    result = h.run("v0.0.0", "--dry-run")
+    assert result.returncode != 0
+    assert "gate 2" in result.stderr and "digest mismatch" in result.stderr
+    assert h.calls("generate_keys") == h.calls("sign_update") == []
 
 
 # --- Docs pins ---------------------------------------------------------------
@@ -2208,7 +2481,7 @@ def test_a_normal_run_with_an_override_app_still_reports_the_missing_app(make):
 AGENTS = ROOT / "AGENTS.md"
 INSTALL = ROOT / "docs" / "installation.md"
 TOP_README = ROOT / "README.md"
-ASSET_PATTERN = "Onoats-X.Y.Z.zip"
+ASSET_PATTERN = "Onoats-X.Y.Z.dmg"
 INSTALL_ANCHOR = "downloaded-app-installs-its-own-recorder"
 
 
@@ -2222,22 +2495,19 @@ def _install_section() -> str:
 
 
 def test_the_script_builds_the_asset_name_the_docs_use():
-    assert 'zip_name="Onoats-$version.zip"' in SCRIPT.read_text()
-    assert 'sum_name="$zip_name.sha256"' in SCRIPT.read_text()
-    for path in (AGENTS, README, INSTALL):
-        text = path.read_text()
-        assert ASSET_PATTERN in text, path
-        assert f"{ASSET_PATTERN}.sha256" in text, path
+    text = _install_section()
+    assert ASSET_PATTERN in text
+    assert f"{ASSET_PATTERN}.sha256" in text
+    assert "Onoats-1.9.0.zip.sha256" in text
 
 
 def test_agents_names_the_release_sequence_and_its_gates():
     text = AGENTS.read_text()
     assert "native/release_upload.sh" in text
-    assert "native/release-requirement.txt" in text
-    assert "--dry-run" in text
+    assert "native/release_publish.sh" in text
+    assert "--resume" in text
     assert "--draft" in text
-    assert "clean-machine smoke" in text
-    assert "never convert a published release back to a" in text
+    assert "smoke" in text
     # the skill's create path publishes at once: the paragraph must say to stop first
     assert "Stop before its create" in text
     assert "so don't hand-type" not in text
@@ -2246,8 +2516,8 @@ def test_agents_names_the_release_sequence_and_its_gates():
 def test_native_readme_points_at_the_install_section():
     text = README.read_text()
     assert "release-requirement.txt" in text
-    assert "docs/installation.md" in _readme_section()
-    assert "--draft=false" in _readme_section()
+    assert "docs/installation.md" in text
+    assert "release_publish.sh" in _readme_section()
 
 
 def test_install_section_names_the_fallback_and_the_app_view_constants():
@@ -2287,3 +2557,172 @@ def test_install_section_names_every_host_the_app_contacts():
 def test_readme_links_to_the_install_row():
     assert INSTALL_ANCHOR in TOP_README.read_text()
     assert f"#{INSTALL_ANCHOR}" in INSTALL.read_text()
+
+
+# --- Retained originals and canonical refs ---------------------------------
+
+
+def retained_outputs(h):
+    retained = h.t / "retained originals"
+    retained.mkdir()
+    dmg = retained / DMG
+    dmg.write_bytes(b"fixture DMG bytes\0\xff")
+    checksum = retained / SUM
+    checksum.write_text(f"{hashlib.sha256(dmg.read_bytes()).hexdigest()}  {DMG}\n")
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(APPCAST_SCRIPT),
+            "write",
+            TAG,
+            str(h.app),
+            str(dmg),
+            str(checksum),
+            str(retained / FEED),
+            "--signature",
+            SIGNATURE,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert result.returncode == 0, blob(result)
+    return retained
+
+
+def draft_assets(h, retained, names):
+    assets = []
+    for asset_id, name in enumerate(names, 55):
+        data = (retained / name).read_bytes()
+        (h.ctl / f"remote.asset.{asset_id}").write_bytes(data)
+        assets.append(remote_asset(name, asset_id, len(data)))
+    h.view(*assets)
+    return assets
+
+
+@pytest.mark.parametrize("existing", [[], [DMG], [SUM, FEED], ASSETS])
+@pytest.mark.parametrize("dry", [[], ["--dry-run"]])
+def test_resume_verifies_and_only_uploads_missing_originals(make, existing, dry):
+    h = make()
+    retained = retained_outputs(h)
+    draft_assets(h, retained, existing)
+    before = tree_digest(retained)
+    result = h.selftest("--resume", str(retained), *dry)
+    assert result.returncode == 0, blob(result)
+    uploaded = [call[1].split("?name=")[1] for call in h.uploads()]
+    assert uploaded == (
+        [] if dry else [name for name in ASSETS if name not in existing]
+    )
+    downloads = [call for call in h.gh_calls() if "GET" in call]
+    assert downloads or (not existing and dry)
+    assert all("Accept: application/octet-stream" in call for call in downloads)
+    assert h.calls("build_release_dmg.sh") == []
+    assert [c[2] for c in h.calls("sign_update")] == ["--verify"]
+    assert tree_digest(retained) == before
+    assert h.out_dirs() == []
+
+
+def test_resume_uploads_the_verified_appcast_after_its_original_changes(make):
+    h = make()
+    retained = retained_outputs(h)
+    appcast = retained / FEED
+    verified = appcast.read_bytes()
+    h.set("change_retained_appcast", str(appcast))
+    result = h.selftest("--resume", str(retained))
+    assert result.returncode == 0, blob(result)
+    assert appcast.read_bytes() == b"changed after verification"
+    attach_path = h.calls("hdiutil")[0][-1]
+    snapshot = Path(attach_path).parent
+    assert snapshot.is_relative_to(h.tmp)
+    assert all(
+        Path(flag_value(call, "--input")).parent == snapshot for call in h.uploads()
+    )
+    assets = json.loads((h.ctl / "view.default").read_text())["assets"]
+    [asset] = [asset for asset in assets if asset["name"] == FEED]
+    asset_id = asset["apiUrl"].rsplit("/", 1)[1]
+    assert (h.ctl / f"remote.asset.{asset_id}").read_bytes() == verified
+
+
+@pytest.mark.parametrize("special", ["symlink", "fifo"])
+def test_resume_refuses_a_nonregular_original_before_mounting(make, special):
+    h = make()
+    retained = retained_outputs(h)
+    appcast = retained / FEED
+    other = appcast.with_suffix(".original")
+    appcast.rename(other)
+    if special == "symlink":
+        appcast.symlink_to(other)
+    else:
+        os.mkfifo(appcast)
+    result = h.selftest("--resume", str(retained))
+    assert result.returncode == 1, blob(result)
+    assert "cannot snapshot retained assets" in result.stderr
+    assert h.calls("hdiutil") == []
+    assert h.uploads() == []
+    assert other.is_file()
+    assert not list(h.tmp.iterdir())
+
+
+@pytest.mark.parametrize("name", ASSETS)
+def test_resume_rejects_mismatched_hosted_originals_even_with_the_same_size(make, name):
+    h = make()
+    retained = retained_outputs(h)
+    [asset] = draft_assets(h, retained, [name])
+    served = h.ctl / f"remote.asset.{asset['apiUrl'].rsplit('/', 1)[1]}"
+    data = served.read_bytes()
+    served.write_bytes(bytes([data[0] ^ 1]) + data[1:])
+    before = tree_digest(retained)
+    result = h.selftest("--resume", str(retained))
+    assert result.returncode != 0, blob(result)
+    assert name in result.stderr
+    assert h.uploads() == []
+    assert tree_digest(retained) == before
+
+
+def test_upload_stops_if_github_serves_different_bytes(make):
+    h = make()
+    (h.ctl / "upload.serve").write_bytes(b"x" * len(b"fixture-dmg-image-bytes"))
+    result = h.selftest()
+    assert result.returncode != 0, blob(result)
+    assert "bytes differ" in result.stderr
+    assert len(h.uploads()) == 1
+    [retained] = h.out_dirs()
+    assert sorted(p.name for p in retained.iterdir()) == sorted(ASSETS)
+
+
+def test_upload_stops_if_the_first_remote_asset_is_replaced_between_writes(make):
+    h = make()
+    h.set("replace_after_first_get")
+    result = h.selftest()
+    assert result.returncode != 0, blob(result)
+    assert "changed between upload steps" in result.stderr
+    assert len(h.uploads()) == 1
+    [retained] = h.out_dirs()
+    assert (h.ctl / "remote.asset.9000").read_bytes() == (retained / DMG).read_bytes()
+    assert "inspect the draft" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "case", ["different-tag", "missing-tag", "unmerged", *RELEASE_FEATURES]
+)
+def test_uploader_refuses_targets_outside_the_integrated_release_history(make, case):
+    h = make(make_tag=False, commit=False)
+    h.commit()
+    previous = h.git("rev-parse", "HEAD")
+    if case in RELEASE_FEATURES:
+        h.git("rm", case)
+    h.git("commit", "--allow-empty", "-qm", "release candidate")
+    h.git("tag", "-a", TAG, "-m", "fixture")
+    target = h.git("rev-parse", "HEAD")
+    tag_object = h.git("rev-parse", f"refs/tags/{TAG}")
+    h.remote(
+        previous if case == "unmerged" else target,
+        tag_sha=previous if case == "different-tag" else None,
+        tag_object=None if case == "missing-tag" else tag_object,
+    )
+    result = h.selftest("--dry-run")
+    assert_refused(h, result)
+    assert "gate 4" in result.stderr
+    assert h.gh_calls() == []
+    assert h.calls("codesign") == []

@@ -444,34 +444,65 @@ read-only image to check that Finder shows both icons in their intended places.
 
 ### Publishing the signed build
 
-The GitHub runners cannot sign, so the zip is built and uploaded from the Mac that holds the "Code Signing" certificate. Build in a clean clone detached at the release tag, then run the script: `--dry-run` runs every gate and builds and verifies the zip without uploading.
+The [installation guide](../docs/installation.md#downloaded-app-installs-its-own-recorder) covers what a user sees when installing the app.
 
-```sh
-git fetch --tags && git switch --detach vX.Y.Z
-make -C native rebuild
-native/release_upload.sh vX.Y.Z --dry-run
-native/release_upload.sh vX.Y.Z
-```
+1. Verify both the updater PR and the `feature/onoats-start` PR are merged and that their final checks passed. Refresh `origin/main` and the tags, then confirm both merge commits are ancestors of the intended release commit. This check uses the merged PRs and their immutable commits, so deleting their branches is safe. Start the release version change only after both features have been tested and merged.
+2. Bump the three release version fields and advance `CFBundleVersion` from the preceding stable tag. Refresh runtime pins as needed and add the changelog entry. Merge the release change, run `scripts/release_check.sh vX.Y.Z` from its clean checkout, then tag that commit. Wait for the exact version to reach PyPI. Prepare the GitHub release notes through the normal release workflow and create the draft with `gh release create vX.Y.Z --repo github.com/vr000m/onoats-bot --verify-tag --draft`.
+3. Build on the Mac with the **Code Signing** certificate and the Sparkle `onoats` Keychain account. Detach at the exact tag. Rebuild the app, then run the uploader. The dry run checks the draft and produces verified outputs without uploading. Use those exact outputs for the upload with `--resume`.
 
-`native/release_upload.sh` refuses, before anything is uploaded, unless: the tag is `vX.Y.Z`; every tool resolves; `native/Onoats.app` is the tag's version, was not built with `DEBUG_INSTALLER=1`, holds `Contents/MacOS/Onoats`, `Contents/MacOS/onoats-capturer`, `Contents/Helpers/uv` and the four package lists in `Contents/Resources`, none of them empty, and each list equals the file of the same name in `native/`; the tag exists, `HEAD` is its commit and the tree is clean; `codesign --verify --deep --strict` passes; `Contents/Helpers/uv --version` is the version in `native/uv-pin.txt`; the app's designated requirement equals `native/release-requirement.txt`; and `gh` is logged in and the release is a draft that holds neither asset. It then zips with `ditto`, unpacks the zip and re-verifies the copy (same cdhash, nothing outside `Onoats.app`, no `._*` or `__MACOSX` entry), writes `Onoats-X.Y.Z.zip.sha256`, checks the draft again and uploads both files. It never overwrites an existing asset or deletes a remote one; the output directory is kept on success, on `--dry-run` and after an interrupted or failed upload (inspect the draft before retrying). Create the draft first with `gh release create vX.Y.Z --repo github.com/vr000m/onoats-bot --verify-tag --draft`; a release that is already public is refused, so the app ships with the next version.
+   ```sh
+   git fetch --tags origin
+   git switch --detach vX.Y.Z
+   make -C native rebuild
+   native/release_upload.sh vX.Y.Z --dry-run
+   native/release_upload.sh vX.Y.Z --resume /path/from/output-directory
+   ```
 
-`native/release-requirement.txt` is the one `designated => …` line that `codesign -dr -` prints for the first Mac's installed app. Microphone and system-audio grants key on it, so a build signed with another certificate is refused. To accept a new signing identity, edit that file in a commit before the tag; once the tag exists, use the hand-typed commands below.
+   The uploader checks the clean tag against canonical GitHub `main`, the bundled runtime pins, both app version fields, the embedded Sparkle build and the designated requirement in `native/release-requirement.txt`. It checks the mounted DMG against the signed build, compares its public key with the `onoats` account, and verifies the archive signature, checksum and versioned appcast. A standard upload refuses any existing release asset with one of the three names. Resume from the same clean tagged checkout with the original built app present. The uploader checks the retained originals, authenticates any hosted files already present and uploads only the missing originals. If any bytes differ, leave the draft in place and investigate. Keep the output directory through publication.
+4. Retrieve all three draft assets with authenticated `gh release download` and compare them byte for byte with the original DMG, checksum and appcast. Serve the verified draft DMG and a fixture appcast on an isolated host. Change the fixture enclosure URL to that host and keep the DMG's length, build, version and signature intact. Keep GitHub credentials on the release Mac.
+5. Use separate signed older baseline apps with the production public key. For the first Sparkle release, build each with an older app version, lower build and matching older recorder. Configure the fixture baseline to use the isolated feed and the production baseline to use `https://onoats.dev/appcast.xml`. On a clean standard-user account, check the browser download and Gatekeeper first open, the two Applications folders, staged-update logout, and replacement of the fixture baseline. Verify both audio grants survive. Approve the recorder install separately, then verify a recording. The original production bundle keeps its production feed settings.
+6. After the draft smoke passes, record the tested assets. Deploy the stable 302 while keeping the site's ZIP download guidance. With the candidate still draft, confirm the stable route serves the prior verified appcast or offers no update on the first cutover. Record the previous Latest tag and the Cloudflare Worker version that served the prior route. Verify the recovery procedure before moving the slot.
 
-Fallback, when the script cannot run against a tag: make the same checks by hand (the draft query is the one the script runs), then build and upload with the same flags, never overwriting an existing asset.
+   ```sh
+   native/release_publish.sh vX.Y.Z /path/to/retained-assets --record /path/to/draft-smoke.json
+   native/release_publish.sh vX.Y.Z /path/to/retained-assets --publish /path/to/draft-smoke.json
+   ```
 
-```sh
-gh release view vX.Y.Z --repo github.com/vr000m/onoats-bot --json isDraft,assets --jq 'if .isDraft == true and (.assets | type == "array") and all(.assets[]; (.name | type) == "string") then .assets[].name else error("expected a draft release with assets metadata") end'
-out=$(mktemp -d)
-ditto -c -k --keepParent --norsrc --noextattr --noqtn native/Onoats.app "$out/Onoats-X.Y.Z.zip"
-(cd "$out" && shasum -a 256 Onoats-X.Y.Z.zip > Onoats-X.Y.Z.zip.sha256 && shasum -a 256 -c Onoats-X.Y.Z.zip.sha256)
-ditto -x -k "$out/Onoats-X.Y.Z.zip" "$out/unpacked" && codesign --verify --deep --strict "$out/unpacked/Onoats.app"
-gh release view vX.Y.Z --repo github.com/vr000m/onoats-bot --json isDraft,assets --jq 'if .isDraft == true and (.assets | type == "array") and all(.assets[]; (.name | type) == "string") then .assets[].name else error("expected a draft release with assets metadata") end'
-gh release upload vX.Y.Z "$out/Onoats-X.Y.Z.zip" "$out/Onoats-X.Y.Z.zip.sha256" --repo github.com/vr000m/onoats-bot
-```
+   Running `--record` attests that the draft smoke passed. It records the tag, commit, draft ID, and asset IDs and hashes after checking the retained and downloaded bytes. The publisher re-verifies these identities and selects Latest explicitly. Keep the receipt outside the tagged checkout.
+7. Verify the live redirect, appcast and enclosure against the retained originals. Update and record on the production baseline. After this passes, commit and deploy the DMG download instructions in `site/public/index.html` and `site/public/llms.txt`. Keep the originals and receipt with the release evidence.
 
-Both draft queries must print neither asset name, and the unpacked copy must verify, before the upload line.
+For a failed live feed or production smoke, restore the previous verified release with
+`gh release edit vPREVIOUS --repo github.com/vr000m/onoats-bot --latest=true` and
+confirm the stable feed no longer offers the candidate. If the redirect failed, deploy
+the previous working route using the recorded Worker version from the
+[Cloudflare rollback procedure](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/).
+On the first cutover with no prior verified feed, roll back to the Worker version
+before the route was enabled and verify that no update is offered. Keep the published release and assets
+for diagnosis. For notes-only releases, use `--latest=false` and verify the stable feed
+still reaches the previous verified appcast.
 
-After the draft's assets pass the clean-machine smoke, publish with `gh release edit vX.Y.Z --repo github.com/vr000m/onoats-bot --draft=false`, then download the public pair with `gh release download` and `curl -L` and compare it byte for byte with the originals you kept from the upload. The 1.9.0 run kept the pair in a folder beside the build clone; it built on the Mac that holds the certificate, so no key was exported. Users install from the zip as `docs/installation.md` ("Downloaded app") describes.
+#### Sparkle signing key and recovery
+
+On the release Mac, extract `bin/generate_keys` and `bin/sign_update` from the
+SHA-256-checked Sparkle archive used by `make fetch-sparkle`. Use
+`generate_keys --account onoats` to provision the login Keychain account if it does
+not exist. `generate_keys --account onoats -p` prints its public key for the
+committed `SUPublicEDKey` in `Info.plist`.
+
+Before the first release, use `generate_keys --account onoats -x /path/to/private-file`
+in a private temporary directory. Import the key into the maintainer's password
+manager and remove the temporary export. Restore a backed-up key into the login
+Keychain with `generate_keys --account onoats -f /path/to/private-file`; compare
+the restored public key to the committed value before signing. Never put the private
+key in logs, the repository or GitHub.
+
+If the EdDSA key and its backup are lost, the same **Code Signing** certificate can
+carry a newly generated Sparkle key. The signed replacement contains that public
+key and its DMG is signed by the matching new key. Exercise the rotation from a
+signed older baseline before release. We verified this path with the self-signed
+certificate. If the certificate is lost while the EdDSA key is available, test
+the update on both audio-grant paths and expect to grant permissions again. If
+both credentials are lost, users must download and copy a fresh app manually.
 
 ## Phase 4: production capturer (`onoats-capturer/`)
 

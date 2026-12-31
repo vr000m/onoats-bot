@@ -295,7 +295,7 @@ sequenceDiagram
 - [x] Phase 2: The DMG
 - [x] Phase 3: Embed Sparkle
 - [x] Phase 4: Verify recorder setup after replacement
-- [ ] Phase 5: Build the release workflow
+- [x] Phase 5: Build the release workflow
 
 ## Findings
 
@@ -315,6 +315,9 @@ sequenceDiagram
 - 2026-12-31, fixture feedback. General now shows the pending version and **View Update…** as soon as Sparkle reports an offer. General and the recording panel use the same offer state. The native app built and the non-interleaving recorder harness passed.
 - 2026-12-31, Phase 4. Real Sparkle refused ordinary Quit before and after **Install and Relaunch** while a scratch terminal recorder held the lock, both with a published PID and before publication. The pre-PID run suspended the exact terminal recorder after verifying the held lock, then resumed it for graceful cleanup. In both runs Sparkle automatically replaced build 101 with signed build 102 after the recorder stopped.
 - The relaunched fixture blocked Start and asked separately before updating its managed recorder. With the local 1.9.1 wheel withheld, the approved install showed progress and failed with 1.9.0 still current. Restoring the wheel and pressing **Retry** installed a verified 1.9.1. The native harnesses passed, including 687,427 interleavings and cases for multiple copies, explicit `cliPath` and build-only replacements. The live second-copy test used scratch paths. Evidence is in `/private/tmp/onoats-f4.y6uKQX/phase4-smoke-receipt.md`.
+- 2026-12-31, release decision. The first DMG release must include the tested and merged updater and [`onoats start`](20261230-feature-onoats-start.md) branches. Phase 5 develops and tests the workflow with disposable fixtures. Final signing and publication belong to the later release run from a commit that contains both merges.
+- 2026-12-31, Phase 5. The uploader verifies and uploads the same private snapshot of the signed DMG, checksum, and appcast. It rejects extra draft assets, verifies existing bytes on resume, and never deletes an asset. The publisher binds the smoke receipt to the release ID, target, asset IDs, and verified bytes before selecting Latest. The production Sparkle public key matches the release Mac’s Keychain account. The first release still needs the private-key backup and both tested feature merges.
+- The Phase 5 suite passed 944 tests with three host-availability skips. The real Darwin fixtures, offline GitHub cases, and site contract passed. The release and publication commands were exercised with fixtures. Published assets were accessed only for read-only CLI compatibility checks.
 
 ## Promoted Decisions
 

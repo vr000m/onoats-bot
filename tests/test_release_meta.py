@@ -2406,6 +2406,13 @@ def test_contract_skips_when_not_required_and_mlx_missing(tmp_path):
 # `uv` on PATH that records whether the contract run was attempted.
 
 RELEASE_VERSION = "9.8.7"
+PREVIOUS_RELEASE = "v9.8.6"
+RELEASE_PLIST = "native/onoats-menubar/Info.plist"
+RELEASE_FEATURES = (
+    "src/onoats/app_control.py",
+    "native/onoats-menubar/Sources/AppControlServer.swift",
+    "native/onoats-menubar/Sources/SparkleUpdater.swift",
+)
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -2426,7 +2433,16 @@ def _git(repo: Path, *args: str) -> str:
     ).stdout.strip()
 
 
-def _release_repo(tmp_path: Path) -> Path:
+def _release_plist(repo, version, build):
+    fields = {"CFBundleShortVersionString": version}
+    if build is not None:
+        fields["CFBundleVersion"] = build
+    (repo / RELEASE_PLIST).write_bytes(plistlib.dumps(fields))
+
+
+def _release_repo(
+    tmp_path: Path, *, previous_build="3", build="4", baseline=True
+) -> Path:
     repo = tmp_path / "repo"
     (repo / "scripts").mkdir(parents=True)
     (repo / "native/onoats-menubar").mkdir(parents=True)
@@ -2443,10 +2459,6 @@ def _release_repo(tmp_path: Path) -> Path:
         f'[[package]]\nname = "onoats"\nversion = "{RELEASE_VERSION}"\n',
         encoding="utf-8",
     )
-    (repo / "native/onoats-menubar/Info.plist").write_text(
-        f"<key>CFBundleShortVersionString</key>\n<string>{RELEASE_VERSION}</string>\n",
-        encoding="utf-8",
-    )
     (repo / "CHANGELOG.md").write_text(
         f"# Changelog\n\n## [{RELEASE_VERSION}] - 2026-10-08\n", encoding="utf-8"
     )
@@ -2456,8 +2468,18 @@ def _release_repo(tmp_path: Path) -> Path:
         "first\nsecond\n", encoding="utf-8"
     )
     _git(repo, "init", "-q")
+    _release_plist(repo, PREVIOUS_RELEASE[1:], previous_build)
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "previous release")
+    if baseline:
+        _git(repo, "tag", "-a", PREVIOUS_RELEASE, "-m", "previous release")
+    _release_plist(repo, RELEASE_VERSION, build)
+    for path in RELEASE_FEATURES:
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / path).write_text("fixture\n", encoding="utf-8")
     _git(repo, "add", ".")
     _git(repo, "commit", "-q", "-m", "release")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
     return repo
 
 
@@ -2545,6 +2567,67 @@ def test_release_check_runs_contract_from_clean_checkout_of_commit(tmp_path):
     assert "ok:   default runtime imports" in proc.stdout
 
 
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"baseline": False},
+        {"previous_build": None},
+        {"previous_build": "3beta"},
+        {"build": None},
+        {"build": "4.1"},
+        {"build": "3"},
+        {"build": "2"},
+    ],
+    ids=[
+        "no-baseline",
+        "no-previous-build",
+        "bad-previous-build",
+        "no-build",
+        "bad-build",
+        "equal-build",
+        "older-build",
+    ],
+)
+def test_release_check_requires_a_build_increase_from_a_stable_tag(tmp_path, options):
+    repo = _release_repo(tmp_path, **options)
+    proc, _ = _run_release_check(tmp_path, repo)
+    assert proc.returncode != 0, proc.stdout
+    assert re.search(r"build|stable", proc.stderr, re.IGNORECASE)
+
+
+def test_release_check_selects_the_preceding_merged_stable_tag(tmp_path):
+    repo = _release_repo(tmp_path, previous_build="9", build="10")
+    _git(repo, "tag", "v9.8.5")
+    _git(repo, "tag", "v9.8.7")
+    _git(repo, "tag", "v9.8.7-rc.1")
+    _git(repo, "tag", "v99.99.99")
+    proc, ran_contract = _run_release_check(tmp_path, repo)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert ran_contract
+
+
+def test_release_check_refuses_a_target_tag_that_already_points_elsewhere(tmp_path):
+    repo = _release_repo(tmp_path)
+    _git(repo, "tag", f"v{RELEASE_VERSION}", "HEAD~")
+    proc, _ = _run_release_check(tmp_path, repo)
+    assert proc.returncode != 0, proc.stdout
+    assert "existing target tag" in proc.stderr
+
+
+@pytest.mark.parametrize("missing_path", [None, *RELEASE_FEATURES])
+def test_release_check_requires_both_features_on_origin_main(tmp_path, missing_path):
+    repo = _release_repo(tmp_path)
+    if missing_path is None:
+        _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD~")
+    else:
+        _git(repo, "rm", missing_path)
+        _git(repo, "commit", "-qm", "remove integration path")
+        _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    proc, _ = _run_release_check(tmp_path, repo)
+    assert proc.returncode != 0, proc.stdout
+    assert "NOT safe to tag" in proc.stderr
+
+
 def test_release_check_installs_the_runtime_as_the_app_does(tmp_path):
     proc, _ = _run_release_check(tmp_path, _release_repo(tmp_path))
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -2625,7 +2708,12 @@ def test_release_check_contract_fails_when_head_is_not_commit(tmp_path):
     assert proc.returncode != 0, proc.stdout + proc.stderr
     assert not ran_contract
     # Checks 1-4 still read <commit-ish> and pass; only check 5 refuses.
-    assert proc.stdout.count("ok:   ") == 4, proc.stdout
+    assert re.findall(r"ok:   (.+)", proc.stdout)[:4] == [
+        f"pyproject.toml version == {RELEASE_VERSION}",
+        f"uv.lock onoats version == {RELEASE_VERSION}",
+        f"Info.plist CFBundleShortVersionString == {RELEASE_VERSION}",
+        f"CHANGELOG.md entry for {RELEASE_VERSION}",
+    ]
     assert "FAIL: mlx_audio diarization contract" in proc.stderr
     assert "clean checkout" in proc.stderr
 
@@ -2636,7 +2724,6 @@ def test_release_check_contract_fails_on_dirty_tree(tmp_path):
     proc, ran_contract = _run_release_check(tmp_path, repo)
     assert proc.returncode != 0, proc.stdout + proc.stderr
     assert not ran_contract
-    assert proc.stdout.count("ok:   ") == 4, proc.stdout
     assert "FAIL: mlx_audio diarization contract" in proc.stderr
     assert "clean checkout" in proc.stderr
 

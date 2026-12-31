@@ -27,6 +27,8 @@ image and rule), never "some match exists":
 - ``_assetsignore_errors``: ``site/public/.assetsignore`` lists exactly ``.*``.
 - ``_headers_errors``: ``GLOBAL_HEADERS`` (including ``REQUIRED_CSP``) only in
   the ``/*`` rule; one immutable ``Cache-Control`` only in ``/img/*``.
+- ``_redirects_file_errors``: exactly one redirect can match the appcast URL,
+  and it is the stable 302 to the latest GitHub release asset.
 """
 
 from __future__ import annotations
@@ -76,6 +78,12 @@ SOCIAL_TAGS = ("og:image", "og:image:height", "og:image:width", "twitter:image")
 # could advertise a different card.
 SOCIAL_ALIASES = frozenset({"og:image:secure_url", "og:image:url", "twitter:image:src"})
 HEADERS = PUBLIC_DIR / "_headers"
+REDIRECTS = PUBLIC_DIR / "_redirects"
+APPCAST_REDIRECT = (
+    "/appcast.xml",
+    "https://github.com/vr000m/onoats-bot/releases/latest/download/appcast.xml",
+    "302",
+)
 ASSETSIGNORE = PUBLIC_DIR / ".assetsignore"
 REFERENCE_SUFFIXES = frozenset({".css", ".html", ".txt"})
 HEADER_LINE = re.compile(r"(?P<name>[A-Za-z0-9-]+):[ \t]*(?P<value>\S.*)")
@@ -580,6 +588,28 @@ def _headers_file_errors(repo_root: Path) -> list[str]:
     return _headers_errors(text, image_paths)
 
 
+def _redirects_file_errors(repo_root: Path) -> list[str]:
+    try:
+        lines = (repo_root / REDIRECTS).read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        return [f"{REDIRECTS}: cannot read ({exc.strerror})"]
+    rules = [
+        tuple(line.split())
+        for line in lines
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    feed_path = APPCAST_REDIRECT[0]
+    feed_url = SITE_ORIGIN + feed_path
+    matches = [
+        rule
+        for rule in rules
+        if _pattern_matches(rule[0], feed_path) or _pattern_matches(rule[0], feed_url)
+    ]
+    if matches != [APPCAST_REDIRECT]:
+        return [f"{REDIRECTS}: expected one stable 302 for /appcast.xml"]
+    return []
+
+
 def collect_errors(repo_root: Path) -> list[str]:
     """Return every site-contract violation below *repo_root*."""
 
@@ -593,6 +623,7 @@ def collect_errors(repo_root: Path) -> list[str]:
         *_social_card_errors(repo_root, pages[0]),
         *_assetsignore_errors(repo_root),
         *_headers_file_errors(repo_root),
+        *_redirects_file_errors(repo_root),
     ]
 
 
