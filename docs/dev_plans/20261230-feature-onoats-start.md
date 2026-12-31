@@ -19,7 +19,7 @@ Add `onoats start`, which asks Onoats.app to start a recording, so that the pane
 - `status`, `flush` and `stop` already work from a terminal against the app's recording. Starting one does not: the app has no URL scheme, AppIntent, AppleScript command or socket.
 - `onoats bot` is a different workflow. The terminal runs the recorder and needs its own microphone and system-audio grants. It stays as it is. The CLI that the app installs has no PyAudio, so a plain `onoats bot` fails there.
 - The app holds the grants, picks the microphone, checks the runtime and shows the state. A Start from a terminal has to go through it, not around it.
-- This plan needs `SetupModel.installApproved` from [Phase 4 of the updater plan](20261230-feature-dmg-and-updater.md). The terminal supplies its own explicit approval for the requested managed runtime update.
+- This plan owns `SetupModel.installApproved` for explicit, request-scoped terminal consent. The [Sparkle updater](20261230-feature-dmg-and-updater.md) uses the existing recorder setup prompt.
 
 ### Decisions made with the owner (2026-12-30)
 
@@ -55,7 +55,7 @@ Exit codes: 0 recording (or accepted, with `--no-wait`); 1 refused, failed or no
 
 ## Implementation Checklist
 
-Native Swift is not `/conduct`-runnable here. Run the phases in order by hand, on `feature/onoats-start` from `main`, after the updater plan is merged.
+Run the phases in order by hand on `feature/onoats-start` from `main`. Coordinate changes to shared Swift files with the updater branch.
 
 ### Phase 1: The contract and the command
 
@@ -72,9 +72,9 @@ Native Swift is not `/conduct`-runnable here. Run the phases in order by hand, o
 
 ### Phase 2: The app's side of a Start
 
-**Impl files:** `native/onoats-menubar/Sources/RecorderModel.swift, native/onoats-menubar/Sources/CommandLineChecks.swift, native/onoats-menubar/Sources/SetupModel.swift`
-**Test files:** `native/onoats-menubar/Tests/RecorderModelHarness.swift`
-**Test command:** `bash native/test_recorder_model.sh`
+**Impl files:** `native/onoats-menubar/Sources/RecorderModel.swift, native/onoats-menubar/Sources/CommandLineChecks.swift, native/onoats-menubar/Sources/SetupModel.swift, native/onoats-menubar/Sources/RuntimeInstaller.swift`
+**Test files:** `native/onoats-menubar/Tests/RecorderModelHarness.swift, native/onoats-menubar/Tests/RuntimeInstallerHarness.swift`
+**Test command:** `bash native/test_recorder_model.sh && bash native/test_runtime_installer.sh`
 **Goal:** One Start path. The button and the command differ only in who hears the end.
 
 - `start()` becomes a call of `requestStart(seminar:onEnd:)`, which returns a refusal or a ticket. The button passes the toggle and no listener.
@@ -82,7 +82,7 @@ Native Swift is not `/conduct`-runnable here. Run the phases in order by hand, o
 - `StartRefusal` gets a stable `code` for each case. The refusals that have no case today get one too: a recorder is shown, recovery is active, a Start waits already, the app quits.
 - A request that arrives before the first settled poll, or while the version check runs, waits up to 20 s. Before that poll the app cannot tell "not installed" from "not read yet".
 - `--seminar` sets the choice of this Start only. The toggle resets after each recording already.
-- `update`: only for `.outdated`, through `installApproved` with the terminal user's explicit approval for that request. Revalidate after installer preflight. After the install and the new version check, request Start again from the beginning.
+- Add `SetupModel.installApproved` for an outdated managed runtime and the terminal user's explicit approval for that request. Reuse `RuntimeInstaller` preflight and admission. Revalidate that request and eligibility after preflight, then consume approval when admitting it. After installation and the new version check, request Start again from the beginning.
 
 ### Phase 3: The socket and the switch
 
@@ -152,7 +152,7 @@ Request: `{"version":1,"command":"start","seminar":false,"update":false}`
 
 ### Dependencies
 
-- None. `SetupModel.installApproved` from the updater plan.
+- None.
 
 ### Integration Seams
 
@@ -212,6 +212,7 @@ sequenceDiagram
 ### Test Approach
 
 - Harness, tickets as a state space: (who starts) x (mic pick pending) x (retired, adopted, spawn fails, exits before the PID, exits with a reason, runs) x (Stop, Quit) x (client gone or not). Each ticket ends once and with the right end; without a client the model behaves as today.
+- Harness the terminal install across explicit consent, runtime or admission changes during preflight, repeat requests and failure. Only the approved request can claim one managed update.
 - The existing interleaving test runs unchanged.
 - Python, against a fake app: each event and order, a cut-off line, an unknown version, an old app without a socket, an app that starts slowly, the time limit, Ctrl+C in each phase, another uid.
 - Harness, socket: permissions, a stale socket, two servers, 5 clients, a request of 4097 bytes, a client that never reads.
