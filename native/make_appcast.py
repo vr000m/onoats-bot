@@ -27,6 +27,16 @@ FEED = "https://onoats.dev/appcast.xml"
 SPARKLE = "http://www.andymatuschak.org/xml-namespaces/sparkle"
 SHA = r"[0-9a-f]{40}"
 TAG = r"v[0-9]+\.[0-9]+\.[0-9]+"
+# These are the tested commits that introduced the integrations. A release
+# records the merges that brought them onto main.
+RELEASE_MERGE_ANCHORS = {
+    "updater": ("98bb5ba6648c9c2bae156d684408a28eaf16105d",),
+    "onoats-start": (
+        "2f83ca78839eb8c6898130dd3e2a13573004f8cf",
+        "bc56b07c0c3da7161e7d1466918071244551c075",
+    ),
+}
+
 ET.register_namespace("sparkle", SPARKLE)
 
 
@@ -285,11 +295,10 @@ def verify_bundle(app, tag, tagged_plist, sparkle_version):
     print(key)
 
 
-def run(*argv, stdout=subprocess.PIPE, first_error_line=False, cwd=None, env=None):
-    if env is None:
-        env = os.environ.copy()
+def run_command(argv, stdout, cwd=None, env=None):
+    env = dict(os.environ if env is None else env)
     env["GIT_NO_REPLACE_OBJECTS"] = "1"
-    result = subprocess.run(
+    return subprocess.run(
         argv,
         check=False,
         stdout=stdout,
@@ -298,6 +307,10 @@ def run(*argv, stdout=subprocess.PIPE, first_error_line=False, cwd=None, env=Non
         cwd=cwd,
         env=env,
     )
+
+
+def run(*argv, stdout=subprocess.PIPE, first_error_line=False, cwd=None, env=None):
+    result = run_command(argv, stdout, cwd, env)
     if result.returncode:
         message = f"{Path(argv[0]).name} failed running {argv[1]}"
         if first_error_line and result.stderr:
@@ -305,6 +318,19 @@ def run(*argv, stdout=subprocess.PIPE, first_error_line=False, cwd=None, env=Non
             message += f": {first}"
         raise ReleaseError(message)
     return result.stdout
+
+
+def all_anchors_reachable(command, anchors, commit):
+    for anchor in anchors:
+        ancestry = run_command(
+            (*command, "merge-base", "--is-ancestor", anchor, commit), subprocess.PIPE
+        )
+        require(
+            ancestry.returncode in (0, 1), "could not verify feature commit ancestry"
+        )
+        if ancestry.returncode == 1:
+            return False
+    return True
 
 
 def verify_release_merges(git, root, target):
@@ -316,7 +342,7 @@ def verify_release_merges(git, root, target):
         raise ReleaseError(
             f"cannot read first-release merge evidence at {target}"
         ) from None
-    labels = ("updater", "onoats-start")
+    labels = tuple(RELEASE_MERGE_ANCHORS)
     require(len(lines) == len(labels), "first-release evidence must name both merges")
     commits = []
     for index, label in enumerate(labels):
@@ -344,6 +370,17 @@ def verify_release_merges(git, root, target):
             raise ReleaseError(
                 f"{label} must name a two-parent merge reachable from the target"
             ) from None
+
+        before, incoming = parents[1:]
+        anchors = RELEASE_MERGE_ANCHORS[label]
+        require(
+            all_anchors_reachable(command, anchors, incoming),
+            f"{label} merge does not bring in the expected integration commits",
+        )
+        require(
+            not all_anchors_reachable(command, anchors, before),
+            f"{label} integration was already present before the recorded merge",
+        )
 
 
 def canonical_refs(git, *refs):

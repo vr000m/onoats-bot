@@ -192,6 +192,9 @@ case "$1" in
     /bin/cp '@LAYOUT@' "$mount/.DS_Store"
     : > "$mount.mounted"
     if [ -e "$ctl/mount.extra" ]; then : > "$mount/.unexpected"; fi
+    if [ -e "$ctl/mount.appledouble" ]; then
+      : > "$mount/Onoats.app/Contents/._Info.plist"
+    fi
     if [ -e "$ctl/mount.link" ]; then
       /bin/rm "$mount/Applications"
       /bin/ln -s /tmp "$mount/Applications"
@@ -397,8 +400,17 @@ def seed_release_evidence(git, repo):
     base = git("rev-parse", "HEAD")
     previous = base
     merges = []
-    for label in ("updater", "onoats-start"):
-        side = git("commit-tree", "HEAD^{tree}", "-p", base, "-m", f"{label} PR")
+    anchors = {}
+    for label, subjects in (
+        ("updater", ("Embed Sparkle",)),
+        ("onoats-start", ("Request Start from the CLI", "Serve Start in the app")),
+    ):
+        side = base
+        features = []
+        for subject in subjects:
+            side = git("commit-tree", "HEAD^{tree}", "-p", side, "-m", subject)
+            features.append(side)
+        anchors[label] = tuple(features)
         previous = git(
             "commit-tree",
             "HEAD^{tree}",
@@ -410,11 +422,17 @@ def seed_release_evidence(git, repo):
             f"merge {label}",
         )
         merges.append(previous)
+    helper = repo / "native/make_appcast.py"
+    text = helper.read_text()
+    marker = "RELEASE_MERGE_ANCHORS = "
+    start = text.index(marker)
+    end = text.index("\n\n", start)
+    helper.write_text(text[:start] + f"{marker}{anchors!r}" + text[end:])
     git("update-ref", "HEAD", previous)
     (repo / RELEASE_EVIDENCE).write_text(
         f"updater {merges[0]}\nonoats-start {merges[1]}\n"
     )
-    git("add", "--", RELEASE_EVIDENCE)
+    git("add", "--", RELEASE_EVIDENCE, "native/make_appcast.py")
     git("commit", "-qm", "record release evidence")
     return merges
 
@@ -2754,6 +2772,35 @@ def test_resume_refuses_a_nonregular_original_before_mounting(make, special):
     assert not list(h.tmp.iterdir())
 
 
+@pytest.mark.parametrize("bad_input", ["checksum", "signature"])
+def test_resume_verifies_retained_bytes_before_mounting(make, bad_input):
+    h = make()
+    retained = retained_outputs(h)
+    if bad_input == "checksum":
+        (retained / DMG).write_bytes(b"changed after retention")
+        diagnostic = "retained appcast or DMG checksum verification failed"
+    else:
+        h.set("fail.verify_update")
+        diagnostic = "DMG signature verification failed"
+    result = h.selftest("--resume", str(retained))
+    assert result.returncode == 1, blob(result)
+    assert diagnostic in result.stderr
+    assert h.calls("hdiutil") == []
+    assert h.uploads() == []
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_mounted_app_rejects_appledouble_entries(make, resume):
+    h = make()
+    h.set("mount.appledouble")
+    args = ["--resume", str(retained_outputs(h))] if resume else []
+    result = h.selftest(*args)
+    assert result.returncode == 1, blob(result)
+    assert "mounted app contains an AppleDouble entry" in result.stderr
+    assert [call[0] for call in h.calls("hdiutil")] == ["attach", "detach"]
+    assert h.uploads() == []
+
+
 @pytest.mark.parametrize("name", ASSETS)
 def test_resume_rejects_mismatched_hosted_originals_even_with_the_same_size(make, name):
     h = make()
@@ -2853,3 +2900,84 @@ def test_uploader_refuses_targets_outside_the_integrated_release_history(make, c
     assert "gate 4" in result.stderr
     assert h.gh_calls() == []
     assert h.calls("codesign") == []
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "unrelated",
+        "cli-only",
+        "swapped",
+        "start-already-present",
+        "updater-already-present",
+    ],
+)
+def test_merge_evidence_must_identify_the_actual_incoming_feature(make, case):
+    h = make(make_tag=False, commit=False)
+    h.commit()
+    updater, start = h.merges
+    updater_before, updater_incoming = h.git(
+        "show", "-s", "--format=%P", updater
+    ).split()
+    start_before, start_incoming = h.git("show", "-s", "--format=%P", start).split()
+    if case == "swapped":
+        updater, start = start, updater
+    else:
+        if case == "unrelated":
+            incoming = h.git(
+                "commit-tree",
+                "HEAD^{tree}",
+                "-p",
+                updater_before,
+                "-m",
+                "unrelated work",
+            )
+            before = updater_before
+        elif case == "cli-only":
+            incoming = h.git("rev-parse", f"{start_incoming}^")
+            before = start_before
+        elif case == "start-already-present":
+            before, incoming = start, start_incoming
+        else:
+            before, incoming = updater, updater_incoming
+        recorded = h.git(
+            "commit-tree",
+            "HEAD^{tree}",
+            "-p",
+            before,
+            "-p",
+            incoming,
+            "-m",
+            "unproven merge",
+        )
+        release_parent = h.git(
+            "commit-tree",
+            "HEAD^{tree}",
+            "-p",
+            "HEAD",
+            "-p",
+            recorded,
+            "-m",
+            "carry candidate merge",
+        )
+        h.git("update-ref", "HEAD", release_parent)
+        if case in ("unrelated", "updater-already-present"):
+            updater = recorded
+        else:
+            start = recorded
+    (h.repo / RELEASE_EVIDENCE).write_text(f"updater {updater}\nonoats-start {start}\n")
+    h.git("add", "--", RELEASE_EVIDENCE)
+    h.git("commit", "-qm", "record candidate merges")
+    h.git("tag", "-a", TAG, "-m", "fixture")
+    h.remote(
+        h.git("rev-parse", "HEAD"), tag_object=h.git("rev-parse", f"refs/tags/{TAG}")
+    )
+    result = h.selftest("--dry-run")
+    assert_refused(h, result)
+    message = (
+        "was already present"
+        if case.endswith("already-present")
+        else "expected integration commits"
+    )
+    assert message in result.stderr
+    assert h.gh_calls() == []

@@ -309,8 +309,19 @@ fi
 [ -f "$dmg_path" ] && [ ! -L "$dmg_path" ] && [ -s "$dmg_path" ] ||
   die "missing regular DMG: $dmg_path"
 
-# The builder detached its verified output. Reopen those exact bytes read-only
-# to check the mounted production identity and read the appcast fields.
+verify_outputs() {
+  local signature
+  signature=$(release verify "$tag" "$1" "$dmg_path" "$sum_path" "$appcast_path") ||
+    die "retained appcast or DMG checksum verification failed"
+  "$sign_update" --account "$account" --verify "$dmg_path" "$signature" >/dev/null 2>&1 ||
+    die "DMG signature verification failed for the onoats account"
+}
+
+# Authenticate a retained image before handing it to the disk-image service.
+# The source app's version metadata already matches the tagged Info.plist.
+if [ -n "$resume" ]; then verify_outputs "$app"; fi
+
+# Reopen the private image read-only and check the mounted production identity.
 mountpoint="$work/mount"
 /bin/mkdir "$mountpoint"
 unmounted_device=$("$stat" -f '%d' "$mountpoint") || die "cannot identify private mount point"
@@ -339,6 +350,9 @@ copy="$mountpoint/Onoats.app"
 [ -L "$mountpoint/Applications" ] &&
   [ "$(/usr/bin/readlink "$mountpoint/Applications")" = /Applications ] ||
   die "mounted Applications link must point to /Applications"
+appledouble=$(/usr/bin/find "$copy" \( -name '._*' -o -name __MACOSX \) -print -quit) ||
+  die "cannot inspect mounted app for AppleDouble entries"
+[ -z "$appledouble" ] || die "mounted app contains an AppleDouble entry"
 "$codesign" --verify --deep --strict "$copy" || die "mounted app signature failed"
 check_requirement "$copy"
 mounted_key=$(bundle_key "$copy") || die "mounted app updater identity verification failed"
@@ -352,11 +366,8 @@ if [ -z "$resume" ]; then
     die "could not sign the DMG with the onoats account"
   release write "$tag" "$copy" "$dmg_path" "$sum_path" "$appcast_path" --signature "$signature" ||
     die "appcast generation or readback failed"
+  verify_outputs "$copy"
 fi
-signature=$(release verify "$tag" "$copy" "$dmg_path" "$sum_path" "$appcast_path") ||
-  die "retained appcast or DMG checksum verification failed"
-"$sign_update" --account "$account" --verify "$dmg_path" "$signature" >/dev/null 2>&1 ||
-  die "DMG signature verification failed for the onoats account"
 detach_image || die "DMG detach failed"
 
 [ "$(release target "$git" "$repo_root" "$tag")" = "$tag_commit" ] ||

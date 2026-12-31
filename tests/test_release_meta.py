@@ -2605,6 +2605,30 @@ def test_release_check_selects_the_preceding_merged_stable_tag(tmp_path):
     assert ran_contract
 
 
+@pytest.mark.parametrize(
+    "on_main,previous_build,should_pass",
+    [(True, "10", False), (True, "9", True), (False, "10", True)],
+)
+def test_release_check_uses_stable_tags_that_arrived_on_main_after_the_target(
+    tmp_path, on_main, previous_build, should_pass
+):
+    repo = _release_repo(tmp_path, previous_build="3", build="10")
+    target = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "tag", "v9.8.5", "v9.8.6")
+    _git(repo, "tag", "-d", "v9.8.6")
+    _release_plist(repo, "9.8.6", previous_build)
+    _git(repo, "add", "--", RELEASE_PLIST)
+    _git(repo, "commit", "-qm", "release the stable version")
+    _git(repo, "tag", "-a", "v9.8.6", "-m", "stable release on a later commit")
+    if on_main:
+        _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(repo, "checkout", "--detach", target)
+    proc, _ = _run_release_check(tmp_path, repo)
+    assert (proc.returncode == 0) is should_pass, proc.stdout + proc.stderr
+    if not should_pass:
+        assert "CFBundleVersion must increase from v9.8.6" in proc.stderr
+
+
 def test_release_check_refuses_a_target_tag_that_already_points_elsewhere(tmp_path):
     repo = _release_repo(tmp_path)
     _git(repo, "tag", f"v{RELEASE_VERSION}", "HEAD~")

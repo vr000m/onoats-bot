@@ -28,7 +28,7 @@
 #      no extras), imports every onoats module except the Whisper add-on's.
 #      Needs the network: uv's cache starts empty, because a cached docopt
 #      build would hide a wrong setuptools pin.
-#   8. the committed build advances from the preceding stable version; the
+#   8. the committed build advances from the preceding stable tag on origin/main; the
 #      target is on refreshed origin/main with the updater and Start integration.
 set -euo pipefail
 export GIT_NO_REPLACE_OBJECTS=1
@@ -120,7 +120,7 @@ def build(ref):
 
 try:
     wanted = tuple(map(int, stable.fullmatch(tag).groups()))
-    tags = git("tag", "--merged", target, "--list", "v*").decode().splitlines()
+    tags = git("tag", "--merged", "refs/remotes/origin/main", "--list", "v*").decode().splitlines()
     previous = []
     for name in tags:
         match = stable.fullmatch(name)
