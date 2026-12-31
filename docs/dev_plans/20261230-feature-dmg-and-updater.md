@@ -287,7 +287,7 @@ sequenceDiagram
 - The uploader refuses an invalid key, framework, build, layout or signature and uploads exactly three verified draft assets after its gates pass. The publication gate checks their hosted bytes and the draft smoke. Verify the production feed, and verify live recovery if publication fails.
 - `release_check.sh` rejects a build number that did not grow. The full suite, native harnesses, `ruff` and the site checks pass. The release and install docs describe the DMG and updater.
 
-<!-- reviewed: YYYY-MM-DD @ <hash> -->
+<!-- reviewed: 2026-12-31 @ 1cf53dc7a8ddb37df55f8c9c4aa4a2bb4c4630ed -->
 
 ## Progress
 
