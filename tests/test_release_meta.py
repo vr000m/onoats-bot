@@ -2408,11 +2408,7 @@ def test_contract_skips_when_not_required_and_mlx_missing(tmp_path):
 RELEASE_VERSION = "9.8.7"
 PREVIOUS_RELEASE = "v9.8.6"
 RELEASE_PLIST = "native/onoats-menubar/Info.plist"
-RELEASE_FEATURES = (
-    "src/onoats/app_control.py",
-    "native/onoats-menubar/Sources/AppControlServer.swift",
-    "native/onoats-menubar/Sources/SparkleUpdater.swift",
-)
+RELEASE_EVIDENCE = "native/first-dmg-release-merges.txt"
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -2452,6 +2448,9 @@ def _release_repo(
     (repo / "native/test_capturer_watchdog.sh").chmod(0o755)
     script = (REPO_ROOT / "scripts/release_check.sh").read_text(encoding="utf-8")
     (repo / "scripts/release_check.sh").write_text(script, encoding="utf-8")
+    (repo / "native/make_appcast.py").write_bytes(
+        (REPO_ROOT / "native/make_appcast.py").read_bytes()
+    )
     (repo / "pyproject.toml").write_text(
         f'[project]\nname = "onoats"\nversion = "{RELEASE_VERSION}"\n', encoding="utf-8"
     )
@@ -2474,9 +2473,9 @@ def _release_repo(
     if baseline:
         _git(repo, "tag", "-a", PREVIOUS_RELEASE, "-m", "previous release")
     _release_plist(repo, RELEASE_VERSION, build)
-    for path in RELEASE_FEATURES:
-        (repo / path).parent.mkdir(parents=True, exist_ok=True)
-        (repo / path).write_text("fixture\n", encoding="utf-8")
+    from test_release_upload_script import seed_release_evidence
+
+    seed_release_evidence(lambda *args: _git(repo, *args), repo)
     _git(repo, "add", ".")
     _git(repo, "commit", "-q", "-m", "release")
     _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
@@ -2614,14 +2613,22 @@ def test_release_check_refuses_a_target_tag_that_already_points_elsewhere(tmp_pa
     assert "existing target tag" in proc.stderr
 
 
-@pytest.mark.parametrize("missing_path", [None, *RELEASE_FEATURES])
-def test_release_check_requires_both_features_on_origin_main(tmp_path, missing_path):
+@pytest.mark.parametrize(
+    "case", ["divergent-main", "missing-evidence", "pending-evidence"]
+)
+def test_release_check_requires_merge_evidence_and_origin_main(tmp_path, case):
     repo = _release_repo(tmp_path)
-    if missing_path is None:
+    if case == "divergent-main":
         _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD~")
     else:
-        _git(repo, "rm", missing_path)
-        _git(repo, "commit", "-qm", "remove integration path")
+        if case == "missing-evidence":
+            _git(repo, "rm", RELEASE_EVIDENCE)
+        else:
+            (repo / RELEASE_EVIDENCE).write_text(
+                "updater pending\nonoats-start pending\n"
+            )
+            _git(repo, "add", "--", RELEASE_EVIDENCE)
+        _git(repo, "commit", "-qm", "change release merge evidence")
         _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
     proc, _ = _run_release_check(tmp_path, repo)
     assert proc.returncode != 0, proc.stdout

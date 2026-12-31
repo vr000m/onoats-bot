@@ -271,7 +271,8 @@ release for that reason.
 The signed app is built on the Mac that holds the **Code Signing** certificate
 and the Sparkle `onoats` Keychain account. Start the release run only after the
 updater and `feature/onoats-start` PRs are both tested and merged. The pre-tag
-gate checks the preceding stable build and the merged target. Follow
+gate checks the preceding stable build and the merge commits recorded by the
+first DMG release. Follow
 [native/README.md](native/README.md#publishing-the-signed-build) for the release
 sequence, including the two smoke baselines and tested feed recovery.
 

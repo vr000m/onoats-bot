@@ -22,7 +22,7 @@ if [ "${1:-}" = "--dry-run" ]; then dry_run=1; shift; fi
 [ "$#" = 0 ] || die "unknown argument '$1'; $usage"
 
 PATH=/usr/bin:/bin
-export PATH GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1
+export PATH GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 GIT_NO_REPLACE_OBJECTS=1
 unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
   GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE GH_HOST GH_REPO CDPATH
 
@@ -67,6 +67,14 @@ detach_image() {
   mount_attempted=0
 }
 
+has_builder_workspace() {
+  local entry
+  for entry in "$asset_dir"/.onoats-dmg.*; do
+    if [ -e "$entry" ] || [ -L "$entry" ]; then return 0; fi
+  done
+  return 1
+}
+
 cleanup() {
   local rc=$?
   trap - EXIT
@@ -88,7 +96,7 @@ cleanup() {
   fi
   if [ "$mount_attempted" = 0 ] && [ -n "$work" ]; then
     # A builder that could not detach leaves its mount under the snapshot.
-    if [ -n "$asset_dir" ] && compgen -G "$asset_dir/.onoats-dmg.*" >/dev/null; then
+    if [ -n "$asset_dir" ] && has_builder_workspace; then
       echo "release_upload: kept builder workspace under: $asset_dir" >&2
     else
       /bin/rm -rf -- "$work"

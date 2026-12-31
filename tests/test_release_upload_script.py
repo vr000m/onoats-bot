@@ -47,11 +47,14 @@ PUBLIC_KEY = base64.b64encode(bytes(range(32))).decode()
 SIGNATURE = base64.b64encode(bytes(range(64))).decode()
 FEED_URL = "https://onoats.dev/appcast.xml"
 SPARKLE_VERSION = "2.11.2"
-RELEASE_FEATURES = (
-    "src/onoats/app_control.py",
-    "native/onoats-menubar/Sources/AppControlServer.swift",
-    "native/onoats-menubar/Sources/SparkleUpdater.swift",
-)
+RELEASE_EVIDENCE = "native/first-dmg-release-merges.txt"
+SPARKLE_POLICIES = {
+    "SUAllowsAutomaticUpdates": False,
+    "SUAllowsPackageUpdates": False,
+    "SUEnableSystemProfiling": False,
+    "SUEnableAutomaticChecks": True,
+    "SUScheduledCheckInterval": 86400,
+}
 REQ_LINE = 'designated => identifier "net.varunsingh.onoats" and certificate leaf = H"0123456789abcdef0123456789abcdef01234567"'
 CDHASH = "0123456789abcdef0123456789abcdef01234567"
 OTHER_CDHASH = "fedcba9876543210fedcba9876543210fedcba98"
@@ -247,7 +250,13 @@ exec sha256sum "$@"
 """
 
 _GIT = r"""
+[ "$GIT_NO_REPLACE_OBJECTS" = 1 ] || exit 98
 if [ "$3" = ls-remote ]; then
+  [ "$PWD" = "$2" ] && [ "$HOME" = "$2" ] && [ "$XDG_CONFIG_HOME" = "$2" ] || exit 98
+  [ "$GIT_CEILING_DIRECTORIES" = "${2%/*}" ] && [ "$2" != "@T@/../repo" ] || exit 98
+  [ "$GIT_CONFIG_NOSYSTEM" = 1 ] && [ "$GIT_CONFIG_COUNT" = 0 ] || exit 98
+  [ "$GIT_CONFIG_GLOBAL" = /dev/null ] && [ "$GIT_CONFIG_SYSTEM" = /dev/null ] || exit 98
+  [ -z "${GIT_CONFIG_PARAMETERS+x}" ] && [ -z "${GIT_DIR+x}" ] && [ -z "${GIT_WORK_TREE+x}" ] || exit 98
   [ ! -e "$ctl/remote.rc" ] || exit "$(cat "$ctl/remote.rc")"
   [ -e "$ctl/remote.out" ] && cat "$ctl/remote.out"
   exit 0
@@ -383,6 +392,33 @@ def _stub(h: Harness, name: str, body: str) -> Path:
     return path
 
 
+def seed_release_evidence(git, repo):
+    """Model two separately merged PRs in a fixture's Git object graph."""
+    base = git("rev-parse", "HEAD")
+    previous = base
+    merges = []
+    for label in ("updater", "onoats-start"):
+        side = git("commit-tree", "HEAD^{tree}", "-p", base, "-m", f"{label} PR")
+        previous = git(
+            "commit-tree",
+            "HEAD^{tree}",
+            "-p",
+            previous,
+            "-p",
+            side,
+            "-m",
+            f"merge {label}",
+        )
+        merges.append(previous)
+    git("update-ref", "HEAD", previous)
+    (repo / RELEASE_EVIDENCE).write_text(
+        f"updater {merges[0]}\nonoats-start {merges[1]}\n"
+    )
+    git("add", "--", RELEASE_EVIDENCE)
+    git("commit", "-qm", "record release evidence")
+    return merges
+
+
 def app_info(version):
     info = {
         "CFBundleIdentifier": "net.varunsingh.onoats",
@@ -390,6 +426,7 @@ def app_info(version):
         "LSMinimumSystemVersion": "14.4",
         "SUFeedURL": FEED_URL,
         "SUPublicEDKey": PUBLIC_KEY,
+        **SPARKLE_POLICIES,
     }
     if version is not None:
         info["CFBundleShortVersionString"] = version
@@ -495,11 +532,8 @@ class Harness:
         if APPCAST_SCRIPT.is_file():
             shutil.copy(APPCAST_SCRIPT, self.native / APPCAST_SCRIPT.name)
         (self.native / "sparkle-pin.txt").write_text(f"{SPARKLE_VERSION} {'b' * 64}\n")
-        for path in RELEASE_FEATURES:
-            feature = self.repo / path
-            feature.parent.mkdir(parents=True, exist_ok=True)
-            feature.write_text("fixture integration\n")
         self.source_info = self.native / "onoats-menubar/Info.plist"
+        self.source_info.parent.mkdir()
         self.source_info.write_bytes(plistlib.dumps(app_info(tag.removeprefix("v"))))
         if NATIVE_GITIGNORE.exists():
             shutil.copy(NATIVE_GITIGNORE, self.native / ".gitignore")
@@ -587,8 +621,9 @@ class Harness:
 
     def commit(self) -> None:
         self.git("init", "-q")
-        self.git("add", "--", "native", "scripts", "src", "tracked.txt")
+        self.git("add", "--", "native", "scripts", "tracked.txt")
         self.git("commit", "-q", "-m", "fixture")
+        self.merges = seed_release_evidence(self.git, self.repo)
         if self.make_tag:
             if self.annotated:
                 self.git("tag", "-a", self.tag, "-m", "fixture")
@@ -1386,14 +1421,31 @@ def test_gate_4_untracked_file_even_when_git_config_hides_it(make):
 
 def test_gate_4_asks_git_for_the_dereferenced_tag_and_all_untracked_files(make):
     h = make()
-    res = h.selftest("--dry-run")
+    config = h.root / "gitconfig"
+    config.write_text("[color]\n\tui = never\n")
+    res = h.selftest(
+        "--dry-run",
+        env={
+            "GIT_CONFIG_GLOBAL": str(config),
+            "GIT_CONFIG_PARAMETERS": "'color.ui=never'",
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "color.ui",
+            "GIT_CONFIG_VALUE_0": "never",
+            "GIT_NO_REPLACE_OBJECTS": "0",
+        },
+    )
     assert res.returncode == 0, blob(res)
     flat = [a for c in h.calls("git") for a in c]
     assert f"refs/tags/{TAG}^{{commit}}" in flat
     assert "--untracked-files=all" in flat
-    assert all(
-        "-C" in c and c[c.index("-C") + 1] == str(h.repo) for c in h.calls("git")
-    )
+    for call in h.calls("git"):
+        assert call[0] == "-C"
+        if call[2] == "ls-remote":
+            scratch = Path(call[1])
+            assert not scratch.is_relative_to(h.repo)
+            assert not scratch.exists()
+        else:
+            assert call[1] == str(h.repo)
 
 
 def test_gate_4_accepts_a_tag_after_canonical_main_moves_forward(make):
@@ -1615,13 +1667,16 @@ def test_a_build_or_verify_failure_removes_the_output_and_never_uploads(make, fl
     _refused_after_build(h, res)
 
 
-def test_builder_workspace_survives_an_unconfirmed_detach(make):
+@pytest.mark.parametrize("tmp_name", ["ordinary", "[release-build]"])
+def test_builder_workspace_survives_an_unconfirmed_detach(make, tmp_name):
     h = make()
+    tmp = h.tmp / tmp_name
+    tmp.mkdir()
     h.set("builder.detach_failed")
-    res = h.selftest()
+    res = h.selftest(env={"TMPDIR": str(tmp)})
     assert_refused(h, res, tmp_clean=False)
     assert "cannot confirm detach" in res.stderr
-    [workspace] = h.tmp.glob("onoats-upload-work.*/assets/.onoats-dmg.fixture")
+    [workspace] = tmp.glob("onoats-upload-work.*/assets/.onoats-dmg.fixture")
     assert workspace.is_dir()
     assert str(workspace.parent) in res.stderr
 
@@ -1681,6 +1736,41 @@ def test_mounted_app_metadata_must_match_the_tagged_app(make, field, value):
         plistlib.dumps({**app_info(TAG[1:]), field: value})
     )
     _refused_after_build(h, h.selftest())
+    assert h.calls("sign_update") == []
+
+
+@pytest.mark.parametrize("where", ["app", "tag", "mount"])
+@pytest.mark.parametrize(
+    "policy,value",
+    [
+        ("SUAllowsAutomaticUpdates", True),
+        ("SUAllowsPackageUpdates", True),
+        ("SUEnableSystemProfiling", True),
+        ("SUEnableAutomaticChecks", False),
+        ("SUScheduledCheckInterval", 1),
+        ("SUScheduledCheckInterval", 86400.0),
+        ("SUAllowsAutomaticUpdates", 0),
+        ("SUEnableAutomaticChecks", "true"),
+        ("SUEnableSystemProfiling", None),
+    ],
+)
+def test_sparkle_policy_is_required_with_its_exact_type(make, where, policy, value):
+    h = make(commit=False)
+    props = app_info(TAG[1:])
+    if value is None:
+        del props[policy]
+    else:
+        props[policy] = value
+    path = {
+        "app": h.app / "Contents/Info.plist",
+        "tag": h.source_info,
+        "mount": h.ctl / "mount.info.plist",
+    }[where]
+    path.write_bytes(plistlib.dumps(props))
+    h.commit()
+    result = h.selftest()
+    assert_refused(h, result)
+    assert f"invalid Sparkle policy {policy}" in result.stderr
     assert h.calls("sign_update") == []
 
 
@@ -2704,14 +2794,51 @@ def test_upload_stops_if_the_first_remote_asset_is_replaced_between_writes(make)
 
 
 @pytest.mark.parametrize(
-    "case", ["different-tag", "missing-tag", "unmerged", *RELEASE_FEATURES]
+    "case",
+    [
+        "different-tag",
+        "missing-tag",
+        "unmerged",
+        "missing",
+        "pending",
+        "malformed",
+        "duplicate",
+        "non-merge",
+        "unreachable",
+    ],
 )
 def test_uploader_refuses_targets_outside_the_integrated_release_history(make, case):
     h = make(make_tag=False, commit=False)
     h.commit()
     previous = h.git("rev-parse", "HEAD")
-    if case in RELEASE_FEATURES:
-        h.git("rm", case)
+    if case == "missing":
+        h.git("rm", RELEASE_EVIDENCE)
+    elif case in {"pending", "malformed", "duplicate", "non-merge", "unreachable"}:
+        updater, other = h.merges
+        if case == "unreachable":
+            side = h.git("commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "side")
+            unreachable = h.git(
+                "commit-tree",
+                "HEAD^{tree}",
+                "-p",
+                "HEAD",
+                "-p",
+                side,
+                "-m",
+                "divergent merge",
+            )
+        divergent = unreachable if case == "unreachable" else ""
+        other = {
+            "pending": "pending",
+            "malformed": other.upper(),
+            "duplicate": updater,
+            "non-merge": previous,
+            "unreachable": divergent,
+        }[case]
+        (h.repo / RELEASE_EVIDENCE).write_text(
+            f"updater {updater}\nonoats-start {other}\n"
+        )
+        h.git("add", "--", RELEASE_EVIDENCE)
     h.git("commit", "--allow-empty", "-qm", "release candidate")
     h.git("tag", "-a", TAG, "-m", "fixture")
     target = h.git("rev-parse", "HEAD")

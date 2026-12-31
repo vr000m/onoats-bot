@@ -3,7 +3,7 @@
 # on the version everywhere a version lives. Run before pushing ANY release
 # tag (release plan Phases 2 and 10):
 #
-#   scripts/release_check.sh v0.9.0 [commit-ish]   # default commit: HEAD
+#   scripts/release_check.sh vX.Y.Z [commit-ish]   # default commit: HEAD
 #
 # Checks 1-4 read <commit-ish> (not the working tree):
 #   1. pyproject.toml  [project] version == X.Y.Z
@@ -31,6 +31,7 @@
 #   8. the committed build advances from the preceding stable version; the
 #      target is on refreshed origin/main with the updater and Start integration.
 set -euo pipefail
+export GIT_NO_REPLACE_OBJECTS=1
 
 tag="${1:?usage: release_check.sh vX.Y.Z [commit-ish]}"
 commit="${2:-HEAD}"
@@ -154,14 +155,14 @@ else
     check "target reachable from origin/main" 0 "refresh origin/main and verify both feature merges"
 fi
 
-for required in native/onoats-menubar/Sources/SparkleUpdater.swift \
-    native/onoats-menubar/Sources/AppControlServer.swift src/onoats/app_control.py; do
-    if git cat-file -e "$target_sha:$required"; then
-        check "target includes $required" 1 ""
-    else
-        check "target includes $required" 0 "merge and test both the updater and onoats Start features"
-    fi
-done
+if [ "$head_sha" != "$target_sha" ] || ! merge_check_status=$(git status --porcelain) ||
+    [ -n "$merge_check_status" ]; then
+    check "updater and onoats-start merge evidence" 0 "run from a clean checkout of the target commit"
+elif python3 -I native/make_appcast.py verify-merges "$(command -v git)" "$PWD" "$target_sha"; then
+    check "updater and onoats-start merge evidence" 1 ""
+else
+    check "updater and onoats-start merge evidence" 0 "verify both merged PRs and record their merge commits"
+fi
 
 # The remaining checks run against the working tree and vouch only for a
 # clean checkout of exactly the target commit.

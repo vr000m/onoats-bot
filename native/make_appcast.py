@@ -230,6 +230,19 @@ def verify_bundle(app, tag, tagged_plist, sparkle_version):
         info.get("SUFeedURL") == tagged.get("SUFeedURL") == FEED,
         "app does not use the canonical production feed",
     )
+    for field, expected in (
+        ("SUAllowsAutomaticUpdates", False),
+        ("SUAllowsPackageUpdates", False),
+        ("SUEnableSystemProfiling", False),
+        ("SUEnableAutomaticChecks", True),
+        ("SUScheduledCheckInterval", 86400),
+    ):
+        for source, settings in (("app", info), ("tagged Info.plist", tagged)):
+            actual = settings.get(field)
+            require(
+                type(actual) is type(expected) and actual == expected,
+                f"invalid Sparkle policy {field} in {source}",
+            )
     key = info.get("SUPublicEDKey")
     require_base64(key, 32, "app Sparkle public key")
     require(
@@ -272,9 +285,18 @@ def verify_bundle(app, tag, tagged_plist, sparkle_version):
     print(key)
 
 
-def run(*argv, stdout=subprocess.PIPE, first_error_line=False):
+def run(*argv, stdout=subprocess.PIPE, first_error_line=False, cwd=None, env=None):
+    if env is None:
+        env = os.environ.copy()
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
     result = subprocess.run(
-        argv, check=False, stdout=stdout, stderr=subprocess.PIPE, timeout=600
+        argv,
+        check=False,
+        stdout=stdout,
+        stderr=subprocess.PIPE,
+        timeout=600,
+        cwd=cwd,
+        env=env,
     )
     if result.returncode:
         message = f"{Path(argv[0]).name} failed running {argv[1]}"
@@ -283,6 +305,74 @@ def run(*argv, stdout=subprocess.PIPE, first_error_line=False):
             message += f": {first}"
         raise ReleaseError(message)
     return result.stdout
+
+
+def verify_release_merges(git, root, target):
+    path = "native/first-dmg-release-merges.txt"
+    command = (git, "-C", root)
+    try:
+        lines = run(*command, "show", f"{target}:{path}").decode("ascii").splitlines()
+    except (ReleaseError, UnicodeError):
+        raise ReleaseError(
+            f"cannot read first-release merge evidence at {target}"
+        ) from None
+    labels = ("updater", "onoats-start")
+    require(len(lines) == len(labels), "first-release evidence must name both merges")
+    commits = []
+    for index, label in enumerate(labels):
+        line = lines[index]
+        match = re.fullmatch(rf"{label} ({SHA})", line)
+        require(match, f"{label} merge evidence is pending or malformed")
+        commits.append(match.group(1))
+    require(
+        commits[0] != commits[1], "first-release evidence must name distinct merges"
+    )
+    for index, label in enumerate(labels):
+        commit = commits[index]
+        try:
+            parents = (
+                run(*command, "rev-list", "--parents", "-n", "1", commit)
+                .decode()
+                .split()
+            )
+            require(
+                len(parents) == 3 and parents[0] == commit,
+                "expected a two-parent merge commit",
+            )
+            run(*command, "merge-base", "--is-ancestor", commit, target)
+        except ReleaseError:
+            raise ReleaseError(
+                f"{label} must name a two-parent merge reachable from the target"
+            ) from None
+
+
+def canonical_refs(git, *refs):
+    # The remote is public. Start outside the checkout with no inherited Git
+    # settings, and forbid discovery of a repository above the scratch folder.
+    with tempfile.TemporaryDirectory(
+        prefix="onoats-github-refs-", dir=os.path.realpath("/tmp")
+    ) as scratch:
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": scratch,
+            "XDG_CONFIG_HOME": scratch,
+            "GIT_CEILING_DIRECTORIES": os.path.dirname(scratch),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_SYSTEM": "/dev/null",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_COUNT": "0",
+            "GIT_TERMINAL_PROMPT": "0",
+        }
+        return run(
+            git,
+            "-C",
+            scratch,
+            "ls-remote",
+            f"{GITHUB}.git",
+            *refs,
+            cwd=scratch,
+            env=env,
+        )
 
 
 def verify_target(git, root, tag):
@@ -303,7 +393,7 @@ def verify_target(git, root, tag):
     main_ref = "refs/heads/main"
     peeled = f"{ref}^{{}}"
     refs = {}
-    output = run(*command, "ls-remote", f"{GITHUB}.git", main_ref, ref, peeled)
+    output = canonical_refs(git, main_ref, ref, peeled)
     for line in output.decode().splitlines():
         sha, separator, name = line.partition("\t")
         require(
@@ -325,17 +415,7 @@ def verify_target(git, root, tag):
         raise ReleaseError(
             "target must be reachable from canonical main; refresh origin/main"
         ) from None
-    for path in (
-        "native/onoats-menubar/Sources/SparkleUpdater.swift",
-        "native/onoats-menubar/Sources/AppControlServer.swift",
-        "src/onoats/app_control.py",
-    ):
-        try:
-            run(*command, "cat-file", "-e", f"{target}:{path}")
-        except ReleaseError:
-            raise ReleaseError(
-                f"target lacks merged updater or Start integration: {path}"
-            ) from None
+    verify_release_merges(git, root, target)
     return target
 
 
@@ -653,6 +733,9 @@ def main():
     target = commands.add_parser("target")
     for name in ("git", "root", "tag"):
         target.add_argument(name)
+    merges = commands.add_parser("verify-merges")
+    for name in ("git", "root", "target"):
+        merges.add_argument(name)
     snapshot = commands.add_parser("snapshot")
     for name in ("gh", "tag", "target"):
         snapshot.add_argument(name)
@@ -684,6 +767,8 @@ def main():
             verify_bundle(args.app, args.tag, args.plist, args.sparkle)
         elif args.command == "target":
             print(verify_target(args.git, args.root, args.tag))
+        elif args.command == "verify-merges":
+            verify_release_merges(args.git, args.root, args.target)
         elif args.command == "snapshot":
             if args.report:
                 _, _, assets = draft_snapshot(args.gh, args.tag, args.target)
