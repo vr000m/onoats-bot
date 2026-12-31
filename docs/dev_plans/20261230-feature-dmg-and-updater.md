@@ -294,7 +294,7 @@ sequenceDiagram
 - [x] Phase 1: Prove one update end to end
 - [x] Phase 2: The DMG
 - [x] Phase 3: Embed Sparkle
-- [ ] Phase 4: Verify recorder setup after replacement
+- [x] Phase 4: Verify recorder setup after replacement
 - [ ] Phase 5: Build the release workflow
 
 ## Findings
@@ -313,6 +313,8 @@ sequenceDiagram
 - The restart reservation records each acquired flock before checking the public paths. A deterministic probe reproduced the leak before the fix and confirmed that cancellation releases the lock during both pathname and legacy PID verification. A missing configured data root defers a prepared update. The app can create `.active/onoats.lock` inside an existing root before that directory has recorded.
 - Phase 3 verification passed in separate runs. The Python contract and release suites passed 373 tests, the panel harness passed 9 checks, and the recorder harness completed 687,427 default-depth interleavings. The final source passed the recorder harness's other cases and the lock cancellation probe after the review fix. `SttChoicesHarness.swift` also needed a fixture correction because the shell temporarily reused the descriptor number under test. It now compares the child's descriptor to the original file's identity.
 - 2026-12-31, fixture feedback. General now shows the pending version and **View Update…** as soon as Sparkle reports an offer. General and the recording panel use the same offer state. The native app built and the non-interleaving recorder harness passed.
+- 2026-12-31, Phase 4. Real Sparkle refused ordinary Quit before and after **Install and Relaunch** while a scratch terminal recorder held the lock, both with a published PID and before publication. The pre-PID run suspended the exact terminal recorder after verifying the held lock, then resumed it for graceful cleanup. In both runs Sparkle automatically replaced build 101 with signed build 102 after the recorder stopped.
+- The relaunched fixture blocked Start and asked separately before updating its managed recorder. With the local 1.9.1 wheel withheld, the approved install showed progress and failed with 1.9.0 still current. Restoring the wheel and pressing **Retry** installed a verified 1.9.1. The native harnesses passed, including 687,427 interleavings and cases for multiple copies, explicit `cliPath` and build-only replacements. The live second-copy test used scratch paths. Evidence is in `/private/tmp/onoats-f4.y6uKQX/phase4-smoke-receipt.md`.
 
 ## Promoted Decisions
 

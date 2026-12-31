@@ -450,12 +450,27 @@ private func testUpdates() throws {
             try equal(world.installer.state, installed.name.version == version ? .ready : .outdated, "state at \(version)")
         }
         // The service needs no add-on after the first time; the old list carries it.
-        try world.install(world.request(before.installed == nil ? "whisper" : "deepgram", kind: .update))
+        let calls = world.calls
+        let current = world.current
+        let request = world.request(before.installed == nil ? "whisper" : "deepgram", kind: .update)
+        try world.ask(request)
+        try equal(world.calls, calls, "opening recorder setup for \(version) starts no helper commands")
+        try equal(world.current, current, "the old recorder stays selected until consent")
+        try check(world.ops.spawned.isEmpty, "the replacement started no installer commands before consent")
+        world.installer.consent()
+        try world.settle()
         try equal(world.status("whisper").installed?.addons, [.whisper], "add-ons after \(version)")
         try equal(world.status("whisper").installed?.name.version, version, "version after \(version)")
         try equal(world.versions, [world.current!], "one version folder after \(version)")
         try check(world.entries.isSuperset(of: ["python", "cache", "bin"]), "the shared folders stay")
     }
+    // A build-only replacement has the same release version and shares the current recorder.
+    let current = world.current
+    world.relaunch()
+    try world.firstPoll("whisper")
+    try equal(world.installer.state, .ready, "a same-version replacement keeps the recorder ready")
+    try equal(world.current, current, "a same-version replacement keeps the recorder selected")
+    try check(world.ops.spawned.isEmpty, "a same-version replacement starts no installer commands")
     try equal(world.text("sentinel"), "keep me", "a symlink's target survives pruning")
     try equal(world.text(RuntimeStore.rootRelative + "/python/py/python3"), "interpreter\n", "the interpreter survives")
 

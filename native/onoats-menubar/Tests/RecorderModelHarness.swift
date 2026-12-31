@@ -2241,6 +2241,108 @@ private func testSetupOpening(_ root: URL) throws {
     }
 }
 
+/// Fresh app models share the same recorder state after a replacement or when a second
+/// copy opens. Setup derives its request from that state on disk.
+@MainActor
+private func testRecorderSetupAfterReplacement(_ root: URL) throws {
+    let suite = "onoats.harness.replacement-setup"
+    defer { cleanupSuite(suite) }
+    defer { try? writeSttConfig(nil) }
+    try writeSttConfig("service = \"websocket\"")
+    let home = root.appendingPathComponent("replacement setup")
+    let native = URL(fileURLWithPath: ProcessInfo.processInfo.environment["ONOATS_NATIVE_DIR"]!)
+    let store = RuntimeStore(
+        root: home.appendingPathComponent(RuntimeStore.rootRelative),
+        bundle: try makeFakeBundle(in: home, native: native), ops: NativeRuntimeOps(), log: { _ in })
+    try store.ops.makeDirectory(store.root)
+    let old = try store.makeVersionDirectory(version: "1.8.0")
+    let oldCLI = RuntimeStore.cli(in: store.directory(old))
+    try store.ops.makeDirectory(oldCLI.deletingLastPathComponent())
+    try store.ops.writeNewFile(Data("#!/bin/sh\necho onoats 1.8.0\n".utf8), to: oldCLI, mode: 0o755)
+    try store.select(store.complete(old, addons: []))
+
+    let defaults = UserDefaults(suiteName: suite)!
+    defaults.removePersistentDomain(forName: suite)
+    let directory = home.appendingPathComponent("data")
+    func launch(_ version: String) -> (FakeSystemOps, RecorderModel, SetupModel) {
+        let ops = FakeSystemOps()
+        ops.runtimeStore = store
+        ops.runtimeRunner = .serial(label: "onoats.harness.replacement-setup")
+        ops.checkAnswers = { arguments in
+            let installed = store.status(appVersion: version, service: "websocket").installed?.name.version ?? ""
+            return checkResult(arguments == ["--version"] ? "onoats \(installed)\n" : modelJSON(cached: true))
+        }
+        let model = RecorderModel(
+            systemOps: ops, userDefaults: defaults, resolveDataDir: { directory }, appVersion: version,
+            startPolling: false, installerEnvironment: ["HOME": home.path])
+        return (ops, model, SetupModel(model: model, home: home, present: {}))
+    }
+    let calls = home.appendingPathComponent("control/calls")
+    func helperCalls() throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: calls.path).filter { $0.hasSuffix(".argv") }.sorted()
+    }
+    let (_, baseline, _) = launch("1.8.0")
+    try require(baseline.canStart, "the old app did not accept its recorder")
+    let (ops, model, setup) = launch("1.9.0")
+    let (secondOps, second, secondSetup) = launch("1.9.0")
+    let update = RuntimeInstallRequest(kind: .update, service: "websocket", installed: baseline.runtimeStatus.installed)
+    for (candidateOps, candidate, candidateSetup) in [(ops, model, setup), (secondOps, second, secondSetup)] {
+        try require(candidate.startRefusal == .outdated && !candidate.canStart
+                    && SetupAction(candidateSetup)?.title == "Update the Runtime", "outdated recorder offered Start")
+        candidate.start()
+        try require(candidateOps.requests.isEmpty, "Start spawned the old recorder")
+        candidateSetup.open()
+        pumpMain { candidate.installer.state == .needsConsent(update) }
+        try require(candidateSetup.page == .runtime && candidate.installer.state == .needsConsent(update),
+                    "the recorder update did not ask for consent")
+    }
+    setup.windowClosed()
+    model.refresh()
+    setup.open()
+    let callsBeforeConsent = try helperCalls()
+    try require(model.installer.state == .needsConsent(update) && callsBeforeConsent.isEmpty,
+                "launch, Start or reopening setup ran an installer command")
+
+    let packages = home.appendingPathComponent("control/packages.sh")
+    try Data("echo fixture unavailable >&2; exit 1\n".utf8).write(to: packages)
+    model.installer.consent()
+    try require(model.installer.state == .installing(.preparing) && model.startRefusal == .installing
+                && SetupAction(setup)?.title == "Show Progress", "consent did not show progress")
+    pumpMain { !model.installer.isInstalling }
+    try require(model.installer.state == .failed("fixture unavailable") && setup.page == .runtime
+                && model.startRefusal == .outdated && model.runtimeStatus.installed?.name == old,
+                "failure did not leave the old recorder and Retry available")
+    let failedCalls = try helperCalls()
+    try FileManager.default.removeItem(at: packages)
+    model.refresh()
+    model.start()
+    let callsBeforeRetry = try helperCalls()
+    try require(!model.installer.isInstalling && ops.requests.isEmpty && callsBeforeRetry == failedCalls,
+                "rechecking after failure retried or started the recorder")
+    model.installer.retry()
+    pumpMain { setup.page == .done && model.canStart }
+    try require(model.installer.state == .ready && setup.page == .done && model.canStart
+                && model.runtimeStatus.installed?.name.version == "1.9.0", "Retry did not publish a usable recorder")
+
+    let installedCalls = try helperCalls()
+    second.refresh()
+    secondSetup.open()
+    try require(second.canStart && secondSetup.page == .done && second.installer.state == .ready,
+                "the second copy kept asking after the recorder it shares was updated")
+    let (_, current, currentSetup) = launch("1.9.0")
+    try require(current.canStart && SetupAction(currentSetup) == nil,
+                "a fresh launch with the same release version asked again")
+
+    defaults.set("/opt/onoats", forKey: OnoatsCLI.defaultsKey)
+    let (explicitOps, explicit, explicitSetup) = launch("1.10.0")
+    try require(explicit.canStart && explicit.runtimeStatus.installed?.name.version == "1.9.0"
+                && SetupAction(explicitSetup) == nil, "the outdated managed recorder took precedence over cliPath")
+    explicit.start()
+    let callsAfterExplicitStart = try helperCalls()
+    try require(explicitOps.requests.map(\.executable.path) == ["/opt/onoats"] && callsAfterExplicitStart == installedCalls,
+                "Start did not use cliPath without installing")
+}
+
 /// What follows from the runtime alone: the size an update names, the words in Diagnostics,
 /// and a path that the user chose, whether or not anything is there.
 @MainActor
@@ -6962,6 +7064,7 @@ struct RecorderModelHarness {
         try testInstallerInTheModel(root)
         try testSetupQuestionsStateSpace(root)
         try testSetupOpening(root)
+        try testRecorderSetupAfterReplacement(root)
         try testRuntimeStateInTheApp(root)
         try testSetupRaces(root)
         try testSetupAnswersThatMustNotBeLost(root)
