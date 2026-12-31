@@ -28,20 +28,23 @@ work without a checkout, Homebrew, a compiler or PortAudio.
 
 ### Download and check
 
-Download `Onoats-X.Y.Z.dmg` and `Onoats-X.Y.Z.dmg.sha256` from **Assets** on the
-[Onoats release page](https://github.com/vr000m/onoats-bot/releases/latest). In
-Terminal, change to the folder containing both files. Run
-`shasum -a 256 -c Onoats-X.Y.Z.dmg.sha256`, using the version you downloaded.
-Continue once it prints `Onoats-X.Y.Z.dmg: OK` for that version. To verify an
-older release such as 1.9.0, download its ZIP and ZIP checksum and run
-`shasum -a 256 -c Onoats-1.9.0.zip.sha256`.
+Open **Assets** on the [Onoats release page](https://github.com/vr000m/onoats-bot/releases/latest).
+Download `Onoats-X.Y.Z.dmg` or `Onoats-X.Y.Z.zip` and its matching `.sha256`
+file. In Terminal, change to the folder containing both files and run the command
+for the version you downloaded.
+
+- DMG — `shasum -a 256 -c Onoats-X.Y.Z.dmg.sha256`
+- ZIP — `shasum -a 256 -c Onoats-X.Y.Z.zip.sha256`
+
+For 1.9.0, the checksum file is `Onoats-1.9.0.zip.sha256`. Continue once the
+command prints `OK` beside the downloaded file.
 
 ### Open it
 
-Quit your installed copy of Onoats before replacing it. Open the verified DMG
-in Finder and drag **Onoats.app** to its **Applications** shortcut. If you use
-your own `~/Applications` folder, drag the app there instead. For the older
-ZIP, unpack it in Finder and move **Onoats.app** to the same chosen folder.
+Quit your installed copy of Onoats before replacing it. If you downloaded a
+DMG, open it in Finder and drag **Onoats.app** to its **Applications** shortcut
+or to your own `~/Applications` folder. If you downloaded a ZIP, unpack it in
+Finder and move **Onoats.app** to your chosen Applications folder.
 Keep one copy so it is clear which app Finder and Spotlight will open.
 
 Open Onoats from the folder where you moved it. Its signature uses a self-signed

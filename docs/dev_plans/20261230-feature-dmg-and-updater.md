@@ -1,6 +1,6 @@
 # Task: Ship Onoats.app as a DMG and let it update itself
 
-**Status**: Not Started
+**Status**: In Progress
 **Component**: release, macos, packaging, swift
 **Plan format**: 2
 **Assigned to**: Claude
@@ -318,6 +318,8 @@ sequenceDiagram
 - 2026-12-31, release decision. The first DMG release must include the tested and merged updater and [`onoats start`](20261230-feature-onoats-start.md) branches. Phase 5 develops and tests the workflow with disposable fixtures. Final signing and publication belong to the later release run from a commit that contains both merges.
 - 2026-12-31, Phase 5. The uploader verifies and uploads the same private snapshot of the signed DMG, checksum, and appcast. It rejects extra draft assets, verifies existing bytes on resume, and never deletes an asset. The publisher binds the smoke receipt to the release ID, target, asset IDs, and verified bytes before selecting Latest. The production Sparkle public key matches the release Mac’s Keychain account. The first release still needs the private-key backup and both tested feature merges.
 - The Phase 5 suite passed 944 tests with three host-availability skips. The real Darwin fixtures, offline GitHub cases, and site contract passed. The release and publication commands were exercised with fixtures. Published assets were accessed only for read-only CLI compatibility checks.
+- 2026-12-31, branch review. Pre-tag verification, upload and publication use the two merge commits recorded by the first DMG release change. The pre-tag gate requires both commits on the target's history. The upload and publication gates also check the tag and main directly against GitHub. The release change fills the pending values only after both PRs pass and merge.
+- The same review found stale Quit protection after Sparkle skipped a prepared build or rejected its archive, and repeated worker submissions after a lock check timed out. Both regressions reproduced on the Phase 5 checkpoint. The fixes passed the pinned Sparkle adapter check and the full recorder harness. The restart reservation still defers a prepared update when its configured recorder folder is unavailable.
 
 ## Promoted Decisions
 

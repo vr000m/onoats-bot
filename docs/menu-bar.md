@@ -71,11 +71,12 @@ the Whisper model from a Hugging Face mirror, run `onoats model download` in a t
 
 ## App updates
 
-Onoats checks for updates daily while idle by default. **Settings → General**
-lets you change automatic checks, see the last check time, or choose **Check
-for Updates…**. When the panel offers a version, open that offer and choose
-**Install** to download it. A recording or other work can postpone the restart.
-When the app relaunches, it may ask you to approve the recorder update separately.
+Automatic checks are on by default. Sparkle checks daily while it has no update
+session open. A check can run while you record. In **Settings → General**, you
+can turn automatic checks off or on, see the last check time or choose **Check
+for Updates…**. When the panel offers a version, open it and choose **Install**
+to download it. A recording or other work can postpone the restart. After
+relaunch, Onoats may ask you to approve the recorder update separately.
 
 The app updates the installed copy in `/Applications` or `~/Applications`.
 If it is running from the disk image or a translocated path, move it to an
