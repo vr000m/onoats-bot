@@ -7,8 +7,6 @@ final class SparkleUpdater: NSObject, SPUUpdaterDelegate, @preconcurrency SPUSta
     private let model: UpdateModel
     private var controller: SPUStandardUpdaterController?
     private var observations: [NSKeyValueObservation] = []
-    private let candidates = NSMapTable<SUAppcastItem, NSString>(
-        keyOptions: [.weakMemory, .objectPointerPersonality], valueOptions: .strongMemory)
     private var downloading: String?
 
     init(model: UpdateModel, bundle: Bundle = .main) {
@@ -75,13 +73,6 @@ final class SparkleUpdater: NSObject, SPUUpdaterDelegate, @preconcurrency SPUSta
         return "Another copy of Onoats is at \((candidate.path as NSString).abbreviatingWithTildeInPath)."
     }
 
-    private func candidate(_ item: SUAppcastItem) -> String {
-        if let id = candidates.object(forKey: item) { return id as String }
-        let id = UUID().uuidString
-        candidates.setObject(id as NSString, forKey: item)
-        return id
-    }
-
     let supportsGentleScheduledUpdateReminders = true
 
     func standardUserDriverShouldHandleShowingScheduledUpdate(
@@ -91,7 +82,8 @@ final class SparkleUpdater: NSObject, SPUUpdaterDelegate, @preconcurrency SPUSta
     func standardUserDriverWillHandleShowingUpdate(
         _ handleShowingUpdate: Bool, forUpdate update: SUAppcastItem, state: SPUUserUpdateState
     ) {
-        if state.stage == .installing { model.resumeInstallation(candidate(update)) }
+        // A resumed installer can return a fresh appcast item for the same build.
+        if state.stage == .installing { model.resumeInstallation(update.versionString) }
         model.offer(update.displayVersionString)
     }
 
@@ -103,15 +95,45 @@ final class SparkleUpdater: NSObject, SPUUpdaterDelegate, @preconcurrency SPUSta
         _ updater: SPUUpdater, userDidMake choice: SPUUserUpdateChoice,
         forUpdate update: SUAppcastItem, state: SPUUserUpdateState
     ) {
-        if state.stage == .installing || (choice == .install && state.stage == .downloaded) {
-            model.resumeInstallation(candidate(update))
+        if state.stage == .installing && choice == .skip {
+            model.requestDiscard(update.versionString)
+        } else if state.stage == .installing || (choice == .install && state.stage == .downloaded) {
+            model.resumeInstallation(update.versionString)
         } else if choice == .install {
             startDownload(update)
         }
     }
 
+    func updater(_ updater: SPUUpdater, shouldDownloadReleaseNotesForUpdate update: SUAppcastItem) -> Bool {
+        false
+    }
+
+    func updater(
+        _ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: (any Error)?
+    ) {
+        // A dismissed, prepared update can still apply when Onoats quits.
+        if let failure = error as NSError? {
+            model.finishUpdateCycle(Self.rejectedArchive(failure) ? .rejectedArchive : .interrupted)
+        } else {
+            model.finishUpdateCycle(.finished)
+        }
+    }
+
+    private static func rejectedArchive(_ error: NSError) -> Bool {
+        guard error.domain == SUSparkleErrorDomain else { return false }
+        if error.code == SUError.unarchivingError.rawValue || error.code == SUError.validationError.rawValue {
+            return true
+        }
+        // Sparkle reports its installer validation failure under an installation error.
+        guard error.code == SUError.installationError.rawValue,
+              let installerError = error.userInfo[NSUnderlyingErrorKey] as? NSError,
+              let validationError = installerError.userInfo[NSUnderlyingErrorKey] as? NSError
+        else { return false }
+        return validationError.domain == SUSparkleErrorDomain && validationError.code == SUError.validationError.rawValue
+    }
+
     private func startDownload(_ item: SUAppcastItem) {
-        let id = candidate(item)
+        let id = item.versionString
         downloading = id
         model.beginDownload(id)
     }
@@ -121,7 +143,7 @@ final class SparkleUpdater: NSObject, SPUUpdaterDelegate, @preconcurrency SPUSta
     }
 
     func updater(_ updater: SPUUpdater, failedToDownloadUpdate item: SUAppcastItem, error: any Error) {
-        endDownload(candidate(item))
+        endDownload(item.versionString)
     }
 
     func userDidCancelDownload(_ updater: SPUUpdater) {
@@ -134,7 +156,7 @@ final class SparkleUpdater: NSObject, SPUUpdaterDelegate, @preconcurrency SPUSta
     }
 
     func updater(_ updater: SPUUpdater, willExtractUpdate item: SUAppcastItem) {
-        let id = candidate(item)
+        let id = item.versionString
         if downloading == id { downloading = nil }
         model.beginExtraction(id)
     }
@@ -143,7 +165,7 @@ final class SparkleUpdater: NSObject, SPUUpdaterDelegate, @preconcurrency SPUSta
         _ updater: SPUUpdater, shouldPostponeRelaunchForUpdate item: SUAppcastItem,
         untilInvokingBlock installHandler: @escaping () -> Void
     ) -> Bool {
-        model.postponeRelaunch(candidate(item), continuation: installHandler)
+        model.postponeRelaunch(item.versionString, continuation: installHandler)
         return true
     }
 }

@@ -4,6 +4,12 @@ import Foundation
 /// Sparkle keeps its installer alive independently of the check and notification UI.
 @MainActor
 final class UpdateModel: ObservableObject {
+    enum CycleOutcome {
+        case finished
+        case rejectedArchive
+        case interrupted
+    }
+
     static let hosts = [
         "github.com",
         "onoats.dev",
@@ -21,6 +27,8 @@ final class UpdateModel: ObservableObject {
 
     private var downloading: String?
     private var prepared: Set<String> = []
+    private var extracting: String?
+    private var pendingDiscard: String?
     private var postponed: (id: String, run: @MainActor () -> Void)?
     private var checkAction: (@MainActor () -> Void)?
     private var preferencesAction: (@MainActor (Bool) -> Void)?
@@ -64,11 +72,16 @@ final class UpdateModel: ObservableObject {
     }
 
     func beginExtraction(_ id: String) {
+        extracting = id
         prepared.insert(id)
         endDownload(id)
     }
 
-    func resumeInstallation(_ id: String) { beginExtraction(id) }
+    func resumeInstallation(_ id: String) {
+        if extracting == id { extracting = nil }
+        prepared.insert(id)
+        endDownload(id)
+    }
 
     func confirmDiscard(_ id: String) {
         prepared.remove(id)
@@ -77,6 +90,21 @@ final class UpdateModel: ObservableObject {
     }
 
     func cycleFinished() { offeredVersion = nil }
+
+    func requestDiscard(_ id: String) { pendingDiscard = id }
+
+    func finishUpdateCycle(_ outcome: CycleOutcome) {
+        switch outcome {
+        case .finished:
+            if let pendingDiscard { confirmDiscard(pendingDiscard) }
+        case .rejectedArchive:
+            if let extracting { confirmDiscard(extracting) }
+        case .interrupted:
+            break
+        }
+        pendingDiscard = nil
+        extracting = nil
+    }
 
     var hasPostponedRelaunch: Bool { postponed != nil }
 

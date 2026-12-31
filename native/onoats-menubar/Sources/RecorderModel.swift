@@ -1140,6 +1140,8 @@ final class RecorderModel: ObservableObject {
 
     @Published private var updateRestart: UpdateRestartAttempt?
     @Published private var updateLockBlocker: String?
+    // The filesystem work can outlive its timed-out reservation.
+    private var updateLockCheckInFlight = false
 
     var updateRestartBlocker: String? {
         guard updates.mayInstallOnExit else { return nil }
@@ -1179,6 +1181,7 @@ final class RecorderModel: ObservableObject {
             }
             return true
         }
+        guard !updateLockCheckInFlight else { return false }
         if let blocker = recorderUpdateBlocker {
             updateLockBlocker = blocker
             return false
@@ -1224,6 +1227,8 @@ final class RecorderModel: ObservableObject {
     }
 
     private func checkUpdateLocks(_ attempt: UpdateRestartAttempt, acquiring: Bool) {
+        assert(!updateLockCheckInFlight)
+        updateLockCheckInFlight = true
         let id = attempt.id
         let locks = attempt.locks
         let tracked = [nextDataDir, activeDataDir].compactMap { $0 }
@@ -1240,7 +1245,9 @@ final class RecorderModel: ObservableObject {
                 : locks.revalidate(paths, legacyBlocker: legacyBlocker)
             let configuredChanged = configured.path != resolve().path
             hop.submit { [weak self] in
-                guard let self, let attempt = self.updateRestart, attempt.id == id else { return }
+                guard let self else { return }
+                self.updateLockCheckInFlight = false
+                guard let attempt = self.updateRestart, attempt.id == id else { return }
                 let stillTracked = [self.nextDataDir, self.activeDataDir].compactMap { $0 }
                 let changed = configuredChanged || tracked.map(\.path) != stillTracked.map(\.path)
                 if let reason = blocker ?? self.recorderUpdateBlocker

@@ -608,9 +608,38 @@ private func testUpdateCandidateLifetimes() throws {
 
     updates.resumeInstallation("resumed")
     updates.cycleFinished()
+    updates.finishUpdateCycle(.finished)
     try require(updates.mayInstallOnExit, "a resumed install was unguarded after cycle completion")
-    updates.confirmDiscard("resumed")
-    try require(!updates.mayInstallOnExit, "a resumed install could not be retired")
+    updates.requestDiscard("resumed")
+    updates.cycleFinished()
+    try require(updates.mayInstallOnExit, "closing the UI confirmed a skip before Sparkle finished")
+    updates.finishUpdateCycle(.interrupted)
+    updates.finishUpdateCycle(.finished)
+    try require(updates.mayInstallOnExit, "an unrelated cycle cleared an interrupted skip")
+
+    updates.requestDiscard("resumed")
+    updates.finishUpdateCycle(.finished)
+    try require(!updates.mayInstallOnExit, "a confirmed skip left a resumed install guarded")
+
+    updates.beginExtraction("bad-archive")
+    updates.cycleFinished()
+    try require(updates.mayInstallOnExit, "closing the UI cleared a candidate during extraction")
+    updates.finishUpdateCycle(.rejectedArchive)
+    try require(!updates.mayInstallOnExit, "a rejected archive left Quit guarded")
+
+    updates.resumeInstallation("waiting")
+    updates.beginExtraction("other-archive")
+    updates.finishUpdateCycle(.rejectedArchive)
+    try require(updates.mayInstallOnExit, "an archive failure retired another prepared update")
+    updates.confirmDiscard("waiting")
+    try require(!updates.mayInstallOnExit, "a rejected archive survived after the other update retired")
+
+    var resumed = false
+    updates.postponeRelaunch("skipped-with-continuation") { resumed = true }
+    updates.requestDiscard("skipped-with-continuation")
+    updates.finishUpdateCycle(.finished)
+    updates.continueRelaunch()
+    try require(!resumed && !updates.mayInstallOnExit, "a confirmed skip left a continuation")
 }
 
 @MainActor
@@ -766,6 +795,94 @@ private func testUpdateRestartWaitsForPrePIDRecorderAndReleasesAfterQuitTimeout(
     let lockFreeAtExit = try contenderCanLock(directory.url)
     try require(continuationCalls == 1 && !lockFreeAtExit,
                 "retry repeated the continuation or dropped the recorder lock before exit")
+}
+
+@MainActor
+private func testUpdateLockCheckStaysSingleFlightPastTimeout(_ root: URL) throws {
+    for revalidating in [false, true] {
+        let suite = "onoats.harness.stalled-update-lock.\(revalidating)"
+        defer { cleanupSuite(suite) }
+        let directory = DirectoryChoice(root.appendingPathComponent(suite))
+        try FileManager.default.createDirectory(at: directory.url, withIntermediateDirectories: true)
+        let ops = FakeSystemOps()
+        let background = ManualSerialRunner()
+        let main = ManualMainHop()
+        ops.hop = main.hop
+        ops.readOffMain(RefreshReader(
+            readData: { _, _ in nil }, processIsAlive: { _ in false }, commandLine: { _ in .absent },
+            runtimeStatus: { _, _ in .notInstalled }), on: background.background)
+        let model = makeModel(ops, suite: suite, directory: directory)
+        main.deliverNext()  // the launch cleanup
+
+        var continuations = 0
+        model.updates.postponeRelaunch("prepared") { continuations += 1 }
+        for _ in 0..<3 { model.retryUpdateRestart() }
+        try require(background.count == 1, "relaunch ticks queued another acquisition")
+        if revalidating {
+            background.runNext()
+            main.deliverNext()
+            try require(continuations == 1, "setup: acquisition did not continue the relaunch")
+        }
+
+        var replies: [Bool] = []
+        var abandoned = 0
+        try require(!model.mayTerminate(giveUp: { abandoned += 1 }) { replies.append($0) },
+                    "Quit did not wait for the lock check")
+        try require(background.count == 1 && model.spawnAdmission.openGeneration == nil,
+                    "Quit did not share the in-flight acquisition or enqueue exactly one revalidation")
+        if revalidating {
+            // Deliver a successful but stale revalidation after the Quit deadline.
+            background.runNext()
+            let locked = try !contenderCanLock(directory.url)
+            try require(locked && main.count == 1, "setup: revalidation did not hold the recorder lock")
+        }
+        let deadlines = ops.oneShotActions.filter { $0.0 == 15 && !$0.1.cancelled }
+        try require(deadlines.count == 1, "setup: no unique Quit deadline")
+        deadlines[0].2()
+        try require(replies == [false] && abandoned == 1 && model.updates.mayInstallOnExit
+                    && model.spawnAdmission.openGeneration != nil,
+                    "timeout did not decline Quit, retain the update and reopen admission")
+        if revalidating {
+            let lockFree = try contenderCanLock(directory.url)
+            try require(lockFree, "timeout did not release the recorder lock")
+        }
+
+        for _ in 0..<3 { model.retryUpdateRestart() }
+        model.quitApp()
+        try require(background.count == (revalidating ? 0 : 1) && ops.applicationTerminations == 0
+                    && model.spawnAdmission.openGeneration != nil,
+                    "a timed-out check allowed another worker or Quit before it posted back")
+        if !revalidating {
+            background.runNext()
+            model.retryUpdateRestart()
+            try require(background.count == 0 && main.count == 1,
+                        "a check waiting for main-actor delivery allowed another worker")
+        }
+        main.deliverNext()
+        let lockFree = try contenderCanLock(directory.url)
+        try require(replies == [false] && continuations == (revalidating ? 1 : 0) && lockFree
+                    && ops.applicationTerminations == 0 && model.spawnAdmission.openGeneration != nil,
+                    "a stale result changed the retired Quit or reacquired its reservation")
+
+        if !revalidating {
+            for _ in 0..<3 { model.retryUpdateRestart() }
+            try require(background.count == 1, "the next eligible tick did not submit exactly one worker")
+            background.runNext()
+            main.deliverNext()
+        }
+        model.quitApp()
+        try require(background.count == 1, "the eligible Quit did not run a check")
+        background.runNext()
+        main.deliverNext()
+        if revalidating {
+            try require(background.count == 1, "Quit did not revalidate its fresh reservation")
+            background.runNext()
+            main.deliverNext()
+        }
+        let lockedAtExit = try !contenderCanLock(directory.url)
+        try require(continuations == 1 && ops.applicationTerminations == 1 && lockedAtExit,
+                    "the eligible retry repeated the continuation or exited without its recorder lock")
+    }
 }
 
 @MainActor
@@ -7046,6 +7163,7 @@ struct RecorderModelHarness {
         try testPreparedUpdateQuitDoesNotStopWork(root)
         try testUpdateQuitRevalidatesDirectoryBeforeExit(root)
         try testUpdateRestartWaitsForPrePIDRecorderAndReleasesAfterQuitTimeout(root)
+        try testUpdateLockCheckStaysSingleFlightPastTimeout(root)
         try testDirectoryAuthority(root)
         try testStartPublicationAssociation(root)
         try testExternalRoutingAndPidReuse(root)
