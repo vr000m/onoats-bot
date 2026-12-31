@@ -236,7 +236,12 @@ struct SettingsPanelView: View {
                     .focused($focus, equals: .updateSwitch)
                     .disabled(updates.moveNotice != nil)
                 }
-                Button("Check for Updates…") { updates.checkForUpdates() }
+                if let version = updates.offeredVersion {
+                    caption("Onoats \(version) is available.")
+                }
+                Button(updates.offeredVersion == nil ? "Check for Updates…" : "View Update…") {
+                    updates.checkForUpdates()
+                }
                     .focused($focus, equals: .checkUpdate)
                     .disabled(!updates.canCheck)
                 if let checked = updates.lastCheck {
