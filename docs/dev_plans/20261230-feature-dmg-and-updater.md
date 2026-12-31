@@ -292,7 +292,7 @@ sequenceDiagram
 ## Progress
 
 - [x] Phase 1: Prove one update end to end
-- [ ] Phase 2: The DMG
+- [x] Phase 2: The DMG
 - [ ] Phase 3: Embed Sparkle
 - [ ] Phase 4: Verify recorder setup after replacement
 - [ ] Phase 5: Build the release workflow
@@ -308,6 +308,7 @@ sequenceDiagram
 - **Phase 1 blocked on R9.** After a declined Quit, the spike made its destination read-only and retried. Build 1 remained on disk after exit, but a manual copy of the exact target build at the same path launched with the pending approval. A second installed copy also saw the approval. Both Sparkle and manual launches used the new app itself as the sender of the opening Apple event. The in-process updater exposed no verified completion handoff. Keep Phase 1 open and stop before product changes. The detailed trace is in `/private/tmp/onoats-sparkle-phase1.dxvmwV`, with both disposable keys removed. [Sparkle relaunch source](https://github.com/sparkle-project/Sparkle/blob/2.11.2/Sparkle/InstallerProgress/InstallerProgressAppController.m)
 - 2026-12-30, owner decision after the spike. Keep the existing recorder consent prompt after Sparkle or manual replacement. Phase 1 passed the app packaging and termination tests under the revised scope. The clean-account release smoke still covers the standard user, browser Gatekeeper and logout. This revision supersedes review marker `d47ea6fcd332ec5be18abd0f8cc4702a5727fb35`.
 - 2026-12-30, re-review `20261231T030435Z`. Kept Sparkle's idle schedule and documented the open-notice pause. Pinned candidate and Quit reservation lifetimes, terminal recorder lock coverage, both Install choices, two smoke baselines and the publication and recovery gates. The direct ULFO probe preserved a genuine Finder layout, the exact three entries and the signed app's CDHash. Dummy layout bytes did not survive the same build.
+- 2026-12-30, Phase 2. The standalone builder verified a signed fixture with Sparkle's nested helpers and framework symlinks. The read-only APFS/ULFO image retained the genuine Finder layout, the Applications link and the app's CDHash. On macOS 27.2.1, APFS cloning let `ditto` preserve extended attributes despite the copy flags. The builder clears attributes only on the staging tree and leaves symlink targets alone. The mounted-image regression also checks that the source attribute remains intact. macOS warns about the attach and detach commands. Both still passed on the release Mac. The release-upload test file passed 239 tests with three tool-availability skips.
 
 ## Promoted Decisions
 

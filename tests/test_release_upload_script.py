@@ -26,6 +26,8 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "native" / "release_upload.sh"
+DMG_BUILDER = ROOT / "native" / "build_release_dmg.sh"
+DMG_LAYOUT = ROOT / "native" / "dmg" / "DS_Store"
 README = ROOT / "native" / "README.md"
 REQUIREMENT = ROOT / "native" / "release-requirement.txt"
 NATIVE_GITIGNORE = ROOT / "native" / ".gitignore"
@@ -1844,6 +1846,7 @@ DITTO = "/usr/bin/ditto"
 ZIPINFO = "/usr/bin/zipinfo"
 PLISTBUDDY = "/usr/libexec/PlistBuddy"
 XATTR = "/usr/bin/xattr"
+HDIUTIL = "/usr/bin/hdiutil"
 GH_PATHS = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"]
 
 
@@ -1897,6 +1900,181 @@ def build_signed_app(app: Path, version: str) -> None:
     )
     signed = _run([CODESIGN, "--force", "-s", "-", str(app)])
     assert signed.returncode == 0, signed.stderr
+
+
+def test_real_dmg_preserves_finder_layout_and_signed_app(short_tmp):
+    need_darwin(DITTO, CODESIGN, HDIUTIL, XATTR)
+    app = short_tmp / "Source App.app"
+    build_signed_app(app, TAG.removeprefix("v"))
+    output = short_tmp / "Onoats fixture.dmg"
+    built = _run([str(DMG_BUILDER), str(app), str(output)])
+    assert built.returncode == 0, blob(built)
+    assert built.stdout.strip() == str(output.resolve())
+
+    mount = short_tmp / "verify"
+    mount.mkdir()
+    attached = _run(
+        [
+            HDIUTIL,
+            "attach",
+            "-readonly",
+            "-nobrowse",
+            "-noautoopen",
+            "-mountpoint",
+            str(mount),
+            str(output),
+        ]
+    )
+    assert attached.returncode == 0, blob(attached)
+    try:
+        assert os.statvfs(mount).f_flag & os.ST_RDONLY
+        assert {entry.name for entry in mount.iterdir()} == {
+            "Onoats.app",
+            "Applications",
+            ".DS_Store",
+        }
+        assert (mount / "Applications").readlink() == Path("/Applications")
+        assert (mount / ".DS_Store").read_bytes() == DMG_LAYOUT.read_bytes()
+        copy = mount / "Onoats.app"
+        verify = _run([CODESIGN, "--verify", "--deep", "--strict", str(copy)])
+        assert verify.returncode == 0, blob(verify)
+        assert _cdhash(copy) == _cdhash(app)
+        source_resource = app / "Contents/Resources/data.txt"
+        assert (
+            _run([XATTR, "-p", "com.example.fixture", str(source_resource)]).stdout
+            == "value\n"
+        )
+        assert (
+            _run(
+                [
+                    XATTR,
+                    "-p",
+                    "com.example.fixture",
+                    str(copy / "Contents/Resources/data.txt"),
+                ]
+            ).returncode
+            != 0
+        )
+    finally:
+        detached = _run([HDIUTIL, "detach", str(mount)])
+        assert detached.returncode == 0, blob(detached)
+
+
+_DMG_TEST_HDIUTIL = r"""#!/bin/bash
+set -eu
+verb=$1; shift
+echo "$verb" >> "$DMG_TEST_TRACE"
+case "$verb" in
+  create)
+    while [ "$#" -gt 1 ]; do
+      if [ "$1" = "-srcfolder" ]; then shift; stage=$1; fi
+      shift
+    done
+    /bin/cp -RP "$stage" "$1.contents"
+    echo "fixture image" > "$1"
+    ;;
+  attach)
+    [ "$DMG_TEST_CASE" != "attach-before-mount" ] || exit 1
+    while [ "$#" -gt 1 ]; do
+      if [ "$1" = "-mountpoint" ]; then shift; mount=$1; fi
+      shift
+    done
+    /bin/cp -RP "$1.contents/." "$mount"
+    /usr/bin/touch "$mount.mounted"
+    case "$DMG_TEST_CASE" in
+      extra) /usr/bin/touch "$mount/.unexpected" ;;
+      link) /bin/rm "$mount/Applications"; /bin/ln -s /tmp "$mount/Applications" ;;
+      layout) echo "changed" >> "$mount/.DS_Store" ;;
+      appledouble) /usr/bin/touch "$mount/Onoats.app/._unexpected" ;;
+      attach-after-mount) exit 1 ;;
+      signal) kill -TERM "$PPID" ;;
+      output-race) /bin/mkdir "$DMG_TEST_OUTPUT" ;;
+    esac
+    ;;
+  detach)
+    [ "$DMG_TEST_CASE" != "detach" ] || exit 1
+    /bin/rm -- "$1.mounted"
+    ;;
+  *) exit 2 ;;
+esac
+"""
+
+_DMG_TEST_CODESIGN = r"""#!/bin/bash
+set -eu
+case "$1:${!#}" in
+  -dvvv:*/mount/*)
+    if [ "$DMG_TEST_CASE" = "cdhash" ]; then
+      echo "CDHash=abcdef0123456789abcdef0123456789abcdef01" >&2
+      exit 0
+    fi
+    ;;
+  --verify:*/mount/*) [ "$DMG_TEST_CASE" != "signature" ] || exit 1 ;;
+esac
+if [ "$1" = "-dvvv" ]; then
+  echo "CDHash=0123456789abcdef0123456789abcdef01234567" >&2
+fi
+"""
+
+
+@pytest.mark.parametrize(
+    ("case", "message", "detach_count"),
+    [
+        ("extra", "unexpected image entry: .unexpected", 1),
+        ("link", "Applications link must point to /Applications", 1),
+        ("layout", "image Finder layout differs", 1),
+        ("appledouble", "image contains an AppleDouble entry", 1),
+        ("signature", "mounted app signature verification failed", 1),
+        ("cdhash", "mounted app CDHash differs from source app", 1),
+        ("attach-before-mount", "image attach failed", 0),
+        ("attach-after-mount", "image attach failed", 1),
+        ("signal", "", 1),
+        ("detach", "cannot confirm detach; kept workspace", 2),
+        ("output-race", "cannot publish output", 1),
+    ],
+)
+def test_dmg_refusal_safely_retires_mount(short_tmp, case, message, detach_count):
+    app = short_tmp / "Fixture.app"
+    app.mkdir()
+    output = short_tmp / "Onoats.dmg"
+    trace = short_tmp / "hdiutil.calls"
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "DMG_TEST_CASE": case,
+        "DMG_TEST_TRACE": str(trace),
+        "DMG_TEST_OUTPUT": str(output),
+    }
+    stubs = {
+        "HDIUTIL": _DMG_TEST_HDIUTIL,
+        "CODESIGN": _DMG_TEST_CODESIGN,
+        "DITTO": '#!/bin/bash\nexec /bin/cp -RP "$4" "$5"\n',
+        "STAT": '#!/bin/bash\nif [ -e "$3.mounted" ]; then echo 2; else echo 1; fi\n',
+        "XATTR": "#!/bin/bash\nexit 0\n",
+    }
+    for name, script in stubs.items():
+        path = short_tmp / name.lower()
+        _write_exec(path, script)
+        env[f"ONOATS_DMG_{name}"] = str(path)
+
+    built = _run([str(DMG_BUILDER), "--selftest", str(app), str(output)], env=env)
+    assert built.returncode == (143 if case == "signal" else 1), blob(built)
+    assert message in built.stderr
+    assert trace.read_text().splitlines() == [
+        "create",
+        "attach",
+        *(["detach"] * detach_count),
+    ]
+    if case == "output-race":
+        assert output.is_dir()
+        assert list(output.iterdir()) == []
+    else:
+        assert not output.exists()
+    workspaces = list(short_tmp.glob(".onoats-dmg.*"))
+    if case == "detach":
+        [workspace] = workspaces
+        assert (workspace / "mount/Onoats.app").is_dir()
+        assert str(workspace.resolve()) in built.stderr
+    else:
+        assert not workspaces
 
 
 def _listing(zip_path: Path) -> list[str]:

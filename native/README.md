@@ -420,6 +420,28 @@ The app carries what its in-app installer needs: `Contents/Helpers/uv` and four 
 
 Write `uv.lock` with the same pinned `uv`. To change the pin, edit `uv-pin.txt` and the `version:` of `setup-uv` in the four workflows together. `tests/test_runtime_requirements.py` and `tests/test_release_meta.py` check all of this.
 
+### Building a local DMG
+
+`native/build_release_dmg.sh` packages an already signed app into a drag-to-Applications image:
+
+```sh
+native/build_release_dmg.sh native/Onoats.app /tmp/Onoats-test.dmg
+```
+
+The builder checks the app signature and clears extended attributes from the
+staging copy without following symlinks. It adds the Applications link and the
+Finder layout, then mounts the APFS image read-only. It checks the exact
+volume contents, link target, layout bytes, signature and CDHash before detaching
+and creating the output. If detach cannot be confirmed, it reports the private
+workspace and leaves it in place.
+
+To refresh the layout, place `Onoats.app` and a symlink named `Applications`
+pointing to `/Applications` in an empty folder. Open it in Finder, pick icon view
+with no arrangement, place the app at (150, 140) and the link at (450, 140),
+and size the window so both are visible. Close the window and wait for Finder
+to save `.DS_Store`. Copy it to `native/dmg/DS_Store`, then build and open a
+read-only image to check that Finder shows both icons in their intended places.
+
 ### Publishing the signed build
 
 The GitHub runners cannot sign, so the zip is built and uploaded from the Mac that holds the "Code Signing" certificate. Build in a clean clone detached at the release tag, then run the script: `--dry-run` runs every gate and builds and verifies the zip without uploading.
