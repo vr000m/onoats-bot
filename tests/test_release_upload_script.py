@@ -2023,3 +2023,89 @@ def test_a_normal_run_with_an_override_app_still_reports_the_missing_app(make):
     assert "Onoats.app" in res.stderr
     assert h.gh_calls() == []
     assert h.hostile_ran() == []
+
+
+# --- Docs pins ---------------------------------------------------------------
+
+AGENTS = ROOT / "AGENTS.md"
+INSTALL = ROOT / "docs" / "installation.md"
+TOP_README = ROOT / "README.md"
+ASSET_PATTERN = "Onoats-X.Y.Z.zip"
+INSTALL_ANCHOR = "downloaded-app-installs-its-own-recorder"
+
+
+def _install_section() -> str:
+    text = INSTALL.read_text()
+    m = re.search(r"^## Downloaded app \(installs its own recorder\)\s*$", text, re.M)
+    assert m, "docs/installation.md needs a 'Downloaded app' section"
+    rest = text[m.end() :]
+    end = re.search(r"^## ", rest, re.M)
+    return rest[: end.start()] if end else rest
+
+
+def test_the_script_builds_the_asset_name_the_docs_use():
+    assert 'zip_name="Onoats-$version.zip"' in SCRIPT.read_text()
+    assert 'sum_name="$zip_name.sha256"' in SCRIPT.read_text()
+    for path in (AGENTS, README, INSTALL):
+        text = path.read_text()
+        assert ASSET_PATTERN in text, path
+        assert f"{ASSET_PATTERN}.sha256" in text, path
+
+
+def test_agents_names_the_release_sequence_and_its_gates():
+    text = AGENTS.read_text()
+    assert "native/release_upload.sh" in text
+    assert "native/release-requirement.txt" in text
+    assert "--dry-run" in text
+    assert "--draft" in text
+    assert "clean-machine smoke" in text
+    assert "never convert a published release back to a" in text
+    # the skill's create path publishes at once: the paragraph must say to stop first
+    assert "Stop before its create" in text
+    assert "so don't hand-type" not in text
+
+
+def test_native_readme_points_at_the_install_section():
+    text = README.read_text()
+    assert "release-requirement.txt" in text
+    assert "docs/installation.md" in _readme_section()
+    assert "--draft=false" in _readme_section()
+
+
+def test_install_section_names_the_fallback_and_the_app_view_constants():
+    from onoats import app_view
+
+    sec = _install_section()
+    assert "uv tool install --python 3.12 'onoats[macos]==" in sec
+    assert f"defaults write {app_view.APP_BUNDLE_ID} {app_view.CLI_PATH_KEY}" in sec
+    assert f"defaults delete {app_view.APP_BUNDLE_ID} {app_view.CLI_PATH_KEY}" in sec
+    assert "~/" + app_view.MANAGED_ROOT_RELATIVE in sec
+    assert "~/" + app_view.DEFAULT_CLI_RELATIVE in sec
+
+
+def test_install_section_names_only_extras_that_exist():
+    import tomllib
+
+    extras = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"][
+        "optional-dependencies"
+    ]
+    named = set()
+    for group in re.findall(r"onoats\[([a-z,]+)\]", _install_section()):
+        named.update(group.split(","))
+    assert named, "the section names no extra"
+    assert named <= set(extras), named - set(extras)
+
+
+def test_install_section_names_every_host_the_app_contacts():
+    sec = _install_section()
+    for name in ("runtime-hosts.txt", "model-hosts.txt"):
+        hosts = (ROOT / "native" / name).read_text().split()
+        assert hosts, name
+        for host in hosts:
+            assert host in sec, (name, host)
+    assert "Whisper" in sec and "speaker labels" in sec
+
+
+def test_readme_links_to_the_install_row():
+    assert INSTALL_ANCHOR in TOP_README.read_text()
+    assert f"#{INSTALL_ANCHOR}" in INSTALL.read_text()

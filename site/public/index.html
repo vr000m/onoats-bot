@@ -173,7 +173,7 @@
       <h2 class="t">What you get</h2>
       <dl>
         <div><dt>A menu-bar app</dt><dd>Start, Stop, and Flush from the menu bar, with live levels for both channels and speech-to-text status. The icon shows when you’re recording and when the recorder is starting, stopping, or idle.</dd></div>
-        <div><dt>Your choice of speech-to-text</dt><dd>Local Whisper-MLX on Apple Silicon, or a WebSocket server such as <a href="https://github.com/vr000m/pipecat-local-stt-server">pipecat-local-stt-server</a>. See <a href="/local-models/">the local models</a>.</dd></div>
+        <div><dt>Your choice of speech-to-text</dt><dd>Run Whisper on your Mac, connect to a <a href="/local-models/">local model over WebSocket</a>, or use hosted Deepgram with your API key.</dd></div>
         <div><dt>Split remote speakers</dt><dd>Opt in to the Nemotron diarizer on Apple Silicon and the <code>them</code> channel gets S1, S2, and so on, live. If labelling fails, transcripts keep flowing without labels.</dd></div>
         <div><dt>Failures you can see</dt><dd>The recorder exits non-zero and says why when audio capture fails, the speech-to-text server is unreachable at start, or a session can't be moved into the queue. A session cut short still lands in the queue. A transcript line it can't write to disk is logged as an error; recording carries on.</dd></div>
         <div><dt>Files in your own folders</dt><dd>Config, queue, and transcripts live in directories you choose. Environment variables override the config file.</dd></div>
@@ -197,8 +197,8 @@
         <p class="muted prose">The menu-bar app and CLI share recorder settings in <code>config.toml</code>. A running session keeps the settings it started with.</p>
       </div>
       <figure>
-        <img src="/img/onoats-1.7.2-compact-settings.png" width="720" height="1156" loading="lazy" alt="Onoats Settings in Light appearance, with Appearance, Open at Login, audio, speech-to-text, storage, and privacy controls.">
-        <figcaption>Choose System, Light, or Dark in Settings. Open at Login launches the app. Click Start Recording to begin.</figcaption>
+        <img src="/img/onoats-1.9.0-settings-whisper-stt.png" width="688" height="590" loading="lazy" alt="Speech to text settings with Local Whisper selected, the model downloaded, and speaker labels enabled.">
+        <figcaption>Choose a speech-to-text service, set a language, and turn on speaker labels in Settings.</figcaption>
       </figure>
     </div>
   </section>
@@ -222,10 +222,10 @@
   <section class="band install" id="install">
     <div class="wrap">
       <h2 class="t">Install</h2>
-      <div class="prose"><p>Apple Silicon with macOS 14.4 or later gets the menu-bar app and native system-audio capture. The first run asks for microphone and system-audio permission.</p></div>
+      <div class="prose"><p>Apple Silicon with macOS 14.4 or later gets the menu-bar app and native system-audio capture. <a href="https://github.com/vr000m/onoats-bot/releases/latest">Download Onoats.app from the latest release</a>. It installs its own recorder the first time you open it. The <a href="https://github.com/vr000m/onoats-bot/blob/main/docs/installation.md#downloaded-app-installs-its-own-recorder">installation guide</a> explains how to verify the download and links to Apple’s first-open instructions for self-signed apps. The first run asks for microphone and system-audio permission.</p></div>
       <div class="cols">
         <div>
-          <h3>macOS app and native capture</h3>
+          <h3>macOS app, built from source</h3>
 <pre>git clone https://github.com/vr000m/onoats-bot.git
 cd onoats-bot
 make -C native setup</pre>

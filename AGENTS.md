@@ -261,8 +261,29 @@ registry dep, not a git pin).
 
 The workflow does not create the GitHub release. After it goes green, run
 `/release X.Y.Z` (skein) from `main`: it derives the title and notes from the
-`CHANGELOG.md` section and owns the release-note shape, so don't hand-type
-`gh release create`. v1.7.2 shipped to PyPI without one for that reason.
+`CHANGELOG.md` section and owns the release-note shape. Stop before its create
+confirmation: the skill's create path publishes at once, and that would put a
+release without the app in public before the smoke. Create the draft with
+`gh release create vX.Y.Z --repo github.com/vr000m/onoats-bot --verify-tag --draft`
+and the title and notes the skill prepared. v1.7.2 shipped to PyPI without a
+release for that reason.
+
+The signed app is a manual step on the Mac that holds the "Code Signing"
+certificate (`native/README.md`, "Publishing the signed build"): in a clean clone
+detached at the tag, run `make -C native rebuild`, then
+`native/release_upload.sh vX.Y.Z --dry-run`, then the same without `--dry-run`. It
+attaches `Onoats-X.Y.Z.zip` and `Onoats-X.Y.Z.zip.sha256` to the draft, and gate 6
+refuses an app whose designated requirement differs from
+`native/release-requirement.txt`. Publish only after the clean-machine smoke of the
+draft's assets passes (or the maintainer waives it and the Findings say so), then
+verify the public downloads against the retained originals. A release that is
+published first, for example through the skill's create path, is refused by gate 7,
+so the app ships with the next version; never convert a published release back to a
+draft. Nothing triggers this sequence and `scripts/release_check.sh` does not warn
+when it is missing, so a release without the app is the silent default. The
+script is locked to the tag it uploads, and its Darwin-only test cases have no CI
+runner: the first Mac runs them by hand before the PR merges. The install steps for
+users are in `docs/installation.md`.
 
 ## Changelog entries
 

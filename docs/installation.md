@@ -4,14 +4,121 @@
 
 Choose the path that matches the platform and interface you want:
 
-| Path | Command after cloning | Works on |
+| Path | How to install | Works on |
 |---|---|---|
+| Downloaded app (installs its own recorder) | download `Onoats-X.Y.Z.zip` from the [release](#downloaded-app-installs-its-own-recorder) | Apple Silicon, macOS 14.4+ |
 | Menu bar + native capture (recommended) | `make -C native setup` | Apple Silicon, macOS 14.4+ |
 | CLI + native capture | `make -C native setup-cli` | Apple Silicon, macOS 14.4+ |
 | CLI + PortAudio | `uv tool install 'onoats[portaudio]'` | Linux, Windows, Intel Mac, and older macOS |
 
-The CLI is published on PyPI. The native macOS menu-bar app and capturer are
-built from source and are not distributed through PyPI.
+The CLI is published on PyPI. The native macOS menu-bar app and capturer are not
+on PyPI: either download the signed app from the GitHub release, or build it from
+source.
+
+## Downloaded app (installs its own recorder)
+
+Each release from 1.9.0 can attach `Onoats.app` as a zip. It needs no checkout, no
+Homebrew, no compiler and no PortAudio by design (see "Not tested" below). On first
+run the app installs the recorder for you.
+
+**Needs:** an Apple Silicon Mac on macOS 14.4 or later. The 1.9.0 check ran on macOS
+27.2.1; 14.4 was not tested.
+
+### Download and check
+
+Download `Onoats-X.Y.Z.zip` and `Onoats-X.Y.Z.zip.sha256` from **Assets** on the
+[Onoats release page](https://github.com/vr000m/onoats-bot/releases/latest). In
+Terminal, change to the folder containing both files. For 1.9.0, run
+`shasum -a 256 -c Onoats-1.9.0.zip.sha256`. Use the version you downloaded.
+Continue only if it prints `Onoats-1.9.0.zip: OK` for your version.
+
+To download from Terminal instead, run one of these in an empty folder. These
+examples use 1.9.0.
+
+~~~bash
+gh release download v1.9.0 --repo github.com/vr000m/onoats-bot \
+  --pattern 'Onoats-1.9.0.zip' --pattern 'Onoats-1.9.0.zip.sha256'
+# or
+curl -LO https://github.com/vr000m/onoats-bot/releases/download/v1.9.0/Onoats-1.9.0.zip
+curl -LO https://github.com/vr000m/onoats-bot/releases/download/v1.9.0/Onoats-1.9.0.zip.sha256
+
+shasum -a 256 -c Onoats-1.9.0.zip.sha256
+~~~
+
+### Open it
+
+In Finder, open the verified ZIP, then move **Onoats.app** to **Applications**.
+If you already have a copy, quit Onoats before replacing it. For an install into
+your own `~/Applications` folder from Terminal, run the following next to the ZIP.
+
+~~~bash
+ditto -x -k Onoats-1.9.0.zip .
+mkdir -p ~/Applications
+mv Onoats.app ~/Applications/
+~~~
+
+Open Onoats from the folder where you moved it. Its signature uses a self-signed
+certificate, and Apple has not notarized the app. If macOS says it can't verify
+the developer or check the app, confirm you downloaded it from the official
+release and the checksum passed. After the first open attempt, go to **System
+Settings → Privacy & Security**. If **Open Anyway** is available, follow
+[Apple’s first-open instructions](https://support.apple.com/en-us/102445). Stop
+if macOS reports that the app is damaged or will harm your Mac.
+
+### What the first run does
+
+On first launch, click **Continue** in the **Set up Onoats** window. The
+[setup guide](menu-bar.md#setup) walks through permissions and shows
+[what each speech-to-text option downloads](menu-bar.md#what-each-speech-to-text-option-downloads).
+
+<img width="492" src="../assets/screenshots/onoats-1.9.0-setup-welcome.png" alt="Set up Onoats shows Continue to begin setup and Not Now to defer it">
+
+The app ZIP, recorder, and models come from these hosts.
+
+- To install the recorder: `pypi.org`, `files.pythonhosted.org` and
+  `releases.astral.sh` (the list is `native/runtime-hosts.txt`).
+- To download the models for Whisper and for speaker labels: `huggingface.co` and
+  `us.aws.cdn.hf.co` (the list is `native/model-hosts.txt`).
+- To download the app itself: `github.com` and `release-assets.githubusercontent.com`.
+
+The recorder goes into `~/Library/Application Support/Onoats/runtime`, which is not on
+your `PATH`. **Settings → Diagnostics → Command line** shows the executable path.
+To remove the runtime, quit the app and delete that folder.
+
+Speaker labels with Whisper require MLX Whisper. With CPU Whisper, leave
+**Speaker labels** off. See [speaker diarization](configuration.md#speaker-diarization-opt-in).
+
+The app and its recorder have the same version. An app update installs the new recorder,
+then deletes the old one, so going back means installing the older app.
+
+### If you already run a command-line install
+
+Replacing the app is not enough when `cliPath` names a recorder of another version. The
+app then refuses to start and says which version it found. Either update that recorder
+with every extra you use, or delete `cliPath` so that the app installs its own:
+
+~~~bash
+uv tool install --python 3.12 'onoats[macos]==1.9.0'
+defaults write net.varunsingh.onoats cliPath "$(uv tool dir --bin)/onoats"
+# or: use the app's own recorder instead
+defaults delete net.varunsingh.onoats cliPath
+~~~
+
+The first command replaces the extras of the tool, so name each one you had, for
+example `onoats[macos,diarization]`. A stale `~/.local/bin/onoats` is never run by the
+app unless `cliPath` names it. See [Which `onoats` the app runs](#which-onoats-the-app-runs).
+
+### Not tested
+
+On macOS 27.2.1, the 1.9.0 ZIP downloaded in Chrome passed the checksum. The
+app retained its quarantine mark after extraction, and Gatekeeper rejected it
+in a policy assessment. A first launch via **Open Anyway** on a clean Mac
+remains unverified.
+
+The original release check used a Mac that already had Homebrew, PortAudio and
+the Command Line Tools. It did not cover the Whisper or Deepgram first runs, the
+Deepgram key field, a cancelled install followed by a retry, or the manual
+`uv tool install` line above.
 
 ## Menu bar and native capture
 
