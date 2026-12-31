@@ -265,7 +265,7 @@ sequenceDiagram
 - The uploader refuses an invalid key, framework, build, layout or signature and uploads exactly three verified draft assets after its gates pass. The public feed selects the verified build only after it becomes Latest.
 - `release_check.sh` rejects a build number that did not grow. The full suite, native harnesses, `ruff` and the site checks pass. The release and install docs describe the DMG and updater.
 
-<!-- /review-plan writes the marker line here. Everything below is the workspace: edits here do NOT invalidate the marker. -->
+<!-- reviewed: 2026-12-31 @ d47ea6fcd332ec5be18abd0f8cc4702a5727fb35 -->
 
 ## Progress
 
