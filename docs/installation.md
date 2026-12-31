@@ -30,8 +30,8 @@ work without a checkout, Homebrew, a compiler or PortAudio.
 
 Open **Assets** on the [Onoats release page](https://github.com/vr000m/onoats-bot/releases/latest).
 Download `Onoats-X.Y.Z.dmg` or `Onoats-X.Y.Z.zip` and its matching `.sha256`
-file. In Terminal, change to the folder containing both files and run the command
-for the version you downloaded.
+file. In Terminal, change to the folder containing both files. Run the command
+for your file type and replace `X.Y.Z` with the version you downloaded.
 
 - DMG — `shasum -a 256 -c Onoats-X.Y.Z.dmg.sha256`
 - ZIP — `shasum -a 256 -c Onoats-X.Y.Z.zip.sha256`

@@ -57,8 +57,8 @@ use a recorder that you installed yourself unless its `cliPath` setting names it
 
 When the updated app needs a matching managed recorder, the panel offers
 recorder setup. Click **Install** there to approve its download separately.
-Start remains unavailable until setup finishes. The old recorder is deleted
-once the new one works. An explicit `cliPath` still uses its own version checks
+Start remains unavailable until setup finishes. Onoats keeps the old recorder
+until it can safely remove it. An explicit `cliPath` still uses its own version checks
 and [update steps](installation.md#if-you-already-run-a-command-line-install).
 
 If switching to **Local Whisper** requires the add-on, the
@@ -75,8 +75,10 @@ Automatic checks are on by default. Sparkle checks daily while it has no update
 session open. A check can run while you record. In **Settings → General**, you
 can turn automatic checks off or on, see the last check time or choose **Check
 for Updates…**. When the panel offers a version, open it and choose **Install**
-to download it. A recording or other work can postpone the restart. After
-relaunch, Onoats may ask you to approve the recorder update separately.
+to download it. A prepared update can install the next time you quit. If a
+recording or other recorder work is active, let it finish before restarting
+or quitting. After relaunch, Onoats may ask you to approve the recorder update
+separately.
 
 The app updates the installed copy in `/Applications` or `~/Applications`.
 If it is running from the disk image or a translocated path, move it to an
