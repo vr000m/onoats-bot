@@ -111,25 +111,30 @@ final class SparkleUpdater: NSObject, SPUUpdaterDelegate, @preconcurrency SPUSta
     func updater(
         _ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: (any Error)?
     ) {
-        // A dismissed, prepared update can still apply when Onoats quits.
-        if let failure = error as NSError? {
-            model.finishUpdateCycle(Self.rejectedArchive(failure) ? .rejectedArchive : .interrupted)
-        } else {
-            model.finishUpdateCycle(.finished)
-        }
+        model.finishUpdateCycle(Self.cycleOutcome(for: error as NSError?))
     }
 
-    private static func rejectedArchive(_ error: NSError) -> Bool {
-        guard error.domain == SUSparkleErrorDomain else { return false }
-        if error.code == SUError.unarchivingError.rawValue || error.code == SUError.validationError.rawValue {
-            return true
+    private static func cycleOutcome(for error: NSError?) -> UpdateModel.CycleOutcome {
+        guard let error else { return .finished }
+        guard error.domain == SUSparkleErrorDomain else { return .interrupted }
+
+        switch error.code {
+        case Int(SUError.unarchivingError.rawValue), Int(SUError.validationError.rawValue):
+            return .rejectedArchive
+        case Int(SUError.installationCanceledError.rawValue), Int(SUError.installationAuthorizeLaterError.rawValue):
+            return .installerDidNotLaunch
+        case Int(SUError.installationError.rawValue):
+            // This code is shared by launch failure and a wrapped installer validation error.
+            if let installerError = error.userInfo[NSUnderlyingErrorKey] as? NSError,
+               let validationError = installerError.userInfo[NSUnderlyingErrorKey] as? NSError,
+               validationError.domain == SUSparkleErrorDomain,
+               validationError.code == SUError.validationError.rawValue {
+                return .rejectedArchive
+            }
+            return .installerDidNotLaunch
+        default:
+            return .interrupted
         }
-        // Sparkle reports its installer validation failure under an installation error.
-        guard error.code == SUError.installationError.rawValue,
-              let installerError = error.userInfo[NSUnderlyingErrorKey] as? NSError,
-              let validationError = installerError.userInfo[NSUnderlyingErrorKey] as? NSError
-        else { return false }
-        return validationError.domain == SUSparkleErrorDomain && validationError.code == SUError.validationError.rawValue
     }
 
     private func startDownload(_ item: SUAppcastItem) {
@@ -159,6 +164,11 @@ final class SparkleUpdater: NSObject, SPUUpdaterDelegate, @preconcurrency SPUSta
         let id = item.versionString
         if downloading == id { downloading = nil }
         model.beginExtraction(id)
+    }
+
+    func updater(_ updater: SPUUpdater, didExtractUpdate item: SUAppcastItem) {
+        // In Sparkle 2.11.2 this callback acknowledges launch of the installer.
+        model.installerStarted(item.versionString)
     }
 
     func updater(

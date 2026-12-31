@@ -314,7 +314,8 @@ final class AdmissionGate: @unchecked Sendable {
 /// An update holds the same public inode as the terminal recorder. Closing
 /// these descriptors releases the locks without deleting the recorder's files.
 final class RecorderRestartLocks: @unchecked Sendable {
-    static let lockPath = ".active/onoats.lock"
+    private static let activeDirectoryName = ".active"
+    private static let lockFileName = "onoats.lock"
     private static let releasedMessage = "The update restart reservation expired. Try quitting again."
 
     private struct Identity: Equatable {
@@ -351,6 +352,12 @@ final class RecorderRestartLocks: @unchecked Sendable {
         node(url, kind: S_IFDIR).map(Identity.init)
     }
 
+    private static func directoryIdentity(_ descriptor: Int32) -> Identity? {
+        var record = stat()
+        guard fstat(descriptor, &record) == 0, record.st_mode & S_IFMT == S_IFDIR else { return nil }
+        return Identity(record)
+    }
+
     private static func safeLock(_ record: stat) -> Bool {
         record.st_mode & S_IFMT == S_IFREG && record.st_uid == geteuid()
             && record.st_mode & (S_IWGRP | S_IWOTH) == 0
@@ -368,16 +375,13 @@ final class RecorderRestartLocks: @unchecked Sendable {
         }).sorted { $0.path < $1.path }
     }
 
-    private func acquireDescriptor(_ entry: Held) -> String? {
-        mutex.lock()
-        defer { mutex.unlock() }
-        guard !released else { return Self.releasedMessage }
-        guard flock(entry.descriptor, LOCK_EX | LOCK_NB) == 0 else {
-            return "A recorder holds the lock. Let it finish before updating Onoats."
+    private func retainWhileActive(_ entry: Held) -> Bool {
+        mutex.withLock {
+            guard !released else { return false }
+            // A timeout can release the flock while pathname validation is pending.
+            held.append(entry)
+            return true
         }
-        // A timeout must be able to release the flock before path validation completes.
-        held.append(entry)
-        return nil
     }
 
     func release() {
@@ -392,19 +396,26 @@ final class RecorderRestartLocks: @unchecked Sendable {
     func acquire(
         _ paths: [URL], legacyBlocker: (URL) -> String?
     ) -> String? {
+        // On Darwin O_SEARCH includes O_DIRECTORY and needs only search permission.
+        let directoryFlags = O_SEARCH | O_NOFOLLOW | O_CLOEXEC
         for directory in Self.directories(paths) {
-            guard let identity = Self.directoryIdentity(directory) else {
+            let directoryFD = open(directory.path, directoryFlags)
+            guard directoryFD >= 0 else { return "The recorder folder is unavailable." }
+            defer { close(directoryFD) }
+            guard let identity = Self.directoryIdentity(directoryFD) else {
                 return "The recorder folder is unavailable."
             }
-            let active = directory.appendingPathComponent(".active", isDirectory: true)
-            if mkdir(active.path, 0o755) != 0, errno != EEXIST {
+            if mkdirat(directoryFD, Self.activeDirectoryName, 0o755) != 0, errno != EEXIST {
                 return "The recorder’s lock folder is unavailable."
             }
-            guard let activeIdentity = Self.directoryIdentity(active) else {
+            let activeFD = openat(directoryFD, Self.activeDirectoryName, directoryFlags)
+            guard activeFD >= 0 else { return "The recorder’s lock folder changed." }
+            defer { close(activeFD) }
+            guard let activeIdentity = Self.directoryIdentity(activeFD) else {
                 return "The recorder’s lock folder changed."
             }
-            let file = directory.appendingPathComponent(Self.lockPath)
-            let fd = open(file.path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0o644)
+            let fd = openat(activeFD, Self.lockFileName,
+                            O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0o644)
             guard fd >= 0 else { return "The recorder’s lock file is unavailable." }
             var retainDescriptor = false
             defer { if !retainDescriptor { close(fd) } }
@@ -415,7 +426,12 @@ final class RecorderRestartLocks: @unchecked Sendable {
             let entry = Held(
                 descriptor: fd, directory: directory, directoryIdentity: identity,
                 activeIdentity: activeIdentity, lockIdentity: Identity(record))
-            if let blocker = acquireDescriptor(entry) { return blocker }
+            // Even LOCK_NB can wait on the filesystem. Until publication only this
+            // worker owns the descriptor, so cancellation never waits on this call.
+            guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+                return "A recorder holds the lock. Let it finish before updating Onoats."
+            }
+            guard retainWhileActive(entry) else { return Self.releasedMessage }
             retainDescriptor = true
             // Check the public names after flock. A rename can leave an open
             // inode locked while another recorder starts on its replacement.
@@ -441,9 +457,10 @@ final class RecorderRestartLocks: @unchecked Sendable {
     }
 
     private static func isCurrent(_ entry: Held) -> Bool {
-        directoryIdentity(entry.directory) == entry.directoryIdentity
-            && directoryIdentity(entry.directory.appendingPathComponent(".active")) == entry.activeIdentity
-            && lockIdentity(entry.directory.appendingPathComponent(lockPath)) == entry.lockIdentity
+        let active = entry.directory.appendingPathComponent(activeDirectoryName)
+        return directoryIdentity(entry.directory) == entry.directoryIdentity
+            && directoryIdentity(active) == entry.activeIdentity
+            && lockIdentity(active.appendingPathComponent(lockFileName)) == entry.lockIdentity
     }
 }
 

@@ -7,6 +7,7 @@ final class UpdateModel: ObservableObject {
     enum CycleOutcome {
         case finished
         case rejectedArchive
+        case installerDidNotLaunch
         case interrupted
     }
 
@@ -27,7 +28,7 @@ final class UpdateModel: ObservableObject {
 
     private var downloading: String?
     private var prepared: Set<String> = []
-    private var extracting: String?
+    private var extracting: (id: String, installerStarted: Bool)?
     private var pendingDiscard: String?
     private var postponed: (id: String, run: @MainActor () -> Void)?
     private var checkAction: (@MainActor () -> Void)?
@@ -72,13 +73,17 @@ final class UpdateModel: ObservableObject {
     }
 
     func beginExtraction(_ id: String) {
-        extracting = id
+        extracting = (id, false)
         prepared.insert(id)
         endDownload(id)
     }
 
+    func installerStarted(_ id: String) {
+        if extracting?.id == id { extracting?.installerStarted = true }
+    }
+
     func resumeInstallation(_ id: String) {
-        if extracting == id { extracting = nil }
+        if extracting?.id == id { extracting = nil }
         prepared.insert(id)
         endDownload(id)
     }
@@ -98,7 +103,9 @@ final class UpdateModel: ObservableObject {
         case .finished:
             if let pendingDiscard { confirmDiscard(pendingDiscard) }
         case .rejectedArchive:
-            if let extracting { confirmDiscard(extracting) }
+            if let extracting { confirmDiscard(extracting.id) }
+        case .installerDidNotLaunch:
+            if let extracting, !extracting.installerStarted { confirmDiscard(extracting.id) }
         case .interrupted:
             break
         }

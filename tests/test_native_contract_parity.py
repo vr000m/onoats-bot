@@ -1947,10 +1947,59 @@ def test_app_update_hosts_match_the_tracked_file():
 
 
 def test_update_restart_lock_names_match_the_recorder():
+    from onoats._vendor.session_queue import ACTIVE_DIR
     from onoats.runtime import LOCK_FILENAME
 
-    assert _extract(r'static let lockPath = "([^"]+)"', SESSION_PROCESS) == (
-        f".active/{LOCK_FILENAME}"
+    assert (
+        _extract(r'static let activeDirectoryName = "([^"]+)"', SESSION_PROCESS)
+        == ACTIVE_DIR
+    )
+    assert (
+        _extract(r'static let lockFileName = "([^"]+)"', SESSION_PROCESS)
+        == LOCK_FILENAME
+    )
+
+
+def test_update_restart_lock_opens_descendants_through_directory_descriptors():
+    acquire = _extract(
+        r"(?ms)^    func acquire\((.*?)^    func revalidate\(", SESSION_PROCESS
+    )
+    assert "let directoryFlags = O_SEARCH | O_NOFOLLOW | O_CLOEXEC" in acquire
+    operations = (
+        "open(directory.path, directoryFlags)",
+        "directoryIdentity(directoryFD)",
+        "mkdirat(directoryFD, Self.activeDirectoryName,",
+        "openat(directoryFD, Self.activeDirectoryName, directoryFlags)",
+        "directoryIdentity(activeFD)",
+        "openat(activeFD, Self.lockFileName,",
+        "O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK",
+        "fstat(fd, &record)",
+        "Self.isCurrent(entry)",
+    )
+    positions = [acquire.index(operation) for operation in operations]
+    assert positions == sorted(positions)
+
+
+def test_update_restart_lock_flock_finishes_before_publishing_the_descriptor():
+    acquire = _extract(
+        r"(?ms)^    func acquire\((.*?)^    func revalidate\(", SESSION_PROCESS
+    )
+    publish = _extract(
+        r"(?ms)^    private func retainWhileActive\((.*?)^    func release\(",
+        SESSION_PROCESS,
+    )
+    assert "mutex." not in acquire
+    assert "flock(" not in publish
+    operations = (
+        "defer { if !retainDescriptor { close(fd) } }",
+        "guard flock(fd, LOCK_EX | LOCK_NB) == 0",
+        "guard retainWhileActive(entry)",
+        "retainDescriptor = true",
+    )
+    positions = [acquire.index(operation) for operation in operations]
+    assert positions == sorted(positions)
+    assert re.search(
+        r"mutex\.withLock \{.*guard !released.*held\.append\(entry\)", publish, re.S
     )
 
 

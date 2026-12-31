@@ -634,6 +634,17 @@ private func testUpdateCandidateLifetimes() throws {
     updates.confirmDiscard("waiting")
     try require(!updates.mayInstallOnExit, "a rejected archive survived after the other update retired")
 
+    updates.beginExtraction("cancelled-launch")
+    updates.installerStarted("unrelated-build")
+    updates.finishUpdateCycle(.installerDidNotLaunch)
+    try require(!updates.mayInstallOnExit, "authorization cancellation left an unlaunched installer guarded")
+
+    updates.beginExtraction("launched")
+    updates.installerStarted("launched")
+    updates.finishUpdateCycle(.installerDidNotLaunch)
+    try require(updates.mayInstallOnExit, "an uncertain failure cleared a launched installer")
+    updates.confirmDiscard("launched")
+
     var resumed = false
     updates.postponeRelaunch("skipped-with-continuation") { resumed = true }
     updates.requestDiscard("skipped-with-continuation")
@@ -708,6 +719,28 @@ private func testUpdateLockResolvesAliasesAndRejectsReplacedPublicInode(_ root: 
     defer { next.release() }
     try require(next.acquire([directory], legacyBlocker: { _ in nil }) != nil,
                 "a fresh reservation opened a symlink lock leaf")
+}
+
+private func testUpdateLockRefusesUnavailableRootAndLinkedActiveDirectory(_ root: URL) throws {
+    let directory = root.appendingPathComponent("update-lock-unavailable")
+    let target = root.appendingPathComponent("update-lock-link-target")
+    let fm = FileManager.default
+    let unavailable = RecorderRestartLocks()
+    defer { unavailable.release() }
+    try require(unavailable.acquire([directory], legacyBlocker: { _ in nil }) != nil
+                    && !fm.fileExists(atPath: directory.path),
+                "an unavailable data root was created during Quit")
+
+    try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+    try fm.createDirectory(at: target, withIntermediateDirectories: true)
+    try fm.createSymbolicLink(
+        at: instanceLock(directory).deletingLastPathComponent(), withDestinationURL: target)
+    let linked = RecorderRestartLocks()
+    defer { linked.release() }
+    try require(linked.acquire([directory], legacyBlocker: { _ in nil }) != nil,
+                "a fresh reservation followed a symlink lock directory")
+    let targetEntries = try fm.contentsOfDirectory(atPath: target.path)
+    try require(targetEntries.isEmpty, "lock acquisition wrote into the symlink target")
 }
 
 @MainActor
@@ -7160,6 +7193,7 @@ struct RecorderModelHarness {
         try testUpdateCandidateLifetimes()
         try testUpdateNoticeAndPreferenceBridge()
         try testUpdateLockResolvesAliasesAndRejectsReplacedPublicInode(root)
+        try testUpdateLockRefusesUnavailableRootAndLinkedActiveDirectory(root)
         try testPreparedUpdateQuitDoesNotStopWork(root)
         try testUpdateQuitRevalidatesDirectoryBeforeExit(root)
         try testUpdateRestartWaitsForPrePIDRecorderAndReleasesAfterQuitTimeout(root)
