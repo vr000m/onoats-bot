@@ -36,7 +36,7 @@ text when selection raised, else ``None``; callers convert it to ``unresolved``)
 (bool, true when no ``ONOATS_DATA_DIR`` outranks config.toml in the CLI rule, so a
 config read or parse failure changed ``data_root_cli``).
 
-App-rule helpers (mirror ``RecorderModel.resolveDataDir`` / ``ConfigStore``):
+App-rule helpers (mirror ``RecorderModel.resolveRecorderDirectory`` / ``ConfigStore``):
 ``app_home()``, ``app_config_path(home=None) -> Resolved``,
 ``app_data_root(home=None) -> tuple[Resolved, str | None]`` (the second item is
 a note when the config could not be used), ``read_app_config_value(text, section,

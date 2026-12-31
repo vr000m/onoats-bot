@@ -42,6 +42,7 @@ def _swift_escape(value: str) -> str:
 
 
 RECORDER_MODEL = REPO / "native" / "onoats-menubar" / "Sources" / "RecorderModel.swift"
+SESSION_PROCESS = RECORDER_MODEL.with_name("SessionProcess.swift")
 RECORDER_RECORDS = (
     REPO / "native" / "onoats-menubar" / "Sources" / "RecorderRecords.swift"
 )
@@ -67,6 +68,13 @@ def _extract(pattern: str, path: Path) -> str:
     m = re.search(pattern, text)
     assert m, f"pattern {pattern!r} not found in {path.relative_to(REPO)}"
     return m.group(1)
+
+
+def _swift_default_recorder_directory() -> Path:
+    components = _extract(
+        r"static let defaultDirectoryComponents = \[([^\]]+)\]", SESSION_PROCESS
+    )
+    return Path(*re.findall(r'"([^"]+)"', components))
 
 
 def test_wire_version_matches_swift():
@@ -176,11 +184,7 @@ def test_xdg_default_data_dir_matches_swift(monkeypatch: pytest.MonkeyPatch):
     python_default = onoats_data_dir()
     assert python_default == Path.home() / ".local" / "share" / "onoats"
 
-    # Swift: NSHomeDirectory() + this literal.
-    swift_suffix = _extract(
-        r'NSHomeDirectory\(\)\s*\+\s*"(/\.local/share/onoats)"', RECORDER_MODEL
-    )
-    assert Path.home().as_posix() + swift_suffix == python_default.as_posix()
+    assert Path.home() / _swift_default_recorder_directory() == python_default
 
 
 def test_stt_service_list_matches_swift():
@@ -1404,20 +1408,19 @@ def test_app_data_root_default_and_key_match_swift(tmp_path: Path):
     from onoats import effective
 
     body = _extract(
-        r"(?s)static func resolveDataDir\(\) -> URL \{(.*?)\n    \}", RECORDER_MODEL
+        r"(?s)static func resolveRecorderDirectory\(\) -> RecorderDirectory \{(.*?)\n    \}",
+        RECORDER_MODEL,
     )
     lookup = re.search(
-        r'ConfigStore\.readValue\(section:\s*"([^"]+)",\s*key:\s*"([^"]+)"\)', body
+        r'ConfigStore\.readValuePresence\(path:\s*\["([^"]+)",\s*"([^"]+)"\]', body
     )
-    default = re.search(r'NSHomeDirectory\(\)\s*\+\s*"([^"]+)"', body)
-    assert lookup and default, (
-        "RecorderModel.resolveDataDir no longer has the parsed shape"
-    )
+    default = _swift_default_recorder_directory()
+    assert lookup and "RecorderRestartLocks.defaultDirectory(in: home)" in body
     assert lookup.groups() == ("storage", "data_dir")
     home = tmp_path / "home"
     root, note = effective.app_data_root(home=str(home))
     assert (root.value, root.source, note) == (
-        str(home) + default.group(1),
+        str(home / default),
         "app-default",
         None,
     )
@@ -1917,7 +1920,6 @@ RUNTIME_INSTALLER = (
 )
 UPDATE_MODEL = RECORDER_MODEL.with_name("UpdateModel.swift")
 SPARKLE_UPDATER = RECORDER_MODEL.with_name("SparkleUpdater.swift")
-SESSION_PROCESS = RECORDER_MODEL.with_name("SessionProcess.swift")
 
 
 @pytest.mark.parametrize(
@@ -1964,7 +1966,9 @@ def test_update_restart_lock_opens_descendants_through_directory_descriptors():
     acquire = _extract(
         r"(?ms)^    func acquire\((.*?)^    func revalidate\(", SESSION_PROCESS
     )
-    assert "let directoryFlags = O_SEARCH | O_NOFOLLOW | O_CLOEXEC" in acquire
+    flags = _extract(r"static let directoryFlags = (.+)", SESSION_PROCESS)
+    assert flags == "O_SEARCH | O_NOFOLLOW | O_CLOEXEC"
+    assert "let directoryFlags = Self.directoryFlags" in acquire
     operations = (
         "open(directory.path, directoryFlags)",
         "directoryIdentity(directoryFD)",
@@ -2022,7 +2026,7 @@ def test_update_restart_resolves_folders_again_after_checking_legacy_pids():
     )
     operations = (
         "locks.revalidate(paths, refreshPaths: refreshPaths,",
-        "configured.path != resolve().path",
+        "configured.url.path != resolve().url.path",
         "hop.submit",
         "let changed = configuredChanged ||",
     )

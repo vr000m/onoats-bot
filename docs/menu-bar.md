@@ -80,6 +80,11 @@ recording or other recorder work is active, let it finish before restarting
 or quitting. After relaunch, Onoats may ask you to approve the recorder update
 separately.
 
+If you skip an update after it has been prepared, Onoats can still defer Quit
+until recorder work finishes. On a fresh install, Onoats creates its implicit
+default recorder folder if needed. If a folder you configured is unavailable,
+reconnect it or choose an available folder before retrying.
+
 The app updates the installed copy in `/Applications` or `~/Applications`.
 If it is running from the disk image or a translocated path, move it to an
 Applications folder first. The panel identifies a second copy in the other

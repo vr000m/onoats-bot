@@ -129,6 +129,7 @@ final class RecorderModel: ObservableObject {
     private let hop: MainActorHop
     private let defaults: UserDefaults
     private let dataDirResolver: @Sendable () -> URL
+    private let recorderDirectoryResolver: @Sendable () -> RecorderDirectory
     private let appVersion: String
     private let installerEnvironment: [String: String]
     private var forwarded: Set<AnyCancellable> = []
@@ -365,11 +366,29 @@ final class RecorderModel: ObservableObject {
         return false
     }
 
-    nonisolated static func resolveDataDir() -> URL {
-        if let value = ConfigStore.readValue(section: "storage", key: "data_dir") {
-            return URL(fileURLWithPath: (value as NSString).expandingTildeInPath)
+    private struct RecorderDirectory: Sendable {
+        let url: URL
+        var implicitHome: URL? = nil
+    }
+
+    nonisolated private static func resolveRecorderDirectory() -> RecorderDirectory {
+        let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+        let fallback = RecorderRestartLocks.defaultDirectory(in: home)
+        let result: ConfigStore.ReadResult
+        switch ConfigStore.readConfigText() {
+        case .absent: result = .absent
+        case .unreadable: result = .malformed
+        case .text(let text):
+            result = ConfigStore.readValuePresence(path: ["storage", "data_dir"], in: text)
         }
-        return URL(fileURLWithPath: NSHomeDirectory() + "/.local/share/onoats")
+        switch result {
+        case .value(let value):
+            return RecorderDirectory(url: URL(fileURLWithPath: (value as NSString).expandingTildeInPath))
+        case .absent:
+            return RecorderDirectory(url: fallback, implicitHome: home)
+        case .malformed:
+            return RecorderDirectory(url: fallback)
+        }
     }
 
     /// Builds the device monitor around the model's publish callback; tests pass
@@ -392,7 +411,14 @@ final class RecorderModel: ObservableObject {
         hop = ops.mainActorHop
         defaults = userDefaults
         self.appVersion = appVersion
-        dataDirResolver = resolveDataDir ?? { Self.resolveDataDir() }
+        let resolve: @Sendable () -> RecorderDirectory
+        if let resolveDataDir {
+            resolve = { RecorderDirectory(url: resolveDataDir()) }
+        } else {
+            resolve = { Self.resolveRecorderDirectory() }
+        }
+        recorderDirectoryResolver = resolve
+        dataDirResolver = { resolve().url }
         nextDataDir = dataDirResolver()
         transcriptPreviewEnabled = userDefaults.bool(forKey: Self.transcriptPreviewDefaultsKey)
         // A passed factory always builds the monitor; without one, only a
@@ -1128,20 +1154,36 @@ final class RecorderModel: ObservableObject {
         let giveUp: @MainActor () -> Void
     }
 
+    private struct UpdateLockFolders: Equatable {
+        let configured: URL
+        let active: URL?
+
+        var paths: [URL] { [configured, active].compactMap { $0 } }
+        var key: Set<String> { Set(paths.map(\.path)) }
+    }
+
+    private var updateLockFolders: UpdateLockFolders {
+        UpdateLockFolders(configured: nextDataDir, active: activeDataDir)
+    }
+
     private final class UpdateRestartAttempt {
         let id = UUID()
         let locks = RecorderRestartLocks()
+        let folders: UpdateLockFolders
         var acquired = false
         var exitStarted = false
         var timeout: PollHandle?
         var timeoutID = UUID()
         var quit: GuardedQuit?
+
+        init(folders: UpdateLockFolders) { self.folders = folders }
     }
 
     @Published private var updateRestart: UpdateRestartAttempt?
     @Published private var updateLockBlocker: String?
-    // The filesystem work can outlive its timed-out reservation.
-    private var updateLockCheckInFlight = false
+    // A stalled worker keeps its folder set's slot until its reply arrives.
+    static let maxUpdateLockChecks = 4
+    private var updateLockChecksInFlight: Set<Set<String>> = []
 
     var updateRestartBlocker: String? {
         guard updates.mayInstallOnExit else { return nil }
@@ -1181,7 +1223,10 @@ final class RecorderModel: ObservableObject {
             }
             return true
         }
-        guard !updateLockCheckInFlight else { return false }
+        let folders = updateLockFolders
+        guard updateLockChecksInFlight.count < Self.maxUpdateLockChecks,
+              !updateLockChecksInFlight.contains(folders.key)
+        else { return false }
         if let blocker = recorderUpdateBlocker {
             updateLockBlocker = blocker
             return false
@@ -1191,7 +1236,7 @@ final class RecorderModel: ObservableObject {
             return false
         }
         updateLockBlocker = nil
-        let attempt = UpdateRestartAttempt()
+        let attempt = UpdateRestartAttempt(folders: folders)
         attempt.quit = quit
         updateRestart = attempt
         armUpdateTimeout(attempt)
@@ -1227,31 +1272,39 @@ final class RecorderModel: ObservableObject {
     }
 
     private func checkUpdateLocks(_ attempt: UpdateRestartAttempt, acquiring: Bool) {
-        assert(!updateLockCheckInFlight)
-        updateLockCheckInFlight = true
+        let folders = attempt.folders
+        let slot = folders.key
+        let inserted = updateLockChecksInFlight.insert(slot).inserted
+        assert(inserted)
         let id = attempt.id
         let locks = attempt.locks
-        let tracked = [nextDataDir, activeDataDir].compactMap { $0 }
-        let resolve = dataDirResolver
+        let resolve = recorderDirectoryResolver
         let reader = ops.backgroundReader
         let hop = hop
         ops.backgroundRunner.submit { [weak self] in
             let configured = resolve()
-            let refreshPaths = { tracked + [resolve()] }
-            let paths = tracked + [configured]
-            let legacyBlocker = { (directory: URL) in
-                Self.legacyUpdateBlocker(in: directory, reader: reader)
+            let blocker: String?
+            if configured.url.path != folders.configured.path {
+                blocker = "The recorder folders changed. Try quitting again."
+            } else if acquiring, let home = configured.implicitHome,
+                      !RecorderRestartLocks.createImplicitDefault(in: home) {
+                blocker = "The default recorder folder is unavailable."
+            } else {
+                let refreshPaths = { [resolve().url, folders.active].compactMap { $0 } }
+                let paths = folders.paths
+                let legacyBlocker = { (directory: URL) in
+                    Self.legacyUpdateBlocker(in: directory, reader: reader)
+                }
+                blocker = acquiring
+                    ? locks.acquire(paths, refreshPaths: refreshPaths, legacyBlocker: legacyBlocker)
+                    : locks.revalidate(paths, refreshPaths: refreshPaths, legacyBlocker: legacyBlocker)
             }
-            let blocker = acquiring
-                ? locks.acquire(paths, refreshPaths: refreshPaths, legacyBlocker: legacyBlocker)
-                : locks.revalidate(paths, refreshPaths: refreshPaths, legacyBlocker: legacyBlocker)
-            let configuredChanged = blocker == nil && configured.path != resolve().path
+            let configuredChanged = blocker == nil && configured.url.path != resolve().url.path
             hop.submit { [weak self] in
                 guard let self else { return }
-                self.updateLockCheckInFlight = false
+                self.updateLockChecksInFlight.remove(slot)
                 guard let attempt = self.updateRestart, attempt.id == id else { return }
-                let stillTracked = [self.nextDataDir, self.activeDataDir].compactMap { $0 }
-                let changed = configuredChanged || tracked.map(\.path) != stillTracked.map(\.path)
+                let changed = configuredChanged || folders != self.updateLockFolders
                 if let reason = blocker ?? self.recorderUpdateBlocker
                     ?? (changed ? "The recorder folders changed. Try quitting again." : nil) {
                     self.declineUpdateRestart(attempt, reason: reason)

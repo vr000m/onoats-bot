@@ -317,6 +317,9 @@ final class RecorderRestartLocks: @unchecked Sendable {
     private static let activeDirectoryName = ".active"
     private static let lockFileName = "onoats.lock"
     private static let releasedMessage = "The update restart reservation expired. Try quitting again."
+    private static let defaultDirectoryComponents = [".local", "share", "onoats"]
+    // On Darwin O_SEARCH includes O_DIRECTORY and needs only search permission.
+    private static let directoryFlags = O_SEARCH | O_NOFOLLOW | O_CLOEXEC
 
     private struct Identity: Equatable {
         let device: dev_t
@@ -341,6 +344,30 @@ final class RecorderRestartLocks: @unchecked Sendable {
     private var released = false
 
     deinit { release() }
+
+    static func defaultDirectory(in home: URL) -> URL {
+        defaultDirectoryComponents.reduce(home) { $0.appendingPathComponent($1, isDirectory: true) }
+    }
+
+    static func createImplicitDefault(in home: URL) -> Bool {
+        var record = stat()
+        if lstat(defaultDirectory(in: home).path, &record) == 0 { return true }
+        guard errno == ENOENT else { return false }
+
+        // Create only these children of the user's home. A missing destination
+        // behind an existing symlink is not an uninitialized directory.
+        var parent = open(home.resolvingSymlinksInPath().path, directoryFlags)
+        guard parent >= 0 else { return false }
+        defer { close(parent) }
+        for component in defaultDirectoryComponents {
+            if mkdirat(parent, component, 0o755) != 0, errno != EEXIST { return false }
+            let child = openat(parent, component, directoryFlags)
+            guard child >= 0 else { return false }
+            close(parent)
+            parent = child
+        }
+        return true
+    }
 
     private static func node(_ url: URL, kind: mode_t) -> stat? {
         var record = stat()
@@ -384,6 +411,8 @@ final class RecorderRestartLocks: @unchecked Sendable {
         }
     }
 
+    private var isReleased: Bool { mutex.withLock { released } }
+
     func release() {
         mutex.lock()
         released = true
@@ -396,9 +425,9 @@ final class RecorderRestartLocks: @unchecked Sendable {
     func acquire(
         _ paths: [URL], refreshPaths: (() -> [URL])? = nil, legacyBlocker: (URL) -> String?
     ) -> String? {
-        // On Darwin O_SEARCH includes O_DIRECTORY and needs only search permission.
-        let directoryFlags = O_SEARCH | O_NOFOLLOW | O_CLOEXEC
+        let directoryFlags = Self.directoryFlags
         for directory in Self.directories(paths) {
+            guard !isReleased else { return Self.releasedMessage }
             let directoryFD = open(directory.path, directoryFlags)
             guard directoryFD >= 0 else { return "The recorder folder is unavailable." }
             defer { close(directoryFD) }
@@ -428,6 +457,7 @@ final class RecorderRestartLocks: @unchecked Sendable {
                 activeIdentity: activeIdentity, lockIdentity: Identity(record))
             // Even LOCK_NB can wait on the filesystem. Until publication only this
             // worker owns the descriptor, so cancellation never waits on this call.
+            guard !isReleased else { return Self.releasedMessage }
             guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
                 return "A recorder holds the lock. Let it finish before updating Onoats."
             }
