@@ -51,6 +51,7 @@ RELEASE_EVIDENCE = "native/first-dmg-release-merges.txt"
 SPARKLE_POLICIES = {
     "SUAllowsAutomaticUpdates": False,
     "SUAllowsPackageUpdates": False,
+    "SUShowReleaseNotes": False,
     "SUEnableSystemProfiling": False,
     "SUEnableAutomaticChecks": True,
     "SUScheduledCheckInterval": 86400,
@@ -1763,6 +1764,8 @@ def test_mounted_app_metadata_must_match_the_tagged_app(make, field, value):
     [
         ("SUAllowsAutomaticUpdates", True),
         ("SUAllowsPackageUpdates", True),
+        ("SUShowReleaseNotes", True),
+        ("SUShowReleaseNotes", None),
         ("SUEnableSystemProfiling", True),
         ("SUEnableAutomaticChecks", False),
         ("SUScheduledCheckInterval", 1),

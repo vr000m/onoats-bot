@@ -74,8 +74,8 @@ the Whisper model from a Hugging Face mirror, run `onoats model download` in a t
 Automatic checks are on by default. Sparkle checks daily while it has no update
 session open. A check can run while you record. In **Settings → General**, you
 can turn automatic checks off or on, see the last check time or choose **Check
-for Updates…**. When the panel offers a version, open it and choose **Install**
-to download it. A prepared update can install the next time you quit. If a
+for Updates…**. When a version is available, choose **View Update…** and then
+**Install** to download it. A prepared update can install the next time you quit. If a
 recording or other recorder work is active, let it finish before restarting
 or quitting. After relaunch, Onoats may ask you to approve the recorder update
 separately.

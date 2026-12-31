@@ -1162,6 +1162,7 @@ def test_updater_defaults_preserve_daily_opt_out_and_require_install_consent():
     assert info["SUEnableSystemProfiling"] is False
     assert info["SUAllowsAutomaticUpdates"] is False
     assert info["SUAllowsPackageUpdates"] is False
+    assert info["SUShowReleaseNotes"] is False
 
 
 def test_menu_bar_link_waits_for_verified_sparkle():

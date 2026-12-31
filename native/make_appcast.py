@@ -243,6 +243,7 @@ def verify_bundle(app, tag, tagged_plist, sparkle_version):
     for field, expected in (
         ("SUAllowsAutomaticUpdates", False),
         ("SUAllowsPackageUpdates", False),
+        ("SUShowReleaseNotes", False),
         ("SUEnableSystemProfiling", False),
         ("SUEnableAutomaticChecks", True),
         ("SUScheduledCheckInterval", 86400),
