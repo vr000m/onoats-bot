@@ -1237,13 +1237,15 @@ final class RecorderModel: ObservableObject {
         let hop = hop
         ops.backgroundRunner.submit { [weak self] in
             let configured = resolve()
+            let refreshPaths = { tracked + [resolve()] }
             let paths = tracked + [configured]
             let legacyBlocker = { (directory: URL) in
                 Self.legacyUpdateBlocker(in: directory, reader: reader)
             }
-            let blocker = acquiring ? locks.acquire(paths, legacyBlocker: legacyBlocker)
-                : locks.revalidate(paths, legacyBlocker: legacyBlocker)
-            let configuredChanged = configured.path != resolve().path
+            let blocker = acquiring
+                ? locks.acquire(paths, refreshPaths: refreshPaths, legacyBlocker: legacyBlocker)
+                : locks.revalidate(paths, refreshPaths: refreshPaths, legacyBlocker: legacyBlocker)
+            let configuredChanged = blocker == nil && configured.path != resolve().path
             hop.submit { [weak self] in
                 guard let self else { return }
                 self.updateLockCheckInFlight = false

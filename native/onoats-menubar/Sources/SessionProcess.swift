@@ -394,7 +394,7 @@ final class RecorderRestartLocks: @unchecked Sendable {
     }
 
     func acquire(
-        _ paths: [URL], legacyBlocker: (URL) -> String?
+        _ paths: [URL], refreshPaths: (() -> [URL])? = nil, legacyBlocker: (URL) -> String?
     ) -> String? {
         // On Darwin O_SEARCH includes O_DIRECTORY and needs only search permission.
         let directoryFlags = O_SEARCH | O_NOFOLLOW | O_CLOEXEC
@@ -439,10 +439,12 @@ final class RecorderRestartLocks: @unchecked Sendable {
                 return "A recorder folder or lock file changed."
             }
         }
-        return revalidate(paths, legacyBlocker: legacyBlocker)
+        return revalidate(paths, refreshPaths: refreshPaths, legacyBlocker: legacyBlocker)
     }
 
-    func revalidate(_ paths: [URL], legacyBlocker: (URL) -> String?) -> String? {
+    func revalidate(
+        _ paths: [URL], refreshPaths: (() -> [URL])? = nil, legacyBlocker: (URL) -> String?
+    ) -> String? {
         mutex.lock()
         let entries = held
         mutex.unlock()
@@ -451,7 +453,14 @@ final class RecorderRestartLocks: @unchecked Sendable {
         }
         for entry in entries {
             if let blocker = legacyBlocker(entry.directory) { return blocker }
-            guard Self.isCurrent(entry) else { return "A recorder folder or lock file changed." }
+        }
+        // The PID probes can outlast configuration changes or an alias being moved.
+        guard entries.map(\.directory) == Self.directories(refreshPaths?() ?? paths) else {
+            return "The recorder folders changed. Try quitting again."
+        }
+        // Check every public inode after the last PID probe and alias resolution.
+        guard entries.allSatisfy(Self.isCurrent) else {
+            return "A recorder folder or lock file changed."
         }
         return mutex.withLock { released ? Self.releasedMessage : nil }
     }

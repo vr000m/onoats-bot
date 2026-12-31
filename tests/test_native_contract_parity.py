@@ -2003,6 +2003,33 @@ def test_update_restart_lock_flock_finishes_before_publishing_the_descriptor():
     )
 
 
+def test_update_restart_resolves_folders_again_after_checking_legacy_pids():
+    revalidate = _extract(
+        r"(?ms)^    func revalidate\((.*?)^    private static func isCurrent\(",
+        SESSION_PROCESS,
+    )
+    operations = (
+        "Self.directories(paths)",
+        "legacyBlocker(entry.directory)",
+        "Self.directories(refreshPaths?() ?? paths)",
+        "entries.allSatisfy(Self.isCurrent)",
+    )
+    positions = [revalidate.index(operation) for operation in operations]
+    assert positions == sorted(positions)
+    worker = _extract(
+        r"(?ms)^    private func checkUpdateLocks\((.*?)^    nonisolated private static func legacyUpdateBlocker\(",
+        RECORDER_MODEL,
+    )
+    operations = (
+        "locks.revalidate(paths, refreshPaths: refreshPaths,",
+        "configured.path != resolve().path",
+        "hop.submit",
+        "let changed = configuredChanged ||",
+    )
+    positions = [worker.index(operation) for operation in operations]
+    assert positions == sorted(positions)
+
+
 def test_sparkle_adapter_owns_persisted_checks_and_disables_profile_before_start():
     source = SPARKLE_UPDATER.read_text(encoding="utf-8")
     assert re.search(r"\bstartingUpdater:\s*false\b", source)
