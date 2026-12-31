@@ -3448,18 +3448,21 @@ def test_recorder_drain_deadline_does_not_wait_for_suppressed_cancellation(
     async def run():
         monkeypatch.setattr(cli, "_RECORDER_DRAIN_GRACE_SEC", 0.01)
 
+        release = asyncio.Event()
+
         async def resists_once():
             try:
                 await asyncio.sleep(60)
             except asyncio.CancelledError:
-                await asyncio.sleep(0.15)
+                await release.wait()
 
         task = asyncio.create_task(resists_once())
-        started = asyncio.get_running_loop().time()
-        drained = await cli._drain_recorder_bounded(task, Logger(), "in test")
-        elapsed = asyncio.get_running_loop().time() - started
+        drained = await asyncio.wait_for(
+            cli._drain_recorder_bounded(task, Logger(), "in test"), timeout=10
+        )
         assert drained is False
-        assert elapsed < 0.08
+        assert not task.done()  # it returned without waiting for the task
+        release.set()
         await task
 
     asyncio.run(run())

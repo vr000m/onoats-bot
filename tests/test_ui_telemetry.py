@@ -79,12 +79,14 @@ class ControlledSleep:
         await future
 
     async def next_pending(self) -> tuple[float, asyncio.Future[None]]:
-        for _ in range(20):
+        # The publisher sleeps only after its I/O thread has reported the write back.
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
             while self.waiters and self.waiters[0][1].done():
                 self.waiters.pop(0)
             if self.waiters:
                 return self.waiters.pop(0)
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.001)
         raise AssertionError("publisher did not schedule a sleep")
 
 
@@ -889,7 +891,7 @@ def test_publisher_blocked_filesystem_never_blocks_loop_or_shutdown(
             worker_ids.append(threading.get_ident())
             calls.append(1)
             entered.set()
-            release.wait(0.3)  # bounded even when the off-loop mutation fails
+            release.wait(10)  # bounded even when the off-loop mutation fails
             return original(*args, **kwargs)
 
         if operation == "cleanup":
@@ -907,7 +909,7 @@ def test_publisher_blocked_filesystem_never_blocks_loop_or_shutdown(
             publisher.cleanup()
         while not entered.is_set():
             await asyncio.sleep(0.001)
-        assert time.monotonic() - begin < 0.2
+        assert time.monotonic() - begin < 5
         assert worker_ids == [worker_ids[0]] and worker_ids[0] != main_thread
         for index in range(200):
             state.set_transcript(str(index), "me")
@@ -915,9 +917,9 @@ def test_publisher_blocked_filesystem_never_blocks_loop_or_shutdown(
         begin = time.monotonic()
         await publisher.stop(timeout=0.01)
         publisher.cleanup()
-        assert time.monotonic() - begin < 0.1
+        assert time.monotonic() - begin < 5
         release.set()
-        for _ in range(100):
+        for _ in range(2000):
             if not publisher._worker.is_alive():
                 break
             await asyncio.sleep(0.005)
@@ -989,13 +991,13 @@ def test_cleanup_before_first_publisher_turn_is_off_loop(tmp_path, monkeypatch):
 
         def cleanup():
             threads.append(threading.get_ident())
-            release.wait(0.3)
+            release.wait(10)
             return False
 
         monkeypatch.setattr(publisher, "_cleanup_sync", cleanup)
         before = time.monotonic()
         publisher.cleanup()
-        assert time.monotonic() - before < 0.1
+        assert time.monotonic() - before < 5
         while not threads:
             await asyncio.sleep(0.001)
         assert threads[0] != threading.get_ident()
