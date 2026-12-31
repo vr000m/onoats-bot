@@ -7,12 +7,9 @@ A reviewed dev plan carries a marker line written by ``/review-plan``::
 
 The marker is a **contract / workspace divider**: everything ABOVE it is the
 reviewed contract (objective, requirements, phases), everything below is editable
-workspace (Progress, Findings). The recorded sha1 is
-``git hash-object`` of the plan with the marker line and everything after it
-stripped — i.e. the above-marker bytes. Editing the contract section without
-refreshing the marker silently invalidates the review, with nothing to catch it
-(this happened on the milestone-A plan: a header edit went unrefreshed for ~5
-commits, and rode alongside a flatly-false "PR #4 merged" status line).
+workspace (Progress, Findings). Current Skein markers hash the above-marker
+bytes with the header's Status and Completed values removed. Legacy markers
+hash the literal prefix. This check accepts both forms.
 
 This check recomputes that hash and fails on any mismatch. It is deliberately
 narrow: it does NOT validate below-marker edits (workspace is meant to change),
@@ -36,6 +33,9 @@ from pathlib import Path
 # Column-zero marker with a real date + 40-hex sha1. The template placeholder
 # (`YYYY-MM-DD @ <hash>`) does not match, so an un-reviewed plan is skipped.
 _MARKER_RE = re.compile(r"^<!-- reviewed: (\d{4}-\d{2}-\d{2}) @ ([0-9a-f]{40}) -->\s*$")
+_FENCE_PREFIXES = ("```", "~~~")
+_LIFECYCLE_FIELDS = ("**Status**", "**Completed**")
+_LINE_ENDINGS = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
 
 
 def _git_hash_object(data: bytes) -> str:
@@ -60,8 +60,7 @@ def _find_marker(text: str) -> tuple[int, str] | None:
     offset = 0
     in_fence = False
     for line in text.splitlines(keepends=True):
-        stripped = line.lstrip()
-        if stripped.startswith("```") or stripped.startswith("~~~"):
+        if line.lstrip().startswith(_FENCE_PREFIXES):
             in_fence = not in_fence
         elif not in_fence:
             m = _MARKER_RE.match(line)
@@ -69,6 +68,25 @@ def _find_marker(text: str) -> tuple[int, str] | None:
                 found = (offset, m.group(2))
         offset += len(line.encode("utf-8"))
     return found
+
+
+def _mask_lifecycle(prefix: bytes) -> bytes:
+    """Match Skein's first unfenced lifecycle fields before the first section."""
+    lines = prefix.decode("utf-8").splitlines(keepends=True)
+    remaining = set(_LIFECYCLE_FIELDS)
+    in_fence = False
+    for index, line in enumerate(lines):
+        if line.lstrip().startswith(_FENCE_PREFIXES):
+            in_fence = not in_fence
+        elif not in_fence:
+            if line.startswith("## "):
+                break
+            field, separator, _ = line.partition(":")
+            if separator and field in remaining:
+                content_end = len(line.rstrip(_LINE_ENDINGS))
+                lines[index] = field + separator + line[content_end:]
+                remaining.remove(field)
+    return "".join(lines).encode("utf-8")
 
 
 def check_plan(path: Path) -> str | None:
@@ -79,17 +97,15 @@ def check_plan(path: Path) -> str | None:
     if marker is None:
         return None
     marker_offset, recorded = marker
-    # Above-marker bytes == everything before the marker line begins. This is
-    # byte-identical to `head -n <marker_line-1> | git hash-object --stdin`.
-    computed = _git_hash_object(raw[:marker_offset])
-    if computed != recorded:
-        return (
-            f"{path}: STALE review marker — recorded {recorded[:12]} but "
-            f"above-marker content hashes to {computed[:12]}. The reviewed "
-            "contract section changed without refreshing the marker. Re-run "
-            "/review-plan, or recompute the hash if the edit was administrative."
-        )
-    return None
+    prefix = raw[:marker_offset]
+    computed = _git_hash_object(prefix)
+    if computed == recorded or _git_hash_object(_mask_lifecycle(prefix)) == recorded:
+        return None
+    return (
+        f"{path}: STALE review marker — recorded {recorded[:12]} but neither "
+        f"the literal prefix ({computed[:12]}) nor the lifecycle-masked prefix matches. "
+        "Re-run /review-plan after changing the reviewed contract."
+    )
 
 
 def main(argv: list[str]) -> int:

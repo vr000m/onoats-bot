@@ -33,13 +33,12 @@ non-obvious parts; the code and `docs/` cover the rest.
   over reading `.venv` source.
 - **Dev-plan review markers are CI-gated.** `python3 scripts/check_review_markers.py`
   (a CI step, stdlib + git only) fails if a reviewed plan's contract section —
-  everything above its `<!-- reviewed: YYYY-MM-DD @ <sha1> -->` marker — was edited
-  without refreshing the hash. The marker hashes only the above-marker bytes
-  (same convention as the skein `/review-plan` + `/conduct` tooling), so editing
-  the `## Progress` / `## Findings` workspace below it is free. Enable the same
-  check locally with `git config core.hooksPath .githooks`. To clear a failure:
-  re-run `/review-plan`, or recompute the hash for a purely administrative
-  above-marker edit (`head -n <marker_line-1> plan.md | git hash-object --stdin`).
+  everything above its `<!-- reviewed: YYYY-MM-DD @ <sha1> -->` marker — changed
+  after review. Current Skein markers exclude the first unfenced `**Status**:`
+  and `**Completed**:` values in the header. Older markers cover the literal
+  prefix. The checker accepts both formats. The `## Progress` and `## Findings`
+  workspace is outside the hash. Enable the check locally with
+  `git config core.hooksPath .githooks` and re-run `/review-plan` after contract edits.
 - **The landing site lives in `site/`** and shares no runtime code with the
   package. Use Node 24, npm 11.19 and `just`; `just deps` installs the locked
   Wrangler graph in a deny-by-default environment, and `just deploy` loads
