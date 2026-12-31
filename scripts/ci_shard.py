@@ -7,8 +7,8 @@ Shards 1 and 2 run the files listed below, the slowest ones. The last shard runs
 everything else, as ``--ignore`` arguments, so a new test file is run by default and no
 file can be left out.
 
-pytest time on CI for shards 1, 2 and 3, measured 2026-12-29 (run 52598455901):
-232, 228 and 180 s. The setup before the tests varies by minutes with the apt mirror,
+pytest time on CI for shards 1, 2 and 3, in 4 processes each, measured 2026-12-30
+(run 52919821846): 60, 67 and 62 s. The setup before the tests varies by minutes with the apt mirror,
 so judge a shard by the ``Tests`` step, not by the job time.
 
 ``tests/test_ci_shards.py`` pins that every file runs in exactly one shard.
