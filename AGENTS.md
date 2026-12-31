@@ -20,7 +20,8 @@ non-obvious parts; the code and `docs/` cover the rest.
   timers and child processes, so it takes a fraction of the time. Do not start it with
   `nohup` or a shell's `&`: both make the tests ignore signals, and the Ctrl+C tests fail.
   CI, the release and the drift job pass `-n 4`. So a test must not need another test to
-  run before it, and must wait for what it expects, not for a fixed short time. One test
+  run before it, must not look for files or processes that another test can make (all of
+  `/tmp`), and must wait for what it expects, not for a fixed short time. One test
   cannot be shared between processes: split a slow one with `parametrize`.
 - **CI runs the suite as three shards** (`ci.yml` job `tests`; beside it the `lint` job
   and the Python 3.13 job). `scripts/ci_shard.py` lists the slowest files for shards 1 and
