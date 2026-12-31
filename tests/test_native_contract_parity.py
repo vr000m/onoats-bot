@@ -1915,6 +1915,9 @@ def test_the_key_is_never_an_argument_or_an_environment_value_in_swift():
 RUNTIME_INSTALLER = (
     REPO / "native" / "onoats-menubar" / "Sources" / "RuntimeInstaller.swift"
 )
+UPDATE_MODEL = RECORDER_MODEL.with_name("UpdateModel.swift")
+SPARKLE_UPDATER = RECORDER_MODEL.with_name("SparkleUpdater.swift")
+SESSION_PROCESS = RECORDER_MODEL.with_name("SessionProcess.swift")
 
 
 @pytest.mark.parametrize(
@@ -1927,6 +1930,48 @@ def test_consent_hosts_match_the_tracked_files(literal: str, tracked: str):
     lines = (REPO / "native" / tracked).read_text(encoding="utf-8").splitlines()
     assert swift == lines
     assert lines and lines == sorted(set(lines))
+
+
+def test_app_update_hosts_match_the_tracked_file():
+    swift = re.findall(
+        r'"([^"]+)"', _extract(r"static let hosts = \[([^\]]+)\]", UPDATE_MODEL)
+    )
+    tracked = (
+        (REPO / "native" / "update-hosts.txt").read_text(encoding="utf-8").splitlines()
+    )
+    assert swift == tracked
+    assert tracked == sorted(set(tracked))
+    assert {"onoats.dev", "github.com", "release-assets.githubusercontent.com"} <= set(
+        tracked
+    )
+
+
+def test_update_restart_lock_names_match_the_recorder():
+    from onoats.runtime import LOCK_FILENAME
+
+    assert _extract(r'static let lockPath = "([^"]+)"', SESSION_PROCESS) == (
+        f".active/{LOCK_FILENAME}"
+    )
+
+
+def test_sparkle_adapter_owns_persisted_checks_and_disables_profile_before_start():
+    source = SPARKLE_UPDATER.read_text(encoding="utf-8")
+    assert re.search(r"\bstartingUpdater:\s*false\b", source)
+    disable_profile = re.search(r"\.sendsSystemProfile\s*=\s*false\b", source)
+    start_updater = re.search(r"\.startUpdater\(\)", source)
+    assert (
+        disable_profile
+        and start_updater
+        and disable_profile.end() < start_updater.start()
+    )
+    assert re.search(r"\.automaticallyChecksForUpdates\s*=", source)
+    assert re.search(r"\.automaticallyChecksForUpdates\b(?!\s*=)", source)
+    owners = {
+        path.name
+        for path in RECORDER_MODEL.parent.glob("*.swift")
+        if re.search(r"(?m)^import Sparkle\b", path.read_text(encoding="utf-8"))
+    }
+    assert owners == {"SparkleUpdater.swift"}
 
 
 def test_runtime_addons_match_services_groups_and_bundled_files():

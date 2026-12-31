@@ -237,6 +237,7 @@ final class CommandLineChecks: ObservableObject {
 /// What the app itself refuses a Start for, before the recorder runs. An `onoats` that
 /// the user chose is only refused while its version is not read yet.
 enum StartRefusal: Equatable {
+    case updating
     case installing
     /// The permissions step has the microphone.
     case testing
@@ -249,6 +250,7 @@ enum StartRefusal: Equatable {
 
     var message: String {
         switch self {
+        case .updating: return "An Onoats app update is waiting for the app to quit."
         case .installing: return "Onoats is being installed."
         case .testing: return "Onoats is testing the microphone."
         case .notInstalled: return "Onoats is not set up yet."

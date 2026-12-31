@@ -1051,15 +1051,30 @@ private func testSessionProcessRealSpawns() throws {
     let devices = text(input).split(separator: "\n")
     try check(devices.count == 2 && devices[0] == devices[1], "standard input is /dev/null: \(text(input))")
 
-    // Descriptors above 2 are closed unless named.
-    let opened = open("/dev/null", O_RDONLY)  // no O_CLOEXEC: it would be inherited by a plain fork
-    defer { Darwin.close(opened) }
+    // A descriptor above 2 carries the parent's file only when explicitly inherited.
+    let fixture = work.appendingPathComponent("descriptor-fixture")
+    let opened = open(fixture.path, O_CREAT | O_EXCL | O_RDONLY, 0o600)
+    defer { if opened >= 0 { Darwin.close(opened) } }
     try check(opened > 2, "a descriptor above 2 was opened")
-    let closed = try SessionProcess.run(spec("(echo x >&\(opened)) 2>/dev/null && echo open || echo closed"), timeout: 10)
-    try check(text(closed).contains("closed"), "a parent descriptor is closed in the child: \(text(closed))")
-    let named = try SessionProcess.run(
-        spec("(: >&\(opened)) 2>/dev/null && echo open || echo closed", inherited: [opened]), timeout: 10)
-    try check(text(named).contains("open"), "a named descriptor is inherited at the same number: \(text(named))")
+    var identity = stat()
+    try check(fstat(opened, &identity) == 0, "the parent descriptor has a file identity")
+    // Inspect the exact descriptor without shell redirections, which can reuse its number.
+    let probeDescriptor = """
+        my ($fd, $device, $inode) = @ARGV;
+        my $handle;
+        my @identity = open($handle, '<&=', $fd) ? stat($handle) : ();
+        print @identity && $identity[0] eq $device && $identity[1] eq $inode ? "inherited\\n" : "absent\\n";
+        """
+    func probeInheritance(_ inherited: [Int32]) throws -> SessionResult {
+        try SessionProcess.run(SessionSpec(
+            executable: URL(fileURLWithPath: "/usr/bin/perl"),
+            arguments: ["-e", probeDescriptor, String(opened), String(identity.st_dev), String(identity.st_ino)],
+            environment: [:], workingDirectory: work, inheritedDescriptors: inherited), timeout: 10)
+    }
+    let closed = try probeInheritance([])
+    try check(closed.status == 0 && text(closed) == "absent\n", "a parent descriptor is closed in the child: \(closed.status) \(text(closed))")
+    let named = try probeInheritance([opened])
+    try check(named.status == 0 && text(named) == "inherited\n", "a named descriptor is inherited at the same number: \(named.status) \(text(named))")
 
     // More than a pipe buffer on stderr keeps a 4 KB tail and the child finishes.
     let loud = try SessionProcess.run(

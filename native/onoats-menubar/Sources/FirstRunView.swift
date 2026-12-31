@@ -105,6 +105,11 @@ struct FirstRunView: View {
 
     @ViewBuilder private var start: some View {
         text(introduction)
+        if setup.kind == .firstInstall, model.updates.isConfigured {
+            caption("When enabled, app updates are checked daily while the updater is idle. "
+                + "You can turn off automatic checks in Settings. Update checks and downloads use "
+                + UpdateModel.hosts.joined(separator: ", ") + ".")
+        }
         problem
     }
 
@@ -277,7 +282,7 @@ struct SetupAction: Equatable {
         case .needsAddon(.whisper): self.init(title: "Install Whisper")
         case .wrongVersion: self.init(title: "Reinstall")
         case .modelMissing: self.init(title: "Open Settings", opensSettings: true)
-        case .checking: return nil
+        case .checking, .updating: return nil
         case nil where setup.hasUnseenStep: self.init(title: "Continue Setup")
         case nil:
             guard model.deepgramKeyMissing else { return nil }

@@ -287,6 +287,16 @@ final class AdmissionGate: @unchecked Sendable {
         return admittedGeneration != generation
     }
 
+    /// An update must never cancel a spawn admitted for ordinary work.
+    func closeIfIdle() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed, pending == 0 else { return false }
+        closed = true
+        generation += 1
+        return true
+    }
+
     func close() {
         lock.lock()
         closed = true
@@ -298,6 +308,142 @@ final class AdmissionGate: @unchecked Sendable {
         lock.lock()
         closed = false
         lock.unlock()
+    }
+}
+
+/// An update holds the same public inode as the terminal recorder. Closing
+/// these descriptors releases the locks without deleting the recorder's files.
+final class RecorderRestartLocks: @unchecked Sendable {
+    static let lockPath = ".active/onoats.lock"
+    private static let releasedMessage = "The update restart reservation expired. Try quitting again."
+
+    private struct Identity: Equatable {
+        let device: dev_t
+        let inode: ino_t
+
+        init(_ record: stat) {
+            device = record.st_dev
+            inode = record.st_ino
+        }
+    }
+
+    private struct Held {
+        let descriptor: Int32
+        let directory: URL
+        let directoryIdentity: Identity
+        let activeIdentity: Identity
+        let lockIdentity: Identity
+    }
+
+    private let mutex = NSLock()
+    private var held: [Held] = []
+    private var released = false
+
+    deinit { release() }
+
+    private static func node(_ url: URL, kind: mode_t) -> stat? {
+        var record = stat()
+        guard lstat(url.path, &record) == 0, record.st_mode & S_IFMT == kind else { return nil }
+        return record
+    }
+
+    private static func directoryIdentity(_ url: URL) -> Identity? {
+        node(url, kind: S_IFDIR).map(Identity.init)
+    }
+
+    private static func safeLock(_ record: stat) -> Bool {
+        record.st_mode & S_IFMT == S_IFREG && record.st_uid == geteuid()
+            && record.st_mode & (S_IWGRP | S_IWOTH) == 0
+    }
+
+    private static func lockIdentity(_ url: URL) -> Identity? {
+        guard let record = node(url, kind: S_IFREG), safeLock(record) else { return nil }
+        return Identity(record)
+    }
+
+    private static func directories(_ paths: [URL]) -> [URL] {
+        Set(paths.map {
+            URL(fileURLWithPath: $0.resolvingSymlinksInPath().standardizedFileURL.path,
+                isDirectory: true)
+        }).sorted { $0.path < $1.path }
+    }
+
+    private func acquireDescriptor(_ entry: Held) -> String? {
+        mutex.lock()
+        defer { mutex.unlock() }
+        guard !released else { return Self.releasedMessage }
+        guard flock(entry.descriptor, LOCK_EX | LOCK_NB) == 0 else {
+            return "A recorder holds the lock. Let it finish before updating Onoats."
+        }
+        // A timeout must be able to release the flock before path validation completes.
+        held.append(entry)
+        return nil
+    }
+
+    func release() {
+        mutex.lock()
+        released = true
+        let descriptors = held
+        held.removeAll()
+        mutex.unlock()
+        for entry in descriptors { close(entry.descriptor) }
+    }
+
+    func acquire(
+        _ paths: [URL], legacyBlocker: (URL) -> String?
+    ) -> String? {
+        for directory in Self.directories(paths) {
+            guard let identity = Self.directoryIdentity(directory) else {
+                return "The recorder folder is unavailable."
+            }
+            let active = directory.appendingPathComponent(".active", isDirectory: true)
+            if mkdir(active.path, 0o755) != 0, errno != EEXIST {
+                return "The recorder’s lock folder is unavailable."
+            }
+            guard let activeIdentity = Self.directoryIdentity(active) else {
+                return "The recorder’s lock folder changed."
+            }
+            let file = directory.appendingPathComponent(Self.lockPath)
+            let fd = open(file.path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0o644)
+            guard fd >= 0 else { return "The recorder’s lock file is unavailable." }
+            var retainDescriptor = false
+            defer { if !retainDescriptor { close(fd) } }
+            var record = stat()
+            guard fstat(fd, &record) == 0, Self.safeLock(record) else {
+                return "The recorder’s lock file is unsafe."
+            }
+            let entry = Held(
+                descriptor: fd, directory: directory, directoryIdentity: identity,
+                activeIdentity: activeIdentity, lockIdentity: Identity(record))
+            if let blocker = acquireDescriptor(entry) { return blocker }
+            retainDescriptor = true
+            // Check the public names after flock. A rename can leave an open
+            // inode locked while another recorder starts on its replacement.
+            guard Self.isCurrent(entry) else {
+                return "A recorder folder or lock file changed."
+            }
+        }
+        return revalidate(paths, legacyBlocker: legacyBlocker)
+    }
+
+    func revalidate(_ paths: [URL], legacyBlocker: (URL) -> String?) -> String? {
+        mutex.lock()
+        let entries = held
+        mutex.unlock()
+        guard entries.map(\.directory) == Self.directories(paths) else {
+            return "The recorder folders changed. Try quitting again."
+        }
+        for entry in entries {
+            if let blocker = legacyBlocker(entry.directory) { return blocker }
+            guard Self.isCurrent(entry) else { return "A recorder folder or lock file changed." }
+        }
+        return mutex.withLock { released ? Self.releasedMessage : nil }
+    }
+
+    private static func isCurrent(_ entry: Held) -> Bool {
+        directoryIdentity(entry.directory) == entry.directoryIdentity
+            && directoryIdentity(entry.directory.appendingPathComponent(".active")) == entry.activeIdentity
+            && lockIdentity(entry.directory.appendingPathComponent(lockPath)) == entry.lockIdentity
     }
 }
 

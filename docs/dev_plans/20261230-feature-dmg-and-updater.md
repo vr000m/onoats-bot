@@ -293,7 +293,7 @@ sequenceDiagram
 
 - [x] Phase 1: Prove one update end to end
 - [x] Phase 2: The DMG
-- [ ] Phase 3: Embed Sparkle
+- [x] Phase 3: Embed Sparkle
 - [ ] Phase 4: Verify recorder setup after replacement
 - [ ] Phase 5: Build the release workflow
 
@@ -309,6 +309,9 @@ sequenceDiagram
 - 2026-12-30, owner decision after the spike. Keep the existing recorder consent prompt after Sparkle or manual replacement. Phase 1 passed the app packaging and termination tests under the revised scope. The clean-account release smoke still covers the standard user, browser Gatekeeper and logout. This revision supersedes review marker `d47ea6fcd332ec5be18abd0f8cc4702a5727fb35`.
 - 2026-12-30, re-review `20261231T030435Z`. Kept Sparkle's idle schedule and documented the open-notice pause. Pinned candidate and Quit reservation lifetimes, terminal recorder lock coverage, both Install choices, two smoke baselines and the publication and recovery gates. The direct ULFO probe preserved a genuine Finder layout, the exact three entries and the signed app's CDHash. Dummy layout bytes did not survive the same build.
 - 2026-12-30, Phase 2. The standalone builder verified a signed fixture with Sparkle's nested helpers and framework symlinks. The read-only APFS/ULFO image retained the genuine Finder layout, the Applications link and the app's CDHash. On macOS 27.2.1, APFS cloning let `ditto` preserve extended attributes despite the copy flags. The builder clears attributes only on the staging tree and leaves symlink targets alone. The mounted-image regression also checks that the source attribute remains intact. macOS warns about the attach and detach commands. Both still passed on the release Mac. The release-upload test file passed 239 tests with three tool-availability skips.
+- 2026-12-30, Phase 3. The signed local build embeds Sparkle 2.11.2 and retains the audio-grant designated requirement on the app and capturer. The signed fixture pair, local recorder wheels, appcast and verified candidate DMG are documented in `/private/tmp/onoats-f4.y6uKQX/README.md`. The baseline followed the feed redirect without profile fields or a DMG request, including with a stored profile preference set to true before launch. A read-only launch made no update requests. The visible notices, app replacement and recorder consent remain Phase 4 checks.
+- The restart reservation records each acquired flock before checking the public paths. A deterministic probe reproduced the leak before the fix and confirmed that cancellation releases the lock during both pathname and legacy PID verification. A missing configured data root defers a prepared update. The app can create `.active/onoats.lock` inside an existing root before that directory has recorded.
+- Phase 3 verification passed in separate runs. The Python contract and release suites passed 373 tests, the panel harness passed 9 checks, and the recorder harness completed 687,427 default-depth interleavings. The final source passed the recorder harness's other cases and the lock cancellation probe after the review fix. `SttChoicesHarness.swift` also needed a fixture correction because the shell temporarily reused the descriptor number under test. It now compares the child's descriptor to the original file's identity.
 
 ## Promoted Decisions
 

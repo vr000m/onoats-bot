@@ -20,6 +20,16 @@
 	<string>14.4</string>
 	<key>LSUIElement</key>
 	<true/>
+	<key>SUScheduledCheckInterval</key>
+	<integer>86400</integer>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUEnableSystemProfiling</key>
+	<false/>
+	<key>SUAllowsAutomaticUpdates</key>
+	<false/>
+	<key>SUAllowsPackageUpdates</key>
+	<false/>
 	<!-- Two DISTINCT TCC services (confirmed by Pre-req spike 3): macOS lists
 	     Microphone and "System Audio Recording Only" as separate panes. Both
 	     declared; the capturer fails loud on each denial independently. -->
