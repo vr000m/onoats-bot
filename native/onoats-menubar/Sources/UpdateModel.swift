@@ -29,7 +29,6 @@ final class UpdateModel: ObservableObject {
     private var downloading: String?
     private var prepared: Set<String> = []
     private var extracting: (id: String, installerStarted: Bool)?
-    private var pendingDiscard: String?
     private var postponed: (id: String, run: @MainActor () -> Void)?
     private var checkAction: (@MainActor () -> Void)?
     private var preferencesAction: (@MainActor (Bool) -> Void)?
@@ -96,20 +95,20 @@ final class UpdateModel: ObservableObject {
 
     func cycleFinished() { offeredVersion = nil }
 
-    func requestDiscard(_ id: String) { pendingDiscard = id }
+    func requestDiscard(_ id: String) {
+        // Sparkle sends cancellation without waiting for the installer to acknowledge it.
+        if postponed?.id == id { postponed = nil }
+    }
 
     func finishUpdateCycle(_ outcome: CycleOutcome) {
         switch outcome {
-        case .finished:
-            if let pendingDiscard { confirmDiscard(pendingDiscard) }
+        case .finished, .interrupted:
+            break
         case .rejectedArchive:
             if let extracting { confirmDiscard(extracting.id) }
         case .installerDidNotLaunch:
             if let extracting, !extracting.installerStarted { confirmDiscard(extracting.id) }
-        case .interrupted:
-            break
         }
-        pendingDiscard = nil
         extracting = nil
     }
 

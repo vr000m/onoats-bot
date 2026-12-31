@@ -619,7 +619,8 @@ private func testUpdateCandidateLifetimes() throws {
 
     updates.requestDiscard("resumed")
     updates.finishUpdateCycle(.finished)
-    try require(!updates.mayInstallOnExit, "a confirmed skip left a resumed install guarded")
+    try require(updates.mayInstallOnExit, "a cycle end confirmed a one-way installer cancellation")
+    updates.confirmDiscard("resumed")
 
     updates.beginExtraction("bad-archive")
     updates.cycleFinished()
@@ -650,7 +651,8 @@ private func testUpdateCandidateLifetimes() throws {
     updates.requestDiscard("skipped-with-continuation")
     updates.finishUpdateCycle(.finished)
     updates.continueRelaunch()
-    try require(!resumed && !updates.mayInstallOnExit, "a confirmed skip left a continuation")
+    try require(!resumed && updates.mayInstallOnExit,
+                "a skip must abandon the continuation but keep Quit guarded")
 }
 
 @MainActor
