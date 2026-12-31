@@ -46,10 +46,10 @@ Replace the release zip with a DMG that people drag to Applications, and give th
 **Updater**
 
 - R4. Sparkle is pinned by version and SHA-256, as `uv` is. The build needs no Xcode project and no Swift package.
-- R5. Sparkle schedules daily checks while its persisted switch is on and sends no system profile. The app requires an explicit Install choice before downloading an update or preparing its installation.
+- R5. With its persisted switch on, Sparkle schedules daily checks while idle. A pending update notice keeps its session open until the user acts. Sparkle sends no system profile. The user chooses Install before Sparkle downloads or prepares the update.
 - R6. A scheduled check that finds a version shows a notice in the panel and opens no window. A click on it, or **Check for Updates…**, opens Sparkle's window.
-- R7. A visible recorder, including one started in a terminal, unknown recorder state, a waiting Start, recovery, an install, a model download or a permissions test blocks an update restart. The panel says what is holding it. Before releasing Sparkle, close shared work admission and verify that admitted work has drained. Every app-controlled exit that can finish a staged update rechecks eligibility.
-- R8. A Quit timeout leaves the app open and restores work admission. An accepted pending update can install at the next eligible exit. An ordinary Quit with no staged update keeps its current behavior.
+- R7. A recorder in an app-tracked data directory, including one starting from a terminal before PID publication, blocks an update restart. Unknown recorder state, a waiting Start, recovery, an install, a model download or a permissions test also blocks it. The panel says what is holding it. Every app-controlled exit that can finish a staged update must hold the restart reservation through termination.
+- R8. A Quit timeout leaves the app open and releases that attempt's work and recorder-lock reservations. The staged update stays pending for the next eligible exit. An ordinary Quit with no possible staged update uses the existing behavior.
 - R9. After a Sparkle update, a managed recorder that needs `.update` offers its existing consent, progress and Retry flow. Downloads and installs start only after approval through recorder setup.
 - R10. Manually replaced apps use the same recorder setup. An explicit `cliPath` keeps its current version checks and update guidance.
 - R11. The mic and system-audio grants survive the update: the designated requirement does not change.
@@ -58,7 +58,7 @@ Replace the release zip with a DMG that people drag to Applications, and give th
 
 - R12. The upload verifies the app's `SUPublicEDKey`, the Keychain account used to sign the DMG and the signature on the exact output bytes.
 - R13. `scripts/release_check.sh` requires a numeric `CFBundleVersion` greater than the previous stable release tag's. The upload verifies both version fields on the mounted app against the target tag.
-- R14. The draft's appcast becomes public when the verified release is published and selected as Latest. Later releases can become Latest only after their updater assets pass the same gates.
+- R14. The stable feed advances only after the publication gate verifies all three GitHub-hosted draft assets and their draft smoke. Select Latest explicitly. A failed production smoke restores the previous verified feed or disables the first feed, with a live check of the result.
 
 ## Review Focus
 
@@ -94,7 +94,7 @@ Run the phases in order on the release Mac. The feature branch includes the [PR 
 
 - Stage with `ditto --norsrc --noextattr --noqtn` into an empty folder, add the symlink and `.DS_Store`, and build with `hdiutil create -volname Onoats -fs APFS -format ULFO`.
 - Attach read-only with `-nobrowse` at a private mount point. Check the exact entry names and types, the symlink target `/Applications`, the saved layout bytes, the app signature and cdhash. Detach on exit and report a failed detach without removing the mount point.
-- Create `native/dmg/` and commit the Finder layout as `DS_Store`. Stage it as `.DS_Store`. Document how to make it and verify both icon positions in Finder.
+- Create `native/dmg/` and commit a genuine Finder layout as `DS_Store`. Stage it as `.DS_Store`. Use this layout in the real Darwin image test and verify both icon positions in Finder.
 - Keep this builder local and independent of GitHub and release keys. Test a real Darwin mount, incorrect entries and symlink target, signature mismatch and detach failure.
 
 ### Phase 3: Embed Sparkle
@@ -102,17 +102,18 @@ Run the phases in order on the release Mac. The feature branch includes the [PR 
 **Impl files:** `native/sparkle-pin.txt, native/Makefile, native/onoats-menubar/Info.plist, native/onoats-menubar/Sources/SparkleUpdater.swift, native/onoats-menubar/Sources/UpdateModel.swift, native/onoats-menubar/Sources/OnoatsMenuBarApp.swift, native/onoats-menubar/Sources/SettingsPanelView.swift, native/onoats-menubar/Sources/RecordingPanelView.swift, native/onoats-menubar/Sources/RecorderModel.swift, native/onoats-menubar/Sources/SessionProcess.swift, native/onoats-menubar/Sources/CommandLineChecks.swift, native/onoats-menubar/Sources/FirstRunView.swift, native/update-hosts.txt, native/test_recorder_model.sh, native/test_panel_appearance.sh`
 **Test files:** `native/onoats-menubar/Tests/RecorderModelHarness.swift, tests/test_release_meta.py, tests/test_native_contract_parity.py`
 **Test command:** `bash native/test_recorder_model.sh && bash native/test_panel_appearance.sh && uv run --extra portaudio pytest tests/test_release_meta.py tests/test_native_contract_parity.py -q`
-**Goal:** Sparkle is reached from one file. Everything that decides something is in `UpdateModel`, which the harness runs without Sparkle.
+**Goal:** Isolate Sparkle candidate state in `UpdateModel` and recorder eligibility and admission in `RecorderModel`. Exercise both models without Sparkle in the harness.
 
 - `make fetch-sparkle` verifies the cached or downloaded archive before unpacking. Test rejection of a correctly named archive with altered bytes, including a cached copy. Make the verified framework a dependency of the menu-bar link step so parallel builds cannot race it.
 - Copy with `ditto` to preserve the framework symlinks. Strip `XPCServices`, headers and modules only after Phase 1 passes with that exact layout. Sign `Autoupdate`, `Updater.app` and the framework before the capturer, `uv` and the app. Preserve the Sparkle identifiers, add the licence to the resource allowlist and verify the exact framework contents, signatures and audio-grant designated requirement.
-- Set `SUScheduledCheckInterval` to 86400 and `SUEnableAutomaticChecks` to true. Set `SUEnableSystemProfiling`, `SUAllowsAutomaticUpdates` and `SUAllowsPackageUpdates` to false. Use a test-only feed and public key in development builds. Leave the updater inactive in normal builds until the production `SUFeedURL` and `SUPublicEDKey` land with the upload cutover.
-- `SparkleUpdater.swift` alone imports Sparkle and owns `SPUStandardUpdaterController`. Use the standard driver's gentle-reminder delegates to suppress scheduled windows and the controller action to bring the update forward. Read and write Sparkle's own check preference and last-check time.
-- `UpdateModel` owns the staged update and its continuation on the main actor. Mark that a candidate may install on exit from the Install choice that can start preparation. Keep that state through dismissal or retry until Sparkle confirms the candidate was discarded or the app exits.
-- `RecorderModel` owns the shared `AdmissionGate` reservation. Wait for R7 eligibility, close admission, then confirm that admitted work has drained before invoking the continuation once. Start reports `.updating`. Recheck R7 before allowing any app-controlled exit while a candidate can install, including ordinary Quit and retry after timeout. Reopen only the current reservation on abort or timeout. An updater-issued Quit must wait for active recording to end.
-- Settings, General: "Check for updates automatically", **Check for Updates…**, and the time of the last check. The setup window's first page says that the app asks onoats.dev and GitHub once a day, and where to turn it off.
+- Set `SUScheduledCheckInterval` to 86400 and `SUEnableAutomaticChecks` to true. Set `SUEnableSystemProfiling`, `SUAllowsAutomaticUpdates` and `SUAllowsPackageUpdates` to false. Set Sparkle's `sendsSystemProfile` to false before starting the controller, overriding a stored true `SUSendProfileInfo`. Use a test-only feed and public key in development builds. Activate normal builds when the production `SUFeedURL` and `SUPublicEDKey` land.
+- `SparkleUpdater.swift` alone imports Sparkle and owns `SPUStandardUpdaterController`. The gentle-reminder delegates suppress scheduled windows. The controller action brings the existing offer forward. Keep Sparkle's persisted preferences and idle schedule, including its pause while the notice keeps the session open.
+- `UpdateModel` tracks the current candidate and continuation on the main actor. The first **Install** can lead to preparation and an install on exit. A pre-extraction download failure or cancellation clears only that attempt when there is no previous prepared candidate. A resumed installing session comes in guarded. After extraction starts, retain the guard through the separate **Install and Relaunch** choice, dismissal, callback failure, Quit timeout and retry. Clear it only when the app exits or when a tested Sparkle event confirms discard of that exact candidate. Cycle completion alone leaves the guard in force.
+- `RecorderModel` acquires the restart reservation described below. Invoke the continuation once after it holds. Route both Settings Quit and AppKit termination through the same check before any existing Stop or cancellation. Revalidate before answering yes. A timed-out or declined attempt releases only its own reservation. Start reports `.updating` while admission is reserved.
+- Settings, General offers the automatic-check switch, **Check for Updates…**, and the last check time. First-run setup names the daily idle schedule, the hosts and the switch. When checking pauses, the pending offer remains accessible in the panel.
 - Block updates and show the move notice on a read-only volume or a translocated path. Show a path-specific notice for a second `Onoats.app` with our bundle id in the other Applications folder.
 - `native/update-hosts.txt` holds the hosts and is compared with the Swift list, as `runtime-hosts.txt` is.
+- Prepare the Phase 4 scratch fixtures before closing this phase. Sign two updater-enabled development builds with different build and recorder versions. Serve the signed DMG and its appcast on the isolated fixture host using a disposable key. For an unpublished recorder, use `DEBUG_INSTALLER=1` and the existing local-wheel seam in the fixture only.
 
 ### Phase 4: Verify recorder setup after replacement
 
@@ -123,24 +124,32 @@ Run the phases in order on the release Mac. The feature branch includes the [PR 
 
 - Launch with an older managed recorder after a successful app replacement. Verify that Start reports the outdated runtime and offers the current setup. Assert zero recorder downloads before consent, then check progress, success and explicit Retry.
 - Repeat with a manual replacement, a second installed copy, a current managed CLI and an explicit `cliPath`. A build-only app update keeps using a compatible recorder.
-- Exercise a real Sparkle restart through Onoats with delayed or declined Quit. Verify the recorder and shared admission checks at a later successful exit.
+- Exercise delayed or declined Quit and an eligible retry through the real updater. Attempt ordinary Quit while a prepared candidate waits for **Install and Relaunch**, then again while the continuation is postponed. Use a real terminal recorder in the tracked folder, including a Start holding the instance lock before PID publication. Check that the app remains open, the recorder stays alive and the installed build stays unchanged. Finish the update once the recorder is idle.
 
-### Phase 5: Publish
+### Phase 5: Build the release workflow
 
-**Impl files:** `native/release_upload.sh, native/make_appcast.py, native/onoats-menubar/Info.plist, scripts/release_check.sh, site/public/_redirects, site/scripts/check_site.py, native/README.md, AGENTS.md, README.md, docs/installation.md, docs/menu-bar.md, site/public/index.html, site/public/llms.txt, CHANGELOG.md`
-**Test files:** `tests/test_release_upload_script.py, tests/test_make_appcast.py, tests/test_release_meta.py, tests/test_site_contract.py`
-**Test command:** `uv run --extra portaudio pytest tests/test_release_upload_script.py tests/test_make_appcast.py tests/test_release_meta.py tests/test_site_contract.py -q`
+**Impl files:** `native/release_upload.sh, native/release_publish.sh, native/make_appcast.py, native/onoats-menubar/Info.plist, scripts/release_check.sh, site/public/_redirects, site/scripts/check_site.py, native/README.md, AGENTS.md, README.md, docs/installation.md, docs/menu-bar.md, CHANGELOG.md`
+**Test files:** `tests/test_release_upload_script.py, tests/test_release_publish_script.py, tests/test_make_appcast.py, tests/test_release_meta.py, tests/test_site_contract.py`
+**Test command:** `uv run --extra portaudio pytest tests/test_release_upload_script.py tests/test_release_publish_script.py tests/test_make_appcast.py tests/test_release_meta.py tests/test_site_contract.py -q`
 **Validation cmd:** `just --justfile site/justfile check`
-**Goal:** A release without a working update path cannot be uploaded by accident.
+**Goal:** Gate the upload and Latest publication on independently verified assets.
 
-- Generate the release-Mac key with `generate_keys --account onoats` and document the password-manager backup. Commit the public key and production feed settings in the source before tagging. Build and sign from that clean tag. Keep the private key out of output and the repository.
-- Switch the uploader to the Phase 2 builder in the same change as the production key, appcast generation and all three asset checks. Preserve gates 1–7 and interruption diagnostics for all assets. Recheck the draft just before uploading and refuse existing asset names. Never overwrite or delete assets during recovery.
+- Generate the release-Mac key with `generate_keys --account onoats` and document the password-manager backup. Commit the public key and production feed settings. Keep the private key out of output and the repository.
+- Switch the uploader to the Phase 2 builder alongside production key checks and appcast generation. Preserve gates 1–7 and interruption diagnostics for all assets. A normal run rechecks draft status and refuses existing asset names. An explicit resume from retained outputs verifies existing draft bytes and uploads only the missing originals. A mismatch leaves the release in draft. Neither mode overwrites or deletes assets.
 - Add the builder, `hdiutil` and the pinned signing tools to the tool checks and selftest seams. Verify the mounted app's designated requirement, pinned framework, key and both version fields against the release inputs. Require a nonempty valid public key that matches `generate_keys --account onoats -p`. Run `sign_update --account onoats -p` on the verified DMG and verify the result with that same account before uploading.
 - `make_appcast.py` writes and reads back one item against the verified app and DMG. Pin both version fields, minimum macOS version, `sparkle:hardwareRequirements` as `arm64`, the tag-specific HTTPS enclosure, its byte length and signature, and the release page link. Check that the checksum file also covers those DMG bytes.
 - `release_check.sh` compares the checked commit with the preceding stable release tag, excluding the target tag when present. Fail on a missing baseline or malformed build field. The uploader separately compares the mounted candidate with the target tag.
-- Publish and verify availability of the exact matching recorder wheel on PyPI before the draft smoke. For the first Sparkle release, make a disposable updater-enabled baseline with an older `CFBundleShortVersionString`, a lower build and that older version's installed recorder. Serve an isolated fixture feed pointing at the unchanged, verified draft DMG. Verify app replacement, recorder consent and installation, and first recording before publishing. Use a clean standard-user account to verify both Applications folders, browser-download Gatekeeper and logout during a staged update.
-- Deploy the 302 rule for `/appcast.xml` before publishing. Check publicly while the target is still a draft that it cannot be selected. On the first cutover there may be no feed yet. For later releases the prior verified feed stays live. Publish the verified release as Latest, then check the production redirect, feed, enclosure bytes and an update from the older baseline. If the check fails, stop and report the release state.
-- Document how to update the app and approve any recorder update. Cover both Applications folders, browser DMG installation, check preferences, the final manual copy for 1.9.0 users and the proven key-recovery paths. Keep notes-only or incomplete releases out of Latest.
+- Make `native/release_publish.sh` the release-Mac entry point for selecting Latest. Record the tag, target commit and all three retained output hashes after the draft smoke passes. The publisher validates that record against authenticated downloads and rechecks the draft ID, tag and asset identities immediately before explicitly publishing it as Latest. Keep release notes in the established release workflow.
+- Add the stable 302 rule for `/appcast.xml` while ZIP download guidance remains accurate. Document the post-merge release run below, app and recorder consent, both Applications folders, browser Gatekeeper, check preferences, the final manual copy for 1.9.0 users and the proven key-recovery paths.
+
+### Release run after the feature merges
+
+1. In the authorized release change, bump the release version in `pyproject.toml`, `uv.lock` and `Info.plist`. Increment `CFBundleVersion`, refresh runtime pins as needed, and add the changelog entry. Merge the release commit, run `scripts/release_check.sh` from that clean commit, then tag it. Confirm the exact wheel is available on PyPI before smoking the app.
+2. Build and sign from the clean tag, create the GitHub draft and run the uploader. Retain the DMG, checksum and appcast. Retrieve all three draft assets with authenticated GitHub tooling and compare them byte for byte to the retained originals. Serve verified draft DMG bytes on the isolated fixture host without GitHub credentials in the app. Point the fixture feed at those bytes and keep the version, length and signature matched to them.
+3. Use separate, fresh signed older baselines for the fixture and production smoke, both trusting the production public key. For the first Sparkle release, build the baselines with an older `CFBundleShortVersionString`, a lower build and the matching older recorder. The fixture baseline points to the isolated test feed. The production baseline points to `https://onoats.dev/appcast.xml`. Verify the draft replacement, recorder consent and installation, and a recording on the fixture baseline. Use a clean standard-user account for the two Applications folders, browser Gatekeeper and staged-update logout.
+4. Deploy the 302 rule with the existing ZIP-compatible site copy. While the candidate is still draft, verify that the public route offers the previous verified appcast or, on the first cutover, no update. Record the previous Latest tag and tested feed recovery before advancing the slot.
+5. Run the publication gate for the smoke-passed draft. Check the live redirect, appcast and enclosure bytes, then run the update and recording on the production baseline. After this passes, commit and deploy the DMG download instructions in `site/public/index.html` and `site/public/llms.txt`.
+6. If the live feed or production smoke fails, restore the previous verified Latest and confirm the stable feed no longer offers the failed candidate. If the redirect itself fails, restore the previous working route. With no prior verified feed, disable the route and verify no update is offered. Retain the published release and its assets for diagnosis. For a notes-only release, explicitly set Latest false and verify that the stable feed still resolves to the previous verified appcast.
 
 ## Technical Specifications
 
@@ -155,9 +164,9 @@ Run the phases in order on the release Mac. The feature branch includes the [PR 
 ### New Files to Create
 
 - `native/sparkle-pin.txt` - `2.11.2 5bf1bedbee125ed4de7fa2499969976ba5bd8e2a5bd0c2e3a6ad8757178ac528`
-- `native/build_release_dmg.sh`, `native/dmg/DS_Store`, `native/make_appcast.py`, `native/update-hosts.txt`
+- `native/build_release_dmg.sh`, `native/dmg/DS_Store`, `native/make_appcast.py`, `native/release_publish.sh`, `native/update-hosts.txt`
 - `native/onoats-menubar/Sources/UpdateModel.swift`, `native/onoats-menubar/Sources/SparkleUpdater.swift`
-- `site/public/_redirects`, `tests/test_make_appcast.py`
+- `site/public/_redirects`, `tests/test_make_appcast.py`, `tests/test_release_publish_script.py`
 
 ### What protects an update
 
@@ -169,9 +178,15 @@ The same certificate is the planned recovery path for a lost EdDSA key. Require 
 
 - **Unsigned HTTPS feed.** Keep the post-extraction verification path for self-signed key recovery. A compromised feed can hide an update or misstate its metadata. The installer checks the signed app's actual build against the installed build. Disable package updates and keep JavaScript in release notes off. [Sparkle configuration](https://sparkle-project.org/documentation/customization/) · [Pinned plain installer](https://github.com/sparkle-project/Sparkle/blob/2.11.2/Autoupdate/SUPlainInstaller.m)
 - **One full DMG per release.** The one-item appcast writer checks its explicit inputs. The app is code-signed and EdDSA covers the complete DMG.
-- **Standard Sparkle UI.** Sparkle owns the version, download and errors. The app owns the scheduled notice and decides when Sparkle may request a restart.
-- **One exit owner.** The existing Quit path handles all app-controlled termination. While a staged update might install on exit, revalidate externally observed recorder state and work admission before allowing it. Phase 1 showed that a normal exit can finish a prepared update during postponement. Force-quit and system-managed termination are outside the app's enforcement boundary.
+- **Standard Sparkle UI.** Sparkle owns the check interval, update windows and download. The app shows the gentle reminder while Sparkle keeps that session active. It resumes automatic scheduling when the session finishes.
+- **One exit owner.** Both Settings Quit and AppKit termination consult `RecorderModel` before doing work that can stop a recorder, cancel a child or allow exit. While a candidate can install, a blocked Quit leaves that work running. Phase 1 demonstrated that the prepared install can finish on exit while the continuation still waits. Force-quit and system-managed termination are outside the app's enforcement boundary.
 - **Recorder consent stays in setup.** `RecorderModel` detects the version mismatch and the existing setup flow asks before the managed runtime changes. Sparkle's callbacks and preferences carry no recorder consent.
+
+### Restart reservation
+
+- The reservation combines the shared spawn admission gate and the recorder's existing per-directory advisory lock. Cover the app's configured or active data directories, including a tracked external recorder's directory. Resolve and deduplicate the paths before acquisition, and revalidate them at exit.
+- Acquire `<data dir>/.active/onoats.lock` off the main actor with the recorder's nonblocking `flock` and safe leaf ownership and inode checks. Use the same create-or-open contract when a validated directory has yet to record. Pin the path against Python's `LOCK_FILENAME` and exercise contention with a real recorder. A held lock covers the time before PID publication. Check PID records too for legacy recorders without locks. An unavailable or changed directory, busy lock or uncertain identity defers exit.
+- Evaluate eligibility before the usual Quit can cancel or stop anything. Close work admission, acquire the applicable locks and verify that admitted work has drained before continuing Sparkle or authorizing exit. Keep the reservation until termination. On a declined or timed-out Quit, abort or a stale attempt, release only that attempt's resources. A retry takes a fresh reservation.
 
 ### Dependencies
 
@@ -181,10 +196,11 @@ The same certificate is the planned recovery path for a lost EdDSA key. Require 
 
 | Seam | Writer | Caller | Contract |
 |------|--------|--------|----------|
-| Restart gate | `RecorderModel` and `UpdateModel` | `SparkleUpdater` and AppDelegate | Reserve shared admission before continuing Sparkle, recheck on every app-controlled termination that can install, and release the matching reservation on timeout or abort |
+| Candidate state | `UpdateModel` | `SparkleUpdater` and Quit path | Candidate may install on exit from preparation through confirmed discard. A timeout retires a Quit attempt and leaves the candidate pending |
+| Restart gate | `RecorderModel` | `SparkleUpdater`, Settings Quit and AppDelegate | Hold shared admission and relevant recorder locks through exit. Reject a busy, stale or unproven reservation before any Stop, cancellation or successful Quit reply |
 | Recorder consent | Existing `RecorderModel`, `SetupModel` and `RuntimeInstaller` | User after app replacement | An outdated managed runtime follows the existing consent flow for each requested install |
 | Feed | `make_appcast.py` | Sparkle in installed apps | Versions match the tag and mounted bundle. Enclosure URL, byte length and signature point to the verified DMG |
-| Feed address | `_redirects` and release publication | Sparkle in installed apps | Stable URL. Only releases with verified updater assets can take the Latest slot |
+| Feed address | `_redirects` and `release_publish.sh` | Sparkle in installed apps | Stable URL. Only a verified and smoke-passed draft takes the Latest slot through the publication gate |
 
 ## Architecture & Call Flow
 
@@ -193,7 +209,7 @@ graph LR
     U[User] -->|"click Update"| P[Onoats.app panel]
     P --> UM[UpdateModel]
     UM --> S[Sparkle in the app]
-    S -->|"daily check"| W["onoats.dev/appcast.xml"]
+    S -->|"daily check while idle"| W["onoats.dev/appcast.xml"]
     W -->|302| G[GitHub release assets]
     S --> A[Sparkle Autoupdate helper]
     A -->|"successful replacement and launch"| N[New Onoats.app]
@@ -211,16 +227,18 @@ sequenceDiagram
     participant H as Autoupdate helper
     participant N as New app
     S->>O: scheduled check found a version
-    O->>U: notice in the panel
+    O->>U: notice in the panel while Sparkle session stays open
     U->>O: Update
     O->>S: show the update window
     U->>S: Install
     S->>S: download and validate
+    Note over O,H: Prepared candidate can install on ordinary Quit
+    U->>S: Install and Relaunch
     S->>O: shouldPostponeRelaunchForUpdate
-    O-->>O: wait for eligibility and reserve shared admission
+    O-->>O: wait for eligibility and reserve admission and recorder locks
     O->>S: invoke continuation once
     H->>O: Quit request
-    O-->>O: revalidate before allowing exit
+    O-->>O: revalidate before Stop, cancellation or exit
     alt eligible exit and successful replacement
         H->>N: replace and open
         N->>N: check existing recorder version
@@ -231,15 +249,15 @@ sequenceDiagram
         end
         N->>U: Start is available when the recorder is ready
     else Quit gives up
-        O-->>O: reopen admission and keep the update pending
+        O-->>O: release this reservation and keep the candidate guarded
     end
 ```
 
 | Step | Trigger | Enters context | Cleared/persisted | Turn boundary |
 |------|---------|----------------|-------------------|---------------|
-| 1 | Daily check | Feed item | Notice in memory; last check time in Sparkle's defaults | Check ends |
-| 2 | User chooses Install | Candidate DMG and app install choice | Sparkle owns the downloaded app | Validation and preparation |
-| 3 | Restart or eligible exit | Shared reservation and staged update | Reopen admission on timeout or abort | Final termination check |
+| 1 | Daily check while idle | Feed item | Sparkle keeps the session active while the reminder waits | Session finishes after the user acts |
+| 2 | User chooses Install | Download and candidate guard | Sparkle can prepare installation before Install and Relaunch | Candidate prepared or attempt ends |
+| 3 | Install and Relaunch or ordinary Quit | Shared admission and recorder-lock reservation | Timeout releases the reservation. Candidate guard persists until discard or exit | Final termination check |
 | 4 | Replacement launches | Existing app and recorder version check | Outdated managed recorder offers setup | First settled poll |
 | 5 | User confirms recorder setup | Existing managed runtime install request | Progress, result and explicit Retry | Recorder ready or failure shown |
 
@@ -247,11 +265,11 @@ sequenceDiagram
 
 ### Test Approach
 
-- Harness the restart state space across ours, external, absent or unknown recorder state, a waiting Start, recovery, child admission and each auxiliary operation. Exercise Sparkle abort, delayed Quit, timeout, stale callback and another exit. Check ordinary Quit separately. Confirm the real Sparkle flow in Onoats with a timed-out Quit, an external recorder arriving before another exit and an eventual eligible exit.
+- Harness the restart state space across ours, external, pre-PID, absent or unknown recorder state, a waiting Start, recovery, child admission and each auxiliary operation. Test lock contention, a directory change, legacy PID-only state and cleanup of a stale reservation. Exercise both Quit callers, early download cancellation, dismissal of a prepared candidate, a generic cycle completion, confirmed discard, timeout and an eligible retry.
 - Exercise the existing recorder setup after Sparkle and manual replacement. Verify the question appears for an outdated managed runtime and that an install needs explicit consent. Check current runtime and explicit CLI, repeated launches, success, failure and Retry.
-- Run the real updater against a controlled feed. Check pre-copy launch from a browser-downloaded read-only DMG, translocation, automatic-check preference persistence, no system profile or unrequested DMG, notice-only discovery and both manual entry points. Verify clean-Mac first open, audio grants and recording after update.
-- Make each release gate fail alone and assert zero uploads. Cover cached and downloaded pin mismatch, invalid signature, wrong signing account, placeholder or absent key, stale mounted build, prior tag handling, wrong symlink/layout and detach failure. Confirm exactly three assets on success and the observed subset after an interrupted upload.
-- Check the public feed during the draft and after publication. Verify the first-release baseline uses a different recorder version and the final smoke exercises an actual recorder update.
+- Run the real updater against a controlled feed. Check read-only DMG and translocated launch, and preference persistence. Seed `SUSendProfileInfo=true` and assert that requests omit profile fields. Leave the notice open beyond the next due check, verify the pause and resumption, and exercise both manual entry points. Confirm that discovery opens no window and downloads no DMG before Install.
+- Make each release gate fail alone and assert zero uploads. Cover cached and downloaded pin mismatch, invalid signature, wrong signing account, placeholder or absent key, stale mounted build, prior tag handling, wrong symlink/layout and detach failure. Confirm exactly three assets on success, the observed subset after interruption, and a resume that sends only missing verified originals.
+- Test the publication entry point with missing, altered or replaced remote assets, a smoke result for another tag or file, and draft state changing between checks. Assert it selects Latest only after all matches. Exercise the two baselines, production feed restoration and notes-only publication without moving Latest. Verify clean-Mac first open, retained audio grants, recorder consent and recording after update.
 
 ### Test Results
 
@@ -266,7 +284,7 @@ sequenceDiagram
 - A clean Mac installs from the DMG by dragging, and records.
 - The installed app updates through `https://onoats.dev/appcast.xml` to a higher build and retains both audio grants. When the managed recorder needs an update, existing setup asks for consent, installs the matching version, and recording works.
 - An accepted update waits through recording and other R7 blockers. A timed-out Quit reopens work admission, and the next eligible exit finishes the pending update once.
-- The uploader refuses an invalid key, framework, build, layout or signature and uploads exactly three verified draft assets after its gates pass. The public feed selects the verified build only after it becomes Latest.
+- The uploader refuses an invalid key, framework, build, layout or signature and uploads exactly three verified draft assets after its gates pass. The publication gate checks their hosted bytes and the draft smoke. Verify the production feed, and verify live recovery if publication fails.
 - `release_check.sh` rejects a build number that did not grow. The full suite, native harnesses, `ruff` and the site checks pass. The release and install docs describe the DMG and updater.
 
 <!-- reviewed: YYYY-MM-DD @ <hash> -->
@@ -277,7 +295,7 @@ sequenceDiagram
 - [ ] Phase 2: The DMG
 - [ ] Phase 3: Embed Sparkle
 - [ ] Phase 4: Verify recorder setup after replacement
-- [ ] Phase 5: Publish
+- [ ] Phase 5: Build the release workflow
 
 ## Findings
 
@@ -289,6 +307,7 @@ sequenceDiagram
 - Signing and location checks passed on the administrator account. Same-certificate EdDSA key rotation installed, and changing both signing identities caused Sparkle error 4005 and left build 1 running. Test copies updated and relaunched directly in `~/Applications` and `/Applications` without authentication interaction. Standard-user installation and logout remain untested.
 - **Phase 1 blocked on R9.** After a declined Quit, the spike made its destination read-only and retried. Build 1 remained on disk after exit, but a manual copy of the exact target build at the same path launched with the pending approval. A second installed copy also saw the approval. Both Sparkle and manual launches used the new app itself as the sender of the opening Apple event. The in-process updater exposed no verified completion handoff. Keep Phase 1 open and stop before product changes. The detailed trace is in `/private/tmp/onoats-sparkle-phase1.dxvmwV`, with both disposable keys removed. [Sparkle relaunch source](https://github.com/sparkle-project/Sparkle/blob/2.11.2/Sparkle/InstallerProgress/InstallerProgressAppController.m)
 - 2026-12-30, owner decision after the spike. Keep the existing recorder consent prompt after Sparkle or manual replacement. Phase 1 passed the app packaging and termination tests under the revised scope. The clean-account release smoke still covers the standard user, browser Gatekeeper and logout. This revision supersedes review marker `d47ea6fcd332ec5be18abd0f8cc4702a5727fb35`.
+- 2026-12-30, re-review `20261231T030435Z`. Kept Sparkle's idle schedule and documented the open-notice pause. Pinned candidate and Quit reservation lifetimes, terminal recorder lock coverage, both Install choices, two smoke baselines and the publication and recovery gates. The direct ULFO probe preserved a genuine Finder layout, the exact three entries and the signed app's CDHash. Dummy layout bytes did not survive the same build.
 
 ## Promoted Decisions
 
