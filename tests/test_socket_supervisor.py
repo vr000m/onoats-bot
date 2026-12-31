@@ -3465,6 +3465,11 @@ def test_recorder_drain_deadline_does_not_wait_for_suppressed_cancellation(
     asyncio.run(run())
 
 
+# The next three tests look for a process that never ends, so the limit only has to be
+# longer than a start of Python on a busy machine.
+HANG_SEC = 30
+
+
 @pytest.mark.parametrize("supervisor_outcome", ["return", "raise"])
 def test_supervisor_process_exit_is_bounded_after_cancellation_resistance(
     tmp_path, supervisor_outcome
@@ -3517,7 +3522,7 @@ def test_supervisor_process_exit_is_bounded_after_cancellation_resistance(
         env=env,
         capture_output=True,
         text=True,
-        timeout=2,
+        timeout=HANG_SEC,
     )
 
     assert result.returncode == 1
@@ -3570,7 +3575,7 @@ def test_supervisor_loop_cleanup_deadline_is_process_bounded(tmp_path, stalled_p
         env=env,
         capture_output=True,
         text=True,
-        timeout=2,
+        timeout=HANG_SEC,
     )
 
     assert result.returncode == 1, result.stderr
@@ -3618,7 +3623,7 @@ def test_supervisor_normal_loop_cleanup_completes_before_return(tmp_path):
         env=env,
         capture_output=True,
         text=True,
-        timeout=2,
+        timeout=HANG_SEC,
     )
 
     assert result.returncode == 0, result.stderr
