@@ -49,7 +49,7 @@ jobs:
         run: uv sync --dev --extra portaudio
 
       - name: Tests
-        run: uv run pytest -q
+        run: uv run pytest -q -n 4 --dist worksteal
 
       - name: Build sdist + wheel
         run: uv build

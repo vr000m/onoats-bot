@@ -120,7 +120,7 @@ exclude = ["/experiments", "/site"]
 # ruff is pinned to a minor range so CI's `ruff format --check` matches the
 # formatter version contributors run locally (formatter output can shift
 # across ruff minors).
-dev = ["pytest>=8", "ruff>=0.15,<0.16"]
+dev = ["pytest>=8", "pytest-xdist>=3.6", "ruff>=0.15,<0.16"]
 # The managed runtime's package sets (docs/dev_plans/20261218-chore-release-upload-signed-app.md).
 # Not part of the wheel, so the published package and its extras do not change; the
 # app's hashed requirements files are exported from them. Every name shared with

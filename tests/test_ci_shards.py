@@ -142,7 +142,8 @@ def test_ci_runs_every_shard_and_a_failure_counts():
             {
                 "name": "Tests",
                 "run": "shard_args=$(python3 scripts/ci_shard.py ${{ matrix.shard }})\n"
-                "uv run pytest -q --durations=25 $shard_args\n",
+                "uv run pytest -q -n 4 --dist worksteal --durations=25 "
+                "$shard_args\n",
             },
         ],
     }
@@ -184,6 +185,7 @@ def test_the_ci_tests_step_runs_the_shard(shard, pytest_status, tmp_path):
             "run",
             "pytest",
             "-q",
+            *("-n", "4", "--dist", "worksteal"),
             "--durations=25",
             *ci_shard.pytest_args(shard),
         ]

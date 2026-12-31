@@ -25,7 +25,7 @@ jobs:
       # and in a shard alone it would be dropped together with that shard.
       - name: Supported-runtime recorder contracts
         run: >-
-          uv run --python 3.13 pytest -q
+          uv run --python 3.13 pytest -q -n 4 --dist worksteal
           tests/test_control_socket.py
           tests/test_control_socket_contract_parity.py
           tests/test_recorder_lifecycle.py

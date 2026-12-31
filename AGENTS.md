@@ -16,6 +16,12 @@ non-obvious parts; the code and `docs/` cover the rest.
   On Apple Silicon, run
   `uv run --locked --extra portaudio --extra macos --extra diarization pytest`
   to include the Whisper and diarization checks.
+  Run the whole suite with `-n 8 --dist worksteal` (pytest-xdist): most tests wait for
+  timers and child processes, so it takes a fraction of the time. Do not start it with
+  `nohup` or a shell's `&`: both make the tests ignore signals, and the Ctrl+C tests fail.
+  CI, the release and the drift job pass `-n 4`. So a test must not need another test to
+  run before it, and must wait for what it expects, not for a fixed short time. One test
+  cannot be shared between processes: split a slow one with `parametrize`.
 - **CI runs the suite as three shards** (`ci.yml` job `tests`; beside it the `lint` job
   and the Python 3.13 job). `scripts/ci_shard.py` lists the slowest files for shards 1 and
   2; shard 3 runs every file not listed, so a new test file runs by default.
