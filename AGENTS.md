@@ -269,7 +269,8 @@ and the title and notes the skill prepared. v1.7.2 shipped to PyPI without a
 release for that reason.
 
 The signed app is built on the Mac that holds the **Code Signing** certificate
-and the Sparkle `onoats` Keychain account. Start the release run only after the
+and the Sparkle `onoats` Keychain account. The build embeds the production feed
+only when the signer matches `native/release-requirement.txt`. Start the release run only after the
 updater and `feature/onoats-start` PRs are both tested and merged. The pre-tag
 gate checks the preceding stable build and the merge commits recorded by the
 first DMG release. Follow

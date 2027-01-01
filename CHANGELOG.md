@@ -17,7 +17,7 @@ Annotated tags exist from `v0.9.0` forward.
 
 ### Added
 
-- **Install Onoats from a disk image and update it from the menu bar.** Drag the app into Applications once. Onoats checks daily by default and asks before downloading an app update or updating the managed recorder.
+- **Install Onoats from a disk image and update it from the menu bar.** Drag the app into Applications once. The signed release checks daily by default and asks before downloading an app update or updating the managed recorder.
   - Version 1.9.0 users need one manual download and copy to get the updater.
 - **The install docs cover the downloaded app.** `docs/installation.md` has a "Downloaded app" section: requirements, how to download and check the app package, what the first run does and contacts, and what to do when an older command-line install is set as `cliPath`. The README links to it.
   - `AGENTS.md` and `native/README.md` now describe the release sequence for maintainers: a draft first, the upload script, the clean-machine smoke, then publish and verify the live update feed and download.

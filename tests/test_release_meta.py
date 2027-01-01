@@ -1110,6 +1110,26 @@ def test_resource_verification_precedes_codesigning():
     )
 
 
+def test_production_update_feed_is_sealed_only_by_the_release_signer():
+    makefile = NATIVE_MAKEFILE.read_text(encoding="utf-8")
+    _, assembly = _make_target(makefile, "app")
+    plist = '"$(APP)/Contents/Info.plist"'
+    assert assembly.index('cp "$(PLIST)" ' + plist) < assembly.index(
+        "-c 'Delete :SUFeedURL' -c 'Delete :SUPublicEDKey' " + plist
+    )
+    _, sign = _make_target(makefile, "sign")
+    steps = (
+        "--identifier $(BUNDLE_ID) --timestamp=none $(BIN)",
+        'codesign -dr - "$(BIN)"',
+        "cmp -s release-requirement.txt -",
+        'cp "$(PLIST)" ' + plist,
+        "--identifier $(BUNDLE_ID) --timestamp=none $(APP)",
+        '[ "$$app_dr" = "$$(requirement "$(BIN)")" ]',
+    )
+    indexes = [sign.index(step) for step in steps]
+    assert indexes == sorted(indexes)
+
+
 def test_sparkle_pin_matches_the_reviewed_archive():
     assert (NATIVE_MAKEFILE.parent / "sparkle-pin.txt").read_text().split() == [
         "2.11.2",

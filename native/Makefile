@@ -205,6 +205,7 @@ app: build fetch-uv
 	cp runtime-sdist-allow.txt "$(APP)/Contents/Resources/runtime-sdist-allow.txt"
 	cp runtime-build-constraints.txt "$(APP)/Contents/Resources/runtime-build-constraints.txt"
 	cp "$(PLIST)" "$(APP)/Contents/Info.plist"
+	/usr/libexec/PlistBuddy -c 'Delete :SUFeedURL' -c 'Delete :SUPublicEDKey' "$(APP)/Contents/Info.plist"
 	cp "$(RESOURCE_DIR)/Onoats.icns" "$(APP)/Contents/Resources/Onoats.icns"
 	cp "$(RESOURCE_DIR)/OnoatsHeader.png" "$(APP)/Contents/Resources/OnoatsHeader.png"
 	cp "$(RESOURCE_DIR)/OnoatsHeader@2x.png" "$(APP)/Contents/Resources/OnoatsHeader@2x.png"
@@ -279,6 +280,7 @@ check-identity:
 # to, so it must not satisfy the DR that the mic and system-audio grants key on.
 # Sparkle preserves its upstream identifiers. Each code object is signed
 # explicitly, innermost first, so the outer seal includes those signatures.
+# Only the release signer can preserve the audio grants across an official update.
 sign: app check-identity
 	$(MAKE) verify-resources
 	codesign --force --sign "$(IDENTITY)" --preserve-metadata=identifier --timestamp=none "$(SPARKLE_CURRENT)/Autoupdate"
@@ -287,6 +289,11 @@ sign: app check-identity
 	$(MAKE) verify-sparkle
 	codesign --force --sign "$(IDENTITY)" --identifier $(BUNDLE_ID) --timestamp=none $(BIN)
 	codesign --force --sign "$(IDENTITY)" --identifier $(BUNDLE_ID).uv --timestamp=none $(UV_BIN)
+	@set -eu; \
+	requirement=$$(codesign -dr - "$(BIN)" 2>&1); \
+	if printf '%s\n' "$$requirement" | sed -n '/^designated => /p' | cmp -s release-requirement.txt -; then \
+	  cp "$(PLIST)" "$(APP)/Contents/Info.plist"; \
+	fi
 	codesign --force --sign "$(IDENTITY)" --identifier $(BUNDLE_ID) --timestamp=none $(APP)
 	codesign --verify --deep --strict $(APP)
 	@set -eu; \
