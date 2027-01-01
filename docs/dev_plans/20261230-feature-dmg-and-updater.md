@@ -322,6 +322,8 @@ sequenceDiagram
 - The same review found stale Quit protection after Sparkle skipped a prepared build or rejected its archive, and repeated worker submissions after a lock check timed out. Both regressions reproduced on the Phase 5 checkpoint. The fixes passed the pinned Sparkle adapter check and the full recorder harness. The restart reservation still defers a prepared update when its configured recorder folder is unavailable.
 - 2026-12-31, follow-up review. Sparkle 2.11.2 ends the cycle without waiting for its installer to acknowledge a skip. Onoats drops that relaunch continuation and keeps Quit guarded while the prepared update might still apply. When no folder was configured, the first guarded exit initializes the implicit default under the user's home before taking the normal recorder lock. An unavailable custom folder still defers exit. A timed-out check continues to occupy a slot for its folder set, and a changed set can run a new check up to four outstanding workers.
 
+- 2026-12-31, follow-up review. The build seals production updater settings only for the pinned release signer. A guarded exit needs a verified recorder folder even when the default exists and is idle. The panel derives recorder activity messages from current state so they clear when the recording finishes.
+
 ## Promoted Decisions
 
 ## Issues & Solutions

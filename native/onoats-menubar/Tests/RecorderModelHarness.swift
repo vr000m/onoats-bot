@@ -1012,6 +1012,54 @@ private func testPreparedUpdateCanQuitBeforeFirstRecording() throws {
 }
 
 @MainActor
+private func testPreparedUpdateRequiresReadableRecorderConfig(_ root: URL) throws {
+    let suite = "onoats.harness.update-recorder-config"
+    defer { cleanupSuite(suite) }
+    let files = FileManager.default
+    let config = ConfigStore.configURL
+    try require(!files.fileExists(atPath: config.path), "setup: the isolated home has a config")
+    defer { try? files.removeItem(at: config) }
+    let fallback = URL(fileURLWithPath: NSHomeDirectory() + "/.local/share/onoats")
+    try files.createDirectory(at: fallback, withIntermediateDirectories: true)
+    let custom = root.appendingPathComponent("terminal-before-pid")
+    let lock = instanceLock(custom)
+    try files.createDirectory(at: lock.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let fd = open(lock.path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+    try require(fd >= 0, "setup: could not open the custom recorder lock")
+    defer { close(fd) }
+    try require(flock(fd, LOCK_EX | LOCK_NB) == 0, "setup: terminal recorder could not lock")
+    try ConfigStore.writeValue(section: "storage", key: "data_dir", value: custom.path)
+    try Data([0xff]).write(to: config, options: .atomic)
+
+    let ops = FakeSystemOps()
+    let model = RecorderModel(
+        systemOps: ops, userDefaults: UserDefaults(suiteName: suite)!,
+        appVersion: "1.9.0", startPolling: false)
+    try require(model.nextDataDir.path == fallback.path, "setup: the display fallback did not apply")
+    model.updates.resumeInstallation("prepared")
+    var replies: [Bool] = []
+    try require(!model.mayTerminate { replies.append($0) }, "Quit skipped the folder check")
+    pumpMain { !replies.isEmpty }
+    try require(replies == [false] && model.updateRestartBlocker?.contains("configured recorder folder") == true,
+                "an unreadable config let Quit substitute the idle fallback")
+
+    // A verified folder can become unknown without changing the displayed path.
+    try files.removeItem(at: config)
+    var finishQuit: (@MainActor () -> Void)?
+    try require(!model.mayTerminate(quit: { finishQuit = $0 }) { replies.append($0) },
+                "Quit skipped preparation after the config was repaired")
+    pumpMain { finishQuit != nil }
+    guard let finishQuit else { throw HarnessFailure(description: "verified default did not allow Quit preparation") }
+    try Data([0xff]).write(to: config, options: .atomic)
+    finishQuit()
+    pumpMain { replies.count == 2 }
+    try require(replies == [false, false], "Quit accepted an unreadable config at the same path")
+    let fallbackReleased = try contenderCanLock(fallback)
+    try require(fallbackReleased && model.spawnAdmission.openGeneration != nil,
+                "unverifiable config left the fallback lock or admission reserved")
+}
+
+@MainActor
 private func testUpdateLockBoundsStalledFolderSets(_ root: URL) throws {
     let suite = "onoats.harness.update-lock-folder-limit"
     defer { cleanupSuite(suite) }
@@ -1106,6 +1154,27 @@ private func testPreparedUpdateQuitDoesNotStopWork(_ root: URL) throws {
                     "\(blocker): Quit stopped work before checking update eligibility")
         if let pending { model.spawnAdmission.finishSpawn(pending) }
     }
+}
+
+@MainActor
+private func testPreparedUpdateBlockerTracksRecorder(_ root: URL) throws {
+    let suite = "onoats.harness.update-blocker-recorder"
+    defer { cleanupSuite(suite) }
+    let ops = FakeSystemOps()
+    let directory = DirectoryChoice(root.appendingPathComponent(suite))
+    let model = makeModel(ops, suite: suite, directory: directory)
+    let pid: Int32 = 777
+    putPid(ops, directory: directory.url, pid: pid, epoch: ops.nowValue.timeIntervalSince1970)
+    model.refresh()
+    model.updates.resumeInstallation("prepared")
+    model.quitApp()
+    try require(model.updateRestartBlocker?.contains("recording finish") == true,
+                "Quit did not surface the active recording")
+
+    removePid(ops, directory: directory.url, pid: pid)
+    model.refresh()
+    try require(model.updateRestartBlocker == nil && model.flushNote == nil,
+                "the prepared update kept showing an ended recording as a blocker")
 }
 
 @MainActor
@@ -7315,6 +7384,7 @@ struct RecorderModelHarness {
         }
         guard HarnessPart.current.others else { return }
         try testPreparedUpdateCanQuitBeforeFirstRecording()
+        try testPreparedUpdateRequiresReadableRecorderConfig(root)
         try testMenuBarStatus()
         try testLoginItemRegistration()
         try testLaunchStateRefreshAndQuit(root)
@@ -7332,6 +7402,7 @@ struct RecorderModelHarness {
         try testUpdateLockResolvesAliasesAndRejectsReplacedPublicInode(root)
         try testUpdateLockRefusesUnavailableRootAndLinkedActiveDirectory(root)
         try testPreparedUpdateQuitDoesNotStopWork(root)
+        try testPreparedUpdateBlockerTracksRecorder(root)
         try testUpdateQuitRevalidatesDirectoryBeforeExit(root)
         try testUpdateRestartWaitsForPrePIDRecorderAndReleasesAfterQuitTimeout(root)
         try testUpdateLockCheckStaysSingleFlightPastTimeout(root)

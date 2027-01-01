@@ -317,6 +317,7 @@ final class RecorderRestartLocks: @unchecked Sendable {
     private static let activeDirectoryName = ".active"
     private static let lockFileName = "onoats.lock"
     private static let releasedMessage = "The update restart reservation expired. Try quitting again."
+    static let unverifiedFolderMessage = "Onoats couldn’t verify the configured recorder folder."
     private static let defaultDirectoryComponents = [".local", "share", "onoats"]
     // On Darwin O_SEARCH includes O_DIRECTORY and needs only search permission.
     private static let directoryFlags = O_SEARCH | O_NOFOLLOW | O_CLOEXEC
@@ -423,7 +424,7 @@ final class RecorderRestartLocks: @unchecked Sendable {
     }
 
     func acquire(
-        _ paths: [URL], refreshPaths: (() -> [URL])? = nil, legacyBlocker: (URL) -> String?
+        _ paths: [URL], refreshPaths: (() -> [URL]?)? = nil, legacyBlocker: (URL) -> String?
     ) -> String? {
         let directoryFlags = Self.directoryFlags
         for directory in Self.directories(paths) {
@@ -473,7 +474,7 @@ final class RecorderRestartLocks: @unchecked Sendable {
     }
 
     func revalidate(
-        _ paths: [URL], refreshPaths: (() -> [URL])? = nil, legacyBlocker: (URL) -> String?
+        _ paths: [URL], refreshPaths: (() -> [URL]?)? = nil, legacyBlocker: (URL) -> String?
     ) -> String? {
         mutex.lock()
         let entries = held
@@ -485,7 +486,14 @@ final class RecorderRestartLocks: @unchecked Sendable {
             if let blocker = legacyBlocker(entry.directory) { return blocker }
         }
         // The PID probes can outlast configuration changes or an alias being moved.
-        guard entries.map(\.directory) == Self.directories(refreshPaths?() ?? paths) else {
+        let currentPaths: [URL]?
+        if let refreshPaths {
+            currentPaths = refreshPaths()
+        } else {
+            currentPaths = paths
+        }
+        guard let currentPaths else { return Self.unverifiedFolderMessage }
+        guard entries.map(\.directory) == Self.directories(currentPaths) else {
             return "The recorder folders changed. Try quitting again."
         }
         // Check every public inode after the last PID probe and alias resolution.

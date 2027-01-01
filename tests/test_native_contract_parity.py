@@ -2015,7 +2015,9 @@ def test_update_restart_resolves_folders_again_after_checking_legacy_pids():
     operations = (
         "Self.directories(paths)",
         "legacyBlocker(entry.directory)",
-        "Self.directories(refreshPaths?() ?? paths)",
+        "currentPaths = refreshPaths()",
+        "guard let currentPaths else",
+        "Self.directories(currentPaths)",
         "entries.allSatisfy(Self.isCurrent)",
     )
     positions = [revalidate.index(operation) for operation in operations]
@@ -2026,7 +2028,8 @@ def test_update_restart_resolves_folders_again_after_checking_legacy_pids():
     )
     operations = (
         "locks.revalidate(paths, refreshPaths: refreshPaths,",
-        "configured.url.path != resolve().url.path",
+        "let latest = blocker == nil ? resolve().verifiedURL : nil",
+        "let failure = blocker ?? (latest == nil ? unknownFolder : nil)",
         "hop.submit",
         "let changed = configuredChanged ||",
     )

@@ -367,8 +367,19 @@ final class RecorderModel: ObservableObject {
     }
 
     private struct RecorderDirectory: Sendable {
+        enum Source: Sendable {
+            case configured
+            case implicitDefault(home: URL)
+            case unverified
+        }
+
         let url: URL
-        var implicitHome: URL? = nil
+        var source: Source = .configured
+
+        var verifiedURL: URL? {
+            if case .unverified = source { return nil }
+            return url
+        }
     }
 
     nonisolated private static func resolveRecorderDirectory() -> RecorderDirectory {
@@ -385,9 +396,9 @@ final class RecorderModel: ObservableObject {
         case .value(let value):
             return RecorderDirectory(url: URL(fileURLWithPath: (value as NSString).expandingTildeInPath))
         case .absent:
-            return RecorderDirectory(url: fallback, implicitHome: home)
+            return RecorderDirectory(url: fallback, source: .implicitDefault(home: home))
         case .malformed:
-            return RecorderDirectory(url: fallback)
+            return RecorderDirectory(url: fallback, source: .unverified)
         }
     }
 
@@ -1227,14 +1238,7 @@ final class RecorderModel: ObservableObject {
         guard updateLockChecksInFlight.count < Self.maxUpdateLockChecks,
               !updateLockChecksInFlight.contains(folders.key)
         else { return false }
-        if let blocker = recorderUpdateBlocker {
-            updateLockBlocker = blocker
-            return false
-        }
-        guard spawnAdmission.closeIfIdle() else {
-            updateLockBlocker = "Onoats is finishing recorder work."
-            return false
-        }
+        guard recorderUpdateBlocker == nil, spawnAdmission.closeIfIdle() else { return false }
         updateLockBlocker = nil
         let attempt = UpdateRestartAttempt(folders: folders)
         attempt.quit = quit
@@ -1256,7 +1260,7 @@ final class RecorderModel: ObservableObject {
         }
     }
 
-    private func declineUpdateRestart(_ attempt: UpdateRestartAttempt, reason: String) {
+    private func declineUpdateRestart(_ attempt: UpdateRestartAttempt, reason: String? = nil) {
         guard updateRestart === attempt else { return }
         let giveUp = attempt.quit?.giveUp
         attempt.timeout?.cancel()
@@ -1266,7 +1270,6 @@ final class RecorderModel: ObservableObject {
         updateLockBlocker = reason
         if let giveUp {
             giveUp()
-            flushNote = reason
             answerQuit(false)
         }
     }
@@ -1282,15 +1285,21 @@ final class RecorderModel: ObservableObject {
         let reader = ops.backgroundReader
         let hop = hop
         ops.backgroundRunner.submit { [weak self] in
+            let unknownFolder = RecorderRestartLocks.unverifiedFolderMessage
             let configured = resolve()
             let blocker: String?
-            if configured.url.path != folders.configured.path {
+            if configured.verifiedURL == nil {
+                blocker = unknownFolder
+            } else if configured.url.path != folders.configured.path {
                 blocker = "The recorder folders changed. Try quitting again."
-            } else if acquiring, let home = configured.implicitHome,
+            } else if acquiring, case .implicitDefault(let home) = configured.source,
                       !RecorderRestartLocks.createImplicitDefault(in: home) {
                 blocker = "The default recorder folder is unavailable."
             } else {
-                let refreshPaths = { [resolve().url, folders.active].compactMap { $0 } }
+                let refreshPaths: () -> [URL]? = {
+                    guard let url = resolve().verifiedURL else { return nil }
+                    return [url, folders.active].compactMap { $0 }
+                }
                 let paths = folders.paths
                 let legacyBlocker = { (directory: URL) in
                     Self.legacyUpdateBlocker(in: directory, reader: reader)
@@ -1299,15 +1308,18 @@ final class RecorderModel: ObservableObject {
                     ? locks.acquire(paths, refreshPaths: refreshPaths, legacyBlocker: legacyBlocker)
                     : locks.revalidate(paths, refreshPaths: refreshPaths, legacyBlocker: legacyBlocker)
             }
-            let configuredChanged = blocker == nil && configured.url.path != resolve().url.path
+            let latest = blocker == nil ? resolve().verifiedURL : nil
+            let failure = blocker ?? (latest == nil ? unknownFolder : nil)
+            let configuredChanged = latest.map { configured.url.path != $0.path } ?? false
             hop.submit { [weak self] in
                 guard let self else { return }
                 self.updateLockChecksInFlight.remove(slot)
                 guard let attempt = self.updateRestart, attempt.id == id else { return }
                 let changed = configuredChanged || folders != self.updateLockFolders
-                if let reason = blocker ?? self.recorderUpdateBlocker
-                    ?? (changed ? "The recorder folders changed. Try quitting again." : nil) {
+                if let reason = failure ?? (changed ? "The recorder folders changed. Try quitting again." : nil) {
                     self.declineUpdateRestart(attempt, reason: reason)
+                } else if self.recorderUpdateBlocker != nil {
+                    self.declineUpdateRestart(attempt)
                 } else if acquiring {
                     attempt.acquired = true
                     if let quit = attempt.quit {
@@ -1315,7 +1327,7 @@ final class RecorderModel: ObservableObject {
                     } else if self.updates.hasPostponedRelaunch {
                         self.updates.continueRelaunch()
                     } else {
-                        self.declineUpdateRestart(attempt, reason: "")
+                        self.declineUpdateRestart(attempt)
                     }
                 } else {
                     attempt.timeout?.cancel()
@@ -1351,7 +1363,6 @@ final class RecorderModel: ObservableObject {
         giveUp: @escaping @MainActor () -> Void
     ) {
         guard !reserveUpdateRestart(quit: GuardedQuit(ready: ready, giveUp: giveUp)) else { return }
-        if let updateRestartBlocker { flushNote = updateRestartBlocker }
         answerQuit(false)
     }
 
@@ -1438,7 +1449,7 @@ final class RecorderModel: ObservableObject {
             if ops.terminateApplication() { return }
             mayExit = false
             let reason = "Close the open dialog, then quit again."
-            if let attempt = updateRestart { declineUpdateRestart(attempt, reason: reason) }
+            if let attempt = updateRestart { declineUpdateRestart(attempt) }
             else { spawnAdmission.reopen() }
             flushNote = reason
         }

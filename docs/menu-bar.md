@@ -71,7 +71,11 @@ the Whisper model from a Hugging Face mirror, run `onoats model download` in a t
 
 ## App updates
 
-Automatic checks are on by default. Sparkle checks daily while it has no update
+App update checks are available in the signed release. If you built Onoats with
+your own signing certificate, update it by rerunning `make -C native setup` from
+the updated checkout.
+
+Automatic checks are on by default in the release. Sparkle checks daily while it has no update
 session open. A check can run while you record. In **Settings → General**, you
 can turn automatic checks off or on, see the last check time or choose **Check
 for Updates…**. When a version is available, choose **View Update…** and then
@@ -83,7 +87,9 @@ separately.
 If you skip an update after it has been prepared, Onoats can still defer Quit
 until recorder work finishes. On a fresh install, Onoats creates its implicit
 default recorder folder if needed. If a folder you configured is unavailable,
-reconnect it or choose an available folder before retrying.
+reconnect it or choose an available folder before retrying. If Onoats cannot
+read the recorder folder setting, restore access to the configuration before
+retrying.
 
 The app updates the installed copy in `/Applications` or `~/Applications`.
 If it is running from the disk image or a translocated path, move it to an
