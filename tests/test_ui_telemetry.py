@@ -11,6 +11,7 @@ import subprocess
 import sys
 
 import pytest
+import time
 
 import onoats._atomic_fs as atomic_fs
 from onoats.ui_telemetry import (
@@ -78,17 +79,30 @@ class ControlledSleep:
         await future
 
     async def next_pending(self) -> tuple[float, asyncio.Future[None]]:
-        for _ in range(20):
+        # The publisher sleeps only after its I/O thread has reported the write back.
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
             while self.waiters and self.waiters[0][1].done():
                 self.waiters.pop(0)
             if self.waiters:
                 return self.waiters.pop(0)
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.001)
         raise AssertionError("publisher did not schedule a sleep")
 
 
-async def _settle() -> None:
+async def _settle(until=lambda: True) -> None:
+    """Wait for ``until``, however slow the machine, then for anything unwanted."""
+    deadline = time.monotonic() + 10
+    while not until() and time.monotonic() < deadline:
+        await asyncio.sleep(0.001)
     await asyncio.sleep(0.02)
+
+
+def _updated_at(data_dir: Path) -> float | None:
+    try:
+        return json.loads(_path(data_dir).read_text(encoding="utf-8"))["updated_at"]
+    except FileNotFoundError:
+        return None
 
 
 def _state(
@@ -356,7 +370,7 @@ def test_real_publisher_task_coalesces_at_four_hz_and_stops_bounded(tmp_path):
 
         publisher._write_snapshot = record_write
         task = publisher.start()
-        await _settle()
+        await _settle(lambda: writes)
         assert writes == [(1000.0, 0.0)]
 
         state.set_stt_state("me", "starting")
@@ -370,7 +384,7 @@ def test_real_publisher_task_coalesces_at_four_hz_and_stops_bounded(tmp_path):
         wall.advance(delay)
         monotonic.advance(delay)
         future.set_result(None)
-        await _settle()
+        await _settle(lambda: len(writes) > 1)
         assert writes[-1] == (1000.25, 0.25)
         assert len(writes) == 2
 
@@ -394,7 +408,7 @@ def test_real_publisher_task_heartbeats_on_monotonic_time_after_wall_jump(tmp_pa
             sleep=sleep,
         )
         publisher.start()
-        await _settle()
+        await _settle(_path(tmp_path).exists)
         first = json.loads(_path(tmp_path).read_text(encoding="utf-8"))
 
         delay, future = await sleep.next_pending()
@@ -402,7 +416,7 @@ def test_real_publisher_task_heartbeats_on_monotonic_time_after_wall_jump(tmp_pa
         wall.now = 100.0
         monotonic.advance(delay)
         future.set_result(None)
-        await _settle()
+        await _settle(lambda: _updated_at(tmp_path) == 100.0)
         heartbeat = json.loads(_path(tmp_path).read_text(encoding="utf-8"))
 
         assert heartbeat["updated_at"] == 100.0
@@ -430,7 +444,7 @@ def test_real_publisher_task_refreshes_constant_level_after_500ms_wall_jump(
             sleep=sleep,
         )
         publisher.start()
-        await _settle()
+        await _settle(_path(tmp_path).exists)
         first = json.loads(_path(tmp_path).read_text(encoding="utf-8"))
 
         wall.now = 50.0
@@ -442,7 +456,7 @@ def test_real_publisher_task_refreshes_constant_level_after_500ms_wall_jump(
 
         monotonic.advance(0.001)
         assert state.observe_level("me", 0.5)
-        await _settle()
+        await _settle(lambda: _updated_at(tmp_path) == 50.0)
         refreshed = json.loads(_path(tmp_path).read_text(encoding="utf-8"))
         assert refreshed["audio"]["me"] == {
             "level": 0.5,
@@ -479,7 +493,7 @@ def test_real_publisher_task_recovers_after_write_failure(tmp_path, monkeypatch)
 
         monkeypatch.setattr("onoats.ui_telemetry.os.replace", fail_once)
         publisher.start()
-        await _settle()
+        await _settle(lambda: attempts)
         assert attempts == 1
         assert not _path(tmp_path).exists()
 
@@ -488,7 +502,7 @@ def test_real_publisher_task_recovers_after_write_failure(tmp_path, monkeypatch)
         wall.advance(delay)
         monotonic.advance(delay)
         future.set_result(None)
-        await _settle()
+        await _settle(_path(tmp_path).exists)
         assert attempts == 2
         assert _path(tmp_path).exists()
         await publisher.stop()
@@ -857,7 +871,6 @@ def test_publisher_blocked_filesystem_never_blocks_loop_or_shutdown(
     tmp_path, monkeypatch, operation
 ):
     import threading
-    import time
 
     async def run():
         state = _state()
@@ -878,7 +891,7 @@ def test_publisher_blocked_filesystem_never_blocks_loop_or_shutdown(
             worker_ids.append(threading.get_ident())
             calls.append(1)
             entered.set()
-            release.wait(0.3)  # bounded even when the off-loop mutation fails
+            release.wait(10)  # bounded even when the off-loop mutation fails
             return original(*args, **kwargs)
 
         if operation == "cleanup":
@@ -896,7 +909,7 @@ def test_publisher_blocked_filesystem_never_blocks_loop_or_shutdown(
             publisher.cleanup()
         while not entered.is_set():
             await asyncio.sleep(0.001)
-        assert time.monotonic() - begin < 0.2
+        assert time.monotonic() - begin < 5
         assert worker_ids == [worker_ids[0]] and worker_ids[0] != main_thread
         for index in range(200):
             state.set_transcript(str(index), "me")
@@ -904,9 +917,9 @@ def test_publisher_blocked_filesystem_never_blocks_loop_or_shutdown(
         begin = time.monotonic()
         await publisher.stop(timeout=0.01)
         publisher.cleanup()
-        assert time.monotonic() - begin < 0.1
+        assert time.monotonic() - begin < 5
         release.set()
-        for _ in range(100):
+        for _ in range(2000):
             if not publisher._worker.is_alive():
                 break
             await asyncio.sleep(0.005)
@@ -967,7 +980,6 @@ def test_worker_coalesces_inflight_updates_to_latest_snapshot(
 
 def test_cleanup_before_first_publisher_turn_is_off_loop(tmp_path, monkeypatch):
     import threading
-    import time
 
     async def run():
         publisher = UITelemetryPublisher(tmp_path, _state())
@@ -979,13 +991,13 @@ def test_cleanup_before_first_publisher_turn_is_off_loop(tmp_path, monkeypatch):
 
         def cleanup():
             threads.append(threading.get_ident())
-            release.wait(0.3)
+            release.wait(10)
             return False
 
         monkeypatch.setattr(publisher, "_cleanup_sync", cleanup)
         before = time.monotonic()
         publisher.cleanup()
-        assert time.monotonic() - before < 0.1
+        assert time.monotonic() - before < 5
         while not threads:
             await asyncio.sleep(0.001)
         assert threads[0] != threading.get_ident()

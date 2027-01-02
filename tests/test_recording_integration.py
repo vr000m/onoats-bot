@@ -311,7 +311,8 @@ def _use_fake_capturer(tmp_path, monkeypatch, request, chunks) -> Path:
     monkeypatch.setenv("ONOATS_CAPTURER_BIN", str(capturer))
     monkeypatch.setenv("STT_SERVICE", "websocket")
     monkeypatch.setenv("ONOATS_DIARIZATION", "0")
-    monkeypatch.setattr(tempfile, "tempdir", "/tmp")
+    # Its own folder: other test processes make socket folders in /tmp meanwhile.
+    monkeypatch.setattr(tempfile, "tempdir", str(short_root))
     # A freshly-created executable can spend several seconds in macOS's first
     # execution checks before Python binds either socket. Keep this fixture
     # bounded below production's 10-second fail-loud budget without making the
@@ -328,7 +329,6 @@ def test_full_supervisor_socket_pipeline_requires_durable_me_speech(
     """Exercise supervisor→socket transports→dual pipeline→tagger→JSONL."""
     speech = struct.pack("<320h", *([sample] * 320))
     chunks = [speech] * 20 + [bytes(640)] * 25
-    socket_dirs_before = set(Path("/tmp").glob("onoats-sock-*"))
     data_dir = _use_fake_capturer(tmp_path, monkeypatch, request, chunks)
     monkeypatch.setattr(cli, "_RECORDER_DRAIN_GRACE_SEC", 3.0)
 
@@ -351,8 +351,8 @@ def test_full_supervisor_socket_pipeline_requires_durable_me_speech(
         rc = cli._run_socket_supervisor([])
     finally:
         runtime._release_instance_lock()
-    assert set(Path("/tmp").glob("onoats-sock-*")) <= socket_dirs_before, (
-        "supervisor leaked its short /tmp socket directory"
+    assert not list(data_dir.parent.glob("onoats-sock-*")), (
+        "supervisor leaked its short socket directory"
     )
     assert rc == 0, "fixture must terminate through the explicit graceful-stop path"
     me = [entry for entry in _utterances(data_dir) if entry.get("source") == "me"]

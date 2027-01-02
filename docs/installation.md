@@ -314,6 +314,9 @@ ONOATS_REQUIRE_PORTAUDIO=1 \
 uv run --locked --extra portaudio --extra macos --extra diarization pytest
 ~~~
 
+Most tests wait for timers and child processes, so add `-n 8 --dist worksteal` to run
+the suite in 8 processes. For one test file, leave it out.
+
 With `ONOATS_REQUIRE_PORTAUDIO=1` a missing PyAudio fails those tests instead of
 skipping them; without it they skip.
 

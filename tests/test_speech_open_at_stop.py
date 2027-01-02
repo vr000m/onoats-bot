@@ -963,21 +963,26 @@ async def _play(events):
 
 @pytest.mark.filterwarnings("ignore:`Pipeline(Task|Runner)` is:DeprecationWarning")
 @pytest.mark.parametrize(
-    "requests, send, cases",
+    "requests, send, gap, cases",  # gap: between two requests
     [
-        (1, "at once", 80),
-        (1, "slow", 80),
-        (1, "fails", 5),
-        (1, "stalls", 5),
-        (2, "at once", 1920),
-        (2, "slow", 480),
-        (2, "fails", 40),
-        (2, "stalls", 40),
-        (3, "at once", 5120),
+        (1, "at once", 0.5, 80),
+        (1, "slow", 0.5, 80),
+        (1, "fails", 0.5, 5),
+        (1, "stalls", 0.5, 5),
+        (2, "at once", 0.5, 960),
+        (2, "at once", 2.05, 960),
+        (2, "slow", 0.5, 240),
+        (2, "slow", 2.05, 240),
+        (2, "fails", 0.5, 20),
+        (2, "fails", 2.05, 20),
+        (2, "stalls", 0.5, 20),
+        (2, "stalls", 2.05, 20),
+        (3, "at once", 0.5, 2560),
+        (3, "at once", 2.05, 2560),
     ],
 )
 def test_a_stop_ends_early_only_when_every_request_is_answered(
-    monkeypatch, requests, send, cases
+    monkeypatch, requests, send, gap, cases
 ):
     from onoats.stt import deepgram_service
 
@@ -998,13 +1003,12 @@ def test_a_stop_ends_early_only_when_every_request_is_answered(
     async def _all():
         count = 0
         for case in itertools.product(
-            [0.5, 2.05] if requests > 1 else [0.5],  # between two requests
             itertools.product(*answers),
             kinds,
             drops,  # the connection drops after this request
             [0.0, 0.3, 1.5, 2.1, 10.0],  # the Stop, after the last request
         ):
-            gap, when, spoken, dropped_after, stop_after = case
+            when, spoken, dropped_after, stop_after = case
             texts = [w if has_text else "" for w, has_text in zip(words, spoken)]
             made, sent, arrives, drop = _answered(
                 gap, [_ANSWERS[name] for name in when], dropped_after, send

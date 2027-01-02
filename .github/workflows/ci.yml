@@ -77,4 +77,4 @@ jobs:
       - name: Tests
         run: |
           shard_args=$(python3 scripts/ci_shard.py ${{ matrix.shard }})
-          uv run pytest -q --durations=25 $shard_args
+          uv run pytest -q -n 4 --dist worksteal --durations=25 $shard_args

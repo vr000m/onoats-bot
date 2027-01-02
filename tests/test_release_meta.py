@@ -2131,6 +2131,7 @@ def test_python313_contract_lane_has_one_reusable_workflow_owner():
     assert set(step) == {"name", "run"}
     assert shlex.split(step["run"]) == [
         *("uv", "run", "--python", "3.13", "pytest", "-q"),
+        *("-n", "4", "--dist", "worksteal"),
         *(f"tests/{name}" for name in test_files),
     ]
     for test_file in test_files:

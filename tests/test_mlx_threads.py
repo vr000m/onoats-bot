@@ -24,7 +24,7 @@ FIRST_FIXED = Version("0.32.1")
 # reaching the cache together. On mlx 0.31.2 one process failed in about 7 of 10
 # runs, hence several processes.
 PROCESSES = 5
-TIME_LIMIT_SEC = 60
+TIME_LIMIT_SEC = 180  # a hang never ends; a busy Mac took over 60 s
 FIRST_USE = """
 import threading
 import mlx.core as mx
