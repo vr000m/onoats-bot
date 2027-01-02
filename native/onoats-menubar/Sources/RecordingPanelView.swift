@@ -10,7 +10,7 @@ struct RecordingPanelView: View {
     let showSettings: () -> Void
 
     private enum FocusTarget: Hashable {
-        case seminar, primary, flush, settings
+        case seminar, primary, flush, settings, appUpdate
     }
 
     @FocusState private var focus: FocusTarget?
@@ -23,6 +23,7 @@ struct RecordingPanelView: View {
             Divider()
             statusSection
             warningSection
+            appUpdateNotices
             setupButton
             directoryDisclosure
             controls
@@ -35,6 +36,26 @@ struct RecordingPanelView: View {
         .onChange(of: isRunning) { _, running in
             if running && !reduceMotion { grainBounce.toggle() }
         }
+    }
+
+    @ViewBuilder
+    private var appUpdateNotices: some View {
+        let updates = model.updates
+        if let version = updates.offeredVersion {
+            Button("Onoats \(version) is available") { updates.checkForUpdates() }
+                .focused($focus, equals: .appUpdate)
+                .disabled(!updates.canCheck)
+        }
+        if let move = updates.moveNotice { appUpdateCaption(move) }
+        if let duplicate = updates.duplicateNotice { appUpdateCaption(duplicate) }
+        if let blocker = model.updateRestartBlocker { appUpdateCaption(blocker) }
+    }
+
+    private func appUpdateCaption(_ notice: String) -> some View {
+        Text(notice)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private var header: some View {

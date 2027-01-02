@@ -585,6 +585,628 @@ private func cleanupSuite(_ suite: String) {
 }
 
 @MainActor
+private func testUpdateCandidateLifetimes() throws {
+    let updates = UpdateModel()
+    try require(!updates.mayInstallOnExit, "a fresh updater must allow ordinary Quit")
+    updates.beginDownload("first")
+    updates.endDownload("other")
+    try require(updates.mayInstallOnExit, "an unrelated failure cleared the download guard")
+    updates.endDownload("first")
+    try require(!updates.mayInstallOnExit, "a cancelled pre-extraction download stayed guarded")
+
+    updates.beginDownload("prepared")
+    updates.beginExtraction("prepared")
+    updates.endDownload("prepared")
+    updates.cycleFinished()
+    try require(updates.mayInstallOnExit, "extraction left a candidate eligible to install on exit")
+    updates.beginDownload("later")
+    updates.endDownload("later")
+    updates.confirmDiscard("later")
+    try require(updates.mayInstallOnExit, "another download retired an already prepared update")
+    updates.confirmDiscard("prepared")
+    try require(!updates.mayInstallOnExit, "confirmed discard left a retired candidate guarded")
+
+    updates.resumeInstallation("resumed")
+    updates.cycleFinished()
+    updates.finishUpdateCycle(.finished)
+    try require(updates.mayInstallOnExit, "a resumed install was unguarded after cycle completion")
+    updates.requestDiscard("resumed")
+    updates.cycleFinished()
+    try require(updates.mayInstallOnExit, "closing the UI confirmed a skip before Sparkle finished")
+    updates.finishUpdateCycle(.interrupted)
+    updates.finishUpdateCycle(.finished)
+    try require(updates.mayInstallOnExit, "an unrelated cycle cleared an interrupted skip")
+
+    updates.requestDiscard("resumed")
+    updates.finishUpdateCycle(.finished)
+    try require(updates.mayInstallOnExit, "a cycle end confirmed a one-way installer cancellation")
+    updates.confirmDiscard("resumed")
+
+    updates.beginExtraction("bad-archive")
+    updates.cycleFinished()
+    try require(updates.mayInstallOnExit, "closing the UI cleared a candidate during extraction")
+    updates.finishUpdateCycle(.rejectedArchive)
+    try require(!updates.mayInstallOnExit, "a rejected archive left Quit guarded")
+
+    updates.resumeInstallation("waiting")
+    updates.beginExtraction("other-archive")
+    updates.finishUpdateCycle(.rejectedArchive)
+    try require(updates.mayInstallOnExit, "an archive failure retired another prepared update")
+    updates.confirmDiscard("waiting")
+    try require(!updates.mayInstallOnExit, "a rejected archive survived after the other update retired")
+
+    updates.beginExtraction("cancelled-launch")
+    updates.installerStarted("unrelated-build")
+    updates.finishUpdateCycle(.installerDidNotLaunch)
+    try require(!updates.mayInstallOnExit, "authorization cancellation left an unlaunched installer guarded")
+
+    updates.beginExtraction("launched")
+    updates.installerStarted("launched")
+    updates.finishUpdateCycle(.installerDidNotLaunch)
+    try require(updates.mayInstallOnExit, "an uncertain failure cleared a launched installer")
+    updates.confirmDiscard("launched")
+
+    var resumed = false
+    updates.postponeRelaunch("skipped-with-continuation") { resumed = true }
+    updates.requestDiscard("skipped-with-continuation")
+    updates.finishUpdateCycle(.finished)
+    updates.continueRelaunch()
+    try require(!resumed && updates.mayInstallOnExit,
+                "a skip must abandon the continuation but keep Quit guarded")
+}
+
+@MainActor
+private func testUpdateNoticeAndPreferenceBridge() throws {
+    let updates = UpdateModel()
+    var checks = 0
+    var preferences: [Bool] = []
+    let configure: (String?) -> Void = { moveNotice in
+        updates.configure(
+            configured: true, moveNotice: moveNotice, duplicateNotice: nil,
+            check: { checks += 1 }, setAutomatic: { preferences.append($0) })
+    }
+    configure(nil)
+    let date = Date(timeIntervalSince1970: 1_700_000_000)
+    updates.updatePreferences(automatic: false, lastCheck: date, canCheck: true)
+    try require(!updates.automaticChecks && updates.lastCheck == date,
+                "the settings model discarded the adapter's persisted choice or last check")
+    updates.setAutomaticChecks(true)
+    try require(preferences == [true], "the user's setting did not reach its persistence owner")
+    updates.offer("2.0.0")
+    try require(checks == 0 && updates.offeredVersion == "2.0.0", "the notice opened the updater by itself")
+    updates.checkForUpdates()
+    try require(checks == 1, "a notice could not bring the updater forward")
+    configure("Move to Applications")
+    updates.updatePreferences(automatic: true, lastCheck: date, canCheck: true)
+    updates.checkForUpdates()
+    updates.setAutomaticChecks(false)
+    try require(checks == 1 && preferences == [true] && !updates.canCheck,
+                "the move notice allowed access to updater controls")
+}
+
+private func instanceLock(_ directory: URL) -> URL {
+    active(directory, "onoats.lock")
+}
+
+private func contenderCanLock(_ directory: URL) throws -> Bool {
+    let fd = open(instanceLock(directory).path, O_RDWR | O_NOFOLLOW)
+    try require(fd >= 0, "could not open the public recorder lock")
+    defer { close(fd) }
+    if flock(fd, LOCK_EX | LOCK_NB) == 0 { return true }
+    let error = errno
+    try require(error == EWOULDBLOCK, "unexpected contender flock error \(error)")
+    return false
+}
+
+private func testUpdateLockResolvesAliasesAndRejectsReplacedPublicInode(_ root: URL) throws {
+    let directory = root.appendingPathComponent("update-lock-identity")
+    let alias = root.appendingPathComponent("update-lock-alias")
+    let fm = FileManager.default
+    try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+    try fm.createSymbolicLink(at: alias, withDestinationURL: directory)
+    let lock = instanceLock(directory)
+    let reservation = RecorderRestartLocks()
+    defer { reservation.release() }
+    let blocker = reservation.acquire([directory, alias, directory], legacyBlocker: { _ in nil })
+    try require(blocker == nil, "aliases contended with the reservation itself: \(blocker ?? "")")
+    let unlocked = try contenderCanLock(directory)
+    try require(!unlocked, "reservation did not use the recorder's public inode")
+    let replaced = lock.deletingLastPathComponent().appendingPathComponent("old.lock")
+    try fm.moveItem(at: lock, to: replaced)
+    try fm.createSymbolicLink(at: lock, withDestinationURL: replaced)
+    try require(
+        reservation.revalidate([alias], legacyBlocker: { _ in nil }) != nil,
+        "a symlink to the formerly public inode passed revalidation")
+    let next = RecorderRestartLocks()
+    defer { next.release() }
+    try require(next.acquire([directory], legacyBlocker: { _ in nil }) != nil,
+                "a fresh reservation opened a symlink lock leaf")
+}
+
+private func testUpdateLockRefusesUnavailableRootAndLinkedActiveDirectory(_ root: URL) throws {
+    let directory = root.appendingPathComponent("update-lock-unavailable")
+    let target = root.appendingPathComponent("update-lock-link-target")
+    let fm = FileManager.default
+    let unavailable = RecorderRestartLocks()
+    defer { unavailable.release() }
+    try require(unavailable.acquire([directory], legacyBlocker: { _ in nil }) != nil
+                    && !fm.fileExists(atPath: directory.path),
+                "an unavailable data root was created during Quit")
+
+    try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+    try fm.createDirectory(at: target, withIntermediateDirectories: true)
+    try fm.createSymbolicLink(
+        at: instanceLock(directory).deletingLastPathComponent(), withDestinationURL: target)
+    let linked = RecorderRestartLocks()
+    defer { linked.release() }
+    try require(linked.acquire([directory], legacyBlocker: { _ in nil }) != nil,
+                "a fresh reservation followed a symlink lock directory")
+    let targetEntries = try fm.contentsOfDirectory(atPath: target.path)
+    try require(targetEntries.isEmpty, "lock acquisition wrote into the symlink target")
+}
+
+@MainActor
+private func testUpdateRestartWaitsForPrePIDRecorderAndReleasesAfterQuitTimeout(_ root: URL) throws {
+    let suite = "onoats.harness.update-restart"
+    defer { cleanupSuite(suite) }
+    let ops = FakeSystemOps()
+    let directory = DirectoryChoice(root.appendingPathComponent(suite))
+    try FileManager.default.createDirectory(
+        at: instanceLock(directory.url).deletingLastPathComponent(), withIntermediateDirectories: true)
+    let guardProcess = Process()
+    let ready = Pipe()
+    let lifetime = Pipe()
+    guardProcess.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+    guardProcess.arguments = ["--hold-recorder-lock", instanceLock(directory.url).path]
+    guardProcess.standardInput = lifetime
+    guardProcess.standardOutput = ready
+    try guardProcess.run()
+    defer {
+        try? lifetime.fileHandleForWriting.close()
+        guardProcess.waitUntilExit()
+    }
+    try require(ready.fileHandleForReading.readData(ofLength: 1) == Data([1]), "lock holder failed")
+    try require(!FileManager.default.fileExists(atPath: active(directory.url, "onoats.pid").path),
+                "the contender must exercise the pre-publication window")
+    let model = makeModel(ops, suite: suite, directory: directory)
+    model.updates.beginDownload("prepared")
+    model.updates.beginExtraction("prepared")
+    var continuationCalls = 0
+    model.updates.postponeRelaunch("prepared") { continuationCalls += 1 }
+    model.retryUpdateRestart()
+    pumpMain { model.updateRestartBlocker != nil && model.spawnAdmission.openGeneration != nil }
+    try require(continuationCalls == 0 && model.updateRestartBlocker != nil,
+                "the terminal recorder's lock did not block the continuation")
+    var replies: [Bool] = []
+    let allowedImmediately = model.mayTerminate { replies.append($0) }
+    try require(!allowedImmediately, "an AppKit Quit bypassed the pre-PID recorder")
+    pumpMain { !replies.isEmpty }
+    try require(replies == [false], "AppKit Quit did not decline while the recorder held the lock")
+    model.quitApp()
+    pumpMain { !model.isQuitting && model.updateRestartBlocker != nil }
+    try require(!model.isQuitting && ops.applicationTerminations == 0 && guardProcess.isRunning,
+                "Settings Quit exited or stopped the pre-PID recorder")
+    try lifetime.fileHandleForWriting.close()
+    guardProcess.waitUntilExit()
+    try require(guardProcess.terminationStatus == 0, "lock holder exited unexpectedly")
+
+    model.retryUpdateRestart()
+    pumpMain { continuationCalls > 0 }
+    try require(continuationCalls == 1, "the eligible retry did not run exactly once")
+    try require(model.startRefusal == .updating, "Start was not blocked with the updater refusal")
+    let lockFreeDuringUpdate = try contenderCanLock(directory.url)
+    try require(!lockFreeDuringUpdate, "the reservation did not hold the public recorder lock")
+    let replyCount = replies.count
+    var finishQuit: (@MainActor () -> Void)?
+    try require(!model.mayTerminate(quit: { finishQuit = $0 }) { replies.append($0) },
+                "AppKit Quit did not wait for its preparation callback")
+    pumpMain { finishQuit != nil }
+    try require(finishQuit != nil, "reserved Quit never reached preparation")
+    ops.nowValue += 16
+    for action in ops.pollActions { action() }
+    for (interval, poll, action) in ops.oneShotActions where interval >= 15 && !poll.cancelled { action() }
+    try require(Array(replies.dropFirst(replyCount)) == [false], "Quit timeout did not decline once")
+    try require(model.spawnAdmission.openGeneration != nil && model.updates.mayInstallOnExit,
+                "Quit timeout did not reopen admission and retain the prepared candidate")
+    let lockFreeAfterTimeout = try contenderCanLock(directory.url)
+    try require(lockFreeAfterTimeout, "Quit timeout leaked the recorder lock")
+    finishQuit?()
+    try require(Array(replies.dropFirst(replyCount)) == [false], "stale Quit finished after timeout")
+
+    ops.refusesExit = true
+    model.quitApp()
+    pumpMain { ops.applicationTerminations == 1 && model.spawnAdmission.openGeneration != nil }
+    try require(ops.applicationTerminations == 1 && !model.isQuitting && model.updates.mayInstallOnExit,
+                "a declined Settings Quit did not leave the app open with its candidate pending")
+    let lockFreeAfterDecline = try contenderCanLock(directory.url)
+    try require(lockFreeAfterDecline, "a declined Settings Quit leaked its recorder lock")
+
+    var retryFinished = false
+    let allowedOnRetry = model.mayTerminate { allowed in
+        retryFinished = allowed
+    }
+    pumpMain { retryFinished || allowedOnRetry }
+    try require(retryFinished || allowedOnRetry, "an eligible AppKit retry did not finish")
+    let lockFreeAtExit = try contenderCanLock(directory.url)
+    try require(continuationCalls == 1 && !lockFreeAtExit,
+                "retry repeated the continuation or dropped the recorder lock before exit")
+}
+
+@MainActor
+private func testUpdateLockCheckStaysSingleFlightPastTimeout(_ root: URL) throws {
+    for revalidating in [false, true] {
+        let suite = "onoats.harness.stalled-update-lock.\(revalidating)"
+        defer { cleanupSuite(suite) }
+        let directory = DirectoryChoice(root.appendingPathComponent(suite))
+        try FileManager.default.createDirectory(at: directory.url, withIntermediateDirectories: true)
+        let ops = FakeSystemOps()
+        let background = ManualSerialRunner()
+        let main = ManualMainHop()
+        ops.hop = main.hop
+        ops.readOffMain(RefreshReader(
+            readData: { _, _ in nil }, processIsAlive: { _ in false }, commandLine: { _ in .absent },
+            runtimeStatus: { _, _ in .notInstalled }), on: background.background)
+        let model = makeModel(ops, suite: suite, directory: directory)
+        main.deliverNext()  // the launch cleanup
+
+        var continuations = 0
+        model.updates.postponeRelaunch("prepared") { continuations += 1 }
+        for _ in 0..<3 { model.retryUpdateRestart() }
+        try require(background.count == 1, "relaunch ticks queued another acquisition")
+        if revalidating {
+            background.runNext()
+            main.deliverNext()
+            try require(continuations == 1, "setup: acquisition did not continue the relaunch")
+        }
+
+        var replies: [Bool] = []
+        var abandoned = 0
+        try require(!model.mayTerminate(giveUp: { abandoned += 1 }) { replies.append($0) },
+                    "Quit did not wait for the lock check")
+        try require(background.count == 1 && model.spawnAdmission.openGeneration == nil,
+                    "Quit did not share the in-flight acquisition or enqueue exactly one revalidation")
+        if revalidating {
+            // Deliver a successful but stale revalidation after the Quit deadline.
+            background.runNext()
+            let locked = try !contenderCanLock(directory.url)
+            try require(locked && main.count == 1, "setup: revalidation did not hold the recorder lock")
+        }
+        let deadlines = ops.oneShotActions.filter { $0.0 == 15 && !$0.1.cancelled }
+        try require(deadlines.count == 1, "setup: no unique Quit deadline")
+        deadlines[0].2()
+        try require(replies == [false] && abandoned == 1 && model.updates.mayInstallOnExit
+                    && model.spawnAdmission.openGeneration != nil,
+                    "timeout did not decline Quit, retain the update and reopen admission")
+        if revalidating {
+            let lockFree = try contenderCanLock(directory.url)
+            try require(lockFree, "timeout did not release the recorder lock")
+        }
+
+        for _ in 0..<3 { model.retryUpdateRestart() }
+        model.quitApp()
+        try require(background.count == (revalidating ? 0 : 1) && ops.applicationTerminations == 0
+                    && model.spawnAdmission.openGeneration != nil,
+                    "a timed-out check allowed another worker or Quit before it posted back")
+        if !revalidating {
+            background.runNext()
+            model.retryUpdateRestart()
+            try require(background.count == 0 && main.count == 1,
+                        "a check waiting for main-actor delivery allowed another worker")
+        }
+        main.deliverNext()
+        if revalidating {
+            let lockFree = try contenderCanLock(directory.url)
+            try require(lockFree, "a stale revalidation reacquired its reservation")
+        } else {
+            try require(!FileManager.default.fileExists(atPath: instanceLock(directory.url).path),
+                        "a retired acquisition created a recorder lock")
+        }
+        try require(replies == [false] && continuations == (revalidating ? 1 : 0)
+                    && ops.applicationTerminations == 0 && model.spawnAdmission.openGeneration != nil,
+                    "a stale result changed the retired Quit")
+
+        if !revalidating {
+            for _ in 0..<3 { model.retryUpdateRestart() }
+            try require(background.count == 1, "the next eligible tick did not submit exactly one worker")
+            background.runNext()
+            main.deliverNext()
+        }
+        model.quitApp()
+        try require(background.count == 1, "the eligible Quit did not run a check")
+        background.runNext()
+        main.deliverNext()
+        if revalidating {
+            try require(background.count == 1, "Quit did not revalidate its fresh reservation")
+            background.runNext()
+            main.deliverNext()
+        }
+        let lockedAtExit = try !contenderCanLock(directory.url)
+        try require(continuations == 1 && ops.applicationTerminations == 1 && lockedAtExit,
+                    "the eligible retry repeated the continuation or exited without its recorder lock")
+    }
+}
+
+@MainActor
+private func testUpdateLockCanRecoverAfterFolderChange(_ root: URL) throws {
+    let suite = "onoats.harness.update-lock-changed-folder"
+    defer { cleanupSuite(suite) }
+    let ops = FakeSystemOps()
+    let background = ManualSerialRunner()
+    let main = ManualMainHop()
+    ops.hop = main.hop
+    ops.readOffMain(RefreshReader(
+        readData: { _, _ in nil }, processIsAlive: { _ in false }, commandLine: { _ in .absent },
+        runtimeStatus: { _, _ in .notInstalled }), on: background.background)
+    let original = root.appendingPathComponent("stalled-update-folder")
+    let replacement = root.appendingPathComponent("working-update-folder")
+    for folder in [original, replacement] {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    }
+    let directory = DirectoryChoice(original)
+    let model = makeModel(ops, suite: suite, directory: directory)
+    main.deliverNext()  // launch cleanup
+    var continuations = 0
+    model.updates.postponeRelaunch("prepared") { continuations += 1 }
+    try require(background.count == 1, "setup: missing initial acquisition")
+    ops.oneShotActions.last { $0.0 == 15 && !$0.1.cancelled }?.2()
+    try require(model.spawnAdmission.openGeneration != nil, "timeout kept admission closed")
+
+    directory.url = replacement
+    model.refresh()
+    for _ in 0..<3 { model.retryUpdateRestart() }
+    try require(background.count == 2, "the changed folder did not get exactly one new worker")
+    background.run(at: 1)
+    main.deliverNext()
+    try require(continuations == 1, "the healthy folder did not continue the install")
+    var replies: [Bool] = []
+    try require(!model.mayTerminate { replies.append($0) }, "Quit skipped revalidation")
+    try require(background.count == 2, "the healthy folder did not get a revalidation")
+
+    background.runNext()
+    main.deliverNext()
+    try require(replies.isEmpty && continuations == 1 && model.isQuitting,
+                "the retired acquisition answered or abandoned the new Quit")
+    background.runNext()
+    main.deliverNext()
+    let lockIsFree = try contenderCanLock(replacement)
+    try require(replies == [true] && !lockIsFree, "Quit finished without holding the replacement lock")
+}
+
+@MainActor
+private func testPreparedUpdateCanQuitBeforeFirstRecording() throws {
+    let files = FileManager.default
+    let folder = URL(fileURLWithPath: NSHomeDirectory() + "/.local/share/onoats")
+    try require(!files.fileExists(atPath: folder.path),
+                "setup: the harness home already has a recorder folder")
+    let suite = "onoats.harness.update-fresh-default"
+    defer { cleanupSuite(suite) }
+
+    // A hand-set value can name the same missing path without being implicit.
+    let config = ConfigStore.configURL
+    try require(!files.fileExists(atPath: config.path), "setup: the isolated home has a config")
+    try ConfigStore.writeValue(section: "storage", key: "data_dir", value: folder.path)
+    do {
+        let explicit = RecorderModel(
+            systemOps: FakeSystemOps(), userDefaults: UserDefaults(suiteName: suite)!,
+            appVersion: "1.9.0", startPolling: false)
+        explicit.updates.resumeInstallation("prepared")
+        var replies: [Bool] = []
+        try require(!explicit.mayTerminate { replies.append($0) }, "Quit bypassed explicit folder validation")
+        pumpMain { !replies.isEmpty }
+        try require(replies == [false] && !files.fileExists(atPath: folder.path),
+                    "an explicitly configured missing root was created during Quit")
+    }
+    try files.removeItem(at: config)
+
+    let model = RecorderModel(
+        systemOps: FakeSystemOps(), userDefaults: UserDefaults(suiteName: suite)!,
+        appVersion: "1.9.0", startPolling: false)
+    try require(model.nextDataDir.path == folder.path, "setup: the recorder folder was configured")
+    model.updates.resumeInstallation("prepared")
+    var replies: [Bool] = []
+    try require(!model.mayTerminate { replies.append($0) }, "Quit bypassed the restart guard")
+    pumpMain { !replies.isEmpty }
+    try require(replies == [true], "the missing implicit default blocked Quit")
+    let lockIsFree = try contenderCanLock(folder)
+    try require(!lockIsFree, "fresh-install Quit did not hold the recorder lock")
+}
+
+@MainActor
+private func testPreparedUpdateRequiresReadableRecorderConfig(_ root: URL) throws {
+    let suite = "onoats.harness.update-recorder-config"
+    defer { cleanupSuite(suite) }
+    let files = FileManager.default
+    let config = ConfigStore.configURL
+    try require(!files.fileExists(atPath: config.path), "setup: the isolated home has a config")
+    defer { try? files.removeItem(at: config) }
+    let fallback = URL(fileURLWithPath: NSHomeDirectory() + "/.local/share/onoats")
+    try files.createDirectory(at: fallback, withIntermediateDirectories: true)
+    let custom = root.appendingPathComponent("terminal-before-pid")
+    let lock = instanceLock(custom)
+    try files.createDirectory(at: lock.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let fd = open(lock.path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+    try require(fd >= 0, "setup: could not open the custom recorder lock")
+    defer { close(fd) }
+    try require(flock(fd, LOCK_EX | LOCK_NB) == 0, "setup: terminal recorder could not lock")
+    try ConfigStore.writeValue(section: "storage", key: "data_dir", value: custom.path)
+    try Data([0xff]).write(to: config, options: .atomic)
+
+    let ops = FakeSystemOps()
+    let model = RecorderModel(
+        systemOps: ops, userDefaults: UserDefaults(suiteName: suite)!,
+        appVersion: "1.9.0", startPolling: false)
+    try require(model.nextDataDir.path == fallback.path, "setup: the display fallback did not apply")
+    model.updates.resumeInstallation("prepared")
+    var replies: [Bool] = []
+    try require(!model.mayTerminate { replies.append($0) }, "Quit skipped the folder check")
+    pumpMain { !replies.isEmpty }
+    try require(replies == [false] && model.updateRestartBlocker?.contains("configured recorder folder") == true,
+                "an unreadable config let Quit substitute the idle fallback")
+
+    // A verified folder can become unknown without changing the displayed path.
+    try files.removeItem(at: config)
+    var finishQuit: (@MainActor () -> Void)?
+    try require(!model.mayTerminate(quit: { finishQuit = $0 }) { replies.append($0) },
+                "Quit skipped preparation after the config was repaired")
+    pumpMain { finishQuit != nil }
+    guard let finishQuit else { throw HarnessFailure(description: "verified default did not allow Quit preparation") }
+    try Data([0xff]).write(to: config, options: .atomic)
+    finishQuit()
+    pumpMain { replies.count == 2 }
+    try require(replies == [false, false], "Quit accepted an unreadable config at the same path")
+    let fallbackReleased = try contenderCanLock(fallback)
+    try require(fallbackReleased && model.spawnAdmission.openGeneration != nil,
+                "unverifiable config left the fallback lock or admission reserved")
+}
+
+@MainActor
+private func testUpdateLockBoundsStalledFolderSets(_ root: URL) throws {
+    let suite = "onoats.harness.update-lock-folder-limit"
+    defer { cleanupSuite(suite) }
+    let ops = FakeSystemOps()
+    let background = ManualSerialRunner()
+    let main = ManualMainHop()
+    ops.hop = main.hop
+    ops.readOffMain(RefreshReader(
+        readData: { _, _ in nil }, processIsAlive: { _ in false }, commandLine: { _ in .absent },
+        runtimeStatus: { _, _ in .notInstalled }), on: background.background)
+    let directory = DirectoryChoice(root.appendingPathComponent("update-lock-limit-0"))
+    let model = makeModel(ops, suite: suite, directory: directory)
+    main.deliverNext()
+    model.updates.resumeInstallation("prepared")
+
+    for index in 0...RecorderModel.maxUpdateLockChecks {
+        directory.url = root.appendingPathComponent("update-lock-limit-\(index)")
+        model.refresh()
+        var replies: [Bool] = []
+        try require(!model.mayTerminate { replies.append($0) }, "Quit bypassed the guarded path")
+        if index < RecorderModel.maxUpdateLockChecks {
+            try require(replies.isEmpty && background.count == index + 1, "unexpected worker admission")
+            guard let deadline = ops.oneShotActions.last(where: { $0.0 == 15 && !$0.1.cancelled }) else {
+                throw HarnessFailure(description: "no deadline for the admitted worker")
+            }
+            deadline.2()
+        } else {
+            // AppKit receives the synchronous refusal after mayTerminate returns.
+            pumpMain { !replies.isEmpty }
+        }
+        try require(replies == [false] && model.spawnAdmission.openGeneration != nil,
+                    "bounded Quit failed to reopen admission")
+    }
+    try require(background.count == RecorderModel.maxUpdateLockChecks,
+                "switching folders accumulated too many workers")
+    background.runNext()
+    main.deliverNext()
+    try require(!model.mayTerminate { _ in }, "a released slot bypassed the guarded path")
+    try require(model.isQuitting && background.count == RecorderModel.maxUpdateLockChecks,
+                "a retired worker's reply did not free one slot")
+}
+
+@MainActor
+private func requirePreparedUpdateBlocked(_ model: RecorderModel, _ ops: FakeSystemOps, _ label: String) throws {
+    let previousTerminations = ops.applicationTerminations
+    model.updates.resumeInstallation("test-prepared")
+    defer { model.updates.confirmDiscard("test-prepared") }
+    try require(model.updateRestartBlocker != nil, "\(label): no restart blocker surfaced")
+    model.quitApp()
+    try require(ops.applicationTerminations == previousTerminations && !model.isQuitting,
+                "\(label): Settings Quit finished or began stopping work")
+    var replies: [Bool] = []
+    let allowedImmediately = model.mayTerminate { replies.append($0) }
+    try require(!allowedImmediately, "\(label): AppKit accepted a blocked Quit")
+    pumpMain { !replies.isEmpty }
+    try require(replies == [false], "\(label): AppKit did not decline Quit")
+}
+
+@MainActor
+private func testPreparedUpdateQuitDoesNotStopWork(_ root: URL) throws {
+    for blocker in ["owned", "external", "unknown", "spawn"] {
+        let suite = "onoats.harness.update-blocked.\(blocker)"
+        defer { cleanupSuite(suite) }
+        let ops = FakeSystemOps()
+        let directory = DirectoryChoice(root.appendingPathComponent(suite))
+        try FileManager.default.createDirectory(at: directory.url, withIntermediateDirectories: true)
+        let model = makeModel(ops, suite: suite, directory: directory)
+        var spawned: FakeProcess?
+        var pending: Int?
+        switch blocker {
+        case "owned":
+            model.start()
+            spawned = ops.processes.first
+            try require(spawned != nil, "owned recorder fixture did not spawn")
+        case "external", "unknown":
+            let pid: Int32 = 777
+            putPid(ops, directory: directory.url, pid: pid, epoch: ops.nowValue.timeIntervalSince1970)
+            if blocker == "unknown" { ops.unknownCommands.insert(pid) }
+            model.refresh()
+            // A changed setting must not erase an already tracked directory.
+            if blocker == "external" {
+                directory.url = directory.url.appendingPathComponent("changed")
+                try FileManager.default.createDirectory(at: directory.url, withIntermediateDirectories: true)
+            }
+        default:
+            let generation = model.spawnAdmission.openGeneration!
+            try require(model.spawnAdmission.beginSpawn(generation), "fixture could not admit a spawn")
+            pending = generation
+        }
+        try requirePreparedUpdateBlocked(model, ops, blocker)
+        try require((spawned?.terminateCount ?? 0) == 0,
+                    "\(blocker): Quit stopped work before checking update eligibility")
+        if let pending { model.spawnAdmission.finishSpawn(pending) }
+    }
+}
+
+@MainActor
+private func testPreparedUpdateBlockerTracksRecorder(_ root: URL) throws {
+    let suite = "onoats.harness.update-blocker-recorder"
+    defer { cleanupSuite(suite) }
+    let ops = FakeSystemOps()
+    let directory = DirectoryChoice(root.appendingPathComponent(suite))
+    let model = makeModel(ops, suite: suite, directory: directory)
+    let pid: Int32 = 777
+    putPid(ops, directory: directory.url, pid: pid, epoch: ops.nowValue.timeIntervalSince1970)
+    model.refresh()
+    model.updates.resumeInstallation("prepared")
+    model.quitApp()
+    try require(model.updateRestartBlocker?.contains("recording finish") == true,
+                "Quit did not surface the active recording")
+
+    removePid(ops, directory: directory.url, pid: pid)
+    model.refresh()
+    try require(model.updateRestartBlocker == nil && model.flushNote == nil,
+                "the prepared update kept showing an ended recording as a blocker")
+}
+
+@MainActor
+private func testUpdateQuitRevalidatesDirectoryBeforeExit(_ root: URL) throws {
+    let suite = "onoats.harness.update-directory"
+    defer { cleanupSuite(suite) }
+    let ops = FakeSystemOps()
+    let original = root.appendingPathComponent(suite)
+    let directory = DirectoryChoice(original)
+    try FileManager.default.createDirectory(at: original, withIntermediateDirectories: true)
+    let model = makeModel(ops, suite: suite, directory: directory)
+    model.updates.resumeInstallation("resumed")
+    var complete: (@MainActor () -> Void)?
+    var replies: [Bool] = []
+    try require(!model.mayTerminate(quit: { complete = $0 }) { replies.append($0) },
+                "AppKit Quit bypassed preparation")
+    pumpMain { complete != nil }
+    try require(complete != nil, "idle Quit never reached preparation")
+    let freeWhileWaiting = try contenderCanLock(original)
+    try require(!freeWhileWaiting, "Quit failed to create and reserve an unused directory's lock")
+    directory.url = root.appendingPathComponent("\(suite)-new")
+    try FileManager.default.createDirectory(at: directory.url, withIntermediateDirectories: true)
+    complete?()
+    pumpMain { !replies.isEmpty }
+    try require(replies == [false] && model.updates.mayInstallOnExit,
+                "Quit authorized exit with a reservation for the old directory")
+    let released = try contenderCanLock(original)
+    try require(released && model.spawnAdmission.openGeneration != nil,
+                "stale Quit left the old directory or admission reserved")
+}
+
+@MainActor
 private func testQuitOwnershipMatrix(_ root: URL) throws {
     for mode in ["stopped", "failed", "starting", "running", "stopping", "external"] {
         for withAuxiliary in [false, true] {
@@ -1755,6 +2377,7 @@ private func testInstallerInTheModel(_ root: URL) throws {
     pumpMain { model.installer.state == .needsConsent(request) }
     model.installer.consent()
     try require(model.startRefusal == .installing && !model.canStart, "Start during an install")
+    try requirePreparedUpdateBlocked(model, ops, "runtime installation")
     pumpMain { !model.installer.isInstalling }
     try require(published == 1 && model.runtimeStatus.installed?.name.version == "1.9.0",
                 "\(String(describing: model.installer.state)), \(model.runtimeStatus)")
@@ -1971,6 +2594,108 @@ private func testSetupOpening(_ root: URL) throws {
             try require(world.setup.page == .done && !world.isAsking, "\(name): an install nothing needs")
         }
     }
+}
+
+/// Fresh app models share the same recorder state after a replacement or when a second
+/// copy opens. Setup derives its request from that state on disk.
+@MainActor
+private func testRecorderSetupAfterReplacement(_ root: URL) throws {
+    let suite = "onoats.harness.replacement-setup"
+    defer { cleanupSuite(suite) }
+    defer { try? writeSttConfig(nil) }
+    try writeSttConfig("service = \"websocket\"")
+    let home = root.appendingPathComponent("replacement setup")
+    let native = URL(fileURLWithPath: ProcessInfo.processInfo.environment["ONOATS_NATIVE_DIR"]!)
+    let store = RuntimeStore(
+        root: home.appendingPathComponent(RuntimeStore.rootRelative),
+        bundle: try makeFakeBundle(in: home, native: native), ops: NativeRuntimeOps(), log: { _ in })
+    try store.ops.makeDirectory(store.root)
+    let old = try store.makeVersionDirectory(version: "1.8.0")
+    let oldCLI = RuntimeStore.cli(in: store.directory(old))
+    try store.ops.makeDirectory(oldCLI.deletingLastPathComponent())
+    try store.ops.writeNewFile(Data("#!/bin/sh\necho onoats 1.8.0\n".utf8), to: oldCLI, mode: 0o755)
+    try store.select(store.complete(old, addons: []))
+
+    let defaults = UserDefaults(suiteName: suite)!
+    defaults.removePersistentDomain(forName: suite)
+    let directory = home.appendingPathComponent("data")
+    func launch(_ version: String) -> (FakeSystemOps, RecorderModel, SetupModel) {
+        let ops = FakeSystemOps()
+        ops.runtimeStore = store
+        ops.runtimeRunner = .serial(label: "onoats.harness.replacement-setup")
+        ops.checkAnswers = { arguments in
+            let installed = store.status(appVersion: version, service: "websocket").installed?.name.version ?? ""
+            return checkResult(arguments == ["--version"] ? "onoats \(installed)\n" : modelJSON(cached: true))
+        }
+        let model = RecorderModel(
+            systemOps: ops, userDefaults: defaults, resolveDataDir: { directory }, appVersion: version,
+            startPolling: false, installerEnvironment: ["HOME": home.path])
+        return (ops, model, SetupModel(model: model, home: home, present: {}))
+    }
+    let calls = home.appendingPathComponent("control/calls")
+    func helperCalls() throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: calls.path).filter { $0.hasSuffix(".argv") }.sorted()
+    }
+    let (_, baseline, _) = launch("1.8.0")
+    try require(baseline.canStart, "the old app did not accept its recorder")
+    let (ops, model, setup) = launch("1.9.0")
+    let (secondOps, second, secondSetup) = launch("1.9.0")
+    let update = RuntimeInstallRequest(kind: .update, service: "websocket", installed: baseline.runtimeStatus.installed)
+    for (candidateOps, candidate, candidateSetup) in [(ops, model, setup), (secondOps, second, secondSetup)] {
+        try require(candidate.startRefusal == .outdated && !candidate.canStart
+                    && SetupAction(candidateSetup)?.title == "Update the Runtime", "outdated recorder offered Start")
+        candidate.start()
+        try require(candidateOps.requests.isEmpty, "Start spawned the old recorder")
+        candidateSetup.open()
+        pumpMain { candidate.installer.state == .needsConsent(update) }
+        try require(candidateSetup.page == .runtime && candidate.installer.state == .needsConsent(update),
+                    "the recorder update did not ask for consent")
+    }
+    setup.windowClosed()
+    model.refresh()
+    setup.open()
+    let callsBeforeConsent = try helperCalls()
+    try require(model.installer.state == .needsConsent(update) && callsBeforeConsent.isEmpty,
+                "launch, Start or reopening setup ran an installer command")
+
+    let packages = home.appendingPathComponent("control/packages.sh")
+    try Data("echo fixture unavailable >&2; exit 1\n".utf8).write(to: packages)
+    model.installer.consent()
+    try require(model.installer.state == .installing(.preparing) && model.startRefusal == .installing
+                && SetupAction(setup)?.title == "Show Progress", "consent did not show progress")
+    pumpMain { !model.installer.isInstalling }
+    try require(model.installer.state == .failed("fixture unavailable") && setup.page == .runtime
+                && model.startRefusal == .outdated && model.runtimeStatus.installed?.name == old,
+                "failure did not leave the old recorder and Retry available")
+    let failedCalls = try helperCalls()
+    try FileManager.default.removeItem(at: packages)
+    model.refresh()
+    model.start()
+    let callsBeforeRetry = try helperCalls()
+    try require(!model.installer.isInstalling && ops.requests.isEmpty && callsBeforeRetry == failedCalls,
+                "rechecking after failure retried or started the recorder")
+    model.installer.retry()
+    pumpMain { setup.page == .done && model.canStart }
+    try require(model.installer.state == .ready && setup.page == .done && model.canStart
+                && model.runtimeStatus.installed?.name.version == "1.9.0", "Retry did not publish a usable recorder")
+
+    let installedCalls = try helperCalls()
+    second.refresh()
+    secondSetup.open()
+    try require(second.canStart && secondSetup.page == .done && second.installer.state == .ready,
+                "the second copy kept asking after the recorder it shares was updated")
+    let (_, current, currentSetup) = launch("1.9.0")
+    try require(current.canStart && SetupAction(currentSetup) == nil,
+                "a fresh launch with the same release version asked again")
+
+    defaults.set("/opt/onoats", forKey: OnoatsCLI.defaultsKey)
+    let (explicitOps, explicit, explicitSetup) = launch("1.10.0")
+    try require(explicit.canStart && explicit.runtimeStatus.installed?.name.version == "1.9.0"
+                && SetupAction(explicitSetup) == nil, "the outdated managed recorder took precedence over cliPath")
+    explicit.start()
+    let callsAfterExplicitStart = try helperCalls()
+    try require(explicitOps.requests.map(\.executable.path) == ["/opt/onoats"] && callsAfterExplicitStart == installedCalls,
+                "Start did not use cliPath without installing")
 }
 
 /// What follows from the runtime alone: the size an update names, the words in Diagnostics,
@@ -2360,9 +3085,15 @@ private func testModelDownloadAllowsStart(_ root: URL) throws {
         ops.checkAnswers = { checkResult($0 == ["--version"] ? "onoats 1.9.0\n" : modelJSON(cached: cached)) }
         model.recheckCommandLine()
         try require(model.startRefusal == .modelMissing, "\(String(describing: model.startRefusal))")
+        let background = ManualSerialRunner()
+        ops.readOffMain(ops.backgroundReader, on: background.background)
         model.sttCommandRunner = Ends(status: status)
         model.modelDownload.start()
+        try require(background.count == 1, "the model download did not queue one command")
+        try requirePreparedUpdateBlocked(model, ops, "model download")
+        try require(model.modelDownload.state.isBusy, "guarded Quit cancelled the download")
         cached = status == 0
+        background.runNext()
         pumpMain { !model.modelDownload.state.isBusy }
         world.settle()
         try require(model.canStart == (status == 0), "exit \(status): \(String(describing: model.startRefusal))")
@@ -2875,6 +3606,11 @@ private func testPermissionsInTheApp(_ root: URL) throws {
         try require(world.ops.requests.isEmpty && !model.startDeferred, "\(end): a click during the test")
         let group = try String(contentsOf: pids, encoding: .utf8).split(whereSeparator: \.isWhitespace).map { pid_t($0)! }
         try require(group.count == 2 && group.allSatisfy { kill($0, 0) == 0 }, "\(end): \(group)")
+        if end == "quit" {
+            try requirePreparedUpdateBlocked(model, world.ops, "permissions test")
+            try require(model.permissions.isRunning && group.allSatisfy { kill($0, 0) == 0 },
+                        "guarded Quit stopped the permissions test")
+        }
         switch end {
         case "closed": setup.windowClosed()
         case "skip": setup.next()
@@ -3819,6 +4555,8 @@ private func testHeartbeatAutomaticRecovery(_ root: URL) throws {
     try require(ops.processes.count == 1, "replacement spawned before classification delay")
     try require(model.flushNote?.contains("checking recovery status") == true,
                 "pending recovery classification notice was not visible")
+    try requirePreparedUpdateBlocked(model, ops, "recorder recovery")
+    try require(model.automaticRecoveryActive, "guarded Quit retired recorder recovery")
     model.refresh()
     try require(model.state == .starting && model.automaticRecoveryActive,
                 "lifecycle polling hid an admitted recovery")
@@ -4576,6 +5314,8 @@ private func testStartWaitsForAPendingMicChange(_ root: URL) throws {
     try require(ops.requests.isEmpty, "Start spawned before the mic change reached the system")
     try require(model.startDeferred && !model.canStart && model.displayState == .starting,
                 "a deferred Start still offered Start, or did not read as Starting")
+    try requirePreparedUpdateBlocked(model, ops, "waiting Start")
+    try require(model.startDeferred, "guarded Quit retired a waiting Start")
     model.start()  // a second click while deferred must not queue another spawn
     fake.setGate.signal()
     try require(waitUntil(5) { ops.requests.count == 1 && !model.startDeferred },
@@ -6607,6 +7347,15 @@ struct RecorderModelHarness {
 
     @MainActor
     static func main() throws {
+        if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--hold-recorder-lock" {
+            let fd = open(CommandLine.arguments[2], O_CREAT | O_RDWR | O_NOFOLLOW, 0o644)
+            try require(fd >= 0, "could not open the test recorder lock")
+            defer { close(fd) }
+            try require(flock(fd, LOCK_EX | LOCK_NB) == 0, "could not hold the test recorder lock")
+            FileHandle.standardOutput.write(Data([1]))
+            _ = FileHandle.standardInput.readDataToEndOfFile()
+            return
+        }
         if CommandLine.arguments.count == 4,
            CommandLine.arguments[1] == "--append-writer",
            let delay = TimeInterval(CommandLine.arguments[2]) {
@@ -6634,6 +7383,8 @@ struct RecorderModelHarness {
                   + "\(interleavingDepth) in \(Int(Date().timeIntervalSince(checksBegan))) s")
         }
         guard HarnessPart.current.others else { return }
+        try testPreparedUpdateCanQuitBeforeFirstRecording()
+        try testPreparedUpdateRequiresReadableRecorderConfig(root)
         try testMenuBarStatus()
         try testLoginItemRegistration()
         try testLaunchStateRefreshAndQuit(root)
@@ -6646,6 +7397,17 @@ struct RecorderModelHarness {
         try testHeartbeatRecoveryFailureAndCancellationMatrix(root)
         try testPruningQuarantineStateSpace(root)
         try testQuitOwnershipMatrix(root)
+        try testUpdateCandidateLifetimes()
+        try testUpdateNoticeAndPreferenceBridge()
+        try testUpdateLockResolvesAliasesAndRejectsReplacedPublicInode(root)
+        try testUpdateLockRefusesUnavailableRootAndLinkedActiveDirectory(root)
+        try testPreparedUpdateQuitDoesNotStopWork(root)
+        try testPreparedUpdateBlockerTracksRecorder(root)
+        try testUpdateQuitRevalidatesDirectoryBeforeExit(root)
+        try testUpdateRestartWaitsForPrePIDRecorderAndReleasesAfterQuitTimeout(root)
+        try testUpdateLockCheckStaysSingleFlightPastTimeout(root)
+        try testUpdateLockCanRecoverAfterFolderChange(root)
+        try testUpdateLockBoundsStalledFolderSets(root)
         try testDirectoryAuthority(root)
         try testStartPublicationAssociation(root)
         try testExternalRoutingAndPidReuse(root)
@@ -6664,6 +7426,7 @@ struct RecorderModelHarness {
         try testInstallerInTheModel(root)
         try testSetupQuestionsStateSpace(root)
         try testSetupOpening(root)
+        try testRecorderSetupAfterReplacement(root)
         try testRuntimeStateInTheApp(root)
         try testSetupRaces(root)
         try testSetupAnswersThatMustNotBeLost(root)

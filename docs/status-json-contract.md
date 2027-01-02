@@ -50,7 +50,7 @@ version is `2`.
 - **Two data-root rules.** The CLI rule is `ONOATS_DATA_DIR` env > config
   `[storage].data_dir` > `KODA_DATA_DIR` (deprecated; `legacy_env_used` is true when
   it decided) > `$XDG_DATA_HOME/onoats` > `~/.local/share/onoats`. The app rule
-  (Onoats.app, `RecorderModel.resolveDataDir`) is config `[storage].data_dir` >
+  (Onoats.app, `RecorderModel.resolveRecorderDirectory`) is config `[storage].data_dir` >
   `~/.local/share/onoats`; it ignores env, `XDG_DATA_HOME` and `KODA_DATA_DIR`. The
   app value mirrors the app's line parser: a literal `'...'` string is not unquoted,
   and an empty `data_dir` counts as unset. Both are reported and never unified. A

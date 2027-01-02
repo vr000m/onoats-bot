@@ -49,6 +49,46 @@ def test_committed_site_contracts_pass() -> None:
     assert CHECKER.collect_errors(ROOT) == []
 
 
+APPCAST_REDIRECT = (
+    "/appcast.xml https://github.com/vr000m/onoats-bot/releases/latest/download/"
+    "appcast.xml 302"
+)
+
+
+def test_stable_appcast_route_redirects_to_the_latest_release() -> None:
+    rules = (ROOT / "site/public/_redirects").read_text(encoding="utf-8").splitlines()
+    assert [rule for rule in rules if rule.startswith("/appcast.xml ")] == [
+        APPCAST_REDIRECT
+    ]
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        None,
+        APPCAST_REDIRECT.replace(" 302", " 301"),
+        APPCAST_REDIRECT.replace("/latest/download/", "/download/v1.9.0/"),
+        APPCAST_REDIRECT.replace("https://", "http://"),
+        APPCAST_REDIRECT.replace("github.com", "example.invalid"),
+        f"{APPCAST_REDIRECT}\n{APPCAST_REDIRECT}",
+        f"/* /404.html 302\n{APPCAST_REDIRECT}",
+    ],
+    ids=["missing", "301", "fixed-tag", "http", "other-host", "duplicate", "shadowed"],
+)
+def test_site_checker_refuses_an_incorrect_appcast_redirect(
+    tmp_path: Path, rule: str | None
+):
+    checkout = _copy_site_tree(tmp_path)
+    redirects = checkout / "site/public/_redirects"
+    if rule is None:
+        redirects.unlink()
+    else:
+        redirects.write_text(rule + "\n", encoding="utf-8")
+    assert any(
+        "site/public/_redirects" in error for error in CHECKER.collect_errors(checkout)
+    )
+
+
 def _run_script(script: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, str(script), *args],

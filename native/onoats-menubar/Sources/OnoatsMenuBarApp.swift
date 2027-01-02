@@ -10,6 +10,11 @@ import SwiftUI
 final class AppDelegate: NSObject, NSApplicationDelegate {
     static var model: RecorderModel?
     static var launch: LaunchState?
+    private var updater: SparkleUpdater?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        if let model = Self.model { updater = SparkleUpdater(model: model.updates) }
+    }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let model = Self.model, let launch = Self.launch else { return .terminateNow }

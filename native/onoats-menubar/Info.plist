@@ -20,6 +20,22 @@
 	<string>14.4</string>
 	<key>LSUIElement</key>
 	<true/>
+	<key>SUFeedURL</key>
+	<string>https://onoats.dev/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>13mhmmSmoua5UPapmgOrAyq4msutF1fNtn3qbaxWOi8=</string>
+	<key>SUScheduledCheckInterval</key>
+	<integer>86400</integer>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUEnableSystemProfiling</key>
+	<false/>
+	<key>SUAllowsAutomaticUpdates</key>
+	<false/>
+	<key>SUAllowsPackageUpdates</key>
+	<false/>
+	<key>SUShowReleaseNotes</key>
+	<false/>
 	<!-- Two DISTINCT TCC services (confirmed by Pre-req spike 3): macOS lists
 	     Microphone and "System Audio Recording Only" as separate panes. Both
 	     declared; the capturer fails loud on each denial independently. -->

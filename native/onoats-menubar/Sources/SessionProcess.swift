@@ -287,6 +287,16 @@ final class AdmissionGate: @unchecked Sendable {
         return admittedGeneration != generation
     }
 
+    /// An update must never cancel a spawn admitted for ordinary work.
+    func closeIfIdle() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed, pending == 0 else { return false }
+        closed = true
+        generation += 1
+        return true
+    }
+
     func close() {
         lock.lock()
         closed = true
@@ -298,6 +308,206 @@ final class AdmissionGate: @unchecked Sendable {
         lock.lock()
         closed = false
         lock.unlock()
+    }
+}
+
+/// An update holds the same public inode as the terminal recorder. Closing
+/// these descriptors releases the locks without deleting the recorder's files.
+final class RecorderRestartLocks: @unchecked Sendable {
+    private static let activeDirectoryName = ".active"
+    private static let lockFileName = "onoats.lock"
+    private static let releasedMessage = "The update restart reservation expired. Try quitting again."
+    static let unverifiedFolderMessage = "Onoats couldn’t verify the configured recorder folder."
+    private static let defaultDirectoryComponents = [".local", "share", "onoats"]
+    // On Darwin O_SEARCH includes O_DIRECTORY and needs only search permission.
+    private static let directoryFlags = O_SEARCH | O_NOFOLLOW | O_CLOEXEC
+
+    private struct Identity: Equatable {
+        let device: dev_t
+        let inode: ino_t
+
+        init(_ record: stat) {
+            device = record.st_dev
+            inode = record.st_ino
+        }
+    }
+
+    private struct Held {
+        let descriptor: Int32
+        let directory: URL
+        let directoryIdentity: Identity
+        let activeIdentity: Identity
+        let lockIdentity: Identity
+    }
+
+    private let mutex = NSLock()
+    private var held: [Held] = []
+    private var released = false
+
+    deinit { release() }
+
+    static func defaultDirectory(in home: URL) -> URL {
+        defaultDirectoryComponents.reduce(home) { $0.appendingPathComponent($1, isDirectory: true) }
+    }
+
+    static func createImplicitDefault(in home: URL) -> Bool {
+        var record = stat()
+        if lstat(defaultDirectory(in: home).path, &record) == 0 { return true }
+        guard errno == ENOENT else { return false }
+
+        // Create only these children of the user's home. A missing destination
+        // behind an existing symlink is not an uninitialized directory.
+        var parent = open(home.resolvingSymlinksInPath().path, directoryFlags)
+        guard parent >= 0 else { return false }
+        defer { close(parent) }
+        for component in defaultDirectoryComponents {
+            if mkdirat(parent, component, 0o755) != 0, errno != EEXIST { return false }
+            let child = openat(parent, component, directoryFlags)
+            guard child >= 0 else { return false }
+            close(parent)
+            parent = child
+        }
+        return true
+    }
+
+    private static func node(_ url: URL, kind: mode_t) -> stat? {
+        var record = stat()
+        guard lstat(url.path, &record) == 0, record.st_mode & S_IFMT == kind else { return nil }
+        return record
+    }
+
+    private static func directoryIdentity(_ url: URL) -> Identity? {
+        node(url, kind: S_IFDIR).map(Identity.init)
+    }
+
+    private static func directoryIdentity(_ descriptor: Int32) -> Identity? {
+        var record = stat()
+        guard fstat(descriptor, &record) == 0, record.st_mode & S_IFMT == S_IFDIR else { return nil }
+        return Identity(record)
+    }
+
+    private static func safeLock(_ record: stat) -> Bool {
+        record.st_mode & S_IFMT == S_IFREG && record.st_uid == geteuid()
+            && record.st_mode & (S_IWGRP | S_IWOTH) == 0
+    }
+
+    private static func lockIdentity(_ url: URL) -> Identity? {
+        guard let record = node(url, kind: S_IFREG), safeLock(record) else { return nil }
+        return Identity(record)
+    }
+
+    private static func directories(_ paths: [URL]) -> [URL] {
+        Set(paths.map {
+            URL(fileURLWithPath: $0.resolvingSymlinksInPath().standardizedFileURL.path,
+                isDirectory: true)
+        }).sorted { $0.path < $1.path }
+    }
+
+    private func retainWhileActive(_ entry: Held) -> Bool {
+        mutex.withLock {
+            guard !released else { return false }
+            // A timeout can release the flock while pathname validation is pending.
+            held.append(entry)
+            return true
+        }
+    }
+
+    private var isReleased: Bool { mutex.withLock { released } }
+
+    func release() {
+        mutex.lock()
+        released = true
+        let descriptors = held
+        held.removeAll()
+        mutex.unlock()
+        for entry in descriptors { close(entry.descriptor) }
+    }
+
+    func acquire(
+        _ paths: [URL], refreshPaths: (() -> [URL]?)? = nil, legacyBlocker: (URL) -> String?
+    ) -> String? {
+        let directoryFlags = Self.directoryFlags
+        for directory in Self.directories(paths) {
+            guard !isReleased else { return Self.releasedMessage }
+            let directoryFD = open(directory.path, directoryFlags)
+            guard directoryFD >= 0 else { return "The recorder folder is unavailable." }
+            defer { close(directoryFD) }
+            guard let identity = Self.directoryIdentity(directoryFD) else {
+                return "The recorder folder is unavailable."
+            }
+            if mkdirat(directoryFD, Self.activeDirectoryName, 0o755) != 0, errno != EEXIST {
+                return "The recorder’s lock folder is unavailable."
+            }
+            let activeFD = openat(directoryFD, Self.activeDirectoryName, directoryFlags)
+            guard activeFD >= 0 else { return "The recorder’s lock folder changed." }
+            defer { close(activeFD) }
+            guard let activeIdentity = Self.directoryIdentity(activeFD) else {
+                return "The recorder’s lock folder changed."
+            }
+            let fd = openat(activeFD, Self.lockFileName,
+                            O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0o644)
+            guard fd >= 0 else { return "The recorder’s lock file is unavailable." }
+            var retainDescriptor = false
+            defer { if !retainDescriptor { close(fd) } }
+            var record = stat()
+            guard fstat(fd, &record) == 0, Self.safeLock(record) else {
+                return "The recorder’s lock file is unsafe."
+            }
+            let entry = Held(
+                descriptor: fd, directory: directory, directoryIdentity: identity,
+                activeIdentity: activeIdentity, lockIdentity: Identity(record))
+            // Even LOCK_NB can wait on the filesystem. Until publication only this
+            // worker owns the descriptor, so cancellation never waits on this call.
+            guard !isReleased else { return Self.releasedMessage }
+            guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+                return "A recorder holds the lock. Let it finish before updating Onoats."
+            }
+            guard retainWhileActive(entry) else { return Self.releasedMessage }
+            retainDescriptor = true
+            // Check the public names after flock. A rename can leave an open
+            // inode locked while another recorder starts on its replacement.
+            guard Self.isCurrent(entry) else {
+                return "A recorder folder or lock file changed."
+            }
+        }
+        return revalidate(paths, refreshPaths: refreshPaths, legacyBlocker: legacyBlocker)
+    }
+
+    func revalidate(
+        _ paths: [URL], refreshPaths: (() -> [URL]?)? = nil, legacyBlocker: (URL) -> String?
+    ) -> String? {
+        mutex.lock()
+        let entries = held
+        mutex.unlock()
+        guard entries.map(\.directory) == Self.directories(paths) else {
+            return "The recorder folders changed. Try quitting again."
+        }
+        for entry in entries {
+            if let blocker = legacyBlocker(entry.directory) { return blocker }
+        }
+        // The PID probes can outlast configuration changes or an alias being moved.
+        let currentPaths: [URL]?
+        if let refreshPaths {
+            currentPaths = refreshPaths()
+        } else {
+            currentPaths = paths
+        }
+        guard let currentPaths else { return Self.unverifiedFolderMessage }
+        guard entries.map(\.directory) == Self.directories(currentPaths) else {
+            return "The recorder folders changed. Try quitting again."
+        }
+        // Check every public inode after the last PID probe and alias resolution.
+        guard entries.allSatisfy(Self.isCurrent) else {
+            return "A recorder folder or lock file changed."
+        }
+        return mutex.withLock { released ? Self.releasedMessage : nil }
+    }
+
+    private static func isCurrent(_ entry: Held) -> Bool {
+        let active = entry.directory.appendingPathComponent(activeDirectoryName)
+        return directoryIdentity(entry.directory) == entry.directoryIdentity
+            && directoryIdentity(active) == entry.activeIdentity
+            && lockIdentity(active.appendingPathComponent(lockFileName)) == entry.lockIdentity
     }
 }
 

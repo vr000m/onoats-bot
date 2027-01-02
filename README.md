@@ -28,7 +28,7 @@ consume the same filesystem queue without depending on onoats internals.
 
 ### macOS 14.4+ — menu bar + native capture (recommended)
 
-Prefer no build? Download the signed `Onoats.app` zip from the
+Prefer no build? Download the signed `Onoats.app` package from the
 [latest release](https://github.com/vr000m/onoats-bot/releases/latest) and follow
 [Downloaded app](https://github.com/vr000m/onoats-bot/blob/main/docs/installation.md#downloaded-app-installs-its-own-recorder).
 

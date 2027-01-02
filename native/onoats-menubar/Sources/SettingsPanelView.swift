@@ -13,7 +13,7 @@ struct SettingsPanelView: View {
 
     private enum Destination { case settings, diagnostics }
     private enum FocusTarget: Hashable {
-        case back, appearance, login, loginItems, microphone, stt, dataDirectory
+        case back, appearance, login, loginItems, microphone, stt, dataDirectory, updateSwitch, checkUpdate
         case config, preview, diagnostics, openLog, logs, quit
     }
 
@@ -214,6 +214,45 @@ struct SettingsPanelView: View {
                 Button("Approve in Login Items…") { launch.openLoginItems() }
                     .focused($focus, equals: .loginItems)
             }
+            if model.updates.isConfigured || model.updates.moveNotice != nil
+                || model.updates.duplicateNotice != nil {
+                Divider()
+                appUpdates
+            }
+        }
+    }
+
+    private var appUpdates: some View {
+        let updates = model.updates
+        return VStack(alignment: .leading, spacing: 5) {
+            if updates.isConfigured {
+                panelRow("Check for app updates automatically", labelHiddenFromAccessibility: true) {
+                    Toggle("Check for app updates automatically", isOn: Binding(
+                        get: { updates.automaticChecks },
+                        set: { updates.setAutomaticChecks($0) }
+                    ))
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .focused($focus, equals: .updateSwitch)
+                    .disabled(updates.moveNotice != nil)
+                }
+                if let version = updates.offeredVersion {
+                    caption("Onoats \(version) is available.")
+                }
+                Button(updates.offeredVersion == nil ? "Check for Updates…" : "View Update…") {
+                    updates.checkForUpdates()
+                }
+                    .focused($focus, equals: .checkUpdate)
+                    .disabled(!updates.canCheck)
+                if let checked = updates.lastCheck {
+                    caption("Last checked \(checked.formatted(date: .abbreviated, time: .shortened))")
+                } else {
+                    caption("App updates haven’t been checked yet.")
+                }
+            }
+            if let move = updates.moveNotice { caption(move) }
+            if let duplicate = updates.duplicateNotice { caption(duplicate) }
+            if let blocker = model.updateRestartBlocker { caption(blocker) }
         }
     }
 
@@ -320,7 +359,9 @@ struct SettingsPanelView: View {
     }
 
     private var quitLabel: String {
-        if case .running(ours: true) = model.state { return "Stop & Quit Onoats" }
+        if !model.updates.mayInstallOnExit, case .running(ours: true) = model.state {
+            return "Stop & Quit Onoats"
+        }
         return "Quit Onoats"
     }
 

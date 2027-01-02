@@ -90,7 +90,8 @@ NATIVE_INSTALL_FILES = (
     "runtime-build-constraints.txt",
     "runtime-sdist-allow.txt",
 )
-BUNDLE_RESOURCES = NATIVE_RESOURCES + NATIVE_INSTALL_FILES
+SPARKLE_LICENSE = "Sparkle-LICENSE.txt"
+BUNDLE_RESOURCES = NATIVE_RESOURCES + NATIVE_INSTALL_FILES + (SPARKLE_LICENSE,)
 
 
 def _make_target(text: str, target: str) -> tuple[str, str]:
@@ -1109,15 +1110,181 @@ def test_resource_verification_precedes_codesigning():
     )
 
 
+def test_production_update_feed_is_sealed_only_by_the_release_signer():
+    makefile = NATIVE_MAKEFILE.read_text(encoding="utf-8")
+    _, assembly = _make_target(makefile, "app")
+    plist = '"$(APP)/Contents/Info.plist"'
+    assert assembly.index('cp "$(PLIST)" ' + plist) < assembly.index(
+        "-c 'Delete :SUFeedURL' -c 'Delete :SUPublicEDKey' " + plist
+    )
+    _, sign = _make_target(makefile, "sign")
+    steps = (
+        "--identifier $(BUNDLE_ID) --timestamp=none $(BIN)",
+        'codesign -dr - "$(BIN)"',
+        "cmp -s release-requirement.txt -",
+        'cp "$(PLIST)" ' + plist,
+        "--identifier $(BUNDLE_ID) --timestamp=none $(APP)",
+        '[ "$$app_dr" = "$$(requirement "$(BIN)")" ]',
+    )
+    indexes = [sign.index(step) for step in steps]
+    assert indexes == sorted(indexes)
+
+
+def test_sparkle_pin_matches_the_reviewed_archive():
+    assert (NATIVE_MAKEFILE.parent / "sparkle-pin.txt").read_text().split() == [
+        "2.11.2",
+        "5bf1bedbee125ed4de7fa2499969976ba5bd8e2a5bd0c2e3a6ad8757178ac528",
+    ]
+
+
+@pytest.mark.parametrize("cached", [False, True], ids=["download", "cache"])
+def test_sparkle_fetch_rejects_altered_named_archive(tmp_path: Path, cached: bool):
+    if not all(shutil.which(tool) for tool in ("make", "curl", "shasum", "tar")):
+        pytest.skip("Sparkle fetch test requires make, curl, shasum and tar")
+    native = tmp_path / "native"
+    native.mkdir()
+    for name in ("Makefile", "sparkle-pin.txt"):
+        shutil.copyfile(NATIVE_MAKEFILE.parent / name, native / name)
+    cache = native / "build" / "sparkle-2.11.2"
+    cache.mkdir(parents=True)
+    served = tmp_path / "Sparkle-2.11.2.tar.xz"
+    served.write_bytes(b"altered")
+    if cached:
+        shutil.copyfile(served, cache / "Sparkle.tar.xz")
+    extracted = tmp_path / "called-tar"
+    tar = tmp_path / "tar"
+    tar.write_text('#!/bin/sh\ntouch "$SPARKLE_EXTRACTED"\nexit 1\n', encoding="utf-8")
+    tar.chmod(0o755)
+    result = subprocess.run(
+        ["make", "-s", "fetch-sparkle", f"SPARKLE_TARBALL_URL={served.as_uri()}"],
+        cwd=native,
+        env={
+            **os.environ,
+            "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+            "SPARKLE_EXTRACTED": str(extracted),
+        },
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=15,
+    )
+    assert result.returncode != 0, result.stdout
+    assert "checksum" in result.stderr.lower(), result.stderr
+    assert not extracted.exists()
+    assert not (cache / "Sparkle.tar.xz").exists()
+
+
+def test_updater_defaults_preserve_daily_opt_out_and_require_install_consent():
+    with MENUBAR_PLIST.open("rb") as file:
+        info = plistlib.load(file)
+    assert info["SUScheduledCheckInterval"] == 86_400
+    assert info["SUEnableAutomaticChecks"] is True
+    assert info["SUEnableSystemProfiling"] is False
+    assert info["SUAllowsAutomaticUpdates"] is False
+    assert info["SUAllowsPackageUpdates"] is False
+    assert info["SUShowReleaseNotes"] is False
+
+
+def test_menu_bar_link_waits_for_verified_sparkle():
+    source = NATIVE_MAKEFILE.read_text(encoding="utf-8")
+    prereqs, link = _make_target(source, "$(MENUBAR_BUILT)")
+    assert {"sparkle-pin.txt", "fetch-sparkle"} <= set(prereqs.split())
+    assert "$(MENUBAR_SWIFTC_FLAGS)" in link
+    assert '-F "$(SPARKLE_UNPACK)" -framework Sparkle' in source
+    assert "-rpath -Xlinker @loader_path/../Frameworks" in source
+    _, app = _make_target(source, "app")
+    assert 'ditto "$(SPARKLE_UNPACK)/Sparkle.framework" "$(SPARKLE_FRAMEWORK)"' in app
+
+
+@pytest.mark.parametrize(
+    "mutation", [None, "extra helper", "wrong symlink", "unsigned"]
+)
+def test_sparkle_verifier_enforces_layout_and_signatures(
+    tmp_path: Path, mutation: str | None
+):
+    app = tmp_path / "Onoats.app"
+    framework = app / "Contents/Frameworks/Sparkle.framework"
+    version = framework / "Versions/B"
+    version.mkdir(parents=True)
+    (version.parent / "Current").symlink_to("B", target_is_directory=True)
+    for name in ("Autoupdate", "Resources", "Sparkle", "Updater.app"):
+        if name in {"Resources", "Updater.app"}:
+            (version / name).mkdir()
+        else:
+            (version / name).touch()
+        (framework / name).symlink_to(f"Versions/Current/{name}")
+    (version / "_CodeSignature").mkdir()
+    if mutation == "extra helper":
+        (version / "XPCServices").mkdir()
+    elif mutation == "wrong symlink":
+        (framework / "Autoupdate").unlink()
+        (framework / "Autoupdate").symlink_to("Versions/B/Autoupdate")
+
+    # The layout can be checked without a signed app or a download in Python CI.
+    log = tmp_path / "codesign.log"
+    stub = tmp_path / "codesign"
+    stub.write_text(
+        '#!/bin/sh\nprintf "%s\\n" "$@" > "$CODE_SIGN_LOG"\nexit "$CODE_SIGN_STATUS"\n',
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    result = subprocess.run(
+        ["make", "-s", "verify-sparkle"],
+        cwd=NATIVE_MAKEFILE.parent,
+        env={
+            **os.environ,
+            "ONOATS_VERIFY_RESOURCES_APP": str(app),
+            "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+            "CODE_SIGN_LOG": str(log),
+            "CODE_SIGN_STATUS": "1" if mutation == "unsigned" else "0",
+        },
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=15,
+    )
+    assert (result.returncode == 0) == (mutation is None), result.stderr
+    if mutation in {None, "unsigned"}:
+        assert log.read_text(encoding="utf-8").splitlines() == [
+            "--verify",
+            "--deep",
+            "--strict",
+            str(framework),
+        ]
+    else:
+        assert not log.exists()
+
+
 def test_only_the_capturer_and_the_bundle_carry_the_app_identifier():
     """The mic and system-audio grants key on it, and uv can start any program."""
     _, sign = _make_target(NATIVE_MAKEFILE.read_text(encoding="utf-8"), "sign")
-    signed = re.findall(r"--identifier (\S+) --timestamp=none (\S+)$", sign, re.M)
-    assert signed == [
-        ("$(BUNDLE_ID)", "$(BIN)"),
-        ("$(BUNDLE_ID).uv", "$(UV_BIN)"),
-        ("$(BUNDLE_ID)", "$(APP)"),
+    signing_commands = [
+        shlex.split(line)
+        for line in sign.splitlines()
+        if line.lstrip().startswith("codesign --force ")
     ]
+    assert len(signing_commands) == 6
+    assert [command[-1] for command in signing_commands[3:]] == [
+        "$(BIN)",
+        "$(UV_BIN)",
+        "$(APP)",
+    ]
+    autoupdate, updater, framework = signing_commands[:3]
+    assert autoupdate[-1].endswith("/Autoupdate")
+    assert updater[-1].endswith("/Updater.app")
+    assert framework[-1] == "$(SPARKLE_FRAMEWORK)"
+    for command in (autoupdate, updater, framework):
+        assert (
+            "--identifier" not in command
+            and "--preserve-metadata=identifier" in command
+        )
+    for command, identifier in zip(
+        signing_commands[3:],
+        ["$(BUNDLE_ID)", "$(BUNDLE_ID).uv", "$(BUNDLE_ID)"],
+        strict=True,
+    ):
+        assert command[command.index("--identifier") + 1] == identifier
+    assert all("--deep" not in command for command in signing_commands)
 
 
 def test_staged_installer_never_resolves_trust_executables_through_path():
@@ -2261,6 +2428,9 @@ def test_contract_skips_when_not_required_and_mlx_missing(tmp_path):
 # `uv` on PATH that records whether the contract run was attempted.
 
 RELEASE_VERSION = "9.8.7"
+PREVIOUS_RELEASE = "v9.8.6"
+RELEASE_PLIST = "native/onoats-menubar/Info.plist"
+RELEASE_EVIDENCE = "native/first-dmg-release-merges.txt"
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -2281,7 +2451,16 @@ def _git(repo: Path, *args: str) -> str:
     ).stdout.strip()
 
 
-def _release_repo(tmp_path: Path) -> Path:
+def _release_plist(repo, version, build):
+    fields = {"CFBundleShortVersionString": version}
+    if build is not None:
+        fields["CFBundleVersion"] = build
+    (repo / RELEASE_PLIST).write_bytes(plistlib.dumps(fields))
+
+
+def _release_repo(
+    tmp_path: Path, *, previous_build="3", build="4", baseline=True
+) -> Path:
     repo = tmp_path / "repo"
     (repo / "scripts").mkdir(parents=True)
     (repo / "native/onoats-menubar").mkdir(parents=True)
@@ -2291,15 +2470,14 @@ def _release_repo(tmp_path: Path) -> Path:
     (repo / "native/test_capturer_watchdog.sh").chmod(0o755)
     script = (REPO_ROOT / "scripts/release_check.sh").read_text(encoding="utf-8")
     (repo / "scripts/release_check.sh").write_text(script, encoding="utf-8")
+    (repo / "native/make_appcast.py").write_bytes(
+        (REPO_ROOT / "native/make_appcast.py").read_bytes()
+    )
     (repo / "pyproject.toml").write_text(
         f'[project]\nname = "onoats"\nversion = "{RELEASE_VERSION}"\n', encoding="utf-8"
     )
     (repo / "uv.lock").write_text(
         f'[[package]]\nname = "onoats"\nversion = "{RELEASE_VERSION}"\n',
-        encoding="utf-8",
-    )
-    (repo / "native/onoats-menubar/Info.plist").write_text(
-        f"<key>CFBundleShortVersionString</key>\n<string>{RELEASE_VERSION}</string>\n",
         encoding="utf-8",
     )
     (repo / "CHANGELOG.md").write_text(
@@ -2311,8 +2489,18 @@ def _release_repo(tmp_path: Path) -> Path:
         "first\nsecond\n", encoding="utf-8"
     )
     _git(repo, "init", "-q")
+    _release_plist(repo, PREVIOUS_RELEASE[1:], previous_build)
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "previous release")
+    if baseline:
+        _git(repo, "tag", "-a", PREVIOUS_RELEASE, "-m", "previous release")
+    _release_plist(repo, RELEASE_VERSION, build)
+    from test_release_upload_script import seed_release_evidence
+
+    seed_release_evidence(lambda *args: _git(repo, *args), repo)
     _git(repo, "add", ".")
     _git(repo, "commit", "-q", "-m", "release")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
     return repo
 
 
@@ -2400,6 +2588,99 @@ def test_release_check_runs_contract_from_clean_checkout_of_commit(tmp_path):
     assert "ok:   default runtime imports" in proc.stdout
 
 
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"baseline": False},
+        {"previous_build": None},
+        {"previous_build": "3beta"},
+        {"build": None},
+        {"build": "4.1"},
+        {"build": "3"},
+        {"build": "2"},
+    ],
+    ids=[
+        "no-baseline",
+        "no-previous-build",
+        "bad-previous-build",
+        "no-build",
+        "bad-build",
+        "equal-build",
+        "older-build",
+    ],
+)
+def test_release_check_requires_a_build_increase_from_a_stable_tag(tmp_path, options):
+    repo = _release_repo(tmp_path, **options)
+    proc, _ = _run_release_check(tmp_path, repo)
+    assert proc.returncode != 0, proc.stdout
+    assert re.search(r"build|stable", proc.stderr, re.IGNORECASE)
+
+
+def test_release_check_selects_the_preceding_merged_stable_tag(tmp_path):
+    repo = _release_repo(tmp_path, previous_build="9", build="10")
+    _git(repo, "tag", "v9.8.5")
+    _git(repo, "tag", "v9.8.7")
+    _git(repo, "tag", "v9.8.7-rc.1")
+    _git(repo, "tag", "v99.99.99")
+    proc, ran_contract = _run_release_check(tmp_path, repo)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert ran_contract
+
+
+@pytest.mark.parametrize(
+    "on_main,previous_build,should_pass",
+    [(True, "10", False), (True, "9", True), (False, "10", True)],
+)
+def test_release_check_uses_stable_tags_that_arrived_on_main_after_the_target(
+    tmp_path, on_main, previous_build, should_pass
+):
+    repo = _release_repo(tmp_path, previous_build="3", build="10")
+    target = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "tag", "v9.8.5", "v9.8.6")
+    _git(repo, "tag", "-d", "v9.8.6")
+    _release_plist(repo, "9.8.6", previous_build)
+    _git(repo, "add", "--", RELEASE_PLIST)
+    _git(repo, "commit", "-qm", "release the stable version")
+    _git(repo, "tag", "-a", "v9.8.6", "-m", "stable release on a later commit")
+    if on_main:
+        _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(repo, "checkout", "--detach", target)
+    proc, _ = _run_release_check(tmp_path, repo)
+    assert (proc.returncode == 0) is should_pass, proc.stdout + proc.stderr
+    if not should_pass:
+        assert "CFBundleVersion must increase from v9.8.6" in proc.stderr
+
+
+def test_release_check_refuses_a_target_tag_that_already_points_elsewhere(tmp_path):
+    repo = _release_repo(tmp_path)
+    _git(repo, "tag", f"v{RELEASE_VERSION}", "HEAD~")
+    proc, _ = _run_release_check(tmp_path, repo)
+    assert proc.returncode != 0, proc.stdout
+    assert "existing target tag" in proc.stderr
+
+
+@pytest.mark.parametrize(
+    "case", ["divergent-main", "missing-evidence", "pending-evidence"]
+)
+def test_release_check_requires_merge_evidence_and_origin_main(tmp_path, case):
+    repo = _release_repo(tmp_path)
+    if case == "divergent-main":
+        _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD~")
+    else:
+        if case == "missing-evidence":
+            _git(repo, "rm", RELEASE_EVIDENCE)
+        else:
+            (repo / RELEASE_EVIDENCE).write_text(
+                "updater pending\nonoats-start pending\n"
+            )
+            _git(repo, "add", "--", RELEASE_EVIDENCE)
+        _git(repo, "commit", "-qm", "change release merge evidence")
+        _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    proc, _ = _run_release_check(tmp_path, repo)
+    assert proc.returncode != 0, proc.stdout
+    assert "NOT safe to tag" in proc.stderr
+
+
 def test_release_check_installs_the_runtime_as_the_app_does(tmp_path):
     proc, _ = _run_release_check(tmp_path, _release_repo(tmp_path))
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -2480,7 +2761,12 @@ def test_release_check_contract_fails_when_head_is_not_commit(tmp_path):
     assert proc.returncode != 0, proc.stdout + proc.stderr
     assert not ran_contract
     # Checks 1-4 still read <commit-ish> and pass; only check 5 refuses.
-    assert proc.stdout.count("ok:   ") == 4, proc.stdout
+    assert re.findall(r"ok:   (.+)", proc.stdout)[:4] == [
+        f"pyproject.toml version == {RELEASE_VERSION}",
+        f"uv.lock onoats version == {RELEASE_VERSION}",
+        f"Info.plist CFBundleShortVersionString == {RELEASE_VERSION}",
+        f"CHANGELOG.md entry for {RELEASE_VERSION}",
+    ]
     assert "FAIL: mlx_audio diarization contract" in proc.stderr
     assert "clean checkout" in proc.stderr
 
@@ -2491,7 +2777,6 @@ def test_release_check_contract_fails_on_dirty_tree(tmp_path):
     proc, ran_contract = _run_release_check(tmp_path, repo)
     assert proc.returncode != 0, proc.stdout + proc.stderr
     assert not ran_contract
-    assert proc.stdout.count("ok:   ") == 4, proc.stdout
     assert "FAIL: mlx_audio diarization contract" in proc.stderr
     assert "clean checkout" in proc.stderr
 

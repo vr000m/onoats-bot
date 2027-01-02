@@ -181,7 +181,7 @@ enum ConfigStore {
         }
         return readValuePresence(path: wanted, in: text)
     }
-    private static func readValuePresence(path wanted: [String], in text: String) -> ReadResult {
+    static func readValuePresence(path wanted: [String], in text: String) -> ReadResult {
         var current: [String] = []
         for rawLine in text.components(separatedBy: "\n") {
             // .whitespacesAndNewlines (NOT .whitespaces, which excludes \r):

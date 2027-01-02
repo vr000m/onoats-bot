@@ -3,6 +3,7 @@
 import AppKit
 import Combine
 import CoreAudio
+import Darwin
 import Foundation
 import SwiftUI
 
@@ -123,10 +124,12 @@ final class RecorderModel: ObservableObject {
         return false
     }
 
+    let updates = UpdateModel()
     private let ops: SystemOps
     private let hop: MainActorHop
     private let defaults: UserDefaults
     private let dataDirResolver: @Sendable () -> URL
+    private let recorderDirectoryResolver: @Sendable () -> RecorderDirectory
     private let appVersion: String
     private let installerEnvironment: [String: String]
     private var forwarded: Set<AnyCancellable> = []
@@ -246,6 +249,7 @@ final class RecorderModel: ObservableObject {
     /// to keep up to date. A Start that already waits keeps the last answers until newer
     /// ones are here, so that asking again cannot retire it.
     private func startRefusal(waiting: Bool) -> StartRefusal? {
+        if updateRestart != nil { return .updating }
         if installer.isInstalling { return .installing }
         if permissions.isRunning { return .testing }
         return runtimeRefusal(waiting: waiting)
@@ -287,7 +291,7 @@ final class RecorderModel: ObservableObject {
         case .outdated: return .update
         case .needsAddon: return .addon
         case .wrongVersion: return .reinstall
-        case .installing, .testing, .checking, .modelMissing, nil: return nil
+        case .installing, .testing, .updating, .checking, .modelMissing, nil: return nil
         }
     }
 
@@ -362,11 +366,40 @@ final class RecorderModel: ObservableObject {
         return false
     }
 
-    nonisolated static func resolveDataDir() -> URL {
-        if let value = ConfigStore.readValue(section: "storage", key: "data_dir") {
-            return URL(fileURLWithPath: (value as NSString).expandingTildeInPath)
+    private struct RecorderDirectory: Sendable {
+        enum Source: Sendable {
+            case configured
+            case implicitDefault(home: URL)
+            case unverified
         }
-        return URL(fileURLWithPath: NSHomeDirectory() + "/.local/share/onoats")
+
+        let url: URL
+        var source: Source = .configured
+
+        var verifiedURL: URL? {
+            if case .unverified = source { return nil }
+            return url
+        }
+    }
+
+    nonisolated private static func resolveRecorderDirectory() -> RecorderDirectory {
+        let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+        let fallback = RecorderRestartLocks.defaultDirectory(in: home)
+        let result: ConfigStore.ReadResult
+        switch ConfigStore.readConfigText() {
+        case .absent: result = .absent
+        case .unreadable: result = .malformed
+        case .text(let text):
+            result = ConfigStore.readValuePresence(path: ["storage", "data_dir"], in: text)
+        }
+        switch result {
+        case .value(let value):
+            return RecorderDirectory(url: URL(fileURLWithPath: (value as NSString).expandingTildeInPath))
+        case .absent:
+            return RecorderDirectory(url: fallback, source: .implicitDefault(home: home))
+        case .malformed:
+            return RecorderDirectory(url: fallback, source: .unverified)
+        }
     }
 
     /// Builds the device monitor around the model's publish callback; tests pass
@@ -389,7 +422,14 @@ final class RecorderModel: ObservableObject {
         hop = ops.mainActorHop
         defaults = userDefaults
         self.appVersion = appVersion
-        dataDirResolver = resolveDataDir ?? { Self.resolveDataDir() }
+        let resolve: @Sendable () -> RecorderDirectory
+        if let resolveDataDir {
+            resolve = { RecorderDirectory(url: resolveDataDir()) }
+        } else {
+            resolve = { Self.resolveRecorderDirectory() }
+        }
+        recorderDirectoryResolver = resolve
+        dataDirResolver = { resolve().url }
         nextDataDir = dataDirResolver()
         transcriptPreviewEnabled = userDefaults.bool(forKey: Self.transcriptPreviewDefaultsKey)
         // A passed factory always builds the monitor; without one, only a
@@ -413,9 +453,16 @@ final class RecorderModel: ObservableObject {
             .merge(with: installer.objectWillChange, permissions.runningWillChange)
             .sink { [weak self] in self?.objectWillChange.send() }
             .store(in: &forwarded)
+        updates.objectWillChange
+            .sink { [weak self] in self?.objectWillChange.send() }
+            .store(in: &forwarded)
+        updates.restartRequested = { [weak self] in self?.retryUpdateRestart() }
         refresh()
         if startPolling {
-            statusPoll = ops.schedule(every: 1.0) { [weak self] in self?.refreshInBackground() }
+            statusPoll = ops.schedule(every: 1.0) { [weak self] in
+                self?.refreshInBackground()
+                self?.retryUpdateRestart()
+            }
             telemetryPoll = ops.schedule(every: 0.25) { [weak self] in self?.refreshTelemetry() }
         }
     }
@@ -1111,7 +1158,227 @@ final class RecorderModel: ObservableObject {
         }
     }
 
-    var isQuitting: Bool { quitRequestedAt != nil }
+    private typealias PrepareQuit = @MainActor (@escaping @MainActor () -> Void) -> Void
+
+    private struct GuardedQuit {
+        let ready: PrepareQuit
+        let giveUp: @MainActor () -> Void
+    }
+
+    private struct UpdateLockFolders: Equatable {
+        let configured: URL
+        let active: URL?
+
+        var paths: [URL] { [configured, active].compactMap { $0 } }
+        var key: Set<String> { Set(paths.map(\.path)) }
+    }
+
+    private var updateLockFolders: UpdateLockFolders {
+        UpdateLockFolders(configured: nextDataDir, active: activeDataDir)
+    }
+
+    private final class UpdateRestartAttempt {
+        let id = UUID()
+        let locks = RecorderRestartLocks()
+        let folders: UpdateLockFolders
+        var acquired = false
+        var exitStarted = false
+        var timeout: PollHandle?
+        var timeoutID = UUID()
+        var quit: GuardedQuit?
+
+        init(folders: UpdateLockFolders) { self.folders = folders }
+    }
+
+    @Published private var updateRestart: UpdateRestartAttempt?
+    @Published private var updateLockBlocker: String?
+    // A stalled worker keeps its folder set's slot until its reply arrives.
+    static let maxUpdateLockChecks = 4
+    private var updateLockChecksInFlight: Set<Set<String>> = []
+
+    var updateRestartBlocker: String? {
+        guard updates.mayInstallOnExit else { return nil }
+        return recorderUpdateBlocker ?? updateLockBlocker
+    }
+
+    private var recorderUpdateBlocker: String? {
+        if state.showsRecorder || proc != nil { return "Let the recording finish before updating Onoats." }
+        if recorderUnproven != false { return "Onoats couldn’t verify that the recorder is idle." }
+        if pendingStart != nil { return "A recording is waiting to start." }
+        if automaticRecoveryActive { return "Onoats is recovering the recording." }
+        if installer.isInstalling { return "Recorder setup is in progress." }
+        if modelDownload.state.isBusy || sttChoices.modelState.isBusy || sttChoices.labelsState.isBusy {
+            return "A recorder model is downloading."
+        }
+        if permissions.isRunning { return "The microphone test is running." }
+        if !auxiliary.isEmpty || mostRecentRunLogSink != nil || spawnAdmission.hasPendingSpawns
+            || !SessionRegistry.shared.isEmpty || sttChoices.keyState.isBusy {
+            return "Onoats is finishing recorder work."
+        }
+        return nil
+    }
+
+    func retryUpdateRestart() {
+        guard updates.hasPostponedRelaunch, !isQuitting, !isAwaitingQuit, updateRestart == nil
+        else { return }
+        _ = reserveUpdateRestart(quit: nil)
+    }
+
+    private func reserveUpdateRestart(quit: GuardedQuit?) -> Bool {
+        if let attempt = updateRestart {
+            if let quit, attempt.quit == nil {
+                objectWillChange.send()
+                attempt.quit = quit
+                armUpdateTimeout(attempt)
+                if attempt.acquired { startGuardedQuit(attempt, ready: quit.ready) }
+            }
+            return true
+        }
+        let folders = updateLockFolders
+        guard updateLockChecksInFlight.count < Self.maxUpdateLockChecks,
+              !updateLockChecksInFlight.contains(folders.key)
+        else { return false }
+        guard recorderUpdateBlocker == nil, spawnAdmission.closeIfIdle() else { return false }
+        updateLockBlocker = nil
+        let attempt = UpdateRestartAttempt(folders: folders)
+        attempt.quit = quit
+        updateRestart = attempt
+        armUpdateTimeout(attempt)
+        checkUpdateLocks(attempt, acquiring: true)
+        return true
+    }
+
+    private func armUpdateTimeout(_ attempt: UpdateRestartAttempt) {
+        attempt.timeout?.cancel()
+        let id = UUID()
+        attempt.timeoutID = id
+        attempt.timeout = ops.schedule(after: 15) { [weak self] in
+            guard let self, let attempt = self.updateRestart, attempt.timeoutID == id
+            else { return }
+            let timedOut = "Quit timed out waiting for the app update. Try quitting again."
+            self.declineUpdateRestart(attempt, reason: timedOut)
+        }
+    }
+
+    private func declineUpdateRestart(_ attempt: UpdateRestartAttempt, reason: String? = nil) {
+        guard updateRestart === attempt else { return }
+        let giveUp = attempt.quit?.giveUp
+        attempt.timeout?.cancel()
+        attempt.locks.release()
+        updateRestart = nil
+        spawnAdmission.reopen()
+        updateLockBlocker = reason
+        if let giveUp {
+            giveUp()
+            answerQuit(false)
+        }
+    }
+
+    private func checkUpdateLocks(_ attempt: UpdateRestartAttempt, acquiring: Bool) {
+        let folders = attempt.folders
+        let slot = folders.key
+        let inserted = updateLockChecksInFlight.insert(slot).inserted
+        assert(inserted)
+        let id = attempt.id
+        let locks = attempt.locks
+        let resolve = recorderDirectoryResolver
+        let reader = ops.backgroundReader
+        let hop = hop
+        ops.backgroundRunner.submit { [weak self] in
+            let unknownFolder = RecorderRestartLocks.unverifiedFolderMessage
+            let configured = resolve()
+            let blocker: String?
+            if configured.verifiedURL == nil {
+                blocker = unknownFolder
+            } else if configured.url.path != folders.configured.path {
+                blocker = "The recorder folders changed. Try quitting again."
+            } else if acquiring, case .implicitDefault(let home) = configured.source,
+                      !RecorderRestartLocks.createImplicitDefault(in: home) {
+                blocker = "The default recorder folder is unavailable."
+            } else {
+                let refreshPaths: () -> [URL]? = {
+                    guard let url = resolve().verifiedURL else { return nil }
+                    return [url, folders.active].compactMap { $0 }
+                }
+                let paths = folders.paths
+                let legacyBlocker = { (directory: URL) in
+                    Self.legacyUpdateBlocker(in: directory, reader: reader)
+                }
+                blocker = acquiring
+                    ? locks.acquire(paths, refreshPaths: refreshPaths, legacyBlocker: legacyBlocker)
+                    : locks.revalidate(paths, refreshPaths: refreshPaths, legacyBlocker: legacyBlocker)
+            }
+            let latest = blocker == nil ? resolve().verifiedURL : nil
+            let failure = blocker ?? (latest == nil ? unknownFolder : nil)
+            let configuredChanged = latest.map { configured.url.path != $0.path } ?? false
+            hop.submit { [weak self] in
+                guard let self else { return }
+                self.updateLockChecksInFlight.remove(slot)
+                guard let attempt = self.updateRestart, attempt.id == id else { return }
+                let changed = configuredChanged || folders != self.updateLockFolders
+                if let reason = failure ?? (changed ? "The recorder folders changed. Try quitting again." : nil) {
+                    self.declineUpdateRestart(attempt, reason: reason)
+                } else if self.recorderUpdateBlocker != nil {
+                    self.declineUpdateRestart(attempt)
+                } else if acquiring {
+                    attempt.acquired = true
+                    if let quit = attempt.quit {
+                        self.startGuardedQuit(attempt, ready: quit.ready)
+                    } else if self.updates.hasPostponedRelaunch {
+                        self.updates.continueRelaunch()
+                    } else {
+                        self.declineUpdateRestart(attempt)
+                    }
+                } else {
+                    attempt.timeout?.cancel()
+                    self.answerQuit(true)
+                }
+            }
+        }
+    }
+
+    nonisolated private static func legacyUpdateBlocker(
+        in directory: URL, reader: RefreshReader
+    ) -> String? {
+        let unknown = "Onoats couldn’t verify that the recorder is idle."
+        let path = directory.appendingPathComponent(".active/onoats.pid")
+        var record = stat()
+        let result = lstat(path.path, &record)
+        let exists = result == 0
+        guard exists ? (record.st_mode & S_IFMT == S_IFREG) : (errno == ENOENT)
+        else { return unknown }
+        guard let pid = RecorderRecordReader.pid(under: directory, read: reader.read)
+        else { return exists ? unknown : nil }
+        guard reader.isAlive(pid.pid) else { return nil }
+        guard !pid.cmdline.isEmpty, pid.startEpoch.isFinite, pid.startEpoch > 0 else { return unknown }
+        let observed = probeAlive(
+            pid.pid, storedCmdline: pid.cmdline, startEpoch: pid.startEpoch,
+            prior: nil, reader: reader)
+        if observed.unproven { return unknown }
+        return observed.alive ? "Let the recording finish before updating Onoats." : nil
+    }
+
+    private func guardedQuit(
+        after ready: @escaping @MainActor (@escaping @MainActor () -> Void) -> Void,
+        giveUp: @escaping @MainActor () -> Void
+    ) {
+        guard !reserveUpdateRestart(quit: GuardedQuit(ready: ready, giveUp: giveUp)) else { return }
+        answerQuit(false)
+    }
+
+    private func startGuardedQuit(
+        _ attempt: UpdateRestartAttempt, ready: PrepareQuit
+    ) {
+        let id = attempt.id
+        ready { [weak self] in
+            guard let self, let attempt = self.updateRestart, attempt.id == id, !attempt.exitStarted
+            else { return }
+            attempt.exitStarted = true
+            self.checkUpdateLocks(attempt, acquiring: false)
+        }
+    }
+
+    var isQuitting: Bool { quitRequestedAt != nil || updateRestart?.quit != nil }
     /// Set once the app may exit, so that the exit itself does not start another Quit.
     private var mayExit = false
     /// macOS waits for this answer (a log-out, Command-Q, AppleScript).
@@ -1120,7 +1387,7 @@ final class RecorderModel: ObservableObject {
     /// macOS asks whether the app may exit. True: now. False: `reply` gets the answer when
     /// the same Quit as in Settings is over.
     func mayTerminate(
-        quit: @MainActor (@escaping @MainActor () -> Void) -> Void = { $0() },
+        quit: @escaping @MainActor (@escaping @MainActor () -> Void) -> Void = { $0() },
         giveUp: @escaping @MainActor () -> Void = {},
         reply: @escaping @MainActor (Bool) -> Void
     ) -> Bool {
@@ -1130,17 +1397,25 @@ final class RecorderModel: ObservableObject {
         quitReply = { ok in if isAsking { answer = ok } else { reply(ok) } }
         quitApp(after: quit, giveUp: giveUp)
         isAsking = false
+        if answer == false {
+            // AppKit must receive a negative reply after .terminateLater returns.
+            DispatchQueue.main.async { reply(false) }
+        }
         return answer == true
     }
 
     /// Quit once `ready` calls back. It can wait for a login item, which has no limit of its
     /// own: after 15 s `giveUp` drops the wait, and the app stays.
     func quitApp(
-        after ready: @MainActor (@escaping @MainActor () -> Void) -> Void,
+        after ready: @escaping @MainActor (@escaping @MainActor () -> Void) -> Void,
         giveUp: @escaping @MainActor () -> Void
     ) {
         // The wait that is on already ends in the same Quit.
-        guard !isAwaitingQuit else { return }
+        guard !isAwaitingQuit, !isQuitting else { return }
+        if updates.mayInstallOnExit {
+            guardedQuit(after: ready, giveUp: giveUp)
+            return
+        }
         isAwaitingQuit = true
         ready { [weak self] in
             guard let self, self.isAwaitingQuit else { return }
@@ -1173,13 +1448,19 @@ final class RecorderModel: ObservableObject {
         } else if ok {
             if ops.terminateApplication() { return }
             mayExit = false
-            spawnAdmission.reopen()
-            flushNote = "Close the open dialog, then quit again."
+            let reason = "Close the open dialog, then quit again."
+            if let attempt = updateRestart { declineUpdateRestart(attempt) }
+            else { spawnAdmission.reopen() }
+            flushNote = reason
         }
     }
 
     func quitApp() {
-        guard quitRequestedAt == nil else { return }
+        guard !isQuitting else { return }
+        if updates.mayInstallOnExit {
+            guardedQuit(after: { $0() }, giveUp: {})
+            return
+        }
         quitRequestedAt = ops.now()
         retirePendingStart()
         // Close admission before taking the snapshot. A spawn still in flight
@@ -1207,7 +1488,12 @@ final class RecorderModel: ObservableObject {
             quitPoll?.cancel()
             quitPoll = nil
             quitRequestedAt = nil
-            answerQuit(true)
+            if updates.mayInstallOnExit {
+                spawnAdmission.reopen()
+                guardedQuit(after: { $0() }, giveUp: {})
+            } else {
+                answerQuit(true)
+            }
         } else if ops.now().timeIntervalSince(requested) >= 15 {
             // Killing the supervisor would bypass its capturer-group teardown.
             // Keep the app/handles alive and surface a bounded failure instead.
@@ -1703,7 +1989,7 @@ final class RecorderModel: ObservableObject {
     private var isRecorderFree: Bool? {
         guard let recorderUnproven, !recorderUnproven else { return nil }
         return proc == nil && !state.showsRecorder && pendingStart == nil
-            && !automaticRecoveryActive && auxiliary.isEmpty
+            && !automaticRecoveryActive && auxiliary.isEmpty && updateRestart == nil
     }
 
     /// Installs, updates and repairs the app's own runtime.

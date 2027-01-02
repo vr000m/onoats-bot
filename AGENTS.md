@@ -40,13 +40,12 @@ non-obvious parts; the code and `docs/` cover the rest.
   over reading `.venv` source.
 - **Dev-plan review markers are CI-gated.** `python3 scripts/check_review_markers.py`
   (a CI step, stdlib + git only) fails if a reviewed plan's contract section —
-  everything above its `<!-- reviewed: YYYY-MM-DD @ <sha1> -->` marker — was edited
-  without refreshing the hash. The marker hashes only the above-marker bytes
-  (same convention as the skein `/review-plan` + `/conduct` tooling), so editing
-  the `## Progress` / `## Findings` workspace below it is free. Enable the same
-  check locally with `git config core.hooksPath .githooks`. To clear a failure:
-  re-run `/review-plan`, or recompute the hash for a purely administrative
-  above-marker edit (`head -n <marker_line-1> plan.md | git hash-object --stdin`).
+  everything above its `<!-- reviewed: YYYY-MM-DD @ <sha1> -->` marker — changed
+  after review. Current Skein markers exclude the first unfenced `**Status**:`
+  and `**Completed**:` values in the header. Older markers cover the literal
+  prefix. The checker accepts both formats. The `## Progress` and `## Findings`
+  workspace is outside the hash. Enable the check locally with
+  `git config core.hooksPath .githooks` and re-run `/review-plan` after contract edits.
 - **The landing site lives in `site/`** and shares no runtime code with the
   package. Use Node 24, npm 11.19 and `just`; `just deps` installs the locked
   Wrangler graph in a deny-by-default environment, and `just deploy` loads
@@ -276,22 +275,24 @@ release without the app in public before the smoke. Create the draft with
 and the title and notes the skill prepared. v1.7.2 shipped to PyPI without a
 release for that reason.
 
-The signed app is a manual step on the Mac that holds the "Code Signing"
-certificate (`native/README.md`, "Publishing the signed build"): in a clean clone
-detached at the tag, run `make -C native rebuild`, then
-`native/release_upload.sh vX.Y.Z --dry-run`, then the same without `--dry-run`. It
-attaches `Onoats-X.Y.Z.zip` and `Onoats-X.Y.Z.zip.sha256` to the draft, and gate 6
-refuses an app whose designated requirement differs from
-`native/release-requirement.txt`. Publish only after the clean-machine smoke of the
-draft's assets passes (or the maintainer waives it and the Findings say so), then
-verify the public downloads against the retained originals. A release that is
-published first, for example through the skill's create path, is refused by gate 7,
-so the app ships with the next version; never convert a published release back to a
-draft. Nothing triggers this sequence and `scripts/release_check.sh` does not warn
-when it is missing, so a release without the app is the silent default. The
-script is locked to the tag it uploads, and its Darwin-only test cases have no CI
-runner: the first Mac runs them by hand before the PR merges. The install steps for
-users are in `docs/installation.md`.
+The signed app is built on the Mac that holds the **Code Signing** certificate
+and the Sparkle `onoats` Keychain account. The build embeds the production feed
+only when the signer matches `native/release-requirement.txt`. Start the release run only after the
+updater and `feature/onoats-start` PRs are both tested and merged. The pre-tag
+gate checks the preceding stable build and the merge commits recorded by the
+first DMG release. Follow
+[native/README.md](native/README.md#publishing-the-signed-build) for the release
+sequence, including the two smoke baselines and tested feed recovery.
+
+In a clean checkout of the tag, `make -C native rebuild` builds the app.
+`native/release_upload.sh vX.Y.Z` verifies the mounted app and stages the DMG,
+checksum and appcast on the draft. Use `--resume` with retained outputs for a
+partial upload. No mode deletes or overwrites remote assets. After the draft
+smoke, record the exact draft and assets and select Latest through
+`native/release_publish.sh`. Verify the live route and production update before
+changing the site's download guidance. The scripts do not run automatically.
+The upload gate tests that exercise macOS tools run on the release Mac before
+merge. User install steps are in [docs/installation.md](docs/installation.md).
 
 ## Changelog entries
 

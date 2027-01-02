@@ -42,6 +42,7 @@ def _swift_escape(value: str) -> str:
 
 
 RECORDER_MODEL = REPO / "native" / "onoats-menubar" / "Sources" / "RecorderModel.swift"
+SESSION_PROCESS = RECORDER_MODEL.with_name("SessionProcess.swift")
 RECORDER_RECORDS = (
     REPO / "native" / "onoats-menubar" / "Sources" / "RecorderRecords.swift"
 )
@@ -67,6 +68,13 @@ def _extract(pattern: str, path: Path) -> str:
     m = re.search(pattern, text)
     assert m, f"pattern {pattern!r} not found in {path.relative_to(REPO)}"
     return m.group(1)
+
+
+def _swift_default_recorder_directory() -> Path:
+    components = _extract(
+        r"static let defaultDirectoryComponents = \[([^\]]+)\]", SESSION_PROCESS
+    )
+    return Path(*re.findall(r'"([^"]+)"', components))
 
 
 def test_wire_version_matches_swift():
@@ -176,11 +184,7 @@ def test_xdg_default_data_dir_matches_swift(monkeypatch: pytest.MonkeyPatch):
     python_default = onoats_data_dir()
     assert python_default == Path.home() / ".local" / "share" / "onoats"
 
-    # Swift: NSHomeDirectory() + this literal.
-    swift_suffix = _extract(
-        r'NSHomeDirectory\(\)\s*\+\s*"(/\.local/share/onoats)"', RECORDER_MODEL
-    )
-    assert Path.home().as_posix() + swift_suffix == python_default.as_posix()
+    assert Path.home() / _swift_default_recorder_directory() == python_default
 
 
 def test_stt_service_list_matches_swift():
@@ -1404,20 +1408,19 @@ def test_app_data_root_default_and_key_match_swift(tmp_path: Path):
     from onoats import effective
 
     body = _extract(
-        r"(?s)static func resolveDataDir\(\) -> URL \{(.*?)\n    \}", RECORDER_MODEL
+        r"(?s)static func resolveRecorderDirectory\(\) -> RecorderDirectory \{(.*?)\n    \}",
+        RECORDER_MODEL,
     )
     lookup = re.search(
-        r'ConfigStore\.readValue\(section:\s*"([^"]+)",\s*key:\s*"([^"]+)"\)', body
+        r'ConfigStore\.readValuePresence\(path:\s*\["([^"]+)",\s*"([^"]+)"\]', body
     )
-    default = re.search(r'NSHomeDirectory\(\)\s*\+\s*"([^"]+)"', body)
-    assert lookup and default, (
-        "RecorderModel.resolveDataDir no longer has the parsed shape"
-    )
+    default = _swift_default_recorder_directory()
+    assert lookup and "RecorderRestartLocks.defaultDirectory(in: home)" in body
     assert lookup.groups() == ("storage", "data_dir")
     home = tmp_path / "home"
     root, note = effective.app_data_root(home=str(home))
     assert (root.value, root.source, note) == (
-        str(home) + default.group(1),
+        str(home / default),
         "app-default",
         None,
     )
@@ -1915,6 +1918,8 @@ def test_the_key_is_never_an_argument_or_an_environment_value_in_swift():
 RUNTIME_INSTALLER = (
     REPO / "native" / "onoats-menubar" / "Sources" / "RuntimeInstaller.swift"
 )
+UPDATE_MODEL = RECORDER_MODEL.with_name("UpdateModel.swift")
+SPARKLE_UPDATER = RECORDER_MODEL.with_name("SparkleUpdater.swift")
 
 
 @pytest.mark.parametrize(
@@ -1927,6 +1932,129 @@ def test_consent_hosts_match_the_tracked_files(literal: str, tracked: str):
     lines = (REPO / "native" / tracked).read_text(encoding="utf-8").splitlines()
     assert swift == lines
     assert lines and lines == sorted(set(lines))
+
+
+def test_app_update_hosts_match_the_tracked_file():
+    swift = re.findall(
+        r'"([^"]+)"', _extract(r"static let hosts = \[([^\]]+)\]", UPDATE_MODEL)
+    )
+    tracked = (
+        (REPO / "native" / "update-hosts.txt").read_text(encoding="utf-8").splitlines()
+    )
+    assert swift == tracked
+    assert tracked == sorted(set(tracked))
+    assert {"onoats.dev", "github.com", "release-assets.githubusercontent.com"} <= set(
+        tracked
+    )
+
+
+def test_update_restart_lock_names_match_the_recorder():
+    from onoats._vendor.session_queue import ACTIVE_DIR
+    from onoats.runtime import LOCK_FILENAME
+
+    assert (
+        _extract(r'static let activeDirectoryName = "([^"]+)"', SESSION_PROCESS)
+        == ACTIVE_DIR
+    )
+    assert (
+        _extract(r'static let lockFileName = "([^"]+)"', SESSION_PROCESS)
+        == LOCK_FILENAME
+    )
+
+
+def test_update_restart_lock_opens_descendants_through_directory_descriptors():
+    acquire = _extract(
+        r"(?ms)^    func acquire\((.*?)^    func revalidate\(", SESSION_PROCESS
+    )
+    flags = _extract(r"static let directoryFlags = (.+)", SESSION_PROCESS)
+    assert flags == "O_SEARCH | O_NOFOLLOW | O_CLOEXEC"
+    assert "let directoryFlags = Self.directoryFlags" in acquire
+    operations = (
+        "open(directory.path, directoryFlags)",
+        "directoryIdentity(directoryFD)",
+        "mkdirat(directoryFD, Self.activeDirectoryName,",
+        "openat(directoryFD, Self.activeDirectoryName, directoryFlags)",
+        "directoryIdentity(activeFD)",
+        "openat(activeFD, Self.lockFileName,",
+        "O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK",
+        "fstat(fd, &record)",
+        "Self.isCurrent(entry)",
+    )
+    positions = [acquire.index(operation) for operation in operations]
+    assert positions == sorted(positions)
+
+
+def test_update_restart_lock_flock_finishes_before_publishing_the_descriptor():
+    acquire = _extract(
+        r"(?ms)^    func acquire\((.*?)^    func revalidate\(", SESSION_PROCESS
+    )
+    publish = _extract(
+        r"(?ms)^    private func retainWhileActive\((.*?)^    func release\(",
+        SESSION_PROCESS,
+    )
+    assert "mutex." not in acquire
+    assert "flock(" not in publish
+    operations = (
+        "defer { if !retainDescriptor { close(fd) } }",
+        "guard flock(fd, LOCK_EX | LOCK_NB) == 0",
+        "guard retainWhileActive(entry)",
+        "retainDescriptor = true",
+    )
+    positions = [acquire.index(operation) for operation in operations]
+    assert positions == sorted(positions)
+    assert re.search(
+        r"mutex\.withLock \{.*guard !released.*held\.append\(entry\)", publish, re.S
+    )
+
+
+def test_update_restart_resolves_folders_again_after_checking_legacy_pids():
+    revalidate = _extract(
+        r"(?ms)^    func revalidate\((.*?)^    private static func isCurrent\(",
+        SESSION_PROCESS,
+    )
+    operations = (
+        "Self.directories(paths)",
+        "legacyBlocker(entry.directory)",
+        "currentPaths = refreshPaths()",
+        "guard let currentPaths else",
+        "Self.directories(currentPaths)",
+        "entries.allSatisfy(Self.isCurrent)",
+    )
+    positions = [revalidate.index(operation) for operation in operations]
+    assert positions == sorted(positions)
+    worker = _extract(
+        r"(?ms)^    private func checkUpdateLocks\((.*?)^    nonisolated private static func legacyUpdateBlocker\(",
+        RECORDER_MODEL,
+    )
+    operations = (
+        "locks.revalidate(paths, refreshPaths: refreshPaths,",
+        "let latest = blocker == nil ? resolve().verifiedURL : nil",
+        "let failure = blocker ?? (latest == nil ? unknownFolder : nil)",
+        "hop.submit",
+        "let changed = configuredChanged ||",
+    )
+    positions = [worker.index(operation) for operation in operations]
+    assert positions == sorted(positions)
+
+
+def test_sparkle_adapter_owns_persisted_checks_and_disables_profile_before_start():
+    source = SPARKLE_UPDATER.read_text(encoding="utf-8")
+    assert re.search(r"\bstartingUpdater:\s*false\b", source)
+    disable_profile = re.search(r"\.sendsSystemProfile\s*=\s*false\b", source)
+    start_updater = re.search(r"\.startUpdater\(\)", source)
+    assert (
+        disable_profile
+        and start_updater
+        and disable_profile.end() < start_updater.start()
+    )
+    assert re.search(r"\.automaticallyChecksForUpdates\s*=", source)
+    assert re.search(r"\.automaticallyChecksForUpdates\b(?!\s*=)", source)
+    owners = {
+        path.name
+        for path in RECORDER_MODEL.parent.glob("*.swift")
+        if re.search(r"(?m)^import Sparkle\b", path.read_text(encoding="utf-8"))
+    }
+    assert owners == {"SparkleUpdater.swift"}
 
 
 def test_runtime_addons_match_services_groups_and_bundled_files():

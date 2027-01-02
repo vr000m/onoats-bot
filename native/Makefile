@@ -14,6 +14,7 @@
 #   make fetch-uv download and verify the uv pinned in uv-pin.txt (`app` runs it;
 #                 the first build per pinned version needs the network, or
 #                 UV_TARBALL_URL=file:///path/to/uv-aarch64-apple-darwin.tar.gz)
+#   make fetch-sparkle  download and verify the pinned Sparkle release archive
 #   make sign     codesign Onoats.app + print the designated requirement
 #   make dr       print ONLY the DR (byte-compare across rebuilds)
 #   make cdhash   print the cdhash (expected to change every rebuild)
@@ -66,7 +67,7 @@ RESOURCE_NAMES  := Onoats.icns \
 	OnoatsMenuBarTemplateBusy.png OnoatsMenuBarTemplateBusy@2x.png \
 	OnoatsMenuBarTemplateFailed.png OnoatsMenuBarTemplateFailed@2x.png \
 	requirements-runtime.txt requirements-whisper.txt \
-	runtime-sdist-allow.txt runtime-build-constraints.txt
+	runtime-sdist-allow.txt runtime-build-constraints.txt Sparkle-LICENSE.txt
 
 BUILD := build
 
@@ -76,6 +77,12 @@ UV_VERSION     := $(shell awk 'NR == 1 { print $$1 }' uv-pin.txt 2>/dev/null)
 UV_SHA256      := $(shell awk 'NR == 1 { print $$2 }' uv-pin.txt 2>/dev/null)
 UV_TARBALL_URL ?= https://github.com/astral-sh/uv/releases/download/$(UV_VERSION)/uv-aarch64-apple-darwin.tar.gz
 UV_DIR         := $(BUILD)/uv-$(UV_VERSION)
+
+SPARKLE_VERSION     := $(shell awk 'NR == 1 { print $$1 }' sparkle-pin.txt 2>/dev/null)
+SPARKLE_SHA256      := $(shell awk 'NR == 1 { print $$2 }' sparkle-pin.txt 2>/dev/null)
+SPARKLE_TARBALL_URL ?= https://github.com/sparkle-project/Sparkle/releases/download/$(SPARKLE_VERSION)/Sparkle-$(SPARKLE_VERSION).tar.xz
+SPARKLE_DIR         := $(BUILD)/sparkle-$(SPARKLE_VERSION)
+SPARKLE_UNPACK      := $(SPARKLE_DIR)/unpack
 
 ifneq ($(filter command line environment environment override,$(origin APP)),)
 $(error APP is fixed to the repository-local Onoats.app staging path)
@@ -88,12 +95,15 @@ APP   := Onoats.app
 MAIN_BIN := $(APP)/Contents/MacOS/Onoats
 BIN      := $(APP)/Contents/MacOS/onoats-capturer
 UV_BIN   := $(APP)/Contents/Helpers/uv
+SPARKLE_FRAMEWORK := $(APP)/Contents/Frameworks/Sparkle.framework
+SPARKLE_CURRENT   := $(SPARKLE_FRAMEWORK)/Versions/B
 
 SWIFTC_FLAGS := -O -target $(ARCH)-apple-macos$(DEPLOY) \
 	-framework AVFoundation -framework CoreAudio -framework AudioToolbox
 
 MENUBAR_SWIFTC_FLAGS := -O -target $(ARCH)-apple-macos$(DEPLOY) \
-	-parse-as-library -framework SwiftUI -framework AppKit -framework CoreAudio
+	-parse-as-library -framework SwiftUI -framework AppKit -framework CoreAudio \
+	-F "$(SPARKLE_UNPACK)" -framework Sparkle -Xlinker -rpath -Xlinker @loader_path/../Frameworks
 
 # Test seam of the in-app installer (install onoats from a local wheel). Only
 # `make ... DEBUG_INSTALLER=1` builds it: an exported variable has another origin
@@ -111,7 +121,7 @@ REPO        := $(abspath ..)
 EXTRAS      ?= macos
 INSTALL_DIR := $(HOME)/Applications
 
-.PHONY: build fetch-uv app verify-resources sign dr cdhash rebuild print-bin clean \
+.PHONY: build fetch-uv fetch-sparkle app verify-resources verify-sparkle sign dr cdhash rebuild print-bin clean \
 	check-identity cert install-cli install app-tree-hash install-staged rollback setup \
 	sign-cli setup-cli test-capturer-watchdog
 
@@ -125,7 +135,7 @@ $(BUILD)/onoats-capturer: $(SOURCES)
 	swiftc $(SWIFTC_FLAGS) $(SOURCES) -o $@
 	@echo "✓ compiled $@ ($(ARCH), macOS $(DEPLOY) floor)"
 
-$(MENUBAR_BUILT): $(MENUBAR_SOURCES)
+$(MENUBAR_BUILT): $(MENUBAR_SOURCES) Makefile sparkle-pin.txt | fetch-sparkle
 	mkdir -p $(BUILD)
 	swiftc $(MENUBAR_SWIFTC_FLAGS) $(MENUBAR_SOURCES) -o $@
 	@echo "✓ compiled $@ (menu-bar app)"
@@ -155,17 +165,47 @@ fetch-uv:
 	mv "$$dir/unpack/uv-aarch64-apple-darwin/uv" "$$dir/uv"; \
 	echo "✓ uv $(UV_VERSION) at $$dir/uv"
 
+# Check a cached archive on every invocation. A corrupt cache fails this build,
+# even if the source URL would supply a clean one.
+fetch-sparkle:
+	@set -eu; \
+	printf '%s' '$(SPARKLE_VERSION)' | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$$' && \
+	printf '%s' '$(SPARKLE_SHA256)' | grep -Eq '^[0-9a-f]{64}$$' || { \
+	  echo "✗ sparkle-pin.txt must hold one line: <version> <sha256>" >&2; exit 1; }; \
+	dir='$(SPARKLE_DIR)'; tarball="$$dir/Sparkle.tar.xz"; \
+	mkdir -p "$$dir"; rm -rf "$(SPARKLE_UNPACK)"; \
+	trap 'rm -f "$$tarball.part"' EXIT; \
+	source="$$tarball"; \
+	if [ ! -f "$$tarball" ]; then \
+	  source="$$tarball.part"; \
+	  curl -fsSL --proto '=https,file' --proto-redir '=https' -o "$$source" '$(SPARKLE_TARBALL_URL)' || { \
+	    echo "✗ could not download Sparkle $(SPARKLE_VERSION)" >&2; exit 1; }; \
+	fi; \
+	if [ "$$(shasum -a 256 < "$$source" | cut -d ' ' -f 1)" != '$(SPARKLE_SHA256)' ]; then \
+	  echo "✗ Sparkle $(SPARKLE_VERSION) does not match the checksum in sparkle-pin.txt" >&2; \
+	  rm -f "$$source"; exit 1; \
+	fi; \
+	if [ "$$source" != "$$tarball" ]; then mv "$$source" "$$tarball"; fi; \
+	mkdir "$(SPARKLE_UNPACK)"; \
+	tar -xJf "$$tarball" -C "$(SPARKLE_UNPACK)" ./Sparkle.framework ./LICENSE; \
+	echo "✓ verified Sparkle $(SPARKLE_VERSION)"
 app: build fetch-uv
 	rm -rf -- "$(APP)"
-	mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Resources" "$(APP)/Contents/Helpers"
+	mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Resources" "$(APP)/Contents/Helpers" "$(APP)/Contents/Frameworks"
 	cp "$(MENUBAR_BUILT)" "$(MAIN_BIN)"
 	cp "$(BUILD)/onoats-capturer" "$(BIN)"
 	cp "$(UV_DIR)/uv" "$(UV_BIN)"
+	ditto "$(SPARKLE_UNPACK)/Sparkle.framework" "$(SPARKLE_FRAMEWORK)"
+	@for entry in XPCServices Headers PrivateHeaders Modules; do \
+	  rm -rf "$(SPARKLE_FRAMEWORK)/$$entry" "$(SPARKLE_CURRENT)/$$entry"; \
+	done
+	cp "$(SPARKLE_UNPACK)/LICENSE" "$(APP)/Contents/Resources/Sparkle-LICENSE.txt"
 	cp requirements-runtime.txt "$(APP)/Contents/Resources/requirements-runtime.txt"
 	cp requirements-whisper.txt "$(APP)/Contents/Resources/requirements-whisper.txt"
 	cp runtime-sdist-allow.txt "$(APP)/Contents/Resources/runtime-sdist-allow.txt"
 	cp runtime-build-constraints.txt "$(APP)/Contents/Resources/runtime-build-constraints.txt"
 	cp "$(PLIST)" "$(APP)/Contents/Info.plist"
+	/usr/libexec/PlistBuddy -c 'Delete :SUFeedURL' -c 'Delete :SUPublicEDKey' "$(APP)/Contents/Info.plist"
 	cp "$(RESOURCE_DIR)/Onoats.icns" "$(APP)/Contents/Resources/Onoats.icns"
 	cp "$(RESOURCE_DIR)/OnoatsHeader.png" "$(APP)/Contents/Resources/OnoatsHeader.png"
 	cp "$(RESOURCE_DIR)/OnoatsHeader@2x.png" "$(APP)/Contents/Resources/OnoatsHeader@2x.png"
@@ -201,6 +241,28 @@ verify-resources:
 	done; \
 	echo "✓ verified bundle resource allowlist"
 
+verify-sparkle:
+	@set -eu; \
+	app="$${ONOATS_VERIFY_RESOURCES_APP:-Onoats.app}"; \
+	frameworks="$$app/Contents/Frameworks"; framework="$$frameworks/Sparkle.framework"; \
+	version="$$framework/Versions/B"; \
+	members() { \
+	  dir="$$1"; shift; [ -d "$$dir" ] && [ ! -L "$$dir" ]; \
+	  [ "$$(find "$$dir" -mindepth 1 -maxdepth 1 -exec basename {} \; | LC_ALL=C sort)" = \
+	    "$$(printf '%s\n' "$$@" | LC_ALL=C sort)" ]; \
+	}; \
+	members "$$frameworks" Sparkle.framework; \
+	members "$$framework" Autoupdate Resources Sparkle Updater.app Versions; \
+	members "$$framework/Versions" B Current; \
+	members "$$version" Autoupdate Resources Sparkle Updater.app _CodeSignature; \
+	[ "$$(readlink "$$framework/Versions/Current")" = B ]; \
+	for entry in Autoupdate Resources Sparkle Updater.app; do \
+	  [ "$$(readlink "$$framework/$$entry")" = "Versions/Current/$$entry" ]; \
+	  [ ! -L "$$version/$$entry" ]; \
+	done; \
+	codesign --verify --deep --strict "$$framework"; \
+	echo "✓ verified Sparkle framework layout and signatures"
+
 # Deliberately NOT find-identity -v: a self-signed root fails the keychain
 # *trust* evaluation so -v hides it, but codesign still signs with it and TCC
 # keys on the cert identity (the DR), not on trust. See native/README.md.
@@ -216,16 +278,31 @@ check-identity:
 # then the embedded uv, then the bundle. Capturer and bundle share identity and
 # identifier => one DR. uv has its own identifier: it starts any program it is told
 # to, so it must not satisfy the DR that the mic and system-audio grants key on.
-# NO --deep, deliberately: the capturer and uv are the only nested code and each
-# is signed explicitly. If a resource/helper is ever ADDED to the bundle,
-# it must get its own explicit codesign line here — an unsigned addition
-# silently invalidates the outer signature.
+# Sparkle preserves its upstream identifiers. Each code object is signed
+# explicitly, innermost first, so the outer seal includes those signatures.
+# Only the release signer can preserve the audio grants across an official update.
 sign: app check-identity
 	$(MAKE) verify-resources
+	codesign --force --sign "$(IDENTITY)" --preserve-metadata=identifier --timestamp=none "$(SPARKLE_CURRENT)/Autoupdate"
+	codesign --force --sign "$(IDENTITY)" --preserve-metadata=identifier --timestamp=none "$(SPARKLE_CURRENT)/Updater.app"
+	codesign --force --sign "$(IDENTITY)" --preserve-metadata=identifier --timestamp=none "$(SPARKLE_FRAMEWORK)"
+	$(MAKE) verify-sparkle
 	codesign --force --sign "$(IDENTITY)" --identifier $(BUNDLE_ID) --timestamp=none $(BIN)
 	codesign --force --sign "$(IDENTITY)" --identifier $(BUNDLE_ID).uv --timestamp=none $(UV_BIN)
+	@set -eu; \
+	requirement=$$(codesign -dr - "$(BIN)" 2>&1); \
+	if printf '%s\n' "$$requirement" | sed -n '/^designated => /p' | cmp -s release-requirement.txt -; then \
+	  cp "$(PLIST)" "$(APP)/Contents/Info.plist"; \
+	fi
 	codesign --force --sign "$(IDENTITY)" --identifier $(BUNDLE_ID) --timestamp=none $(APP)
 	codesign --verify --deep --strict $(APP)
+	@set -eu; \
+	requirement() { codesign -dr - "$$1" 2>&1 | sed -n '/^designated => /p'; }; \
+	app_dr="$$(requirement "$(APP)")"; \
+	[ -n "$$app_dr" ] && [ "$$app_dr" = "$$(requirement "$(BIN)")" ]; \
+	for target in "$(UV_BIN)" "$(SPARKLE_CURRENT)/Autoupdate" "$(SPARKLE_CURRENT)/Updater.app" "$(SPARKLE_FRAMEWORK)"; do \
+	  [ "$$(codesign -dv "$$target" 2>&1 | sed -n 's/^Identifier=//p')" != "$(BUNDLE_ID)" ]; \
+	done
 	@echo "--- designated requirement (must be byte-stable across rebuilds) ---"
 	@codesign -dr - $(APP)
 
@@ -235,7 +312,7 @@ dr:
 cdhash:
 	@codesign -dvvv $(APP) 2>&1 | grep -i cdhash || true
 
-rebuild: sign dr
+rebuild: sign
 
 print-bin:
 	@echo "$(CURDIR)/$(BIN)"
